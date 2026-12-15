@@ -623,8 +623,11 @@ insert(const cache_key &k, std::string &&wgsl, bool fresh)
 }
 
 const char cache_magic[8] = {'G', 'X', 'W', 'G', 'S', 'L', '1', 0};
+#ifndef GEX_TINT_ID
+#error "GEX_TINT_ID must name the Wink/Tint build"
+#endif
 /* This build: a blob from any other is not trusted. */
-const char cache_build[] = __DATE__ " " __TIME__ " " __FILE__;
+const char cache_build[] = GEX_TINT_ID;
 
 cache_key key_of(const uint32_t *words, size_t n)
 {
