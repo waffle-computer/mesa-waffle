@@ -274,10 +274,10 @@ endif
 # that links Mesa statically (a .NET browser-wasm build), with its own small
 # API in place of the gex wire decoder.
 # Natively, against Dawn (-Dgex-dawn-native-dir), it is a shared library.
-_want_wink = (host_machine.system() == 'emscripten' or get_option('gex-dawn-native-dir') != '') and \
+_want_wink = (['emscripten', 'wasi'].contains(host_machine.system()) or get_option('gex-dawn-native-dir') != '') and \
   with_opengl and gallium_drivers.contains('gex_wgpu') and get_option('gex-emdawn-dir') != ''
 if get_option('wink').enabled() and not _want_wink
-  error('-Dwink=enabled needs an emscripten host or -Dgex-dawn-native-dir, -Dgallium-drivers=gex_wgpu and -Dgex-emdawn-dir')
+  error('-Dwink=enabled needs an emscripten/wasi host or -Dgex-dawn-native-dir, -Dgallium-drivers=gex_wgpu and -Dgex-emdawn-dir')
 endif
 if _want_wink and get_option('wink').allowed()
   subdir('targets/wink-wasm')

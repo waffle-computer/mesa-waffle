@@ -44,7 +44,7 @@ libwink_compiler = static_library(
     '-DTINT_BUILD_HLSL_WRITER=0',
     '-DTINT_BUILD_MSL_WRITER=0',
     '-DTINT_BUILD_IR_BINARY=0',
-    '-DTINT_BUILD_IS_LINUX=1',
+    '-DTINT_BUILD_IS_LINUX=' + (host_machine.system() == 'wasi' ? '0' : '1'),
     '-DTINT_BUILD_IS_MAC=0',
     '-DTINT_BUILD_IS_WIN=0',
   ],

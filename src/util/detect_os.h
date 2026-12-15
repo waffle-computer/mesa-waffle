@@ -64,6 +64,12 @@
 #define DETECT_OS_POSIX_LITE 1
 #endif
 
+/* WASI provides the POSIX-lite subset needed by Mesa utility code. */
+#if defined(__wasi__)
+#define DETECT_OS_WASI 1
+#define DETECT_OS_POSIX_LITE 1
+#endif
+
 #if defined(__GNU__)
 #define DETECT_OS_HURD 1
 #define DETECT_OS_POSIX 1
@@ -128,6 +134,9 @@
 #endif
 #ifndef DETECT_OS_EMSCRIPTEN
 #define DETECT_OS_EMSCRIPTEN 0
+#endif
+#ifndef DETECT_OS_WASI
+#define DETECT_OS_WASI 0
 #endif
 #ifndef DETECT_OS_HURD
 #define DETECT_OS_HURD 0

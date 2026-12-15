@@ -19,8 +19,15 @@
 #   * emdawnwebgpu's webgpu.cpp (libwink_webgpu.a), which must be linked
 #     exactly once per module however many WebGPU users it has.
 
-wink_is_wasm = host_machine.system() == 'emscripten'
-wink_platform_sources = wink_is_wasm ? files('wink_emscripten_compat.c') : files('wink_native.c')
+wink_is_wasi = host_machine.system() == 'wasi'
+wink_is_wasm = host_machine.system() == 'emscripten' or wink_is_wasi
+if wink_is_wasi
+  wink_platform_sources = []
+elif wink_is_wasm
+  wink_platform_sources = files('wink_emscripten_compat.c')
+else
+  wink_platform_sources = files('wink_native.c')
+endif
 if wink_is_wasm and with_wink_vk
   wink_platform_sources += custom_target(
     'wink_vk_rpc',
@@ -99,15 +106,17 @@ wink_reloc = executable(
   link_whole : [libwink_api] + wink_vk_whole,
   link_with : [libglapi, libgallium, libmesa, libgex_wgpu],
   dependencies : [idep_mesautil, idep_nir, idep_libglsl, idep_xmlconfig, dep_thread, dep_clock] + wink_vk_deps,
-  link_args : ['-r'],
+  link_args : wink_is_wasi ? ['-r', '-nostdlib'] : ['-r'],
   install : false,
 )
 
-libwink_webgpu = static_library(
-  'wink_webgpu',
-  join_paths(gex_emdawn_dir, 'webgpu', 'src', 'webgpu.cpp'),
-  include_directories : [gex_emdawn_include],
-  # std::span, since emdawnwebgpu v20250822.
-  override_options : ['cpp_std=c++20'],
-  install : false,
-)
+if not wink_is_wasi
+  libwink_webgpu = static_library(
+    'wink_webgpu',
+    join_paths(gex_emdawn_dir, 'webgpu', 'src', 'webgpu.cpp'),
+    include_directories : [gex_emdawn_include],
+    # std::span, since emdawnwebgpu v20250822.
+    override_options : ['cpp_std=c++20'],
+    install : false,
+  )
+endif

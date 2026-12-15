@@ -1909,8 +1909,9 @@ endif
 # thread dependency -- c11/threads.h requires HAVE_PTHREAD -- and gets one
 # without flags: Emscripten's non-pthread libc carries pthread.h and stubs.
 with_wasm_threads = true
-if host_machine.system() == 'emscripten'
-  _cross_pthreads = cc.get_define('__EMSCRIPTEN_PTHREADS__') != ''
+_is_wasm_host = ['emscripten', 'wasi'].contains(host_machine.system())
+if _is_wasm_host
+  _cross_pthreads = cc.get_define('__EMSCRIPTEN_PTHREADS__') != '' or (host_machine.system() == 'wasi' and cc.get_define('_REENTRANT') != '')
   _wasm_threads_opt = get_option('gex-wasm-threads')
   with_wasm_threads = _wasm_threads_opt.enabled() or (_wasm_threads_opt.auto() and _cross_pthreads)
   if with_wasm_threads != _cross_pthreads
@@ -1923,7 +1924,7 @@ endif
 # glthread whose driver thread is not its own: in a browser, the main thread,
 # which owns the WebGPU device (see _mesa_glthread_init_remote). Only where
 # there are threads for an application to call GL from.
-if host_machine.system() == 'emscripten' and with_wasm_threads
+if _is_wasm_host and with_wasm_threads
   pre_args += '-DMESA_GLTHREAD_REMOTE=1'
 endif
 
