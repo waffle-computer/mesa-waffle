@@ -160,6 +160,10 @@ static struct {
    int lost;
    /* Remote: wink's own calls, run on the driver executor thread. */
    struct util_queue control;
+#ifdef __wasi__
+   /* wink_contexts alive; changed only where wink_rpc runs. */
+   unsigned live_contexts;
+#endif
 #if defined(__wasi__) && MESA_GLTHREAD_REMOTE
    pthread_t executor_thread;
    bool executor_started;
@@ -1315,6 +1319,9 @@ context_create_here(const wink_context_attribs *a, int *status)
           : profile == API_OPENGL_CORE ? WINK_API_OPENGL_CORE : WINK_API_OPENGL_COMPAT;
    c->major = have / 10;
    c->minor = have % 10;
+#ifdef __wasi__
+   ++wink.live_contexts;
+#endif
    set_status(status, WINK_OK);
    return c;
 }
@@ -1365,6 +1372,11 @@ context_destroy_rpc(void *p)
 #endif
    st_destroy_context(c->st);
    free(c);
+#ifdef __wasi__
+   /* The last context: keep what Tint translated for the next process. */
+   if (--wink.live_contexts == 0)
+      wink_waffle_wgsl_cache_persist();
+#endif
 }
 
 void
