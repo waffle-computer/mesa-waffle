@@ -16634,22 +16634,30 @@ gex_wgpu_default_sampler(struct gex_wgpu_screen *screen,
 static WGPUTextureSampleType
 gex_wgpu_format_sample_type(enum pipe_format format);
 
-/* The fragment slots whose depth view the draw will read as float -- the
- * same test gex_wgpu_draw_vbo_inner makes when it builds `depth_as_float`,
- * for the decisions that have to be taken before it runs. */
+/* texelFetch reads raw depth even with comparison enabled on the sampler.
+ * The shader declaration distinguishes it from a shadow lookup. */
+static bool
+gex_wgpu_depth_as_float(WGPUTextureSampleType actual,
+                        WGPUTextureSampleType declared)
+{
+   return actual == WGPUTextureSampleType_Depth &&
+          declared == WGPUTextureSampleType_Float;
+}
+
 static uint32_t
-gex_wgpu_fs_depth_as_float(const struct gex_wgpu_context *ctx,
+gex_wgpu_depth_float_slots(const struct gex_wgpu_shader *shader,
+                           struct pipe_sampler_view *const *views,
                            uint32_t omitted)
 {
    uint32_t mask = 0;
-   for (unsigned i = 0; i < ctx->fs->texture_count; ++i) {
-      const unsigned slot = ctx->fs->texture_slots[i];
-      const struct pipe_sampler_view *view = ctx->sampler_views[slot];
-      if (view && !((omitted >> slot) & 1) &&
-          gex_wgpu_format_sample_type(view->format) ==
-             WGPUTextureSampleType_Depth &&
-          ctx->fs->texture_sample_types[i] == WGPUTextureSampleType_Float)
-         mask |= 1u << slot;
+   for (unsigned i = 0; i < shader->texture_count; ++i) {
+      const unsigned slot = shader->texture_slots[i];
+      const struct pipe_sampler_view *view = views[slot];
+      if (!view || (omitted & BITFIELD_BIT(slot)))
+         continue;
+      if (gex_wgpu_depth_as_float(gex_wgpu_format_sample_type(view->format),
+                                  shader->texture_sample_types[i]))
+         mask |= BITFIELD_BIT(slot);
    }
    return mask;
 }
@@ -16705,7 +16713,8 @@ gex_wgpu_fs_share_samplers(struct gex_wgpu_context *ctx, uint32_t omitted,
    *shared = 0;
    if (fs->sampler_count <= limit)
       return true;
-   const uint32_t depth_as_float = gex_wgpu_fs_depth_as_float(ctx, omitted);
+   const uint32_t depth_as_float =
+      gex_wgpu_depth_float_slots(fs, ctx->sampler_views, omitted);
    WGPUSampler handle[GEX_WGPU_MAX_SAMPLERS];
    WGPUSamplerBindingType type[GEX_WGPU_MAX_SAMPLERS];
    unsigned bindings = 0;
@@ -28625,15 +28634,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
        * Blender's EEVEE samples its depth buffer from a compute pass. */
       WGPUTextureSampleType compute_sample_type =
          compute->texture_sample_types[i];
-      const struct gex_wgpu_sampler *compute_sampler =
-         slot < GEX_WGPU_MAX_SAMPLERS ? ctx->compute_samplers[slot] : NULL;
-      if (view &&
-          gex_wgpu_format_sample_type(view->base.format) ==
-             WGPUTextureSampleType_Depth &&
-          compute_sample_type == WGPUTextureSampleType_Float &&
-          (!compute_sampler ||
-           compute_sampler->state.compare_mode !=
-              PIPE_TEX_COMPARE_R_TO_TEXTURE)) {
+      if (view && gex_wgpu_depth_as_float(
+             gex_wgpu_format_sample_type(view->base.format), compute_sample_type)) {
          compute_sample_type = WGPUTextureSampleType_UnfilterableFloat;
          compute_depth_as_float |= 1u << slot;
       }
@@ -36451,11 +36453,8 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
        * shader that declared a plain sampler is unfilterable float with a
        * non-filtering sampler, because that is all WebGPU has for it. */
       WGPUTextureSampleType sample_type = variant->textures.sample_types[i];
-      if (gex_wgpu_format_sample_type(view->base.format) ==
-             WGPUTextureSampleType_Depth &&
-          sample_type == WGPUTextureSampleType_Float &&
-          (!sampler ||
-           sampler->state.compare_mode != PIPE_TEX_COMPARE_R_TO_TEXTURE))
+      if (gex_wgpu_depth_as_float(gex_wgpu_format_sample_type(view->base.format),
+                                  sample_type))
          sample_type = WGPUTextureSampleType_UnfilterableFloat;
       WGPUTextureView texture_view =
          gex_wgpu_stage_texture_view(&view->base,
@@ -36974,15 +36973,9 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
        * float with a non-filtering sampler, because that is all WebGPU
        * offers for it. */
       WGPUTextureSampleType sample_type = textures->sample_types[i];
-      bool depth_as_float = false;
-      if (gex_wgpu_format_sample_type(view->base.format) ==
-             WGPUTextureSampleType_Depth &&
-          sample_type == WGPUTextureSampleType_Float &&
-          (!sampler ||
-           sampler->state.compare_mode != PIPE_TEX_COMPARE_R_TO_TEXTURE)) {
+      if (gex_wgpu_depth_as_float(gex_wgpu_format_sample_type(view->base.format),
+                                  sample_type))
          sample_type = WGPUTextureSampleType_UnfilterableFloat;
-         depth_as_float = true;
-      }
       unsigned at = group->count++;
       group->binding[at] = textures->bindings[i];
       group->texture_mask |= UINT64_C(1) << at;
@@ -36998,13 +36991,11 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
       at = group->count++;
       group->binding[at] = textures->sampler_bindings[i];
       group->sampler_mask |= UINT64_C(1) << at;
-      group->sampler_type[at] =
-         depth_as_float ? WGPUSamplerBindingType_NonFiltering
-         : sample_type == WGPUTextureSampleType_Depth
-            ? WGPUSamplerBindingType_Comparison
-         : sample_type == WGPUTextureSampleType_Float
-            ? WGPUSamplerBindingType_Filtering
-            : WGPUSamplerBindingType_NonFiltering;
+      group->sampler_type[at] = WGPUSamplerBindingType_NonFiltering;
+      if (sample_type == WGPUTextureSampleType_Depth)
+         group->sampler_type[at] = WGPUSamplerBindingType_Comparison;
+      if (sample_type == WGPUTextureSampleType_Float)
+         group->sampler_type[at] = WGPUSamplerBindingType_Filtering;
       /* A slot with no sampler state bound still needs one, and the
        * texture's own default is what st/mesa would have sent.
        *
@@ -50968,8 +50959,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * bound one here was what still declined `shadowtex`'s depth
           * texture display -- compare=-1 filter=-1 in the message, meaning
           * there was no sampler rather than a wrong one. */
-         if (actual_type == WGPUTextureSampleType_Depth &&
-             ctx->fs->texture_sample_types[i] == WGPUTextureSampleType_Float) {
+         if (gex_wgpu_depth_as_float(actual_type, ctx->fs->texture_sample_types[i])) {
             /* The shader operation determines whether this binding compares.
              * In particular texelFetch has no sampler and reads raw depth even
              * when the texture's comparison mode is enabled. Iris binds the
@@ -51495,6 +51485,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    uint32_t vertex_query_geom[GEX_WGPU_MAX_SAMPLERS][5];
    const uint32_t vertex_query_only = gex_wgpu_query_only_geom(
       ctx->vs, ctx->vertex_sampler_views, vertex_query_geom);
+   const uint32_t vertex_depth_as_float = gex_wgpu_depth_float_slots(
+      ctx->vs, ctx->vertex_sampler_views, vertex_query_only);
    unsigned vertex_texture_entry_count = 0;
    if (ctx->vs->texture_count) {
       for (unsigned i = 0; i < ctx->vs->texture_count; ++i) {
@@ -51506,7 +51498,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          vertex_texture_entries[entry].binding = ctx->vs->texture_bindings[i];
          vertex_texture_entries[entry].visibility = WGPUShaderStage_Vertex;
          vertex_texture_entries[entry].texture.sampleType =
-            ctx->vs->texture_sample_types[i];
+            (vertex_depth_as_float & BITFIELD_BIT(ctx->vs->texture_slots[i]))
+               ? WGPUTextureSampleType_UnfilterableFloat
+               : ctx->vs->texture_sample_types[i];
          vertex_texture_entries[entry].texture.viewDimension =
             ctx->vs->texture_dimensions[i];
          vertex_texture_entries[entry].texture.multisampled =
@@ -51520,20 +51514,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
          vertex_texture_entries[entry].binding = ctx->vs->sampler_bindings[i];
          vertex_texture_entries[entry].visibility = WGPUShaderStage_Vertex;
-         /* The shader's own type, as the fragment stage has it: filtering
-          * for a float texture, non-filtering for an integer one, and a
-          * comparison for a shadow lookup.
-          *
-          * This used to name every vertex sampler non-filtering, on the
-          * belief that WebGPU has no filtering sampler in the vertex stage.
-          * It has: what the vertex stage lacks is derivatives, so
-          * textureSample is fragment-only, and textureSampleLevel -- which
-          * is every vertex fetch -- filters there like anywhere. The
-          * non-filtering twin is nearest in all three filters, so a vertex
-          * shader's GL_LINEAR read one texel and its LINEAR_MIPMAP_LINEAR
-          * read one level: dEQP's texture.vertex cases, all of them that
-          * filter. */
-         vertex_texture_entries[entry].sampler.type = ctx->vs->sampler_types[i];
+         /* Ordinary vertex textureSampleLevel calls still allow filtering. */
+         vertex_texture_entries[entry].sampler.type =
+            (vertex_depth_as_float & BITFIELD_BIT(ctx->vs->sampler_slots[i]))
+               ? WGPUSamplerBindingType_NonFiltering
+               : ctx->vs->sampler_types[i];
       }
    }
    const bool needs_vertex_texture = vertex_texture_entry_count != 0;
@@ -51796,16 +51781,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * and does not write it; computed here rather than with the attachment
     * because the answer is part of the key. */
    if (ctx->depth) {
-      bool depth_sampled = false;
       for (unsigned i = 0; i < GEX_WGPU_MAX_SAMPLERS; ++i) {
-         const struct pipe_sampler_view *view = ctx->sampler_views[i];
-         if (view && view->texture == ctx->depth) {
-            depth_sampled = true;
+         const struct pipe_sampler_view *fs = ctx->sampler_views[i];
+         const struct pipe_sampler_view *vs = ctx->vertex_sampler_views[i];
+         if ((fs && fs->texture == ctx->depth) || (vs && vs->texture == ctx->depth)) {
+            wanted_pass.depth_read_only = !(ctx->dsa && ctx->dsa->depth_writemask);
             break;
          }
       }
-      wanted_pass.depth_read_only =
-         depth_sampled && !(ctx->dsa && ctx->dsa->depth_writemask);
    }
    /* If the open pass already has exactly these attachments, none of the
     * views, descriptors or checks below are needed: they describe a pass that
@@ -52608,16 +52591,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned entry = entry_count++;
          entries[entry] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
          entries[entry].binding = ctx->vs->sampler_bindings[i];
-         /* The sampler the layout above names: the application's, or its
-          * non-filtering twin for an integer texture. */
-         const bool nonfiltering =
-            ctx->vs->sampler_types[i] == WGPUSamplerBindingType_NonFiltering;
-         entries[entry].sampler = ctx->vertex_samplers[slot]
-            ? (nonfiltering
-                  ? gex_wgpu_sampler_nonfiltering(ctx->vertex_samplers[slot])
-                  : gex_wgpu_sampler_matching(ctx->vertex_samplers[slot],
-                                              ctx->vs->sampler_types[i]))
-            : gex_wgpu_default_sampler(screen, ctx->vs->sampler_types[i]);
+         const WGPUSamplerBindingType type = vertex_texture_entries[entry].sampler.type;
+         const struct gex_wgpu_sampler *sampler = ctx->vertex_samplers[slot];
+         if (!sampler)
+            entries[entry].sampler = gex_wgpu_default_sampler(screen, type);
+         else if (type == WGPUSamplerBindingType_NonFiltering)
+            entries[entry].sampler = gex_wgpu_sampler_nonfiltering(sampler);
+         else
+            entries[entry].sampler = gex_wgpu_sampler_matching(sampler, type);
       }
       WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
       bind_desc.layout = group_layouts[3];
@@ -52703,17 +52684,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * the whole command buffer unless the attachment is declared read-only.
        * So when this draw samples the very texture it is attached to, say so:
        * load, do not store, and no clear. */
-      bool depth_sampled = false;
-      for (unsigned i = 0; i < GEX_WGPU_MAX_SAMPLERS; ++i) {
-         const struct pipe_sampler_view *view = ctx->sampler_views[i];
-         if (view && view->texture == ctx->depth) {
-            depth_sampled = true;
-            break;
-         }
-      }
-      const bool writes_depth = ctx->dsa && ctx->dsa->depth_writemask;
-      const bool read_only = depth_sampled && !writes_depth;
-      wanted_pass.depth_read_only = read_only;
+      const bool read_only = wanted_pass.depth_read_only;
       depth_attachment.view = depth_view;
       depth_attachment.depthReadOnly = read_only;
       /* Unconditionally, and outside the branch below. `..._INIT` leaves this

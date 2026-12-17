@@ -893,6 +893,55 @@ norm16_filtering(void)
    p_glDeleteTextures(1, &texture);
 }
 
+static void
+vertex_depth_sample(GLuint vao, const char *vs, const char *fs, int green)
+{
+   GLuint program = link_program(vs, fs, "vertex depth");
+   p_glBindVertexArray(vao);
+   p_glUseProgram(program);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, 64, green, 0), "vertex depth: read %u,%u,%u,%u, expected 64,%d,0,255",
+         px[0], px[1], px[2], px[3], green);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "vertex depth: context failed");
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+static void
+vertex_depth(void)
+{
+   const char *vs = "#version 150 core\n"
+      "uniform sampler2D depth; out float z;"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1);"
+      "z=textureLod(depth,vec2(0.5),0.0).r; }\n";
+   const char *single = "#version 150 core\n"
+      "in float z; out vec4 color;"
+      "void main() { color=vec4(z,0,0,1); }\n";
+   const char *shared = "#version 150 core\n"
+      "uniform sampler2D depth; in float z; out vec4 color;"
+      "void main() { color=vec4(z,texelFetch(depth,ivec2(0),0).r,0,1); }\n";
+   GLuint tex, vao;
+   const float depth = 0.25f;
+   p_glGenTextures(1, &tex);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, 1, 1, 0,
+                  GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   p_glGenVertexArrays(1, &vao);
+   vertex_depth_sample(vao, vs, single, 0);
+   vertex_depth_sample(vao, vs, shared, 64);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, &tex);
+}
+
 /* A comparison-enabled depth texture is still read as raw depth by
  * texelFetch: this operation has no sampler. */
 static void
@@ -2586,6 +2635,7 @@ exercise(const char *label, int api, wink_surface *surface)
       vertex_input_types();
       snorm_attachments();
       norm16_filtering();
+      vertex_depth();
       raw_shadow_depth();
       buffer_read_sources();
    }
