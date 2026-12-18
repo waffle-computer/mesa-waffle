@@ -980,6 +980,58 @@ raw_shadow_depth(void)
    p_glDeleteTextures(1, &tex);
 }
 
+/* More binding shapes than a fixed layout cache would hold, drawn in turn for
+ * long enough that a layout, pipeline or bind group made again for every draw
+ * runs the device out of objects. */
+#define LAYOUT_SHAPES 96
+#define LAYOUT_ROUNDS 40
+
+static GLuint
+layout_shape_program(const char *vs, int shape)
+{
+   char fs[160], last[16];
+   snprintf(fs, sizeof(fs), "#version 150 core\n"
+            "uniform vec4 u[%d]; out vec4 color; void main() { color=u[%d]; }\n",
+            shape + 1, shape);
+   snprintf(last, sizeof(last), "u[%d]", shape);
+   GLuint program = link_program(vs, fs, "layout shapes");
+   p_glUseProgram(program);
+   p_glUniform4f(p_glGetUniformLocation(program, last), shape / 255.0f, 1, 0, 1);
+   return program;
+}
+
+static void
+layout_shapes(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   GLuint vao, programs[LAYOUT_SHAPES];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   for (int i = 0; i < LAYOUT_SHAPES; ++i)
+      programs[i] = layout_shape_program(vs, i);
+   for (int draw = 0; draw < LAYOUT_SHAPES * LAYOUT_ROUNDS; ++draw) {
+      p_glUseProgram(programs[draw % LAYOUT_SHAPES]);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   int wrong = 0;
+   for (int i = 0; i < LAYOUT_SHAPES; ++i) {
+      uint8_t px[4];
+      p_glUseProgram(programs[i]);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_center(px, W, H);
+      wrong += !near(px, i, 255, 0);
+   }
+   CHECK(wrong == 0, "layout shapes: %d of %d draws read wrong", wrong, LAYOUT_SHAPES);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "layout shapes: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   for (int i = 0; i < LAYOUT_SHAPES; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 static void
 external_image(wink_context *original, wink_surface *surface)
 {
@@ -2637,6 +2689,7 @@ exercise(const char *label, int api, wink_surface *surface)
       norm16_filtering();
       vertex_depth();
       raw_shadow_depth();
+      layout_shapes();
       buffer_read_sources();
    }
 
