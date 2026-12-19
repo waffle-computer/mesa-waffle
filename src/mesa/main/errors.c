@@ -37,6 +37,7 @@
 #include "debug_output.h"
 #include "util/detect_os.h"
 #include "util/log.h"
+#include "util/u_atomic.h"
 #include "api_exec_decl.h"
 
 /**
@@ -292,6 +293,37 @@ _mesa_error( struct gl_context *ctx, GLenum error, const char *fmtString, ... )
    /* Set the GL context error state for glGetError. */
    if (ctx->ErrorValue == GL_NO_ERROR)
       ctx->ErrorValue = error;
+}
+
+/* Times the GPU ran out of memory. WebGPU reports it some time after the call
+ * that asked for too much and without naming a context, so every live context
+ * gets a GL_OUT_OF_MEMORY of its own from its next glGetError. */
+static unsigned out_of_memory_count;
+
+/* Any thread. */
+void
+_mesa_note_out_of_memory(void)
+{
+   p_atomic_inc(&out_of_memory_count);
+}
+
+unsigned
+_mesa_out_of_memory_count(void)
+{
+   return p_atomic_read(&out_of_memory_count);
+}
+
+/* Raises GL_OUT_OF_MEMORY if the GPU ran out since this context last raised
+ * it. An error already in the slot is read first: this one stays. */
+void
+_mesa_take_out_of_memory(struct gl_context *ctx)
+{
+   const unsigned count = _mesa_out_of_memory_count();
+   if (ctx->ErrorValue != GL_NO_ERROR ||
+       count == p_atomic_read(&ctx->OutOfMemorySeen))
+      return;
+   p_atomic_set(&ctx->OutOfMemorySeen, count);
+   _mesa_error(ctx, GL_OUT_OF_MEMORY, "the GPU, in an earlier call");
 }
 
 void

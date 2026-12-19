@@ -383,8 +383,9 @@ GLenum GLAPIENTRY
 _mesa_GetError( void )
 {
    GET_CURRENT_CONTEXT(ctx);
-   GLenum e = ctx->ErrorValue;
    ASSERT_OUTSIDE_BEGIN_END_WITH_RETVAL(ctx, 0);
+   _mesa_take_out_of_memory(ctx);
+   GLenum e = ctx->ErrorValue;
 
    /* From Issue (3) of the KHR_no_error spec:
     *

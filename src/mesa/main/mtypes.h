@@ -3564,6 +3564,8 @@ struct gl_context
    struct gl_renderbuffer *CurrentRenderbuffer;
 
    GLenum16 ErrorValue;      /**< Last error code */
+   /** _mesa_out_of_memory_count() when last raised: _mesa_take_out_of_memory */
+   unsigned OutOfMemorySeen;
 
    /**
     * Recognize and silence repeated error debug messages in buggy apps.

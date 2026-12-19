@@ -969,8 +969,9 @@ _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
  * as bufferobj.c's validate_buffer_storage would (a name CreateBuffers just
  * made, the core flags in a valid combination, at most 64 MiB). The error
  * slot is one value that only GetError clears (_mesa_GetError), so that answer
- * is the driver thread's own. Anything else, and every GetError inside
- * Begin/End, asks the driver thread. What this does not foresee is an
+ * is the driver thread's own. Anything else, every GetError inside Begin/End,
+ * and the first one after the GPU ran out of memory asks the driver thread.
+ * What this does not foresee is an
  * allocation failing there (GL_OUT_OF_MEMORY): gex_wgpu_resource_create
  * refuses no buffer of 1 GiB or less, but its calloc and WebGPU's buffer can
  * fail. */
@@ -1030,7 +1031,8 @@ _mesa_glthread_remote_GetError(struct gl_context *ctx, GLenum *ret)
    struct glthread_state *glthread = &ctx->GLThread;
    if (!glthread_local_geterror() || glthread->inside_begin_end)
       return false;
-   if (glthread->cmd_seq - glthread->error_seq == glthread->error_safe) {
+   if (glthread->cmd_seq - glthread->error_seq == glthread->error_safe &&
+       p_atomic_read(&ctx->OutOfMemorySeen) == _mesa_out_of_memory_count()) {
       *ret = GL_NO_ERROR;
       _mesa_glthread_remote_answers[0]++;
       return true;

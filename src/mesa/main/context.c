@@ -700,6 +700,7 @@ init_attrib_groups(struct gl_context *ctx)
    ctx->NewState = _NEW_ALL;
    ST_SET_ALL_STATES(ctx->NewDriverState);
    ctx->ErrorValue = GL_NO_ERROR;
+   ctx->OutOfMemorySeen = _mesa_out_of_memory_count();
    ctx->ShareGroupReset = false;
    ctx->IntelBlackholeRender = debug_get_bool_option("INTEL_BLACKHOLE_DEFAULT", false);
 
