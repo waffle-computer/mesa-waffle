@@ -134,6 +134,7 @@ note(const char *fmt, ...)
    X(void, ReadBuffer, (GLenum))                                                \
    X(void, TexStorage2DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean)) \
    X(void, TexStorage2D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))          \
+   X(void, TexStorage3D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei))   \
    X(void, TextureView, (GLuint, GLenum, GLuint, GLenum, GLuint, GLuint, GLuint, GLuint)) \
    X(void, Scissor, (GLint, GLint, GLsizei, GLsizei))                         \
    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
@@ -165,6 +166,7 @@ note(const char *fmt, ...)
    X(void, BeginQuery, (GLenum, GLuint))                                     \
    X(void, EndQuery, (GLenum))                                               \
    X(void, GetQueryObjectuiv, (GLuint, GLenum, GLuint *))                    \
+   X(void, Uniform4i, (GLint, GLint, GLint, GLint, GLint))                       \
    X(GLint, GetAttribLocation, (GLuint, const GLchar *))                         \
    X(void, Uniform1i, (GLint, GLint))                                           \
    X(void, Uniform1ui, (GLint, GLuint))                                        \
@@ -1439,6 +1441,163 @@ norm16_view_targets(void)
    p_glDeleteProgram(prog);
    p_glDeleteProgram(shown);
    p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A texture sampled through a view of the same bytes in another format, where
+ * either side is a 16-bit normalized one. The view is of one layer of one
+ * level, of an odd width, and the texels around the sampled one differ. */
+static void
+norm16_view_samples(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "uniform sampler2D tex; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(tex,ivec2(2,1),0).rga,1); }\n";
+   static const struct {
+      const char *name;
+      GLenum stored, format, type, view;
+      uint16_t words[4];
+      int channels, red, green, alpha;
+   } cases[] = {
+      {"rg16 as rg16_snorm", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RG16_SNORM,
+       {0x2000, 0x4000}, 2, 64, 128, 255},
+      {"rg16_snorm as rg16", GL_RG16_SNORM, GL_RG, GL_SHORT, GL_RG16,
+       {0x2000, 0x4000}, 2, 32, 64, 255},
+      {"rgba8 as rg16", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16,
+       {0x2000, 0x4000}, 2, 32, 64, 255},
+      {"rg16ui as rg16", GL_RG16UI, GL_RG_INTEGER, GL_UNSIGNED_SHORT, GL_RG16,
+       {0x2000, 0x4000}, 2, 32, 64, 255},
+      {"r32f as rg16", GL_R32F, GL_RED, GL_FLOAT, GL_RG16,
+       {0x2000, 0x4000}, 2, 32, 64, 255},
+      {"r32f as rg16_snorm", GL_R32F, GL_RED, GL_FLOAT, GL_RG16_SNORM,
+       {0x2000, 0x4000}, 2, 64, 128, 255},
+      {"rg16 as r32f", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_R32F,
+       {0x0000, 0x3f00}, 2, 128, 0, 255},
+      {"r16f as r16", GL_R16F, GL_RED, GL_HALF_FLOAT, GL_R16, {0x2000}, 1, 32, 0, 255},
+      {"rg32f as rgba16", GL_RG32F, GL_RG, GL_FLOAT, GL_RGBA16,
+       {0x2000, 0x4000, 0x6000, 0x7000}, 4, 32, 64, 112},
+      /* No alpha in either format: it reads 1, whatever is stored beside. */
+      {"rgb16 as rgb16f", GL_RGB16, GL_RGB, GL_UNSIGNED_SHORT, GL_RGB16F,
+       {0x3000, 0x3800, 0x3800}, 3, 32, 128, 255},
+      {"rgb16f as rgb16", GL_RGB16F, GL_RGB, GL_HALF_FLOAT, GL_RGB16,
+       {0x2000, 0x4000, 0x6000}, 3, 32, 64, 255},
+      {"rgb16ui as rgb16f", GL_RGB16UI, GL_RGB_INTEGER, GL_UNSIGNED_SHORT,
+       GL_RGB16F, {0x3000, 0x3800, 0x3800}, 3, 32, 128, 255},
+   };
+   enum { LAYERS = 3, LEVEL = 1, LAYER = 1, WIDTH = 5, HEIGHT = 3 };
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   GLuint prog = link_program(vs, fs, "norm16 view samples");
+   p_glUseProgram(prog);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      const int channels = cases[c].channels;
+      uint16_t words[WIDTH * HEIGHT * 4] = {0};
+      memcpy(words + (WIDTH + 2) * channels, cases[c].words,
+             channels * sizeof(words[0]));
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+      p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, LEVEL + 1, cases[c].stored,
+                       WIDTH * 2, HEIGHT * 2, LAYERS);
+      p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, LEVEL, 0, 0, LAYER, WIDTH, HEIGHT, 1,
+                        cases[c].format, cases[c].type, words);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], cases[c].view,
+                      LEVEL, 1, LAYER, 1);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glClearColor(0, 0, 1, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t px[4];
+      read_center(px, W, H);
+      CHECK(near(px, cases[c].red, cases[c].green, cases[c].alpha),
+            "norm16 view samples: %s read %u,%u and alpha %u, wanted %d,%d and %d",
+            cases[c].name, px[0], px[1], px[2], cases[c].red, cases[c].green,
+            cases[c].alpha);
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "norm16 view samples: context failed");
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* The same, of arrays the size of a large window: a view is either converted
+ * whole or refused, and one refused reads 0 with no GL error. The texels are
+ * in the first rows of the first layer and the last rows of the last. */
+static void
+large_view_samples(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "uniform sampler2DArray tex; uniform ivec4 at; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(tex,at.xyz,0).rg,0,1); }\n";
+   static const struct {
+      const char *name;
+      GLenum stored, format, type, view;
+      uint16_t words[2];
+      int red, green;
+   } cases[] = {
+      {"r32f as rg16", GL_R32F, GL_RED, GL_FLOAT, GL_RG16, {0x2000, 0x4000}, 32, 64},
+      {"rgba8 as rg16", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16,
+       {0x2000, 0x4000}, 32, 64},
+      {"rg16 as rg16f", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RG16F,
+       {0x3000, 0x3800}, 32, 128},
+      {"rgba8 as rg16f", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16F,
+       {0x3000, 0x3800}, 32, 128},
+   };
+   enum { WIDTH = 4096, HEIGHT = 2304, LAYERS = 2 };
+   static const int at[2][3] = {{3, 2, 0}, {WIDTH - 2, HEIGHT - 3, LAYERS - 1}};
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   GLuint prog = link_program(vs, fs, "large view samples");
+   p_glUseProgram(prog);
+   const GLint where = p_glGetUniformLocation(prog, "at");
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+      p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, cases[c].stored, WIDTH, HEIGHT, LAYERS);
+      for (unsigned t = 0; t < 2; ++t)
+         p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, at[t][0], at[t][1], at[t][2],
+                           1, 1, 1, cases[c].format, cases[c].type, cases[c].words);
+      p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], cases[c].view,
+                      0, 1, 0, LAYERS);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
+      p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      for (unsigned t = 0; t < 2; ++t) {
+         p_glUniform4i(where, at[t][0], at[t][1], at[t][2], 0);
+         p_glClearColor(0, 0, 1, 1);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         uint8_t px[4];
+         read_center(px, W, H);
+         CHECK(near(px, cases[c].red, cases[c].green, 0),
+               "large view samples: %s read %u,%u,%u in layer %d, wanted %d,%d,0",
+               cases[c].name, px[0], px[1], px[2], at[t][2], cases[c].red,
+               cases[c].green);
+      }
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "large view samples: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
    p_glDeleteVertexArrays(1, &vao);
 }
 
@@ -3985,6 +4144,8 @@ exercise(const char *label, int api, wink_surface *surface)
          fragment_image_access();
          repeated_image_draws();
          norm16_view_targets();
+         norm16_view_samples();
+         large_view_samples();
          packed_image_headers();
          packed_image_switches();
       }
