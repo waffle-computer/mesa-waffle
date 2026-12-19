@@ -99,6 +99,7 @@ note(const char *fmt, ...)
    X(void, BindBufferBase, (GLenum, GLuint, GLuint))                            \
    X(void, DispatchCompute, (GLuint, GLuint, GLuint))                          \
    X(void, MemoryBarrier, (GLbitfield))                                        \
+   X(void, BindImageTexture, (GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum)) \
    X(void, EnableVertexAttribArray, (GLuint))                                   \
    X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
    X(void, VertexAttribIPointer, (GLuint, GLint, GLenum, GLsizei, const void *)) \
@@ -1042,6 +1043,70 @@ layout_shapes(void)
    for (int i = 0; i < LAYOUT_SHAPES; ++i)
       p_glDeleteProgram(programs[i]);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+static bool
+offers_shader_images(void)
+{
+   GLint major = 0, minor = 0;
+   p_glGetIntegerv(GL_MAJOR_VERSION, &major);
+   p_glGetIntegerv(GL_MINOR_VERSION, &minor);
+   return major * 10 + minor >= 43;
+}
+
+/* Two images declared plainly, so as far as the linker knows both are read
+ * and written and either may alias the other. One is only loaded and the other
+ * only stored, which is what the pipeline's shader module is built from. */
+static void
+fragment_image_access(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(r32f, binding=0) uniform image2D source;\n"
+      "layout(r32f, binding=1) uniform image2D sink;\n"
+      "out vec4 color;\n"
+      "void main() { vec4 value=imageLoad(source, ivec2(0));\n"
+      "imageStore(sink, ivec2(0), value*2.0); color=vec4(value.r,0,0,1); }\n";
+   const char *show = "#version 150 core\n"
+      "uniform sampler2D tex; out vec4 color;\n"
+      "void main() { color=vec4(0,texelFetch(tex,ivec2(0),0).r,0,1); }\n";
+   const float values[2] = {0.25f, 0};
+   GLuint vao, images[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, images);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, images[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 1, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_FLOAT, &values[i]);
+      p_glBindImageTexture(i, images[i], 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32F);
+   }
+   GLuint prog = link_program(vs, fs, "fragment image access");
+   p_glUseProgram(prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, 64, 0, 0), "fragment image access: load drew %u,%u,%u,%u",
+         px[0], px[1], px[2], px[3]);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   GLuint shown = link_program(vs, show, "fragment image access: stored value");
+   p_glUseProgram(shown);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   read_center(px, W, H);
+   CHECK(near(px, 0, 128, 0), "fragment image access: store left %u,%u,%u,%u",
+         px[0], px[1], px[2], px[3]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "fragment image access: context failed");
+   for (int i = 0; i < 2; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteProgram(shown);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(2, images);
 }
 
 /* A buffer one context mapped persistently and a sharing context deleted. The
@@ -3583,6 +3648,8 @@ exercise(const char *label, int api, wink_surface *surface)
       vertex_depth();
       raw_shadow_depth();
       layout_shapes();
+      if (offers_shader_images())
+         fragment_image_access();
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
    }

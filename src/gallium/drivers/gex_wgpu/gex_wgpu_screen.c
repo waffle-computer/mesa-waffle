@@ -6716,6 +6716,59 @@ gex_wgpu_mem_access_size_align(nir_intrinsic_op intrin, uint8_t bytes,
    };
 }
 
+static void
+gex_wgpu_gather_image_use(nir_instr *instr, const nir_variable *image,
+                          bool *read, bool *written)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return;
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   default:
+      return;
+   }
+   if (nir_intrinsic_get_var(intr, 0) != image)
+      return;
+   *read |= intr->intrinsic != nir_intrinsic_image_deref_store;
+   *written |= intr->intrinsic != nir_intrinsic_image_deref_load &&
+               intr->intrinsic != nir_intrinsic_image_deref_sparse_load;
+}
+
+/* Makes each image's access flags say what the shader does with it.
+ *
+ * Tint picks a storage or a sampled texture from the loads and stores it
+ * finds and ignores how the image was declared, while the bind group layouts
+ * are built from these flags. The flags that arrive here can claim more: the
+ * linker infers them before dead stores are gone, and nir_opt_access keeps an
+ * image writeable when the shader writes any other image it might alias. An
+ * image that is only queried keeps its declared access. */
+static void
+gex_wgpu_infer_image_access(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_image) {
+      bool read = false, written = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block)
+               gex_wgpu_gather_image_use(instr, var, &read, &written);
+         }
+      }
+      if (!read && !written)
+         continue;
+      var->data.access &= ~(ACCESS_NON_READABLE | ACCESS_NON_WRITEABLE);
+      if (!read)
+         var->data.access |= ACCESS_NON_READABLE;
+      if (!written)
+         var->data.access |= ACCESS_NON_WRITEABLE;
+   }
+}
+
 static bool
 gex_wgpu_lower_gallium_ubos(nir_shader *nir,
                             enum mesa_shader_stage stage,
@@ -6939,6 +6992,7 @@ gex_wgpu_lower_gallium_ubos(nir_shader *nir,
       return false;
    }
    gex_wgpu_lower_image_shape(nir);
+   gex_wgpu_infer_image_access(nir);
    nir_foreach_variable_with_modes(var, nir, nir_var_image) {
       const unsigned slot = gex_wgpu_image_slot(var);
       if (slot >= GEX_WGPU_MAX_SHADER_IMAGES) {
