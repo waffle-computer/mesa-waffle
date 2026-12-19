@@ -2389,6 +2389,24 @@ struct gex_wgpu_screen {
    unsigned local_encoders;
 };
 
+/* What carries 16-bit normalized texels between the bytes GL keeps them in and
+ * the float32 ones this driver stores them as: see gex_wgpu_norm16_convert. */
+enum gex_wgpu_norm16_mode {
+   GEX_WGPU_NORM16_NONE,
+   GEX_WGPU_NORM16_UNORM,
+   GEX_WGPU_NORM16_SNORM,
+};
+
+struct gex_wgpu_norm16 {
+   enum gex_wgpu_norm16_mode mode;
+   /* GL's bytes, beside the caller's staging buffer of stored ones. */
+   WGPUBuffer narrow;
+   WGPUBuffer params;
+   uint32_t narrow_row_bytes;
+   /* Pairs of channels in a row, and rows over every layer. */
+   uint32_t width, rows;
+};
+
 struct gex_wgpu_resource {
    struct pipe_resource base;
    WGPUTexture texture;
@@ -2553,6 +2571,8 @@ struct gex_wgpu_resource {
    uint32_t rt_scratch_layers;
    uint32_t rt_scratch_width, rt_scratch_height, rt_scratch_row_bytes;
    uint64_t rt_scratch_bytes;
+   /* For a scratch whose texels are not the texture's bytes. */
+   struct gex_wgpu_norm16 rt_scratch_norm16;
    /* Where a packed shader image's texels land before they are copied into
     * this texture -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. Kept on the
     * resource so successive draws against the same image reuse it. */
@@ -2577,13 +2597,8 @@ struct gex_wgpu_resource {
    uint32_t image_alias_width;
    uint32_t image_alias_height;
    uint32_t image_alias_layers;
-   /* An alias whose texels are not the texture's bytes (gex_wgpu_norm16_*):
-    * 1 for 2x16 unorm, 2 for 2x16 snorm, packed through image_alias_narrow
-    * (the texture's four bytes a texel) with image_alias_params' layout. */
-   uint8_t image_alias_convert;
-   WGPUBuffer image_alias_narrow;
-   WGPUBuffer image_alias_params;
-   uint32_t image_alias_narrow_row_bytes;
+   /* For an alias whose texels are not the texture's bytes. */
+   struct gex_wgpu_norm16 image_alias_norm16;
 };
 
 struct gex_wgpu_query;
@@ -7685,6 +7700,17 @@ static WGPUTexture gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
                                               struct pipe_resource *resource,
                                               enum pipe_format format,
                                               unsigned level);
+static enum gex_wgpu_norm16_mode gex_wgpu_norm16_mode(enum pipe_format format);
+static bool gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
+                                 struct gex_wgpu_norm16 *norm16,
+                                 enum pipe_format format, uint32_t width,
+                                 uint32_t rows, uint32_t wide_row_bytes);
+static void gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
+                                    struct gex_wgpu_norm16 *norm16);
+static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
+                                    const struct gex_wgpu_norm16 *norm16,
+                                    WGPUBuffer wide, WGPUCommandEncoder encoder,
+                                    bool pack);
 static void gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
                                      struct pipe_resource *resource,
                                      unsigned layer, bool into_scratch);
@@ -21804,6 +21830,7 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
    gex_wgpu_doom_texture(gscreen, gex->texture);
    gex_wgpu_doom_texture(gscreen, gex->rt_scratch);
    gex_wgpu_doom_buffer(gscreen, gex->rt_scratch_staging);
+   gex_wgpu_norm16_release(gscreen, &gex->rt_scratch_norm16);
    gex_wgpu_versions_free(gscreen, gex);
    if (gex->gpu_written) {
       GEX_PERSIST_GUARD(gscreen);
@@ -21826,8 +21853,7 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
    gex_wgpu_doom_buffer(gscreen, gex->packed_image_header);
    gex_wgpu_doom_texture(gscreen, gex->image_alias);
    gex_wgpu_doom_buffer(gscreen, gex->image_alias_staging);
-   gex_wgpu_doom_buffer(gscreen, gex->image_alias_narrow);
-   gex_wgpu_doom_buffer(gscreen, gex->image_alias_params);
+   gex_wgpu_norm16_release(gscreen, &gex->image_alias_norm16);
    if (gex->shadow) {
       gex_wgpu_shadow_live -= gex->allocation_size;
       --gex_wgpu_buffers_live;
@@ -29754,6 +29780,7 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    gex_wgpu_doom_texture(screen, gex->rt_scratch);
    gex_wgpu_doom_buffer(screen, gex->rt_scratch_staging);
+   gex_wgpu_norm16_release(screen, &gex->rt_scratch_norm16);
    gex->rt_scratch = NULL;
    gex->rt_scratch_staging = NULL;
    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -29783,13 +29810,21 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
       width * util_format_get_blocksize(gex_wgpu_stored_format(format)), 256u);
    gex->rt_scratch_bytes = (uint64_t)gex->rt_scratch_row_bytes * height;
    WGPUBufferDescriptor staging_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-   staging_desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+   /* A 16-bit normalized scratch is stored wider than the bytes GL defines the
+    * reinterpretation over, so those have to be converted on the way. */
+   const bool convert = gex_wgpu_norm16_mode(format) != GEX_WGPU_NORM16_NONE;
+   staging_desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
+                        (convert ? WGPUBufferUsage_Storage : 0);
    staging_desc.size = gex->rt_scratch_bytes;
    gex->rt_scratch_staging =
       wgpuDeviceCreateBuffer(screen->device, &staging_desc);
-   if (!gex->rt_scratch || !gex->rt_scratch_staging) {
+   const bool converts =
+      !convert || gex_wgpu_norm16_init(screen, &gex->rt_scratch_norm16, format,
+                                       width, height, gex->rt_scratch_row_bytes);
+   if (!gex->rt_scratch || !gex->rt_scratch_staging || !converts) {
       gex_wgpu_free_texture(gex->rt_scratch);
       gex_wgpu_free_buffer(gex->rt_scratch_staging);
+      gex_wgpu_norm16_release(screen, &gex->rt_scratch_norm16);
       gex->rt_scratch = NULL;
       gex->rt_scratch_staging = NULL;
       return NULL;
@@ -29803,7 +29838,9 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
 }
 
 /* Moves one level of one layer between the texture and its scratch. The two
- * are equal in bytes per texel, so the buffer in between needs no conversion.
+ * are equal in bytes per texel as GL counts them. Where they are stored so too,
+ * the buffer in between needs no conversion; a 16-bit normalized scratch is
+ * stored wider, and is converted between a buffer of each.
  * Recorded on its own command buffer and submitted, which is what orders it:
  * the caller submits the work that produced the bytes first. */
 static void
@@ -29836,10 +29873,23 @@ gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
    staging.layout.rowsPerImage = gex->rt_scratch_height;
    const WGPUExtent3D extent = {gex->rt_scratch_width,
                                 gex->rt_scratch_height, 1};
-   wgpuCommandEncoderCopyTextureToBuffer(
-      encoder, into_scratch ? &real : &scratch, &staging, &extent);
-   wgpuCommandEncoderCopyBufferToTexture(
-      encoder, &staging, into_scratch ? &scratch : &real, &extent);
+   const struct gex_wgpu_norm16 *norm16 = &gex->rt_scratch_norm16;
+   WGPUTexelCopyBufferInfo real_bytes = staging;
+   if (norm16->mode) {
+      real_bytes.buffer = norm16->narrow;
+      real_bytes.layout.bytesPerRow = norm16->narrow_row_bytes;
+   }
+   if (into_scratch)
+      wgpuCommandEncoderCopyTextureToBuffer(encoder, &real, &real_bytes, &extent);
+   else
+      wgpuCommandEncoderCopyTextureToBuffer(encoder, &scratch, &staging, &extent);
+   if (norm16->mode)
+      gex_wgpu_norm16_convert(screen, norm16, gex->rt_scratch_staging, encoder,
+                              !into_scratch);
+   if (into_scratch)
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &staging, &scratch, &extent);
+   else
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &real_bytes, &real, &extent);
    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!commands)
@@ -43669,13 +43719,17 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
    return false;
 }
 
-/* Two 16-bit normalized channels, between the four bytes GL keeps a texel
- * in and the float32 pair this driver stores the format as in a browser
- * (gex_wgpu_format_backing): an RG16 image view of an R32F texture -- one
- * format class in GL, which Blender's EEVEE binds its G-buffer normals as --
- * has no byte correspondence for gex_wgpu_image_alias to copy, so the copy
+/* 16-bit normalized channels, between the two bytes each that GL keeps and the
+ * float32 ones this driver stores the formats as in a browser
+ * (gex_wgpu_format_backing). An RG16 image view or colour target over an R32F
+ * texture is one format class in GL, and Blender's EEVEE has its G-buffer
+ * normals as both -- but there is no byte correspondence to copy, so the copy
  * through the staging buffer is converted on the way, by a compute pass
- * between two buffers laid out as the texture copies lay them out. */
+ * between two buffers laid out as the texture copies lay them out.
+ *
+ * Two channels at a time whatever the format has, since a row is only a run of
+ * channels: one texel of RG16, half of RGBA16, two of R16. An odd last R16 is
+ * paired with the row's padding, which no copy reads. */
 static const char gex_wgpu_norm16_wgsl[] =
    "struct P { width: u32, rows: u32, wide_row: u32, narrow_row: u32, mode: u32 };\n"
    "@group(0) @binding(0) var<storage, read_write> wide: array<u32>;\n"
@@ -43734,18 +43788,77 @@ gex_wgpu_norm16_pipelines(struct gex_wgpu_screen *screen)
    return screen->norm16_pack && screen->norm16_unpack;
 }
 
-/* Record the conversion of an alias's staged texels onto `encoder`, outside
- * any pass: pack (alias -> texture) or unpack (texture -> alias). */
+/* How a format's channels are normalized, for the formats stored widened. */
+static enum gex_wgpu_norm16_mode
+gex_wgpu_norm16_mode(enum pipe_format format)
+{
+   if (gex_wgpu_native_unorm16)
+      return GEX_WGPU_NORM16_NONE;
+   switch (format) {
+   case PIPE_FORMAT_R16_UNORM:
+   case PIPE_FORMAT_R16G16_UNORM:
+   case PIPE_FORMAT_R16G16B16A16_UNORM:
+      return GEX_WGPU_NORM16_UNORM;
+   case PIPE_FORMAT_R16_SNORM:
+   case PIPE_FORMAT_R16G16_SNORM:
+   case PIPE_FORMAT_R16G16B16A16_SNORM:
+      return GEX_WGPU_NORM16_SNORM;
+   default:
+      return GEX_WGPU_NORM16_NONE;
+   }
+}
+
+static void
+gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
+                        struct gex_wgpu_norm16 *norm16)
+{
+   gex_wgpu_doom_buffer(screen, norm16->narrow);
+   gex_wgpu_doom_buffer(screen, norm16->params);
+   *norm16 = (struct gex_wgpu_norm16){0};
+}
+
+/* What converts `rows` rows of `width` texels of `format`, against a staging
+ * buffer whose rows are `wide_row_bytes` apart. */
+static bool
+gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
+                     struct gex_wgpu_norm16 *norm16, enum pipe_format format,
+                     uint32_t width, uint32_t rows, uint32_t wide_row_bytes)
+{
+   const uint32_t row_bytes = width * util_format_get_blocksize(format);
+   norm16->mode = gex_wgpu_norm16_mode(format);
+   norm16->width = DIV_ROUND_UP(row_bytes, 4);
+   norm16->rows = rows;
+   norm16->narrow_row_bytes = align(row_bytes, 256);
+   WGPUBufferDescriptor narrow = WGPU_BUFFER_DESCRIPTOR_INIT;
+   narrow.size = (uint64_t)norm16->narrow_row_bytes * rows;
+   narrow.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
+                  WGPUBufferUsage_Storage;
+   norm16->narrow = wgpuDeviceCreateBuffer(screen->device, &narrow);
+   const uint32_t values[8] = {norm16->width, rows, wide_row_bytes / 4,
+                               norm16->narrow_row_bytes / 4, norm16->mode, 0, 0, 0};
+   WGPUBufferDescriptor params = WGPU_BUFFER_DESCRIPTOR_INIT;
+   params.size = sizeof(values);
+   params.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+   norm16->params = wgpuDeviceCreateBuffer(screen->device, &params);
+   if (!norm16->narrow || !norm16->params) {
+      gex_wgpu_norm16_release(screen, norm16);
+      return false;
+   }
+   wgpuQueueWriteBuffer(screen->queue, norm16->params, 0, values, sizeof(values));
+   return true;
+}
+
+/* Record the conversion onto `encoder`, outside any pass: pack (the stored
+ * texels in `wide` to GL's bytes) or unpack (GL's bytes to `wide`). */
 static void
 gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
-                        struct gex_wgpu_resource *gex,
+                        const struct gex_wgpu_norm16 *norm16, WGPUBuffer wide,
                         WGPUCommandEncoder encoder, bool pack)
 {
    if (!gex_wgpu_norm16_pipelines(screen))
       return;
    WGPUBindGroupEntry bindings[3];
-   const WGPUBuffer buffers[3] = {gex->image_alias_staging, gex->image_alias_narrow,
-                                  gex->image_alias_params};
+   const WGPUBuffer buffers[3] = {wide, norm16->narrow, norm16->params};
    for (unsigned i = 0; i < 3; ++i) {
       bindings[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       bindings[i].binding = i;
@@ -43762,8 +43875,7 @@ gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
    wgpuComputePassEncoderSetPipeline(pass, pack ? screen->norm16_pack : screen->norm16_unpack);
    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
    wgpuComputePassEncoderDispatchWorkgroups(
-      pass, DIV_ROUND_UP(gex->image_alias_width, 64),
-      gex->image_alias_height * gex->image_alias_layers, 1);
+      pass, DIV_ROUND_UP(norm16->width, 64), norm16->rows, 1);
    wgpuComputePassEncoderEnd(pass);
    wgpuComputePassEncoderRelease(pass);
    wgpuBindGroupRelease(group);
@@ -43812,12 +43924,10 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       util_format_get_blocksize(gex_wgpu_stored_format(resource->format));
    /* Unless the difference is the norm16 widening over a four-byte texel,
     * which gex_wgpu_norm16_convert undoes on the way through. */
-   const uint8_t convert =
+   const bool convert =
       bytes == 8 && texture_bytes == 4 &&
-      util_format_get_blocksize(iv->format) == 4
-         ? (iv->format == PIPE_FORMAT_R16G16_UNORM ? 1
-            : iv->format == PIPE_FORMAT_R16G16_SNORM ? 2 : 0)
-         : 0;
+      util_format_get_blocksize(iv->format) == 4 &&
+      gex_wgpu_norm16_mode(iv->format) != GEX_WGPU_NORM16_NONE;
    if (bytes != texture_bytes && !convert) {
       static bool said;
       if (!said) {
@@ -43839,7 +43949,6 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    const uint32_t layers =
       MAX2(iv->u.tex.last_layer - iv->u.tex.first_layer + 1, 1);
    const uint32_t row_bytes = align(width * bytes, 256);
-   const uint32_t narrow_row_bytes = align(width * texture_bytes, 256);
 
    if (gex->image_alias &&
        (gex->image_alias_format != iv->format ||
@@ -43849,10 +43958,7 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       gex->image_alias = NULL;
       gex_wgpu_doom_buffer(screen, gex->image_alias_staging);
       gex->image_alias_staging = NULL;
-      gex_wgpu_doom_buffer(screen, gex->image_alias_narrow);
-      gex->image_alias_narrow = NULL;
-      gex_wgpu_doom_buffer(screen, gex->image_alias_params);
-      gex->image_alias_params = NULL;
+      gex_wgpu_norm16_release(screen, &gex->image_alias_norm16);
    }
    if (!gex->image_alias) {
       WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
@@ -43900,27 +44006,14 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       gex->image_alias_width = width;
       gex->image_alias_height = height;
       gex->image_alias_layers = layers;
-      gex->image_alias_convert = convert;
-      if (convert) {
-         WGPUBufferDescriptor narrow = WGPU_BUFFER_DESCRIPTOR_INIT;
-         narrow.size = (uint64_t)narrow_row_bytes * height * layers;
-         narrow.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
-                        WGPUBufferUsage_Storage;
-         gex->image_alias_narrow = wgpuDeviceCreateBuffer(screen->device, &narrow);
-         const uint32_t params[8] = {width, height * layers, row_bytes / 4,
-                                     narrow_row_bytes / 4, convert, 0, 0, 0};
-         WGPUBufferDescriptor pd = WGPU_BUFFER_DESCRIPTOR_INIT;
-         pd.size = sizeof(params);
-         pd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-         gex->image_alias_params = wgpuDeviceCreateBuffer(screen->device, &pd);
-         if (!gex->image_alias_narrow || !gex->image_alias_params) {
-            gex_wgpu_free_texture(gex->image_alias);
-            gex->image_alias = NULL;
-            return NULL;
-         }
-         wgpuQueueWriteBuffer(screen->queue, gex->image_alias_params, 0,
-                              params, sizeof(params));
-         gex->image_alias_narrow_row_bytes = narrow_row_bytes;
+      if (convert &&
+          !gex_wgpu_norm16_init(screen, &gex->image_alias_norm16, iv->format,
+                                width, height * layers, row_bytes)) {
+         gex_wgpu_free_texture(gex->image_alias);
+         gex->image_alias = NULL;
+         gex_wgpu_free_buffer(gex->image_alias_staging);
+         gex->image_alias_staging = NULL;
+         return NULL;
       }
    }
 
@@ -43952,13 +44045,14 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
          through.layout.bytesPerRow = row_bytes;
          through.layout.rowsPerImage = height;
          const WGPUExtent3D extent = {width, height, layers};
-         if (gex->image_alias_convert) {
+         if (gex->image_alias_norm16.mode) {
             WGPUTexelCopyBufferInfo narrow = through;
-            narrow.buffer = gex->image_alias_narrow;
-            narrow.layout.bytesPerRow = gex->image_alias_narrow_row_bytes;
+            narrow.buffer = gex->image_alias_norm16.narrow;
+            narrow.layout.bytesPerRow = gex->image_alias_norm16.narrow_row_bytes;
             wgpuCommandEncoderCopyTextureToBuffer(encoder, &from, &narrow,
                                                   &extent);
-            gex_wgpu_norm16_convert(screen, gex, encoder, false);
+            gex_wgpu_norm16_convert(screen, &gex->image_alias_norm16,
+                                    gex->image_alias_staging, encoder, false);
          } else
          wgpuCommandEncoderCopyTextureToBuffer(encoder, &from, &through,
                                                &extent);
@@ -44036,10 +44130,12 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
       into.origin =
          (WGPUOrigin3D){0, 0, ctx->alias_copies[i].first_layer};
       into.aspect = WGPUTextureAspect_All;
-      if (gex->image_alias_convert) {
-         gex_wgpu_norm16_convert(gex_screen(ctx->base.screen), gex, encoder, true);
-         through.buffer = gex->image_alias_narrow;
-         through.layout.bytesPerRow = gex->image_alias_narrow_row_bytes;
+      if (gex->image_alias_norm16.mode) {
+         gex_wgpu_norm16_convert(gex_screen(ctx->base.screen),
+                                 &gex->image_alias_norm16,
+                                 gex->image_alias_staging, encoder, true);
+         through.buffer = gex->image_alias_norm16.narrow;
+         through.layout.bytesPerRow = gex->image_alias_norm16.narrow_row_bytes;
       }
       wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
       ++gex->write_serial;

@@ -134,6 +134,8 @@ note(const char *fmt, ...)
    X(void, ReadBuffer, (GLenum))                                                \
    X(void, TexStorage2DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean)) \
    X(void, TexStorage2D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))          \
+   X(void, TextureView, (GLuint, GLenum, GLuint, GLenum, GLuint, GLuint, GLuint, GLuint)) \
+   X(void, Scissor, (GLint, GLint, GLsizei, GLsizei))                         \
    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
    X(void, CompressedTexImage2D, (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *)) \
    X(void, DeleteTextures, (GLsizei, const GLuint *))                             \
@@ -1155,6 +1157,91 @@ repeated_image_draws(void)
    p_glDeleteProgram(prog);
    p_glDeleteVertexArrays(1, &vao);
    p_glDeleteTextures(4, images);
+}
+
+/* A 16-bit normalized view of a float texture, drawn into over all but its
+ * first texel. Both are views of the same bytes, so the float texture has to
+ * hold the drawn channels as 16-bit words, and the first texel what it had. */
+static void
+norm16_view_targets(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "out vec4 color;\n"
+      "void main() { color=(vec4(0,1,2,3)*256.0+12288.0+"
+      "4096.0*floor(gl_FragCoord.x))/65535.0; }\n";
+   /* One output channel per texel: whether every word of it is right. */
+   const char *show = "#version 430 core\n"
+      "uniform sampler2D tex; uniform int channels; out vec4 color;\n"
+      "float right(int x) { vec4 t=texelFetch(tex,ivec2(x,0),0);\n"
+      "uvec2 bits=channels==1 ? uvec2(packHalf2x16(vec2(t.r,0)),0) : floatBitsToUint(t.rg);\n"
+      "for (int i=0; i<channels; ++i) {\n"
+      "uint word=(bits[i/2]>>(16*(i&1)))&0xffffu;\n"
+      "if (word!=uint(12288+256*i+4096*x)) return 0.0; }\n"
+      "return 1.0; }\n"
+      "void main() { color=vec4(right(0),right(1),right(2),1); }\n";
+   static const struct {
+      const char *name;
+      GLenum stored, format, type, view;
+      int channels;
+   } cases[] = {
+      {"r16", GL_R16F, GL_RED, GL_HALF_FLOAT, GL_R16, 1},
+      {"rg16", GL_R32F, GL_RED, GL_FLOAT, GL_RG16, 2},
+      {"rgba16", GL_RG32F, GL_RG, GL_FLOAT, GL_RGBA16, 4},
+   };
+   GLuint vao, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   GLuint prog = link_program(vs, fs, "norm16 view targets");
+   GLuint shown = link_program(vs, show, "norm16 view targets: stored words");
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      uint16_t words[12] = {0};
+      for (int i = 0; i < cases[c].channels; ++i)
+         words[i] = 12288 + 256 * i;
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[c].stored, 3, 1);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, cases[c].format,
+                        cases[c].type, words);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], cases[c].view,
+                      0, 1, 0, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, textures[1], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "norm16 view targets: %s incomplete", cases[c].name);
+      p_glViewport(0, 0, 3, 1);
+      p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(1, 0, 2, 1);
+      p_glUseProgram(prog);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glDisable(GL_SCISSOR_TEST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glViewport(0, 0, W, H);
+      p_glUseProgram(shown);
+      p_glUniform1i(p_glGetUniformLocation(shown, "channels"), cases[c].channels);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t px[4];
+      read_center(px, W, H);
+      CHECK(near(px, 255, 255, 255),
+            "norm16 view targets: %s kept %d, drew %d and %d", cases[c].name,
+            px[0] != 0, px[1] != 0, px[2] != 0);
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "norm16 view targets: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteProgram(shown);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteVertexArrays(1, &vao);
 }
 
 /* A buffer one context mapped persistently and a sharing context deleted. The
@@ -3699,6 +3786,7 @@ exercise(const char *label, int api, wink_surface *surface)
       if (offers_shader_images()) {
          fragment_image_access();
          repeated_image_draws();
+         norm16_view_targets();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
