@@ -1602,6 +1602,206 @@ large_view_samples(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+static GLuint
+view_compute_program(const char *source)
+{
+   const GLuint shader = compile(GL_COMPUTE_SHADER, source);
+   const GLuint program = p_glCreateProgram();
+   p_glAttachShader(program, shader);
+   p_glLinkProgram(program);
+   p_glDeleteShader(shader);
+   GLint linked = 0;
+   p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+   CHECK(linked, "texture view compute program did not link");
+   return program;
+}
+
+extern uint64_t gex_wgpu_view_conversions;
+
+static void
+store_without_rasterization(void)
+{
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glDisable(GL_RASTERIZER_DISCARD);
+}
+
+static void
+view_follows_writes(GLenum format, GLuint word, int red, int green)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *write = "#version 330 core\n"
+      "uniform vec4 value; layout(location=0) out vec4 color;\n"
+      "void main() { color=value; }\n";
+   const char *show = "#version 330 core\n"
+      "uniform sampler2D tex; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(tex,ivec2(1,1),0).rg,0,1); }\n";
+   const char *store = "#version 430 core\n"
+      "layout(local_size_x=4,local_size_y=4) in;\n"
+      "layout(r32f, binding=0) writeonly uniform image2D image; uniform vec4 value;\n"
+      "void main() { imageStore(image, ivec2(gl_GlobalInvocationID.xy), value); }\n";
+   const char *fstore = "#version 430 core\n"
+      "layout(r32f, binding=0) writeonly uniform image2D image; uniform vec4 value;\n"
+      "out vec4 color;\n"
+      "void main() { color=vec4(0); imageStore(image, ivec2(gl_FragCoord.xy), value); }\n";
+   const char *vstore = "#version 430 core\n"
+      "layout(r32f, binding=0) writeonly uniform image2D image; uniform vec4 value;\n"
+      "void main() { gl_Position=vec4(0,0,0,1); imageStore(image, ivec2(1), value); }\n";
+   const char *discard = "#version 430 core\nvoid main() { }\n";
+   enum { DRAW, VERTEX_STORE, DISPATCH, FRAGMENT_STORE, WAYS };
+   const GLuint programs[WAYS] = {
+      link_program(vs, write, "view draw"),
+      link_program(vstore, discard, "view vertex store"), view_compute_program(store),
+      link_program(vs, fstore, "view fragment store"),
+   };
+   const char *const ways[WAYS] = {"draw", "vertex store", "compute store", "fragment store"};
+   const GLuint shown = link_program(vs, show, "sample converted view");
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 4, 4);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], format, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "view follows writes: incomplete framebuffer");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   for (int turn = 0; turn < 2 * WAYS; ++turn) {
+      const uint64_t before = gex_wgpu_view_conversions;
+      const int way = turn % WAYS;
+      const int scale = 1 + (turn & 1);
+      const uint32_t bits = word * scale;
+      float value;
+      memcpy(&value, &bits, sizeof(value));
+      p_glUseProgram(programs[way]);
+      p_glUniform4f(p_glGetUniformLocation(programs[way], "value"), value, 0, 0, 0);
+      p_glViewport(0, 0, 4, 4);
+      if (way == DRAW) {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+         for (int i = 0; i < 20; ++i)
+            p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      } else {
+         p_glBindImageTexture(0, textures[0], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32F);
+         if (way == VERTEX_STORE)
+            store_without_rasterization();
+         if (way == DISPATCH)
+            p_glDispatchCompute(1, 1, 1);
+         if (way == FRAGMENT_STORE)
+            p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+         p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+      }
+      p_glViewport(0, 0, W, H);
+      p_glUseProgram(shown);
+      for (int i = 0; i < 20; ++i)
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t px[4];
+      read_center(px, W, H);
+      CHECK(near(px, red * scale, green * scale, 0),
+            "view 0x%x after %s read %u,%u, wanted %d,%d",
+            format, ways[way], px[0], px[1], red * scale, green * scale);
+      const unsigned copies = (unsigned)(gex_wgpu_view_conversions - before);
+      CHECK(copies == 1, "view 0x%x after %s: %u conversions, wanted 1", format, ways[way], copies);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "view writes: context failed");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   for (int i = 0; i < WAYS; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glDeleteProgram(shown);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+check_compute_alpha(GLuint program, GLuint shown, int expected)
+{
+   p_glUseProgram(program);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   p_glUseProgram(shown);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, expected, expected, 0),
+         "compute swizzle: texelFetch and textureLod read %u and %u, wanted %d",
+         px[0], px[1], expected);
+}
+
+static void
+swizzled_compute(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *cs = "#version 430 core\n"
+      "layout(local_size_x=1) in; layout(rgba32f, binding=0) writeonly uniform image2D image;\n"
+      "uniform sampler2D tex;\n"
+      "void main() { imageStore(image, ivec2(0),\n"
+      " vec4(texelFetch(tex,ivec2(0),0).a,textureLod(tex,vec2(0.5),0).a,0,1)); }\n";
+   const char *show = "#version 430 core\n"
+      "layout(binding=1) uniform sampler2D result; out vec4 color;\n"
+      "void main() { color=texelFetch(result,ivec2(0),0); }\n";
+   const GLuint program = view_compute_program(cs);
+   const GLuint shown = link_program(vs, show, "compute swizzle");
+   GLuint textures[4], vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(4, textures);
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 1, 1);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glBindImageTexture(0, textures[0], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA32F);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   const uint8_t texel[4] = {64, 32, 0, 200};
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   static const struct { GLenum swizzle; int alpha; } cases[] = {
+      {GL_ALPHA, 200}, {GL_RED, 64}, {GL_GREEN, 32}, {GL_RED, 64}, {GL_ALPHA, 200},
+   };
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, cases[i].swizzle);
+      check_compute_alpha(program, shown, cases[i].alpha);
+   }
+   /* RGB has no alpha. Its view must return one even when the backing
+    * texture has a fourth channel for alignment. */
+   const uint16_t rgb[4] = {0x3800, 0x3800, 0x3800, 0};
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB16, 1, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGB, GL_UNSIGNED_SHORT, rgb);
+   p_glTextureView(textures[3], GL_TEXTURE_2D, textures[2], GL_RGB16F, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[3]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   check_compute_alpha(program, shown, 255);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "compute swizzle: context failed");
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glDeleteTextures(4, textures);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(program);
+   p_glDeleteProgram(shown);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A buffer one context mapped persistently and a sharing context deleted. The
  * next flush of the first must not touch it. */
 #define SHARED_MAP_BYTES 4096
@@ -1669,6 +1869,87 @@ shared_persistent_map(wink_context *original, wink_surface *surface)
          "shared persistent map: context failed");
    for (int i = 0; i < SHARED_MAP_BLOCKS; ++i)
       free(blocks[i]);
+   wink_context_destroy(other);
+}
+
+/* Read layer 1 while the other context has a draw to layer 0 pending.
+ * This converts both layers but never samples the one being written until
+ * its writer finishes. The next sample must see the submitted draw. */
+static void
+view_follows_other_context(wink_context *original, wink_surface *surface)
+{
+   const char *label = "view follows another context";
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
+   if (!other)
+      return;
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *write = "#version 150 core\n"
+      "uniform vec4 value; out vec4 color; void main() { color=value; }\n";
+   const char *show = "#version 150 core\n"
+      "uniform sampler2DArray tex; uniform int layer; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(tex,ivec3(1,1,layer),0).ba,0,1); }\n";
+   GLuint vao, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   const GLuint shown = link_program(vs, show, label), writer = link_program(vs, write, label);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 4, 4, 2);
+   const float initial = 1.0f;
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 1, 1, 1, 1, 1, 1, GL_RED, GL_FLOAT, &initial);
+   p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], GL_RGBA8, 0, 1, 0, 2);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glUseProgram(shown);
+   const GLint layer = p_glGetUniformLocation(shown, "layer");
+   p_glViewport(0, 0, W, H);
+   p_glFinish();
+   for (int turn = 0; turn < 4; ++turn) {
+      GLuint fbo, other_vao;
+      wink_make_current(other, surface, surface);
+      p_glGenVertexArrays(1, &other_vao);
+      p_glBindVertexArray(other_vao);
+      p_glGenFramebuffers(1, &fbo);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[0], 0, 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "%s: framebuffer incomplete", label);
+      p_glViewport(0, 0, 4, 4);
+      p_glUseProgram(writer);
+      /* 0x3f800000 or 0x40000000. */
+      p_glUniform4f(p_glGetUniformLocation(writer, "value"), turn & 1 ? 2 : 1, 0, 0, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      wink_make_current(original, surface, surface);
+      p_glUniform1i(layer, 1);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t px[4];
+      read_center(px, W, H);
+      CHECK(near(px, 128, 63, 0), "%s: untouched layer reads %u,%u", label, px[0], px[1]);
+
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glDeleteFramebuffers(1, &fbo);
+      p_glDeleteVertexArrays(1, &other_vao);
+      wink_make_current(original, surface, surface);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
+      p_glUniform1i(layer, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_center(px, W, H);
+      CHECK(near(px, turn & 1 ? 0 : 128, turn & 1 ? 64 : 63, 0),
+            "%s: turn %d reads %u,%u", label, turn, px[0], px[1]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(shown);
+   p_glDeleteProgram(writer);
    wink_context_destroy(other);
 }
 
@@ -4326,6 +4607,12 @@ exercise(const char *label, int api, wink_surface *surface)
          norm16_view_targets();
          norm16_view_samples();
          large_view_samples();
+         /* Both patterns and their doubles are normal floats. The low
+          * bytes give the first two channels of each view. */
+         view_follows_writes(GL_RGBA8, 0x3e802010, 16, 32);
+         view_follows_writes(GL_RG16, 0x20001000, 16, 32);
+         view_follows_other_context(ctx, surface);
+         swizzled_compute();
          packed_image_headers();
          packed_image_switches();
       }

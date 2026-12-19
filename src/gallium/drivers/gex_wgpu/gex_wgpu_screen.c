@@ -3148,7 +3148,7 @@ struct gex_wgpu_context {
    struct pipe_resource *batch_touched[4096];
    unsigned batch_touched_count;
    bool batch_touched_overflowed;
-   /* The buffers the pending batch may write, for the shadows its submit
+   /* Textures to invalidate at submit and buffers whose shadows it
     * leaves behind the device (gex_wgpu_batch_writes). Their own references:
     * batch_touched may have had no room for one. */
    struct gex_wgpu_batch_write {
@@ -7823,6 +7823,8 @@ static bool gex_wgpu_persist_read_back(struct gex_wgpu_context *ctx,
 static void gex_wgpu_batch_writes(struct gex_wgpu_context *ctx,
                                   struct pipe_resource *resource,
                                   bool in_shadow);
+static void gex_wgpu_batch_texture_write(struct gex_wgpu_context *ctx,
+                                         struct pipe_resource *resource);
 static bool gex_wgpu_shadow_is_ahead(const struct gex_wgpu_context *ctx,
                                      const struct gex_wgpu_resource *gex);
 static bool gex_wgpu_batch_writes_unseen(const struct gex_wgpu_context *ctx,
@@ -26795,6 +26797,10 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    pass_desc.colorAttachments = &attachment;
    WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
    if (pass) {
+      if (batched)
+         gex_wgpu_batch_texture_write(ctx, resource);
+      else
+         ++gex_resource(resource)->write_serial;
       wgpuRenderPassEncoderEnd(pass);
       wgpuRenderPassEncoderRelease(pass);
    }
@@ -27983,9 +27989,8 @@ struct gex_wgpu_compute_state {
     * the graphics stages' treatment instead: no base module, and one variant
     * per distinct sampler configuration, built on the dispatch that needs it.
     *
-    * Nonzero is the whole condition. A compute shader without integer
-    * sampling keeps the old path exactly -- one module, built once, at
-    * creation. */
+    * Even with a base module, a dispatch may need a variant for state
+    * that WebGPU cannot express in a sampler or view, such as a swizzle. */
    uint32_t integer_sampled_slots;
    /* Images the shader declared with no format qualifier, as a bit per index
     * into image_slots. GLSL allows that only on a `writeonly` image, and GL
@@ -28416,6 +28421,16 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
       return compute;
    }
 
+   /* Compiling the base module consumes nir. A later dispatch may bind a
+    * view whose swizzle has to be lowered into the shader. */
+   if (compute->texture_count) {
+      compute->nir = nir_shader_clone(NULL, nir);
+      if (!compute->nir) {
+         ralloc_free(nir);
+         FREE(compute);
+         return NULL;
+      }
+   }
    char *error = NULL;
    compute->module =
       gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
@@ -28423,6 +28438,8 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
       fprintf(stderr, "gex-wgpu: compute shader rejected: %s\n",
               error ? error : "unknown");
       free(error);
+      if (compute->nir)
+         ralloc_free(compute->nir);
       FREE(compute);
       return NULL;
    }
@@ -28602,13 +28619,22 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
    return true;
 }
 
+static bool
+gex_wgpu_stage_wants_texture_variant(
+   unsigned count, const uint8_t *slots, uint32_t integer_sampled_slots,
+   struct gex_wgpu_sampler *const *samplers,
+   struct pipe_sampler_view *const *views);
+
 /* The module this dispatch's sampler state calls for. */
 static WGPUShaderModule
 gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
                         struct gex_wgpu_compute_state *compute)
 {
-   if (!compute->integer_sampled_slots && !compute->buftex_count &&
-       !compute->images.unformatted)
+   if (!compute->buftex_count && !compute->images.unformatted &&
+       !gex_wgpu_stage_wants_texture_variant(
+          compute->texture_count, compute->texture_slots,
+          compute->integer_sampled_slots, ctx->compute_samplers,
+          ctx->compute_sampler_views))
       return compute->module;
 
    /* The texel word count of each bound buffer texture, which the lowering
@@ -28872,6 +28898,27 @@ gex_wgpu_persist_use_entries(struct gex_wgpu_screen *screen,
       gex_wgpu_persist_use(screen, bindings[i].buffer,
                            entries[i].buffer.type ==
                               WGPUBufferBindingType_Storage);
+}
+
+/* Direct image stores reach the queue with their dispatch. A vertex
+ * capture can be the whole draw when rasterization is disabled. */
+static void
+gex_wgpu_stage_image_writes(struct gex_wgpu_context *ctx, mesa_shader_stage stage,
+                            const struct gex_wgpu_stage_images *images)
+{
+   if (!images)
+      return;
+   for (unsigned i = 0; i < images->count; ++i) {
+      if (images->access[i] == WGPUStorageTextureAccess_ReadOnly)
+         continue;
+      if (stage == MESA_SHADER_COMPUTE && (ctx->compute->dyn_packed & ((uint16_t)1u << i)))
+         continue;
+      struct pipe_resource *image = ctx->shader_images[stage][images->slots[i]].resource;
+      if (!image || image->target == PIPE_BUFFER || !gex_resource(image)->texture)
+         continue;
+      gex_resource(image)->texture_written = true;
+      ++gex_resource(image)->write_serial;
+   }
 }
 
 static void
@@ -29515,6 +29562,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
        * the work that reads it without a separate submit. */
       for (unsigned i = 0; i < snapshot_count; ++i)
          gex_wgpu_alias_snapshot_copy(snapshot_of[i], encoder);
+      const struct gex_wgpu_stage_images *written_images = NULL;
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
       WGPUComputePassEncoder pass =
          wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
@@ -29524,6 +29572,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
             wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
          wgpuComputePassEncoderDispatchWorkgroups(
             pass, info->grid[0], info->grid[1], info->grid[2]);
+         written_images = &compute->images;
          wgpuComputePassEncoderEnd(pass);
          wgpuComputePassEncoderRelease(pass);
          /* The pass is closed and the encoder still open, which is where a
@@ -29536,6 +29585,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          GEX_PERSIST_GUARD(screen);
          gex_wgpu_persist_use_entries(screen, entries, bindings, count);
          gex_wgpu_queue_submit_batch(screen, 1, &commands);
+         gex_wgpu_stage_image_writes(ctx, MESA_SHADER_COMPUTE, written_images);
          wgpuCommandBufferRelease(commands);
       }
    } else {
@@ -29680,6 +29730,8 @@ gex_wgpu_decode_pipeline(struct gex_wgpu_screen *screen,
    return screen->decode_pipelines[which];
 }
 
+uint64_t gex_wgpu_view_conversions;
+
 /* A decoded view's scratch brought up to date with its texture: every level
  * and layer of the view, if the texture was written since. */
 static void
@@ -29761,6 +29813,7 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
    view->decoded_serial = source->write_serial;
+   ++gex_wgpu_view_conversions;
 }
 
 static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
@@ -29856,6 +29909,7 @@ gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
    view->reinterpret_serial = source->write_serial;
+   ++gex_wgpu_view_conversions;
 }
 
 /* ---- glGenerateMipmap ----
@@ -32222,7 +32276,6 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
             /* Attached as a render target, so from here on it has contents
              * whether or not anything uploaded to it. */
             gex_resource(surface->texture)->texture_written = true;
-            gex_resource(surface->texture)->write_serial++;
          }
          /* WebGPU bounds the attachments' combined bytes per sample. Exceeding
           * it is a validation error at pipeline creation, which poisons the
@@ -37526,6 +37579,8 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
          gex_wgpu_persist_use_entries(screen, ubo_entries, ubo_bindings,
                                       ubo_total);
          gex_wgpu_queue_submit_batch(screen, 1, &commands);
+         gex_wgpu_stage_image_writes(ctx, MESA_SHADER_VERTEX,
+                                     ok ? &ctx->vs->capture_images : NULL);
          wgpuCommandBufferRelease(commands);
       } else {
          ok = false;
@@ -37593,6 +37648,8 @@ struct gex_wgpu_bindings {
     * WebGPU allows a writable storage texture there. The view lives in
     * view[], as a sampled texture's does; only the layout differs. */
    uint64_t image_mask;
+   mesa_shader_stage image_stage;
+   const struct gex_wgpu_stage_images *images;
    WGPUStorageTextureAccess storage_access[GEX_WGPU_MAX_GROUP_BINDINGS];
    WGPUTextureFormat storage_format[GEX_WGPU_MAX_GROUP_BINDINGS];
    WGPUTextureView view[GEX_WGPU_MAX_GROUP_BINDINGS];
@@ -37844,6 +37901,10 @@ gex_wgpu_bind_stage_images(struct gex_wgpu_context *ctx,
             gex_wgpu_storage_texture_format(images->formats[i]);
       }
       ++group->count;
+   }
+   if (group->image_mask) {
+      group->image_stage = stage;
+      group->images = images;
    }
    return true;
 }
@@ -38308,6 +38369,8 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
          ok = false;
       }
    }
+   if (ok && g0 && g0->images)
+      gex_wgpu_stage_image_writes(ctx, g0->image_stage, g0->images);
    if (encoder)
       gex_wgpu_local_encoder_release(screen, encoder);
    if (group0)
@@ -45005,6 +45068,52 @@ gex_wgpu_batch_write_is_ahead(const struct gex_wgpu_batch_write *write)
           write->shadow_reads == gex_resource(write->resource)->shadow_reads;
 }
 
+static struct gex_wgpu_batch_write *
+gex_wgpu_batch_write_entry(struct gex_wgpu_context *ctx,
+                           struct pipe_resource *resource)
+{
+   struct gex_wgpu_resource *gex = gex_resource(resource);
+   unsigned at = gex->batch_written_at;
+   if (at < ctx->batch_written_count && ctx->batch_written[at].resource == resource)
+      return &ctx->batch_written[at];
+
+   at = ctx->batch_written_count;
+   if (at == ctx->batch_written_capacity) {
+      const unsigned want = at ? at * 2 : 64;
+      struct gex_wgpu_batch_write *grown =
+         realloc(ctx->batch_written, want * sizeof(*grown));
+      if (!grown) {
+         gex_fail(ctx);
+         return NULL;
+      }
+      ctx->batch_written = grown;
+      ctx->batch_written_capacity = want;
+   }
+   struct gex_wgpu_batch_write *write = &ctx->batch_written[at];
+   *write = (struct gex_wgpu_batch_write){
+      .in_shadow = true, .shadow_reads = gex->shadow_reads};
+   pipe_resource_reference(&write->resource, resource);
+   ctx->batch_written_count = at + 1;
+   gex->batch_written_at = at;
+   ++gex->pending_writes;
+   return write;
+}
+
+/* A later sample in this context must submit the draw before it converts
+ * the texture. A sharing context may convert the old contents before that
+ * submit, so the submit itself must invalidate that copy too. */
+static void
+gex_wgpu_batch_texture_write(struct gex_wgpu_context *ctx,
+                             struct pipe_resource *resource)
+{
+   if (!resource || resource->target == PIPE_BUFFER)
+      return;
+   if (gex_wgpu_batch_write_entry(ctx, resource)) {
+      gex_resource(resource)->texture_written = true;
+      ++gex_resource(resource)->write_serial;
+   }
+}
+
 /* The pending batch may write a buffer. Its shadow, made by then or not,
  * falls behind the device when the batch is submitted, unless it was given the
  * same bytes (`in_shadow`) and still has them. */
@@ -45016,29 +45125,9 @@ gex_wgpu_batch_writes(struct gex_wgpu_context *ctx,
       return;
    struct gex_wgpu_resource *gex = gex_resource(resource);
    GEX_PERSIST_GUARD(gex_screen(ctx->base.screen));
-   unsigned at = gex->batch_written_at;
-   if (at >= ctx->batch_written_count ||
-       ctx->batch_written[at].resource != resource) {
-      at = ctx->batch_written_count;
-      if (at == ctx->batch_written_capacity) {
-         const unsigned want = at ? at * 2 : 64;
-         struct gex_wgpu_batch_write *grown =
-            realloc(ctx->batch_written, want * sizeof(*grown));
-         if (!grown) {
-            gex_fail(ctx);
-            return;
-         }
-         ctx->batch_written = grown;
-         ctx->batch_written_capacity = want;
-      }
-      ctx->batch_written[at] = (struct gex_wgpu_batch_write){
-         .in_shadow = true, .shadow_reads = gex->shadow_reads};
-      pipe_resource_reference(&ctx->batch_written[at].resource, resource);
-      ctx->batch_written_count = at + 1;
-      gex->batch_written_at = at;
-      ++gex->pending_writes;
-   }
-   struct gex_wgpu_batch_write *write = &ctx->batch_written[at];
+   struct gex_wgpu_batch_write *write = gex_wgpu_batch_write_entry(ctx, resource);
+   if (!write)
+      return;
    const bool was_in_shadow = gex_wgpu_batch_write_in_shadow(write);
    const bool was_ahead = gex_wgpu_batch_write_is_ahead(write);
    gex->unsent_writes += was_in_shadow && !in_shadow;
@@ -45082,6 +45171,11 @@ gex_wgpu_batch_writes_submitted(struct gex_wgpu_context *ctx)
       struct gex_wgpu_batch_write *write = &ctx->batch_written[i];
       struct gex_wgpu_resource *gex = gex_resource(write->resource);
       --gex->pending_writes;
+      if (write->resource->target != PIPE_BUFFER) {
+         ++gex->write_serial;
+         pipe_resource_reference(&write->resource, NULL);
+         continue;
+      }
       gex->ahead_writes -= gex_wgpu_batch_write_is_ahead(write);
       if (!gex_wgpu_batch_write_in_shadow(write)) {
          --gex->unsent_writes;
@@ -48126,6 +48220,21 @@ gex_wgpu_draw_unfilled(struct pipe_context *pipe,
 }
 
 
+/* The views this shader samples. A texture often stays bound while it is drawn
+ * to, and converting its views for those draws would be for nothing. */
+static void
+gex_wgpu_refresh_sampled(struct gex_wgpu_context *ctx,
+                         const struct gex_wgpu_shader *shader,
+                         struct pipe_sampler_view *const *views)
+{
+   if (!shader)
+      return;
+   for (unsigned i = 0; i < shader->texture_count; ++i)
+      gex_wgpu_sampler_view_refresh(
+         &ctx->base,
+         (struct gex_wgpu_sampler_view *)views[shader->texture_slots[i]]);
+}
+
 static void
 gex_wgpu_draw_vbo(struct pipe_context *pipe,
                   const struct pipe_draw_info *info,
@@ -48152,13 +48261,8 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
     * is recorded yet at the outermost entry, so it is safe here. The serial
     * check inside makes it free for a source nothing has written. */
    if (ctx->draw_depth == 0) {
-      for (unsigned i = 0; i < GEX_WGPU_MAX_SAMPLERS; ++i) {
-         gex_wgpu_sampler_view_refresh(
-            pipe, (struct gex_wgpu_sampler_view *)ctx->sampler_views[i]);
-         gex_wgpu_sampler_view_refresh(
-            pipe,
-            (struct gex_wgpu_sampler_view *)ctx->vertex_sampler_views[i]);
-      }
+      gex_wgpu_refresh_sampled(ctx, ctx->fs, ctx->sampler_views);
+      gex_wgpu_refresh_sampled(ctx, ctx->vs, ctx->vertex_sampler_views);
    }
 
    /* Bisection over a frame's draws; see gex_wgpu_frame_draw. Counted only at
@@ -54364,8 +54468,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       gex_wgpu_time_record += (t_submit_start - t_record_start) * gex_wgpu_timing_every();
    /* Everything this draw reads or writes, so a later map or upload knows
     * whether it has to wait for it. */
-   for (unsigned i = 0; i < ctx->color_count; ++i)
+   for (unsigned i = 0; i < ctx->color_count; ++i) {
       gex_wgpu_batch_touch(ctx, ctx->colors[i]);
+      gex_wgpu_batch_texture_write(ctx, ctx->colors[i]);
+   }
    gex_wgpu_batch_touch(ctx, ctx->depth);
    uint64_t ilo = 0, ihi = 0;
    uint64_t vb_lo[GEX_WGPU_MAX_VERTEX_BUFFERS] = {0},
@@ -54515,10 +54621,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       gex_wgpu_batch_touch(
          ctx,
          ctx->shader_images[MESA_SHADER_VERTEX][ctx->vs->image_slots[i]].resource);
-   for (unsigned i = 0; i < ctx->fs->image_count; ++i)
-      gex_wgpu_batch_touch(
-         ctx,
-         ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->image_slots[i]].resource);
+   for (unsigned i = 0; i < ctx->fs->image_count; ++i) {
+      struct pipe_resource *image =
+         ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->image_slots[i]].resource;
+      gex_wgpu_batch_touch(ctx, image);
+      if (ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly)
+         gex_wgpu_batch_texture_write(ctx, image);
+   }
    if (gex_wgpu_rename_verify_on()) {
       if (index_patch_at >= 0)
          gex_wgpu_verify_capture_from(ctx, index_resource, ilo, ihi,
