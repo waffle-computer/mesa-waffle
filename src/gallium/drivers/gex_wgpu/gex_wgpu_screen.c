@@ -25858,6 +25858,41 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
    return transfer->data;
 }
 
+/* The shadow alone cannot distinguish a store of the old value from a word
+ * left alone. Before a synchronized map takes its initial contents, submit
+ * other contexts' batches that write this buffer, including a context
+ * released with WINK_CONTEXT_RELEASE_NONE. Wink records all of them on the
+ * same driver thread. */
+static bool
+gex_wgpu_writes_buffer(const struct gex_wgpu_context *ctx,
+                       const struct pipe_resource *resource)
+{
+   for (unsigned i = 0; i < ctx->batch_written_count; ++i)
+      if (ctx->batch_written[i].resource == resource)
+         return true;
+   return false;
+}
+
+static struct gex_wgpu_context *
+gex_wgpu_other_writer(struct gex_wgpu_context *ctx,
+                      const struct pipe_resource *resource)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const thrd_t self = thrd_current();
+   struct gex_wgpu_context *writer = NULL;
+   simple_mtx_lock(&screen->doom_lock);
+   list_for_each_entry(struct gex_wgpu_context, other, &screen->open_encoders, open_link) {
+      if (other == ctx || !thrd_equal(other->encoder_thread, self))
+         continue;
+      if (!gex_wgpu_writes_buffer(other, resource))
+         continue;
+      writer = other;
+      break;
+   }
+   simple_mtx_unlock(&screen->doom_lock);
+   return writer;
+}
+
 /* CPU-authored buffers can read their shadow. Shader storage, feedback,
  * copies and compute-emulated stages mark gpu_written, so their read maps
  * fetch the device's current contents instead. Aligned write-only maps can
@@ -25916,6 +25951,15 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
    /* Gallium reports a buffer as one row of one layer. */
    transfer->base.stride = 0;
    transfer->base.layer_stride = 0;
+
+   /* A submit closes its encoder and may also submit an idle context. Find
+    * the next writer afresh, never holding doom_lock across a submit. */
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) && !ctx->failed &&
+       gex->pending_writes && gex_screen(pipe->screen)->live_contexts > 1) {
+      struct gex_wgpu_context *writer;
+      while ((writer = gex_wgpu_other_writer(ctx, resource)))
+         gex_wgpu_submit_pending(writer);
+   }
 
    /* A buffer the GPU can write is no longer mirrored by the shadow: compute
     * shaders and transform feedback write the WebGPU buffer directly, so a

@@ -350,9 +350,9 @@ model_map(struct model_run *r, const struct model_op *op)
    const unsigned from = drops_all ? 0 : op->offset;
    const unsigned length = drops_all ? MODEL_BYTES : op->length;
    for (unsigned w = from / 4; w <= (from + length - 1) / 4; ++w) {
-      /* An ordinary mapping is the only user of its range from here on. */
-      if ((synced || !persistent) &&
-          ((b->user[w] && b->user[w] != op->ctx + 1) || b->stored[w]))
+      /* What the other context has written there and not finished is still
+       * to arrive, and the application leaves those words alone until then. */
+      if ((synced || !persistent) && b->stored[w])
          return false;
       if (drops && (b->user[w] || b->readers[w] || b->stored[w]))
          return false;
@@ -361,6 +361,10 @@ model_map(struct model_run *r, const struct model_op *op)
       memset(b->defined + from, 0, length);
    /* Mapping waits for what this context did to the range. */
    for (unsigned w = op->offset / 4; synced && w <= (op->offset + op->length - 1) / 4; ++w) {
+      if (b->user[w] && b->user[w] != op->ctx + 1) {
+         m->seen[w] = MODEL_NEEDS_BARRIER;
+         continue;
+      }
       b->user[w] = 0;
       b->readers[w] &= ~(1u << op->ctx);
       m->seen[w] = MODEL_SEEN;
@@ -1098,6 +1102,13 @@ model_report(struct model_run *r, uint32_t seed, struct model_op *ops, unsigned 
  * that with what the GPU has. A's draw still has to come before its write, and
  * A, and B once A has finished, have to see the write. */
 enum { MODEL_LAST_WORD = (MODEL_WORDS - 1) * 4, MODEL_HELD_OPS = 8, MODEL_AFTER_OPS = 5 };
+/* A finishes while B has all of the buffer mapped, and B then writes a word. */
+#define MODEL_FINISH_IN_MAP(access, at, word)                                             \
+   {.kind = MODEL_MAP, .ctx = 1, .length = MODEL_BYTES, .flags = access},                 \
+   {.kind = MODEL_FINISH},                                                                \
+   {.kind = MODEL_CPU_WRITE, .ctx = 1, .offset = at, .length = 4, .value = word},         \
+   {.kind = MODEL_UNMAP, .ctx = 1},                                                       \
+   {.kind = MODEL_FINISH, .ctx = 1}
 
 #define MODEL_HELD_DRAW {.kind = MODEL_DRAW_VERTICES, .length = 16, .waits = true}
 #define MODEL_HELD_WRITE_AT(at)                                                           \
@@ -1130,22 +1141,37 @@ static const struct {
       MODEL_HELD_WRITE_AT(8)}, 8},
 };
 
-static const struct model_op model_meanwhile[][3] = {
-   {{.kind = MODEL_MAP, .ctx = 1, .offset = MODEL_LAST_WORD, .length = 4,
-     .flags = GL_MAP_WRITE_BIT},
-    {.kind = MODEL_UNMAP, .ctx = 1},
-    {.kind = MODEL_FINISH, .ctx = 1}},
-   {{.kind = MODEL_SUBDATA, .ctx = 1, .offset = MODEL_LAST_WORD + 1, .length = 2, .value = 17},
-    {.kind = MODEL_FLUSH, .ctx = 1},
-    {.kind = MODEL_FINISH, .ctx = 1}},
+static const struct {
+   const char *name;
+   struct model_op ops[MODEL_AFTER_OPS];
+   unsigned count;
+} model_meanwhile[] = {
+   {"maps a word", {
+      {.kind = MODEL_MAP, .ctx = 1, .offset = MODEL_LAST_WORD, .length = 4,
+       .flags = GL_MAP_WRITE_BIT},
+      {.kind = MODEL_UNMAP, .ctx = 1},
+      {.kind = MODEL_FINISH, .ctx = 1}}, 3},
+   {"writes part of a word", {
+      {.kind = MODEL_SUBDATA, .ctx = 1, .offset = MODEL_LAST_WORD + 1, .length = 2, .value = 17},
+      {.kind = MODEL_FLUSH, .ctx = 1},
+      {.kind = MODEL_FINISH, .ctx = 1}}, 3},
    /* Wink maps all of the buffer for both of these. */
-   {{.kind = MODEL_READ_PIXELS, .ctx = 1, .offset = MODEL_LAST_WORD, .length = 4, .value = 17},
-    {.kind = MODEL_FLUSH, .ctx = 1},
-    {.kind = MODEL_FINISH, .ctx = 1}},
-   {{.kind = MODEL_MAP, .ctx = 1, .length = MODEL_BYTES,
-     .flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_UNSYNCHRONIZED_BIT},
-    {.kind = MODEL_UNMAP, .ctx = 1},
-    {.kind = MODEL_FINISH, .ctx = 1}},
+   {"reads pixels", {
+      {.kind = MODEL_READ_PIXELS, .ctx = 1, .offset = MODEL_LAST_WORD, .length = 4, .value = 17},
+      {.kind = MODEL_FLUSH, .ctx = 1},
+      {.kind = MODEL_FINISH, .ctx = 1}}, 3},
+   {"maps all of it", {
+      {.kind = MODEL_MAP, .ctx = 1, .length = MODEL_BYTES,
+       .flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_UNSYNCHRONIZED_BIT},
+      {.kind = MODEL_UNMAP, .ctx = 1},
+      {.kind = MODEL_FINISH, .ctx = 1}}, 3},
+   {"restores the original zero after A finishes",
+    {MODEL_FINISH_IN_MAP(GL_MAP_WRITE_BIT, 4, 0)}, 5},
+   {"restores the original zero through a read/write map after A finishes",
+    {MODEL_FINISH_IN_MAP(GL_MAP_WRITE_BIT | GL_MAP_READ_BIT, 4, 0)}, 5},
+   {"has all of it mapped as A finishes", {MODEL_FINISH_IN_MAP(GL_MAP_WRITE_BIT, 12, 18)}, 5},
+   {"has all of it mapped to read as well as A finishes",
+    {MODEL_FINISH_IN_MAP(GL_MAP_WRITE_BIT | GL_MAP_READ_BIT, 12, 18)}, 5},
 };
 
 static const struct {
@@ -1181,19 +1207,17 @@ model_run_all(struct model_run *r, const struct model_op *ops, unsigned count)
 static void
 model_held_writes(struct model_run *r)
 {
-   static const char *const ways[] = {"maps a word", "writes part of a word",
-                                      "reads pixels", "maps all of it"};
-   const unsigned count = MODEL_COUNT(model_held) * MODEL_COUNT(ways) * MODEL_COUNT(model_then);
+   const unsigned count = MODEL_COUNT(model_held) * MODEL_COUNT(model_meanwhile) * MODEL_COUNT(model_then);
    for (unsigned i = 0; i < count; ++i) {
       const unsigned held = i % MODEL_COUNT(model_held), rest = i / MODEL_COUNT(model_held);
-      const unsigned way = rest % MODEL_COUNT(ways), then = rest / MODEL_COUNT(ways);
+      const unsigned way = rest % MODEL_COUNT(model_meanwhile), then = rest / MODEL_COUNT(model_meanwhile);
       model_start(r, 1);
       model_run_all(r, model_held[held].ops, model_held[held].count);
-      model_run_all(r, model_meanwhile[way], MODEL_COUNT(model_meanwhile[way]));
+      model_run_all(r, model_meanwhile[way].ops, model_meanwhile[way].count);
       model_run_all(r, model_then[then].ops, model_then[then].count);
       model_end(r);
       CHECK(!r->m.failure[0], "%s in an open batch, B %s, then %s: %s",
-            model_held[held].name, ways[way], model_then[then].name, r->m.failure);
+            model_held[held].name, model_meanwhile[way].name, model_then[then].name, r->m.failure);
    }
 }
 
