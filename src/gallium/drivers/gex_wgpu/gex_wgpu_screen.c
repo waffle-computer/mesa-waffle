@@ -28,6 +28,7 @@
 #include "compiler/nir/nir_builtin_builder.h"
 #include "util/simple_mtx.h"
 #include "util/hash_table.h"
+#include "util/rb_tree.h"
 #include "util/list.h"
 #include "util/u_dynarray.h"
 #include "util/u_memory.h"
@@ -2234,10 +2235,54 @@ struct gex_wgpu_screen {
    /* Every context is driven from one thread (gex_wgpu_screen_one_thread):
     * a second context does not need the device lock. */
    bool one_thread;
-   /* GEX_WGPU_PERSIST_LAZY: the context whose last batch submit left
-    * persistent mappings unscanned (gex_wgpu_flush_persistent_maps), which
-    * the next submit of anything else scans first; NULL when none did. */
-   struct gex_wgpu_context *persist_deferred;
+   /* Every persistently mapped buffer, grown as the application makes them.
+    * On the screen because contexts share buffers: one can map a buffer and
+    * another unmap it, draw from it or outlive the first. Each is kept alive
+    * by its mapping.
+    *
+    * The application writes a mapping (the resource's `shadow`) at any time
+    * and says nothing, and the GPU writes the buffer behind it. What tells
+    * the two apart is the mapping's record (`persistent_sent`): the bytes the
+    * application is known to have seen or sent. A word that differs from the
+    * record is the application's, not sent yet.
+    *
+    * The rules, for every place that touches this list or a record:
+    *
+    * - Lock. The list, the records, `shadow_behind` and `persist_deferred`
+    *   are read and changed under GEX_PERSIST_GUARD, held from the scan to
+    *   the submit it is for.
+    * - Who changes a record. Mapping makes it (gex_wgpu_track_persistent_map)
+    *   and unmapping frees it. In between it changes only together with the
+    *   device: gex_wgpu_persist_send, for what the application wrote;
+    *   gex_wgpu_persist_record, for bytes a GL call put in both the shadow
+    *   and the buffer; gex_wgpu_persist_read_back, for what the GPU wrote.
+    *   A record is written before its bytes are sent: another thread may be
+    *   writing the mapping, and what it writes in between must still differ.
+    * - When a mapping is compared with its record (gex_wgpu_persist_scan):
+    *   before GPU work that uses the buffer is submitted, and when it is
+    *   unmapped. A batch compares what it touched, a dispatch or buffer copy
+    *   what it binds (gex_wgpu_persist_use), and any other submit what those
+    *   left (persist_deferred). One the application flushes itself is never
+    *   compared: gex_wgpu_transfer_flush_region sends what it names.
+    * - When a mapping is read back (gex_wgpu_shadow_sync): when it is made,
+    *   and then (gex_wgpu_refresh_persistent_maps) at a MemoryBarrier, or at a
+    *   flush already if it is coherent or written. One the application only
+    *   writes too: a word of its own is told by how it differs from the
+    *   record, and putting back the value a word had before the GPU changed
+    *   it differs from nothing but the GPU's value. Words the application
+    *   wrote and has not sent are kept.
+    * - Nothing else sends a mapping's bytes: while `shadow_behind`, bytes
+    *   that match the record may be older than the device's. */
+   struct pipe_resource **persistent;
+   unsigned persistent_count;
+   unsigned persistent_capacity;
+   /* GEX_WGPU_PERSIST_LAZY: a batch submit left some of them unscanned
+    * (gex_wgpu_flush_persistent_maps), and the next submit that does not say
+    * which buffers it uses scans them first. */
+   bool persist_deferred;
+   /* The buffers the GPU may write (gex_wgpu_resource::gpu_written), by their
+    * handle: all that the bindings of a dispatch say about them. */
+   struct rb_tree gpu_written;
    /* The batch bits handed to this screen's contexts
     * (gex_wgpu_context::batch_bit), and how many live contexts share
     * GEX_WGPU_SHARED_BATCH_BIT. */
@@ -2372,18 +2417,39 @@ struct gex_wgpu_resource {
     * Made on the first such write; NULL for nearly every resource. */
    struct gex_wgpu_versions *versions;
    uint8_t *shadow;
-   /* ARB_buffer_storage: a copy of what was last handed to the device for a
-    * persistently mapped buffer, so the bytes the application changed can be
-    * told from the bytes it did not. Uploading the whole shadow overwrites
+   /* ARB_buffer_storage: a persistent mapping's record, which tells the bytes
+    * the application changed from the bytes it did not; see
+    * gex_wgpu_screen::persistent. Uploading the whole shadow overwrites
     * whatever the *shader* wrote into the same buffer, which is what an
     * atomic counter or an SSBO under a persistent mapping is. */
    uint8_t *persistent_sent;
-   uint32_t persistent_sent_size;
    /* The PIPE_MAP_* flags the live persistent mapping was made with. A
       read mapping is the only kind anything has to be read back *into*, and
       a coherent one is the only kind that has to be up to date without the
       application asking. */
    unsigned persistent_usage;
+   /* Whether it is in the screen's list of persistent mappings. */
+   bool persistent_tracked;
+   /* Whether the device may hold bytes the shadow does not. Set when work
+    * that may write the buffer is submitted (gex_wgpu_batch_writes_submitted,
+    * gex_wgpu_persist_use), and cleared by the readback of all of it that
+    * every reader of the shadow asks for first (gex_wgpu_shadow_sync). */
+   bool shadow_behind;
+   /* The other way round: whether the shadow may hold bytes the device was
+    * never sent, because a mapping was written and not flushed. What such a
+    * byte holds is undefined, so only a record has to know
+    * (gex_wgpu_track_persistent_map). */
+   bool shadow_unsent;
+   /* Times the shadow was read back, and the entries for this buffer in
+    * contexts' batch_written: all of them, those with bytes the shadow does
+    * not have (gex_wgpu_batch_write_in_shadow), and those with bytes it has
+    * ahead of the device (gex_wgpu_batch_write_is_ahead). */
+   uint32_t shadow_reads;
+   uint32_t pending_writes;
+   uint32_t unsent_writes;
+   uint32_t ahead_writes;
+   /* Where a context last put it in its batch_written. */
+   uint32_t batch_written_at;
    uint64_t allocation_size;
    /* The WGPU buffer's real size and usage, which is allocation_size and the
     * usage it was created with until a shader forces a bigger one -- see
@@ -2391,12 +2457,14 @@ struct gex_wgpu_resource {
     * resource by allocation_size, which is what st/mesa asked for. */
    uint64_t gpu_size;
    WGPUBufferUsage buffer_usage;
-   /* Set once a compute pass has written this buffer on the GPU, which makes
-    * the CPU shadow stale. glMapBuffer of a transform feedback target is
-    * exactly that case, and the bind flags do not always say so: a buffer
-    * created before it was ever bound as a feedback target carries no
-    * PIPE_BIND_STREAM_OUTPUT. */
+   /* Set for good once the GPU may write this buffer
+    * (gex_wgpu_set_gpu_written): what it holds is no longer only what the CPU
+    * sent. glMapBuffer of a transform feedback target is exactly that case,
+    * and the bind flags do not always say so: a buffer created before it was
+    * ever bound as a feedback target carries no PIPE_BIND_STREAM_OUTPUT.
+    * Whether the shadow is current is `shadow_behind`. */
    bool gpu_written;
+   struct rb_node gpu_written_node;
    /* Whether anything has ever put pixels in this texture -- an upload, a copy
     * into it, or its use as a render target. A texture that is sampled without
     * ever having been written reads as zeros, which is a black quad on screen
@@ -2804,19 +2872,10 @@ struct gex_wgpu_context {
    struct pipe_resource
       *divisor_expanded[GEX_WGPU_MAX_BOUND_VERTEX_BUFFERS];
    uint32_t divisor_saved_offset[GEX_WGPU_MAX_BOUND_VERTEX_BUFFERS];
-   /* Every persistently mapped buffer, grown as the application makes them.
-    * This was a fixed eight, and the ninth onwards were *silently* not kept
-    * coherent -- their writes never reached the device. Minecraft's GUI draws
-    * from a pool of them, which is why its title screen had no panorama and
-    * no text while the logo and the buttons were there: the elements whose
-    * buffer happened to land past the eighth slot drew from stale memory. */
    /* Every packed image's header, one block indexed by slot. Per context
     * rather than per resource: a header binding of its own cost each image a
     * second storage buffer, and the device grants ten per stage. */
    WGPUBuffer packed_image_headers;
-   struct pipe_resource **persistent;
-   unsigned persistent_count;
-   unsigned persistent_capacity;
    /* ARB_shader_draw_parameters, captured at the outermost draw_vbo before
     * any rewrite can fold the base vertex into an index list. */
    uint32_t draw_base_vertex;
@@ -3058,6 +3117,21 @@ struct gex_wgpu_context {
    struct pipe_resource *batch_touched[4096];
    unsigned batch_touched_count;
    bool batch_touched_overflowed;
+   /* The buffers the pending batch may write, for the shadows its submit
+    * leaves behind the device (gex_wgpu_batch_writes). Their own references:
+    * with a shared batch_bit, batch_touched may be another context's to
+    * hold. */
+   struct gex_wgpu_batch_write {
+      struct pipe_resource *resource;
+      /* Whether the shadow was given all the bytes, or any, and shadow_reads
+       * then. Only gex_wgpu_batch_write_in_shadow and
+       * gex_wgpu_batch_write_is_ahead say whether it has them now. */
+      bool in_shadow;
+      bool ahead;
+      uint32_t shadow_reads;
+   } *batch_written;
+   unsigned batch_written_count;
+   unsigned batch_written_capacity;
    /* Moves each time the touched list is let go of. */
    uint64_t batch_serial;
    /* This context's bit in a resource's in_batch and staged_by and a buffer
@@ -7062,6 +7136,8 @@ gex_wgpu_shadow_ensure(struct gex_wgpu_resource *gex)
     * which is the shape that goes wrong. */
    gex->shadow = align_calloc(gex->allocation_size, GEX_WGPU_MAP_ALIGNMENT);
    if (gex->shadow) {
+      /* Zeros, as the buffer is until something writes it. */
+      gex->shadow_behind = gex->bytes_written || gex->gpu_written;
       gex_wgpu_shadow_live += gex->allocation_size;
       gex_wgpu_shadow_unread += gex->allocation_size;
       ++gex_wgpu_buffers_live;
@@ -7171,38 +7247,26 @@ static bool gex_wgpu_entry_timing_enabled(void);
 
 static void gex_wgpu_reap(struct gex_wgpu_screen *screen);
 
-static void gex_wgpu_persist_deferred_flush(struct gex_wgpu_screen *screen);
-/* Which function's submit ran a deferred scan, for the census line. */
-static const char *gex_wgpu_persist_deferred_by;
+/* Submissions to the queue, for a test to count. */
+uint64_t gex_wgpu_queue_submits;
 
 /* Every submission goes through here; see gex_wgpu_screen::queue_lock.
  * gex_wgpu_queue_submit first scans the persistent mappings a batch submit
  * left unscanned (GEX_WGPU_PERSIST_LAZY); gex_wgpu_queue_submit_batch does
- * not, and is for a batch, whose mappings were scanned for it, and for a
- * command buffer that reads no buffer (copy_texture_region's). */
+ * not, and is for a batch, whose mappings were scanned for it, for a command
+ * buffer whose caller named its buffers (gex_wgpu_persist_use), and for one
+ * that reads no buffer (copy_texture_region's). */
 static void
 gex_wgpu_queue_submit_batch(struct gex_wgpu_screen *screen, size_t count,
                             WGPUCommandBuffer const *buffers)
 {
    simple_mtx_lock(&screen->queue_lock);
    gex_wgpu_coalesce_flush();
+   ++gex_wgpu_queue_submits;
    wgpuQueueSubmit(screen->queue, count, buffers);
    simple_mtx_unlock(&screen->queue_lock);
    gex_wgpu_reap(screen);
 }
-
-static void
-gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
-                           WGPUCommandBuffer const *buffers, const char *by)
-{
-   if (screen->persist_deferred) {
-      gex_wgpu_persist_deferred_by = by;
-      gex_wgpu_persist_deferred_flush(screen);
-   }
-   gex_wgpu_queue_submit_batch(screen, count, buffers);
-}
-#define gex_wgpu_queue_submit(screen, count, buffers) \
-   gex_wgpu_queue_submit_from((screen), (count), (buffers), __func__)
 
 /* Memory let go of is destroyed, not only released. In a browser the last
  * release of a buffer or texture only lets JavaScript collect it, whenever
@@ -7445,9 +7509,62 @@ gex_wgpu_device_unguard(struct gex_wgpu_device_guard *guard)
       }                                                                       \
    } while (0)
 
-static void gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
+/* The same lock for the persistent mappings (gex_wgpu_screen::persistent),
+ * taken by an only context too: the second one can be created, and map a
+ * buffer, while the first is walking the list. */
+#define GEX_PERSIST_GUARD(scr)                                                \
+   struct gex_wgpu_device_guard gex_persist_guard                             \
+      __attribute__((cleanup(gex_wgpu_device_unguard))) = { NULL };            \
+   do {                                                                       \
+      struct gex_wgpu_screen *gex_persist_screen = (scr);                     \
+      if (!gex_persist_screen->one_thread) {                                  \
+         mtx_lock(&gex_persist_screen->device_lock);                          \
+         gex_persist_guard.screen = gex_persist_screen;                       \
+      }                                                                       \
+   } while (0)
+
+static bool gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
                                           struct pipe_resource *resource,
-                                          bool add);
+                                          unsigned usage);
+static bool gex_wgpu_untrack_persistent_map(struct pipe_resource *resource);
+static void gex_wgpu_flush_persistent_maps(struct gex_wgpu_screen *screen,
+                                           const struct gex_wgpu_context *batch);
+static void gex_wgpu_persist_use(struct gex_wgpu_screen *screen,
+                                 WGPUBuffer buffer, bool written);
+static void gex_wgpu_persist_record(struct gex_wgpu_resource *gex,
+                                    uint32_t offset, uint32_t size,
+                                    const void *data);
+static uint32_t gex_wgpu_persist_size(const struct gex_wgpu_resource *gex);
+static bool gex_wgpu_persist_read_back(struct gex_wgpu_context *ctx,
+                                       struct gex_wgpu_resource *gex);
+static void gex_wgpu_batch_writes(struct gex_wgpu_context *ctx,
+                                  struct pipe_resource *resource,
+                                  bool in_shadow);
+static bool gex_wgpu_shadow_is_ahead(const struct gex_wgpu_context *ctx,
+                                     const struct gex_wgpu_resource *gex);
+static bool gex_wgpu_batch_writes_unseen(const struct gex_wgpu_context *ctx,
+                                         const struct gex_wgpu_resource *gex);
+static void gex_wgpu_set_gpu_written(struct gex_wgpu_resource *gex);
+
+/* Which function's submit ran a deferred scan, for the census line. */
+static const char *gex_wgpu_persist_deferred_by;
+static uint64_t gex_wgpu_persist_deferred_runs;
+
+static void
+gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
+                           WGPUCommandBuffer const *buffers, const char *by)
+{
+   GEX_PERSIST_GUARD(screen);
+   if (screen->persist_deferred) {
+      gex_wgpu_persist_deferred_by = by;
+      ++gex_wgpu_persist_deferred_runs;
+      gex_wgpu_flush_persistent_maps(screen, NULL);
+   }
+   gex_wgpu_queue_submit_batch(screen, count, buffers);
+}
+#define gex_wgpu_queue_submit(screen, count, buffers) \
+   gex_wgpu_queue_submit_from((screen), (count), (buffers), __func__)
+
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
 static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
@@ -7529,6 +7646,11 @@ static void gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
    context -- so a buffer_map or a flush calling the guarded form below would
    deadlock the moment an application made one, which Qt, Blender and every
    shared-context toolkit do. */
+/* Times the CPU fetched a buffer back from the GPU: a submit and a wait
+ * each. The first few are named (gex_wgpu_shadow_sync), so a buffer that
+ * should have kept a shadow can be told apart. */
+uint64_t gex_wgpu_readbacks;
+
 static bool
 gex_wgpu_buffer_readback_locked(struct pipe_context *pipe,
                                 struct gex_wgpu_resource *gex,
@@ -7540,6 +7662,7 @@ gex_wgpu_buffer_readback_locked(struct pipe_context *pipe,
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    if (!size)
       return true;
+   ++gex_wgpu_readbacks;
    WGPUBufferDescriptor staging_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
    staging_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
    staging_desc.size = size;
@@ -7551,7 +7674,9 @@ gex_wgpu_buffer_readback_locked(struct pipe_context *pipe,
                                            staging, 0, size);
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
-         gex_wgpu_queue_submit(screen, 1, &commands);
+         GEX_PERSIST_GUARD(screen);
+         gex_wgpu_persist_use(screen, gex->buffer, false);
+         gex_wgpu_queue_submit_batch(screen, 1, &commands);
          wgpuCommandBufferRelease(commands);
       }
    }
@@ -7567,15 +7692,6 @@ gex_wgpu_buffer_readback_locked(struct pipe_context *pipe,
       gex_wgpu_free_buffer(staging);
    }
    return ok;
-}
-
-static bool
-gex_wgpu_buffer_readback(struct pipe_context *pipe,
-                         struct gex_wgpu_resource *gex,
-                         uint32_t offset, uint32_t size, void *dest)
-{
-   GEX_DEVICE_GUARD(gex_screen(pipe->screen));
-   return gex_wgpu_buffer_readback_locked(pipe, gex, offset, size, dest);
 }
 
 /* GEX_WGPU_RENAME_VERIFY=1 (`?mesaenv=`, a debugging switch): every buffer a
@@ -7775,37 +7891,81 @@ gex_wgpu_verify_check(struct gex_wgpu_context *ctx)
       }
 }
 
-/* A shadow that something is about to read, with the buffer's current contents
- * in it. Recovering them costs one readback per buffer, not per map: the
+/* Whether the shadow, if there is one, holds what the buffer will once every
+ * batch recorded so far has run, by what is known here: for the paths that
+ * keep it so instead of asking the device. */
+static bool
+gex_wgpu_shadow_known(const struct gex_wgpu_resource *gex)
+{
+   return !gex->gpu_written &&
+          (!gex->shadow || (!gex->shadow_behind && !gex->unsent_writes));
+}
+
+/* Brings the shadow up to date with the device. Everything that reads the
+ * shadow, or sends bytes of it that the caller did not supply, comes here
+ * first. It costs a submit and a wait, and only for the first reader after
+ * work that may have written the buffer, which is why it fetches all of it:
+ * the readers after that one find `shadow_behind` clear. It also takes out
+ * what another context has recorded and not submitted: sent from here, those
+ * bytes would reach draws that context recorded before them. A failed context
+ * may wait for a queue that nothing will submit, so it gets the bytes there
+ * are.
+ *
+ * Not through here: a read-only or read-write map of a buffer the GPU writes,
+ * which has no need of a shadow (gex_wgpu_buffer_map). */
+static bool
+gex_wgpu_shadow_sync(struct gex_wgpu_context *ctx,
+                     struct gex_wgpu_resource *gex)
+{
+   if (!gex->shadow || ctx->failed)
+      return gex->shadow != NULL;
+   GEX_PERSIST_GUARD(gex_screen(ctx->base.screen));
+   if (gex->unsent_writes && gex_wgpu_batch_writes_unseen(ctx, gex))
+      gex_wgpu_submit_pending(ctx);
+   if (!gex->shadow_behind && !gex_wgpu_shadow_is_ahead(ctx, gex))
+      return true;
+   if (gex_wgpu_readbacks < 16)
+      fprintf(stderr, "gex-wgpu: readback #%llu: a %u-byte buffer, bind 0x%x, "
+              "%llu bytes written by the CPU, gpu_written %d\n",
+              (unsigned long long)gex_wgpu_readbacks + 1, gex->base.width0,
+              gex->base.bind, (unsigned long long)gex->bytes_written,
+              (int)gex->gpu_written);
+   if (!gex_wgpu_persist_read_back(ctx, gex))
+      return false;
+   /* The device has not run what other contexts have recorded, so the shadow
+    * has lost that. This context's batch was submitted for the readback. */
+   ++gex->shadow_reads;
+   gex->unsent_writes = gex->pending_writes;
+   gex->ahead_writes = 0;
+   gex->shadow_behind = false;
+   gex->shadow_unsent &= gex->persistent_tracked;
+   return true;
+}
+
+/* The shadow, made if there is none, and current. NULL if it cannot be.
+ * Recovering the contents costs one readback per buffer, not per map: the
  * shadow is then kept, and SuperTuxKart's 1.19 million read maps touch only
  * 1.4 MB of buffers between them. */
-/* CPU reads that had to fetch a buffer back from the GPU -- a submit and a wait
- * each. wink's main-thread census reports them a frame; the first few are
- * named, so a buffer that should have kept a shadow can be told apart. */
-uint64_t gex_wgpu_readbacks;
-
 static uint8_t *
-gex_wgpu_shadow_for_read(struct pipe_context *pipe,
+gex_wgpu_shadow_for_read(struct gex_wgpu_context *ctx,
                          struct gex_wgpu_resource *gex)
 {
-   if (gex->shadow)
-      return gex->shadow;
-   const bool needs_contents = gex->bytes_written != 0 || gex->gpu_written;
-   if (!gex_wgpu_shadow_ensure(gex))
-      return NULL;
-   if (needs_contents) {
-      if (gex_wgpu_readbacks++ < 16)
-         fprintf(stderr, "gex-wgpu: readback #%llu: a %u-byte buffer, bind 0x%x, "
-                 "%llu bytes written by the CPU, gpu_written %d\n",
-                 (unsigned long long)gex_wgpu_readbacks, gex->base.width0,
-                 gex->base.bind, (unsigned long long)gex->bytes_written,
-                 (int)gex->gpu_written);
-      if (!gex_wgpu_buffer_readback(pipe, gex, 0,
-                                    (uint32_t)gex->allocation_size,
-                                    gex->shadow))
-         return NULL;
-   }
-   return gex->shadow;
+   return gex_wgpu_shadow_ensure(gex) && gex_wgpu_shadow_sync(ctx, gex)
+             ? gex->shadow : NULL;
+}
+
+/* Bytes sent to the device from somewhere else than the shadow, for it and a
+ * mapping's record to have too. */
+static void
+gex_wgpu_shadow_put(struct gex_wgpu_resource *gex, uint32_t offset,
+                    const void *data, uint32_t size)
+{
+   if (!gex->shadow)
+      return;
+   memcpy(gex->shadow + offset, data, size);
+   if (offset == 0 && size >= gex->base.width0)
+      gex->shadow_behind = false;
+   gex_wgpu_persist_record(gex, offset, size, data);
 }
 
 /* GEX_WGPU_PERSIST_LOG=1 traces ARB_buffer_storage's two-way traffic: which
@@ -21533,6 +21693,10 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
    gex_wgpu_doom_texture(gscreen, gex->rt_scratch);
    gex_wgpu_doom_buffer(gscreen, gex->rt_scratch_staging);
    gex_wgpu_versions_free(gscreen, gex);
+   if (gex->gpu_written) {
+      GEX_PERSIST_GUARD(gscreen);
+      rb_tree_remove(&gscreen->gpu_written, &gex->gpu_written_node);
+   }
    FREE(gex->verify_copy);
    gex_wgpu_doom_buffer(gscreen, gex->buffer);
    /* The aliasing snapshot is created lazily and was never released, which
@@ -21918,6 +22082,7 @@ gex_wgpu_index_patch(struct gex_wgpu_context *ctx,
       p->at = at;
    }
    gex->index_patched_by |= ctx->batch_bit;
+   gex_wgpu_batch_writes(ctx, resource, gex->shadow != NULL);
    /* Read, as far as later writes go: one that overlaps it must not reach
     * the buffer ahead of the copy at the end of the batch. */
    gex_wgpu_note_range(gex, ctx->batch_bit, offset, (uint64_t)offset + size);
@@ -22004,7 +22169,7 @@ gex_wgpu_index_patch_join(struct gex_wgpu_context *ctx,
       return -1;
    uint8_t *dst = ctx->index_patch_cpu + ctx->index_patch_used;
    bool shadow = false;
-   if (gex->shadow && !gex->gpu_written && hi4 <= resource->width0) {
+   if (gex->shadow && gex_wgpu_shadow_known(gex) && hi4 <= resource->width0) {
       memcpy(dst, gex->shadow + lo4, len);
       shadow = true;
    } else {
@@ -22050,6 +22215,9 @@ gex_wgpu_subdata_in_batch(struct gex_wgpu_context *ctx,
    if (!ctx->pending_encoder || !size || !data || (usage & PIPE_MAP_READ) ||
        resource->target != PIPE_BUFFER || !gex->buffer ||
        ((offset | size) & 3u) != 0 ||
+       /* What is sent of a mapping comes from its shadow, ahead of the batch:
+        * it could take these bytes along, to commands recorded before them. */
+       (gex->persistent_tracked && (gex->persistent_usage & PIPE_MAP_WRITE)) ||
        (uint64_t)offset + size > resource->width0 ||
        size > GEX_WGPU_SUBDATA_STAGE_BYTES - ctx->subdata_stage_offset)
       return false;
@@ -22088,8 +22256,8 @@ gex_wgpu_subdata_in_batch(struct gex_wgpu_context *ctx,
       gex_wgpu_note_range(gex, ctx->batch_bit, offset, (uint64_t)offset + size);
    /* The shadow, where there is one, mirrors the buffer as the draws after
     * this see it. */
-   if (gex->shadow)
-      memcpy(gex->shadow + offset, data, size);
+   gex_wgpu_shadow_put(gex, offset, data, size);
+   gex_wgpu_batch_writes(ctx, resource, gex->shadow != NULL);
    gex->bytes_written += size;
    gex_wgpu_log_upload("sub-batch", resource->width0, offset, data, size);
    return true;
@@ -22251,7 +22419,7 @@ gex_wgpu_subdata_rename(struct gex_wgpu_context *ctx,
       return gex_wgpu_refuse_rename(GEX_WGPU_NORENAME_OTHER);
    if (resource->bind & ~binds)
       return gex_wgpu_refuse_rename(GEX_WGPU_NORENAME_BIND);
-   if (gex->gpu_written || gex->persistent_usage)
+   if (!gex_wgpu_shadow_known(gex) || gex->persistent_usage)
       return gex_wgpu_refuse_rename(GEX_WGPU_NORENAME_GPU);
    /* Its patches are copied into the buffer the batch holds, not into a
     * new version. */
@@ -22544,17 +22712,10 @@ gex_wgpu_buffer_subdata_inner(struct pipe_context *pipe,
       gex_wgpu_subdata_note(gex, offset, size, sub_hash, sub_hashed);
       return;
    }
-   /* Everything else keeps the shadow, and if the buffer already has contents
-    * on the GPU they have to come back first -- an unaligned write reads the
-    * bytes around its range out of it. */
+   /* Everything else keeps the shadow. */
    if (size && !gex->shadow) {
       ++gex_wgpu_shadow_cause_subdata;
-
-      /* A failed context cannot wait on a readback -- see the note in
-       * gex_wgpu_buffer_map -- and an empty shadow is the right starting
-       * point anyway, since the write below fills the part that matters. */
-      if (!(ctx->failed ? gex_wgpu_shadow_ensure(gex)
-                        : gex_wgpu_shadow_for_read(pipe, gex))) {
+      if (!gex_wgpu_shadow_ensure(gex)) {
          gex_fail(ctx);
          return;
       }
@@ -22574,13 +22735,20 @@ gex_wgpu_buffer_subdata_inner(struct pipe_context *pipe,
    gex->last_sub_valid = false;
    if (!size)
       return;
-   memcpy(gex->shadow + offset, data, size);
-   gex_wgpu_log_upload("sub-sh", resource->width0, offset, data, size);
    const uint32_t aligned_start = offset & ~3u;
    const uint32_t aligned_end = ALIGN_POT(offset + size, 4);
-   /* Only an unaligned range needs bytes the caller did not supply. */
-   if (aligned_start != offset || aligned_end != offset + size)
+   /* Only an unaligned range needs bytes the caller did not supply, and past
+    * the end of the buffer they are nobody's. */
+   if (aligned_start != offset ||
+       (aligned_end != offset + size && offset + size != resource->width0)) {
       gex_wgpu_mark_shadow_read(gex);
+      if (!gex_wgpu_shadow_sync(ctx, gex)) {
+         gex_fail(ctx);
+         return;
+      }
+   }
+   gex_wgpu_shadow_put(gex, offset, data, size);
+   gex_wgpu_log_upload("sub-sh", resource->width0, offset, data, size);
    wgpuQueueWriteBuffer(gex_screen(pipe->screen)->queue, gex->buffer,
                         aligned_start, gex->shadow + aligned_start,
                         aligned_end - aligned_start);
@@ -25372,6 +25540,15 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * dirty caused a synchronous GPU readback for every u_vbuf translation.
     * Writable shader bindings, feedback and GPU copies set gpu_written. */
    const bool gpu_written = !ctx->failed && gex->gpu_written;
+   /* What a persistent mapping is written with is sent by the next submit,
+    * ahead of the batch in it, so what the batch does to the buffer goes
+    * first. So does a write map Mesa makes of a buffer the application has
+    * mapped, for glClearBufferSubData or glReadPixels: it writes the same
+    * shadow, and a submit at its unmap would send those bytes ahead too. */
+   if (((usage & PIPE_MAP_PERSISTENT) ||
+        ((usage & PIPE_MAP_WRITE) && gex->persistent_tracked)) &&
+       gex_wgpu_batch_conflicts(ctx, resource))
+      gex_wgpu_submit_pending(ctx);
    /* Only a map that actually reads the GPU has to wait for the recorded
     * draws. A write map is served from the shadow and reaches the device at
     * unmap, so flushing here would break the batch for every streamed vertex
@@ -25387,21 +25564,15 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * that never comes, and nothing brought the device's writes back to it.
     * A persistent *read* mapping is the whole GPU-to-CPU half of the
     * extension: an asynchronous read-back, a compute result, an atomic
-    * counter. So fill the shadow from the device here and fall through to the
-    * shadow path, which tracks the mapping. */
-   if ((usage & PIPE_MAP_READ) && gpu_written && (usage & PIPE_MAP_PERSISTENT)) {
-      if (gex_wgpu_shadow_ensure(gex)) {
-         const uint32_t whole = (uint32_t)(gex->allocation_size & ~3u);
-         if (whole)
-            (void)gex_wgpu_buffer_readback_locked(pipe, gex, 0, whole,
-                                                  gex->shadow);
-      }
-   } else if ((usage & PIPE_MAP_READ) && gpu_written) {
+    * counter. So the shadow is filled from the device first and the mapping
+    * served from it, below. */
+   if ((usage & PIPE_MAP_READ) && gpu_written && !(usage & PIPE_MAP_PERSISTENT)) {
       struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
       const uint32_t offset = (uint32_t)box->x & ~3u;
       const uint32_t end = ALIGN_POT((uint32_t)box->x + (uint32_t)box->width, 4);
       const uint32_t size = end - offset;
 
+      ++gex_wgpu_readbacks;
       WGPUBufferDescriptor staging_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
       staging_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
       staging_desc.size = size;
@@ -25413,7 +25584,9 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
                                               staging, 0, size);
          WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
          if (commands) {
-            gex_wgpu_queue_submit(screen, 1, &commands);
+            GEX_PERSIST_GUARD(screen);
+            gex_wgpu_persist_use(screen, gex->buffer, false);
+            gex_wgpu_queue_submit_batch(screen, 1, &commands);
             wgpuCommandBufferRelease(commands);
          }
       }
@@ -25428,21 +25601,12 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
       }
       if (mapped) {
          /* The words around the range, read out of the mapping rather than
-          * through a pointer to it (gex_wgpu_read_mapped), and moved down to
-          * where the range starts. */
+          * through a pointer to it (gex_wgpu_read_mapped), and kept: an
+          * unmap sends whole words. */
          transfer->data = MALLOC(size);
          if (transfer->data && !gex_wgpu_read_mapped(staging, 0, transfer->data, size)) {
             FREE(transfer->data);
             transfer->data = NULL;
-         }
-         if (transfer->data) {
-            memmove(transfer->data,
-                    (uint8_t *)transfer->data + ((uint32_t)box->x - offset),
-                    box->width);
-            /* Keep the shadow consistent so a later write map does not
-             * resurrect stale bytes -- when there is one. */
-            if (gex->shadow)
-               memcpy(gex->shadow + box->x, transfer->data, box->width);
          }
       }
       if (staging) {
@@ -25457,7 +25621,7 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
          return NULL;
       }
       *out_transfer = &transfer->base;
-      return transfer->data;
+      return (uint8_t *)transfer->data + ((uint32_t)box->x - offset);
    }
 
    /* A write-only map of a plain vertex buffer is staged for the duration of
@@ -25561,13 +25725,14 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
       return transfer->data;
    }
    ++gex_wgpu_maps_shadowed;
-   if (!gex->shadow && !ctx->failed && !gex_wgpu_shadow_for_read(pipe, gex)) {
-      pipe_resource_reference(&transfer->base.resource, NULL);
-      --gex_wgpu_transfers_live;
-      FREE(transfer);
-      gex_fail(ctx);
-      return NULL;
-   }
+   /* What the application leaves alone has to survive the unmap, and a
+    * persistent mapping's record has to hold what the GPU wrote, or a write
+    * that puts the old value back looks like none: the shadow has to be
+    * current, for a map that cannot read it too. Only a range of whole words
+    * the caller discards takes nothing from it. */
+   const bool takes_nothing =
+      overwrites_whole_range && !(usage & PIPE_MAP_PERSISTENT) &&
+      (((uint32_t)box->x | (uint32_t)box->width) & 3u) == 0;
    if (!gex->shadow) {
       if (usage & PIPE_MAP_READ) ++gex_wgpu_shadow_cause_read;
       else if (resource->bind &
@@ -25577,7 +25742,13 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
    } else {
       ++gex_wgpu_shadow_cause_existing;
    }
-   if (!gex_wgpu_shadow_ensure(gex)) {
+   /* ARB_buffer_storage: the mapping outlives this call, and nothing will
+    * tell the driver when it is written -- so the buffer joins the list whose
+    * changes are looked for before the GPU uses it. */
+   if (!gex_wgpu_shadow_ensure(gex) ||
+       (!takes_nothing && !gex_wgpu_shadow_sync(ctx, gex)) ||
+       ((usage & PIPE_MAP_PERSISTENT) &&
+        !gex_wgpu_track_persistent_map(ctx, resource, usage))) {
       pipe_resource_reference(&transfer->base.resource, NULL);
       --gex_wgpu_transfers_live;
       FREE(transfer);
@@ -25599,17 +25770,10 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
    transfer->data = NULL;
    if (usage & PIPE_MAP_READ)
       gex_wgpu_mark_shadow_read(gex);
-   /* ARB_buffer_storage: the mapping outlives this call, and nothing will
-    * tell the driver when it is written -- so the buffer joins the list every
-    * submit uploads. */
    if (gex_wgpu_persist_log())
       fprintf(stderr, "PERSIST map res=%p usage=0x%x bind=0x%x size=%u\n",
               (void *)resource, usage, resource->bind,
               (unsigned)gex->allocation_size);
-   if (usage & PIPE_MAP_PERSISTENT) {
-      gex->persistent_usage = usage;
-      gex_wgpu_track_persistent_map(ctx, resource, true);
-   }
    *out_transfer = &transfer->base;
    return gex->shadow + box->x;
 }
@@ -25642,22 +25806,26 @@ gex_wgpu_transfer_flush_region(struct pipe_context *pipe,
    if (resource->target != PIPE_BUFFER || !gex->buffer || box->width <= 0)
       return;
 
-   /* A staged write map has no shadow: the bytes live in the block handed to
-    * the caller, and the flushed sub-range is uploaded straight out of it.
-    * Widening to a 4-byte boundary stays inside the mapped range, whose start
-    * and width are both aligned, so the extra bytes are the caller's own. */
-   if (gex_transfer->staged_write) {
-      const uint32_t map_start = (uint32_t)transfer->box.x;
-      const uint32_t map_end = map_start + (uint32_t)transfer->box.width;
-      uint32_t from = (uint32_t)(map_start + box->x) & ~3u;
-      uint32_t to = ALIGN_POT((uint32_t)(map_start + box->x) +
-                              (uint32_t)box->width, 4);
-      if (from < map_start) from = map_start;
-      if (to > map_end) to = map_end;
+   /* A map served from a block of its own -- a staged write map, or one that
+    * also reads a buffer the GPU has written -- has its bytes there and not in
+    * a shadow, and the flushed sub-range is uploaded straight out of it. The
+    * block is whole words, so widening to a 4-byte boundary stays inside. */
+   if (gex_transfer->data) {
+      const uint32_t start = (uint32_t)(transfer->box.x + box->x);
+      const uint32_t map_start = (uint32_t)transfer->box.x & ~3u;
+      const uint32_t map_end =
+         ALIGN_POT((uint32_t)(transfer->box.x + transfer->box.width), 4);
+      const uint32_t from = start & ~3u;
+      const uint32_t to =
+         MIN2(ALIGN_POT(start + (uint32_t)box->width, 4), map_end);
       if (to > from) {
          /* Same invariant as the staged unmap upload above. */
          gex->bytes_written += (uint64_t)(to - from);
          gex_wgpu_log_upload("flu-st", resource->width0, from,
+                             (const uint8_t *)gex_transfer->data +
+                                (from - map_start),
+                             to - from);
+         gex_wgpu_shadow_put(gex, from,
                              (const uint8_t *)gex_transfer->data +
                                 (from - map_start),
                              to - from);
@@ -25683,6 +25851,9 @@ gex_wgpu_transfer_flush_region(struct pipe_context *pipe,
    gex_wgpu_log_upload("flu-sh", resource->width0, aligned_start,
                        gex->shadow + aligned_start,
                        aligned_end - aligned_start);
+   /* Recorded first: a write that lands after this is a new one. */
+   gex_wgpu_persist_record(gex, aligned_start, aligned_end - aligned_start,
+                           gex->shadow + aligned_start);
    wgpuQueueWriteBuffer(gex_screen(pipe->screen)->queue, gex->buffer,
                         aligned_start, gex->shadow + aligned_start,
                         aligned_end - aligned_start);
@@ -25719,7 +25890,6 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
                                       GEX_WGPU_MAP_USAGE_BUCKETS];
       gex_wgpu_submit_pending((struct gex_wgpu_context *)pipe);
    }
-   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_transfer *gex_transfer =
       (struct gex_wgpu_transfer *)transfer;
    struct pipe_resource *resource = transfer->resource;
@@ -25727,10 +25897,13 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
    ++gex_wgpu_buffer_unmaps;
    --gex_wgpu_map_usage_live[transfer->usage % GEX_WGPU_MAP_USAGE_BUCKETS];
    --gex_wgpu_map_bind_live[resource->bind % GEX_WGPU_MAP_USAGE_BUCKETS];
-   /* ARB_buffer_storage: the mapping is gone, so the buffer no longer needs
-    * uploading at every submit. */
-   if (transfer->usage & PIPE_MAP_PERSISTENT)
-      gex_wgpu_track_persistent_map(ctx, resource, false);
+   /* ARB_buffer_storage: the mapping is gone, and what was written through it
+    * since the last scan goes now. Only that: the rest of the shadow may be
+    * older than what a shader wrote. */
+   const bool scanned = (transfer->usage & PIPE_MAP_PERSISTENT) &&
+                        gex_wgpu_untrack_persistent_map(resource);
+   gex->shadow_unsent |= !scanned && !gex_transfer->data &&
+                         (transfer->usage & PIPE_MAP_FLUSH_EXPLICIT);
 
    /* A write map is only visible to the GPU once the range is uploaded.
     * With PIPE_MAP_FLUSH_EXPLICIT the frontend already named the dirty
@@ -25779,11 +25952,10 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
        * about. This is the whole bug SuperTuxKart's missing scene came down
        * to.
        *
-       * gex_wgpu_shadow_for_read only reads a buffer back off the GPU when it
-       * believes the buffer holds something:
+       * gex_wgpu_shadow_ensure only leaves a new shadow to be read back off
+       * the GPU when it believes the buffer holds something:
        *
-       *   const bool needs_contents = gex->bytes_written != 0 ||
-       *                               gex->gpu_written;
+       *   gex->shadow_behind = gex->bytes_written || gex->gpu_written;
        *
        * buffer_subdata's direct path keeps that invariant -- it bypasses the
        * shadow too, and counts the bytes it wrote. This path bypassed the
@@ -25802,6 +25974,8 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
       gex_wgpu_log_upload("staged", resource->width0,
                           (uint32_t)transfer->box.x, gex_transfer->data,
                           (size_t)transfer->box.width);
+      gex_wgpu_shadow_put(gex, (uint32_t)transfer->box.x, gex_transfer->data,
+                          (uint32_t)transfer->box.width);
       wgpuQueueWriteBuffer(gex_screen(pipe->screen)->queue, gex->buffer,
                            (uint32_t)transfer->box.x, gex_transfer->data,
                            (size_t)transfer->box.width);
@@ -25822,23 +25996,21 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
        * has written is how an application reads back a counter, adjusts it
        * and carries on -- KHR-GL44's
        * shader_atomic_counters.advanced-usage-draw-update-draw does exactly
-       * that, and it is an ordinary thing to do. The shadow is refreshed too,
-       * so a later read map sees the edited bytes rather than reading the
-       * device again and finding them.
+       * that, and it is an ordinary thing to do.
        *
        * Ahead of the shadow branch deliberately: both conditions match a
        * read-write map, and this is the one that has the caller's data. */
-      if (gex->shadow)
-         memcpy(gex->shadow + transfer->box.x, gex_transfer->data,
-                (size_t)transfer->box.width);
-      gex->bytes_written += (uint64_t)transfer->box.width;
-      gex_wgpu_log_upload("readwrite", resource->width0,
-                          (uint32_t)transfer->box.x, gex_transfer->data,
-                          (size_t)transfer->box.width);
+      const uint32_t from = (uint32_t)transfer->box.x & ~3u;
+      const uint32_t size =
+         ALIGN_POT((uint32_t)transfer->box.x + (uint32_t)transfer->box.width,
+                   4) - from;
+      gex->bytes_written += size;
+      gex_wgpu_log_upload("readwrite", resource->width0, from,
+                          gex_transfer->data, size);
+      gex_wgpu_shadow_put(gex, from, gex_transfer->data, size);
       wgpuQueueWriteBuffer(gex_screen(pipe->screen)->queue, gex->buffer,
-                           (uint32_t)transfer->box.x, gex_transfer->data,
-                           (size_t)transfer->box.width);
-   } else if ((transfer->usage & PIPE_MAP_WRITE) &&
+                           from, gex_transfer->data, size);
+   } else if ((transfer->usage & PIPE_MAP_WRITE) && !scanned &&
        !(transfer->usage & PIPE_MAP_FLUSH_EXPLICIT) && gex->buffer &&
        gex->shadow && transfer->box.width > 0) {
       const uint32_t start = (uint32_t)transfer->box.x;
@@ -25848,6 +26020,10 @@ gex_wgpu_buffer_unmap(struct pipe_context *pipe,
       gex_wgpu_log_upload("shadow", resource->width0, aligned_start,
                           gex->shadow + aligned_start,
                           aligned_end - aligned_start);
+      /* The application may have the buffer mapped too, as it does when this
+       * is glClearBufferSubData's own map. */
+      gex_wgpu_persist_record(gex, aligned_start, aligned_end - aligned_start,
+                              gex->shadow + aligned_start);
       wgpuQueueWriteBuffer(gex_screen(pipe->screen)->queue, gex->buffer,
                            aligned_start, gex->shadow + aligned_start,
                            aligned_end - aligned_start);
@@ -28176,7 +28352,7 @@ gex_wgpu_set_shader_buffers(struct pipe_context *pipe, mesa_shader_stage shader,
             block -- was left looking CPU-authored, and a read of it returned
             the shadow. The bitmask was being discarded. */
          if (writable_bitmask & (1u << i))
-            gex_resource(buffers[i].buffer)->gpu_written = true;
+            gex_wgpu_set_gpu_written(gex_resource(buffers[i].buffer));
       }
    }
 }
@@ -28241,6 +28417,19 @@ gex_wgpu_delete_compute_state(struct pipe_context *pipe, void *state)
          ralloc_free(compute->nir);
    }
    FREE(compute);
+}
+
+/* A dispatch's bindings, for the persistent mappings among them. */
+static void
+gex_wgpu_persist_use_entries(struct gex_wgpu_screen *screen,
+                             const WGPUBindGroupLayoutEntry *entries,
+                             const WGPUBindGroupEntry *bindings,
+                             unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i)
+      gex_wgpu_persist_use(screen, bindings[i].buffer,
+                           entries[i].buffer.type ==
+                              WGPUBufferBindingType_Storage);
 }
 
 static void
@@ -28898,7 +29087,9 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       }
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
-         gex_wgpu_queue_submit(screen, 1, &commands);
+         GEX_PERSIST_GUARD(screen);
+         gex_wgpu_persist_use_entries(screen, entries, bindings, count);
+         gex_wgpu_queue_submit_batch(screen, 1, &commands);
          wgpuCommandBufferRelease(commands);
       }
    } else {
@@ -28931,24 +29122,23 @@ gex_wgpu_flush_resource(struct pipe_context *pipe,
 }
 
 static void gex_wgpu_refresh_persistent_maps(struct gex_wgpu_context *ctx,
-                                             bool coherent_only);
+                                             bool barrier);
 
 static void
 gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
 {
+   GEX_DEVICE_GUARD(gex_screen(pipe->screen));
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    if (gex_wgpu_persist_log())
       fprintf(stderr, "PERSIST barrier flags=0x%x persistent_count=%u\n",
-              flags, ctx->persistent_count);
+              flags, gex_screen(pipe->screen)->persistent_count);
    gex_wgpu_submit_pending(ctx);
    /* Everything this driver submits goes to one WebGPU queue in order, so
     * ordering needs nothing further -- but a persistent mapping *is* mapped
     * while the GPU writes it, which is what this comment used to deny. This
     * is the point GL says those writes become visible to the client. */
-   if (flags & PIPE_BARRIER_MAPPED_BUFFER) {
-      GEX_DEVICE_GUARD(gex_screen(pipe->screen));
-      gex_wgpu_refresh_persistent_maps(ctx, false);
-   }
+   if (flags & PIPE_BARRIER_MAPPED_BUFFER)
+      gex_wgpu_refresh_persistent_maps(ctx, true);
 }
 
 static void
@@ -30038,6 +30228,19 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
    return source->feedback_copy_view;
 }
 
+/* Whether a copy leaves the destination's shadow, made here if need be, able
+ * to take the source's bytes and still hold what the buffer does. Bytes the
+ * destination has not been given must be the zeros a new shadow holds:
+ * aligned uploads may have left it without one. */
+static bool
+gex_wgpu_copy_is_known(struct gex_wgpu_resource *dst,
+                       const struct gex_wgpu_resource *src)
+{
+   return src->shadow && gex_wgpu_shadow_known(src) &&
+          gex_wgpu_shadow_known(dst) &&
+          (dst->shadow || !dst->bytes_written) && gex_wgpu_shadow_ensure(dst);
+}
+
 
 
 
@@ -30055,9 +30258,8 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
  *
  * WebGPU has the command; it only asks that both offsets and the size be
  * multiples of four. When they are not -- glCopyBufferSubData has no
- * alignment rule -- the copy goes through the CPU, where the source's shadow
- * already holds the bytes and buffer_subdata already knows how to write an
- * unaligned range. */
+ * alignment rule -- the copy goes through the CPU, out of the source's shadow,
+ * and buffer_subdata already knows how to write an unaligned range. */
 /* Defined below, beside the other per-context scratch allocators. */
 static bool gex_wgpu_ensure_buffer(struct gex_wgpu_context *ctx,
                                    struct pipe_resource **slot, unsigned size,
@@ -30090,20 +30292,6 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
    }
 
    if (((src_offset | dst_offset | size) & 3u) == 0) {
-      /* A CPU-authored persistent mapping takes the whole-shadow upload
-       * path until the GPU first writes it. The caller flushed that shadow
-       * before this copy. Remember it now: seeding the diff as "everything
-       * changed" on the next flush would upload the old shadow over the
-       * copy before the mapping can be refreshed. */
-      if ((gex_dst->persistent_usage & PIPE_MAP_WRITE) &&
-          gex_dst->shadow && !gex_dst->persistent_sent) {
-         const uint32_t bytes = (uint32_t)(gex_dst->allocation_size & ~3u);
-         gex_dst->persistent_sent = MALLOC(bytes);
-         if (!gex_dst->persistent_sent)
-            return false;
-         gex_dst->persistent_sent_size = bytes;
-         memcpy(gex_dst->persistent_sent, gex_dst->shadow, bytes);
-      }
       WGPUCommandEncoder encoder =
          gex_wgpu_local_encoder(screen);
       if (!encoder)
@@ -30147,35 +30335,33 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
       gex_wgpu_local_encoder_release(screen, encoder);
       if (!commands)
          return false;
-      gex_wgpu_queue_submit(screen, 1, &commands);
-      wgpuCommandBufferRelease(commands);
       /* A copy of CPU-authored bytes can keep a current CPU shadow. Sodium
        * grows its vertex arenas with these copies, then Mesa translates
        * their vertex layouts on the CPU. Invalidating a known shadow here
        * makes every following translation wait for a GPU readback.
-       * Neither side may have GPU writes. Untouched destination bytes must
-       * already have a shadow or still be the device's initial zeroes;
-       * aligned CPU uploads may deliberately have no shadow at all.
        * Otherwise the ordinary readback path below stays. */
-      if (!gex_src->gpu_written && !gex_dst->gpu_written &&
-          gex_src->shadow && (gex_dst->shadow || !gex_dst->bytes_written) &&
-          gex_wgpu_shadow_ensure(gex_dst)) {
-         memmove(gex_dst->shadow + dst_offset, gex_src->shadow + src_offset, size);
-         if (gex_dst->persistent_sent &&
-             dst_offset + size <= gex_dst->persistent_sent_size)
-            memcpy(gex_dst->persistent_sent + dst_offset,
-                   gex_dst->shadow + dst_offset, size);
-         gex_dst->bytes_written += size;
-         return true;
+      const bool mirrored = gex_wgpu_copy_is_known(gex_dst, gex_src);
+      /* The destination's shadow, if it has one, no longer mirrors it. */
+      if (!mirrored)
+         gex_wgpu_set_gpu_written(gex_dst);
+      {
+         GEX_PERSIST_GUARD(screen);
+         gex_wgpu_persist_use(screen, gex_src->buffer, false);
+         gex_wgpu_persist_use(screen, gex_dst->buffer, !mirrored);
+         gex_wgpu_queue_submit_batch(screen, 1, &commands);
       }
-      /* The destination's shadow, if it has one, no longer mirrors it. A read
-       * map of a gpu_written buffer skips the shadow and reads the device, so
-       * this is the whole invalidation. */
-      gex_dst->gpu_written = true;
+      wgpuCommandBufferRelease(commands);
+      if (mirrored) {
+         memmove(gex_dst->shadow + dst_offset, gex_src->shadow + src_offset, size);
+         gex_wgpu_persist_record(gex_dst, (uint32_t)dst_offset, (uint32_t)size,
+                                 gex_dst->shadow + dst_offset);
+         gex_dst->shadow_unsent |= gex_src->shadow_unsent;
+         gex_dst->bytes_written += size;
+      }
       return true;
    }
 
-   const uint8_t *bytes = gex_wgpu_shadow_for_read(pipe, gex_src);
+   const uint8_t *bytes = gex_wgpu_shadow_for_read(ctx, gex_src);
    if (!bytes)
       return false;
    gex_wgpu_buffer_subdata(pipe, dst, PIPE_MAP_WRITE, (unsigned)dst_offset,
@@ -30196,9 +30382,9 @@ gex_wgpu_copy_buffer_region(struct pipe_context *pipe,
  * (gex_wgpu_buffer_subdata, gex_wgpu_batch_conflicts), and a persistently
  * mapped source's CPU writes reach the GPU in the submit's own upload, ahead of
  * the batch. Taken only for an aligned copy between two different buffers whose
- * destination is not persistently write-mapped: that one relies on the flush
- * before the copy having uploaded its whole shadow (see copy_buffer_region),
- * and keeps the immediate path. GEX_WGPU_NO_COPY_INBATCH=1 submits as before. */
+ * destination is not persistently write-mapped: what the application wrote
+ * there has to be sent before the copy (see copy_buffer_region), and that one
+ * keeps the immediate path. GEX_WGPU_NO_COPY_INBATCH=1 submits as before. */
 uint64_t gex_wgpu_copies_in_batch;
 
 static bool
@@ -30234,13 +30420,14 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
    gex_wgpu_batch_touch(ctx, dst);
    /* The CPU shadow, as copy_buffer_region keeps it: a copy of CPU-known bytes
     * keeps the destination's shadow current, anything else stops trusting it. */
-   if (!gex_src->gpu_written && !gex_dst->gpu_written &&
-       gex_src->shadow && (gex_dst->shadow || !gex_dst->bytes_written) &&
-       gex_wgpu_shadow_ensure(gex_dst)) {
+   const bool mirrored = gex_wgpu_copy_is_known(gex_dst, gex_src);
+   gex_wgpu_batch_writes(ctx, dst, mirrored);
+   if (mirrored) {
       memmove(gex_dst->shadow + dst_offset, gex_src->shadow + src_offset, size);
+      gex_dst->shadow_unsent |= gex_src->shadow_unsent;
       gex_dst->bytes_written += size;
    } else {
-      gex_dst->gpu_written = true;
+      gex_wgpu_set_gpu_written(gex_dst);
    }
    ++gex_wgpu_copies_in_batch;
    if (ctx->batch_touched_overflowed)
@@ -30255,6 +30442,7 @@ gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               struct pipe_resource *src, unsigned src_level,
                               const struct pipe_box *box)
 {
+   GEX_DEVICE_GUARD(gex_screen(pipe->screen));
    if (dst && src && dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
        gex_wgpu_copy_buffer_in_batch((struct gex_wgpu_context *)pipe, dst, dstx,
                                      src, box))
@@ -36099,12 +36287,13 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    }
    const uint8_t *indices = NULL;
    if (info->index_size) {
-      /* The index buffer's shadow, made from the GPU's copy if it has none:
-       * index buffers are not kept on the host until something reads them. */
+      /* The index buffer's shadow, read back if it has none or a shader has
+       * written the buffer since: index buffers are not kept on the host until
+       * something reads them. */
       indices = info->has_user_indices
          ? (const uint8_t *)info->index.user
          : (info->index.resource &&
-            gex_wgpu_shadow_for_read(&ctx->base, gex_resource(info->index.resource))
+            gex_wgpu_shadow_for_read(ctx, gex_resource(info->index.resource))
                ? gex_resource(info->index.resource)->shadow : NULL);
       if (!indices ||
           (info->index_size != 1 && info->index_size != 2 &&
@@ -36295,7 +36484,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       const uint64_t so_bind_at = so_base & ~(uint64_t)255;
       params[GEX_WGPU_PARAM_SO_OFFSET + i] = (uint32_t)(so_base - so_bind_at);
       /* The dispatch below writes it, so a later map has to read it back. */
-      gex_resource(target->buffer)->gpu_written = true;
+      gex_wgpu_set_gpu_written(gex_resource(target->buffer));
       /* GL stops capturing when a bound buffer would overflow, and it stops
        * on a whole primitive: a buffer with room for three vertices records
        * one triangle, not one and two thirds. The count the queries report is
@@ -36810,7 +36999,11 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       gex_wgpu_flush_packed_images(ctx, encoder);
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
-         gex_wgpu_queue_submit(screen, 1, &commands);
+         GEX_PERSIST_GUARD(screen);
+         gex_wgpu_persist_use_entries(screen, entries, bindings, count);
+         gex_wgpu_persist_use_entries(screen, ubo_entries, ubo_bindings,
+                                      ubo_total);
+         gex_wgpu_queue_submit_batch(screen, 1, &commands);
          wgpuCommandBufferRelease(commands);
       } else {
          ok = false;
@@ -36900,7 +37093,7 @@ gex_wgpu_bind_storage_access(struct gex_wgpu_bindings *group, uint32_t binding,
     * set_shader_buffers. Layer/viewport routing and feedback read them on
     * the CPU afterwards and must not mistake their old shadow for output. */
    if (!read_only)
-      gex_resource(resource)->gpu_written = true;
+      gex_wgpu_set_gpu_written(gex_resource(resource));
    group->offset[i] = 0;
    group->size[i] = gex_resource(resource)->allocation_size;
    group->storage_mask |= UINT64_C(1) << i;
@@ -37467,6 +37660,17 @@ gex_wgpu_group_storage_buffers(const struct gex_wgpu_bindings *group)
    return n;
 }
 
+static void
+gex_wgpu_persist_use_group(struct gex_wgpu_screen *screen,
+                           const struct gex_wgpu_bindings *group)
+{
+   const uint64_t writable = group ? group->storage_mask & ~group->readonly_mask
+                                   : 0;
+   for (unsigned i = 0; group && i < group->count; ++i)
+      gex_wgpu_persist_use(screen, group->buffer[i],
+                           (writable >> i) & 1u);
+}
+
 static bool
 gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
                   WGPUShaderModule module,
@@ -37570,7 +37774,10 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
       gex_wgpu_flush_packed_images(ctx, encoder);
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
-         gex_wgpu_queue_submit(screen, 1, &commands);
+         GEX_PERSIST_GUARD(screen);
+         gex_wgpu_persist_use_group(screen, g0);
+         gex_wgpu_persist_use_group(screen, g1);
+         gex_wgpu_queue_submit_batch(screen, 1, &commands);
          wgpuCommandBufferRelease(commands);
       } else {
          ok = false;
@@ -39447,7 +39654,7 @@ static unsigned
 gex_wgpu_gs_generated(struct gex_wgpu_context *ctx, unsigned prims,
                       unsigned stream)
 {
-   gex_resource(ctx->gs_offsets)->gpu_written = true;
+   gex_wgpu_set_gpu_written(gex_resource(ctx->gs_offsets));
    struct pipe_transfer *transfer = NULL;
    /* One past this stream's own span -- see the scan's OFFSET_BASE. */
    const size_t at_byte = ((size_t)stream * (prims + 1) + prims) * 4;
@@ -39502,7 +39709,7 @@ gex_wgpu_gs_capture_stream(struct gex_wgpu_context *ctx,
       struct gex_wgpu_so_target *so = (struct gex_wgpu_so_target *)target;
       params[GEX_WGPU_GSXFB_PARAM_SO_OFFSET + i] =
          target->buffer_offset + so->written;
-      gex_resource(target->buffer)->gpu_written = true;
+      gex_wgpu_set_gpu_written(gex_resource(target->buffer));
       const unsigned stride = xfb->buffers[i].stride;
       const unsigned left = target->buffer_size > so->written
                                ? (unsigned)(target->buffer_size - so->written)
@@ -40437,7 +40644,7 @@ gex_wgpu_tes_capture(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
       struct gex_wgpu_so_target *so = (struct gex_wgpu_so_target *)target;
       params[GEX_WGPU_TESXFB_PARAM_SO_OFFSET + i] =
          target->buffer_offset + so->written;
-      gex_resource(target->buffer)->gpu_written = true;
+      gex_wgpu_set_gpu_written(gex_resource(target->buffer));
       const unsigned stride = xfb->buffers[i].stride;
       const unsigned left = target->buffer_size > so->written
                                ? (unsigned)(target->buffer_size - so->written)
@@ -42668,7 +42875,7 @@ gex_wgpu_packed_image_bind(struct gex_wgpu_context *ctx, unsigned slot,
        * going to say so. Without this the store landed correctly and
        * glGetBufferSubData returned the stale CPU shadow: zeroes, with no
        * error anywhere. */
-      gex->gpu_written = true;
+      gex_wgpu_set_gpu_written(gex);
       /* And the batch has to know it touched this resource, or a read map
        * finds no conflict, skips the flush, and copies the buffer to its
        * staging *before* the draw that writes it is submitted. The value read
@@ -43807,7 +44014,8 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
  *
  * A coherent mapping is written without telling the driver anything, so there
  * is no dirty range to be told -- but there is one to be *found*, by keeping a
- * copy of what was last sent and comparing. That matters for correctness, not
+ * copy of what was last sent and comparing; gex_wgpu_screen::persistent has
+ * the rules. That matters for correctness, not
  * only for cost: uploading the whole shadow every submit overwrites whatever
  * the shader wrote into the same buffer, and a buffer that is both
  * persistently mapped and written by a shader is precisely what an atomic
@@ -43820,51 +44028,11 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
  * Every other write mapping takes the diff below instead of a whole-shadow
  * upload. */
 
-/* The first byte at which a and b differ, or size; eight bytes a step. */
-static uint32_t
-gex_wgpu_first_diff(const uint8_t *a, const uint8_t *b, uint32_t size)
-{
-   uint32_t i = 0;
-   for (; i + 8 <= size; i += 8) {
-      uint64_t x, y;
-      memcpy(&x, a + i, 8);
-      memcpy(&y, b + i, 8);
-      if (x != y)
-         break;
-   }
-   while (i < size && a[i] == b[i])
-      ++i;
-   return i;
-}
-
-/* One past the last byte in [from, size) at which a and b differ, or from. */
-static uint32_t
-gex_wgpu_last_diff(const uint8_t *a, const uint8_t *b, uint32_t from,
-                   uint32_t size)
-{
-   uint32_t i = size;
-   while (i > from && (i & 7u)) {
-      if (a[i - 1] != b[i - 1])
-         return i;
-      --i;
-   }
-   for (; i >= from + 8; i -= 8) {
-      uint64_t x, y;
-      memcpy(&x, a + i - 8, 8);
-      memcpy(&y, b + i - 8, 8);
-      if (x != y)
-         break;
-   }
-   while (i > from && a[i - 1] == b[i - 1])
-      --i;
-   return i;
-}
-
 /* Bytes this function hands queue.writeBuffer, reported every 2,000 calls that
  * found a write mapping: the per-submit cost the census line does not show. */
 static uint64_t gex_wgpu_persist_bytes, gex_wgpu_persist_calls;
 static uint64_t gex_wgpu_persist_compared, gex_wgpu_persist_skipped,
-                gex_wgpu_persist_deferred_runs, gex_wgpu_persist_gpu_scanned;
+                gex_wgpu_persist_stale_scans;
 
 /* Whether n bytes at a and b differ; n a multiple of 32. Thirty-two bytes a
  * step, where musl's memcmp compares four: this pass reads every write-mapped
@@ -43889,23 +44057,22 @@ gex_wgpu_block_differs(const uint8_t *a, const uint8_t *b, uint32_t n)
 }
 
 /* GEX_WGPU_PERSIST_LAZY (default on; "0" scans every write mapping at every
- * submit, as before): a batch's submit scans only the CPU-written mappings
- * the batch touched (gex_wgpu_batch_touch).
+ * submit, as before): a batch's submit scans only the mappings the batch
+ * touched (gex_wgpu_batch_touch).
  *
  * The scan has to reach a mapping before any GPU work that reads it, and
  * nothing sooner. Work reaches the GPU in two ways: a batch, whose draws,
  * clears, copies and blits touch every buffer they read, and a command
  * buffer of its own, which every other path submits through
- * gex_wgpu_queue_submit. So a batch submit scans what the batch touched
- * (everything, if batch_touched ran out of room), and leaves the rest to the
- * next submit of anything else, which scans them first. A buffer the GPU also
- * writes is always scanned: its diff is what keeps the shader's writes.
+ * gex_wgpu_queue_submit, or names its buffers first. So a batch submit scans
+ * what the batch touched (everything, if batch_touched ran out of room), and
+ * leaves the rest to the next submit that does not name its buffers.
  *
  * Minecraft 26.3's renderpearl keeps ~49 mappings write-mapped persistent and
  * coherent, a ring of transient blocks it writes a few of a frame, and main
- * submits ~4 times a frame, comparing ~1.9 MiB each time (2026-12-08). A
- * mapping is listed by the context that made it and another context's batch
- * can read it, so a batch submit first scans what another context left. */
+ * submits ~4 times a frame, comparing ~1.9 MiB each time (2026-12-08). Every
+ * context's mappings are on one list, so a batch scans what it touched
+ * whichever context mapped it, and nothing another context left. */
 static bool
 gex_wgpu_persist_lazy(void)
 {
@@ -43917,23 +44084,178 @@ gex_wgpu_persist_lazy(void)
    return on != 0;
 }
 
-static void
-gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
+/* The bytes of a mapping's buffer, which its shadow and record cover. */
+static uint32_t
+gex_wgpu_persist_size(const struct gex_wgpu_resource *gex)
 {
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   return (uint32_t)(gex->allocation_size & ~3u);
+}
+
+/* Sends what the application wrote in [from, to) of a mapping. The record is
+ * copied first and is what is sent: another thread may be writing the mapping,
+ * and a write that lands after the copy has to differ at the next scan. */
+static void
+gex_wgpu_persist_send(struct gex_wgpu_screen *screen,
+                      struct gex_wgpu_resource *gex, uint32_t from,
+                      uint32_t to)
+{
+   if (gex_wgpu_persist_log())
+      fprintf(stderr, "PERSIST upload res=%p [%u,%u) of %u\n",
+              (void *)&gex->base, from, to, gex_wgpu_persist_size(gex));
+   memcpy(gex->persistent_sent + from, gex->shadow + from, to - from);
+   wgpuQueueWriteBuffer(screen->queue, gex->buffer, from,
+                        gex->persistent_sent + from, to - from);
+   gex_wgpu_persist_bytes += to - from;
+   /* So a later read map knows the buffer holds something. */
+   gex->bytes_written = MAX2(gex->bytes_written, gex_wgpu_persist_size(gex));
+}
+
+/* Bytes a GL call wrote to both a mapped buffer and its shadow: not the
+ * application's writes through the mapping, so not to be sent again, nor kept
+ * from what the GPU writes there next. */
+static void
+gex_wgpu_persist_record(struct gex_wgpu_resource *gex, uint32_t offset,
+                        uint32_t size, const void *data)
+{
+   if (!gex->persistent_tracked)
+      return;
+   GEX_PERSIST_GUARD(gex_screen(gex->base.screen));
+   if (gex->persistent_sent)
+      memcpy(gex->persistent_sent + offset, data, size);
+}
+
+/* Whether the application's writes to a mapping are found by the scan below:
+ * one it flushes itself is sent by gex_wgpu_transfer_flush_region. */
+static bool
+gex_wgpu_persist_scanned(const struct gex_wgpu_resource *gex)
+{
+   const unsigned usage = gex->persistent_usage;
+   return (usage & PIPE_MAP_WRITE) &&
+          (!(usage & PIPE_MAP_FLUSH_EXPLICIT) || (usage & PIPE_MAP_COHERENT));
+}
+
+/* Whether [at, at + n) of a mapping differs from its record. */
+static bool
+gex_wgpu_persist_differs(const struct gex_wgpu_resource *gex, uint32_t at,
+                         uint32_t n)
+{
+   /* The tail past the last 32 bytes the plain way. */
+   const uint32_t wide = n & ~31u;
+   return gex_wgpu_block_differs(gex->shadow + at, gex->persistent_sent + at,
+                                 wide) ||
+          (n > wide && memcmp(gex->shadow + at + wide,
+                              gex->persistent_sent + at + wide, n - wide));
+}
+
+#define GEX_WGPU_PERSIST_BLOCK 4096u
+
+/* Sends each run of changed blocks of a mapping: a ring's few written spans,
+ * not the span from the first change to the last. */
+static void
+gex_wgpu_persist_send_blocks(struct gex_wgpu_screen *screen,
+                             struct gex_wgpu_resource *gex, uint32_t size)
+{
+   const uint32_t block = GEX_WGPU_PERSIST_BLOCK;
+   uint32_t run = UINT32_MAX;
+   for (uint32_t at = 0; at < size; at += block) {
+      const bool dirty =
+         gex_wgpu_persist_differs(gex, at, MIN2(block, size - at));
+      if (dirty && run == UINT32_MAX)
+         run = at;
+      if (dirty || run == UINT32_MAX)
+         continue;
+      gex_wgpu_persist_send(screen, gex, run, at);
+      run = UINT32_MAX;
+   }
+   if (run != UINT32_MAX)
+      gex_wgpu_persist_send(screen, gex, run, size);
+}
+
+/* Sends each run of changed words, and no other word: the GPU may have
+ * written the ones between them. */
+static void
+gex_wgpu_persist_send_words(struct gex_wgpu_screen *screen,
+                            struct gex_wgpu_resource *gex, uint32_t size)
+{
+   const uint32_t block = GEX_WGPU_PERSIST_BLOCK;
+   uint32_t run = UINT32_MAX;
+   for (uint32_t at = 0; at < size;) {
+      if (run == UINT32_MAX && at % block == 0 &&
+          !gex_wgpu_persist_differs(gex, at, MIN2(block, size - at))) {
+         at += block;
+         continue;
+      }
+      uint32_t mapped, sent;
+      memcpy(&mapped, gex->shadow + at, 4);
+      memcpy(&sent, gex->persistent_sent + at, 4);
+      if (mapped != sent && run == UINT32_MAX)
+         run = at;
+      if (mapped == sent && run != UINT32_MAX) {
+         gex_wgpu_persist_send(screen, gex, run, at);
+         run = UINT32_MAX;
+      }
+      at += 4;
+   }
+   if (run != UINT32_MAX)
+      gex_wgpu_persist_send(screen, gex, run, size);
+}
+
+/* Finds and sends what the application wrote through a mapping.
+ *
+ * A buffer no shader writes wants the diff too, for cost alone. st/mesa's
+ * immediate-mode buffer (vbo_exec) is one: 512 KiB, mapped persistent and
+ * coherent for the life of the context once ARB_buffer_storage is on, and
+ * sent whole at every submit whether or not anything was drawn through it.
+ * Muck at GL 4.6 on edger: 46 of those a frame, 24.3 MB and 14.6 ms of
+ * writeBuffer per frame; with the diff, 0.76 MB and 0.8 ms, and 28.1
+ * presents/s against 22.6. Comparing costs one pass over memory; the upload
+ * costs that plus a copy into the GPU process and the GPU's own copy. */
+static void
+gex_wgpu_persist_scan(struct gex_wgpu_screen *screen,
+                      struct gex_wgpu_resource *gex)
+{
+   const uint32_t size = gex_wgpu_persist_size(gex);
+   if (!gex->persistent_sent) {
+      /* Nothing has been sent, so everything is. */
+      gex->persistent_sent = MALLOC(size);
+      if (gex->persistent_sent) {
+         gex_wgpu_persist_send(screen, gex, 0, size);
+         return;
+      }
+      wgpuQueueWriteBuffer(screen->queue, gex->buffer, 0, gex->shadow, size);
+      gex_wgpu_persist_bytes += size;
+      gex->bytes_written = MAX2(gex->bytes_written, size);
+      return;
+   }
+   gex_wgpu_persist_compared += size;
+   /* Whole blocks while the device holds what the mapping does. */
+   if (!gex->shadow_behind) {
+      gex_wgpu_persist_send_blocks(screen, gex, size);
+      return;
+   }
+   ++gex_wgpu_persist_stale_scans;
+   gex_wgpu_persist_send_words(screen, gex, size);
+}
+
+/* Scans the mappings `batch` touched, or every one when it is NULL. */
+static void
+gex_wgpu_flush_persistent_maps(struct gex_wgpu_screen *screen,
+                               const struct gex_wgpu_context *batch)
+{
+   GEX_PERSIST_GUARD(screen);
    /* Counted per submit: a deferred scan is not one. */
-   if (batch_only && ctx->persistent_count &&
+   if (batch && screen->persistent_count &&
        ++gex_wgpu_persist_calls % 2000 == 0) {
       fprintf(stderr, "gex-wgpu: persistent mappings sent %.2f MiB and "
               "compared %.2f MiB a submit over the last 2000 submits (%u "
-              "mapped; %.1f a submit left for later as not read by the batch, "
-              "%.1f also written by the GPU and always compared, %.2f "
-              "deferred scans a submit, the last for %s; "
+              "mapped; %.1f a submit left for later as not used by the batch, "
+              "%.1f compared word by word as the GPU may have written them, "
+              "%.2f deferred scans a submit, the last for %s; "
               "GEX_WGPU_PERSIST_LAZY)\n",
               gex_wgpu_persist_bytes / 2000.0 / 1048576.0,
               gex_wgpu_persist_compared / 2000.0 / 1048576.0,
-              ctx->persistent_count, gex_wgpu_persist_skipped / 2000.0,
-              gex_wgpu_persist_gpu_scanned / 2000.0,
+              screen->persistent_count, gex_wgpu_persist_skipped / 2000.0,
+              gex_wgpu_persist_stale_scans / 2000.0,
               gex_wgpu_persist_deferred_runs / 2000.0,
               gex_wgpu_persist_deferred_by ? gex_wgpu_persist_deferred_by
                                            : "none");
@@ -43941,21 +44263,12 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
       gex_wgpu_persist_compared = 0;
       gex_wgpu_persist_skipped = 0;
       gex_wgpu_persist_deferred_runs = 0;
-      gex_wgpu_persist_gpu_scanned = 0;
+      gex_wgpu_persist_stale_scans = 0;
    }
-   batch_only = batch_only && gex_wgpu_persist_lazy() &&
-                !ctx->batch_touched_overflowed;
-   /* What another context left may be read by this batch. */
-   if (screen->persist_deferred && screen->persist_deferred != ctx) {
-      gex_wgpu_persist_deferred_by = "another context's batch";
-      gex_wgpu_persist_deferred_flush(screen);
-   }
-   if (!batch_only && screen->persist_deferred == ctx)
-      screen->persist_deferred = NULL;
-   for (unsigned i = 0; i < ctx->persistent_count; ++i) {
-      struct gex_wgpu_resource *gex = gex_resource(ctx->persistent[i]);
-      if (!gex->buffer || !gex->shadow)
-         continue;
+   const bool batch_only = batch && gex_wgpu_persist_lazy() &&
+                           !batch->batch_touched_overflowed;
+   for (unsigned i = 0; i < screen->persistent_count; ++i) {
+      struct gex_wgpu_resource *gex = gex_resource(screen->persistent[i]);
       /* Only a mapping the application can *write* has anything to publish.
        *
        * A read-only persistent mapping is the GPU-to-CPU half of
@@ -43971,149 +44284,212 @@ gex_wgpu_flush_persistent_maps(struct gex_wgpu_context *ctx, bool batch_only)
        * `PERSIST upload [0,16)` and then `PERSIST refresh`, in that order, so
        * the test read the zeroed shadow back and reported [0, 0] against a
        * reference of [3, 1415927]. Nothing in the driver said a word. */
-      if (!(gex->persistent_usage & PIPE_MAP_WRITE))
+      if (!gex_wgpu_persist_scanned(gex))
          continue;
-      const uint32_t size = (uint32_t)(gex->allocation_size & ~3u);
-      if (!size)
-         continue;
-      if ((gex->persistent_usage & PIPE_MAP_FLUSH_EXPLICIT) &&
-          !(gex->persistent_usage & PIPE_MAP_COHERENT))
-         continue;
-      /* The diff exists to keep the *shader's* writes to this buffer, and a
-         buffer no shader writes has none to keep. st/mesa's own uploader is
-         one of those and it is a megabyte, re-scanned at every one of the
-         45,000 submits an STK run makes: measured, that cost 54.3 FPS against
-         59.8. Same predicate as the read-back below, so the two halves agree
-         about which buffers the device touches. */
-      if (gex->persistent_sent && gex->persistent_sent_size != size) {
-         FREE(gex->persistent_sent);
-         gex->persistent_sent = NULL;
-      }
-      /* A buffer no shader writes still wants the diff, for cost alone.
-       * st/mesa's immediate-mode buffer (vbo_exec) is one: 512 KiB, mapped
-       * persistent and coherent for the life of the context once
-       * ARB_buffer_storage is on, and sent whole at every submit whether or
-       * not anything was drawn through it. Muck at GL 4.6 on edger: 46 of
-       * those a frame, 24.3 MB and 14.6 ms of writeBuffer per frame; with
-       * the diff, 0.76 MB and 0.8 ms, and 28.1 presents/s against 22.6.
-       * Comparing costs one pass over memory; the upload costs that plus a
-       * copy into the GPU process and the GPU's own copy. With no shader
-       * writes to keep, any granularity is safe, so this compares in blocks
-       * and sends each run of changed blocks on its own: a ring's few
-       * written spans, not the span from the first change to the last. */
-      if (!gex->gpu_written) {
-         if (batch_only && gex->persistent_sent &&
-             !(gex->in_batch & ctx->batch_bit)) {
-            ++gex_wgpu_persist_skipped;
-            screen->persist_deferred = ctx;
-            continue;
-         }
-         if (!gex->persistent_sent) {
-            gex->persistent_sent = MALLOC(size);
-            if (!gex->persistent_sent) {
-               wgpuQueueWriteBuffer(screen->queue, gex->buffer, 0, gex->shadow,
-                                    size);
-               gex_wgpu_persist_bytes += size;
-               if (gex->bytes_written < size)
-                  gex->bytes_written = size;
-               continue;
-            }
-            gex->persistent_sent_size = size;
-            wgpuQueueWriteBuffer(screen->queue, gex->buffer, 0, gex->shadow,
-                                 size);
-            gex_wgpu_persist_bytes += size;
-            memcpy(gex->persistent_sent, gex->shadow, size);
-            if (gex->bytes_written < size)
-               gex->bytes_written = size;
-            continue;
-         }
-         const uint32_t block = 4096;
-         uint32_t run = UINT32_MAX;
-         gex_wgpu_persist_compared += size;
-         for (uint32_t at = 0;; at += block) {
-            const uint32_t n = at < size ? MIN2(block, size - at) : 0;
-            /* size is a multiple of four; the tail past the last 32 the
-             * plain way. */
-            const uint32_t wide = n & ~31u;
-            const bool dirty =
-               n && (gex_wgpu_block_differs(gex->shadow + at,
-                                            gex->persistent_sent + at, wide) ||
-                     (n > wide &&
-                      memcmp(gex->shadow + at + wide,
-                             gex->persistent_sent + at + wide, n - wide)));
-            if (dirty && run == UINT32_MAX)
-               run = at;
-            if (!dirty && run != UINT32_MAX) {
-               const uint32_t end = MIN2(at, size);
-               if (gex_wgpu_persist_log())
-                  fprintf(stderr, "PERSIST upload res=%p [%u,%u) of %u\n",
-                          (void *)&gex->base, run, end, size);
-               wgpuQueueWriteBuffer(screen->queue, gex->buffer, run,
-                                    gex->shadow + run, end - run);
-               gex_wgpu_persist_bytes += end - run;
-               memcpy(gex->persistent_sent + run, gex->shadow + run, end - run);
-               if (gex->bytes_written < size)
-                  gex->bytes_written = size;
-               run = UINT32_MAX;
-            }
-            if (!n)
-               break;
-         }
+      if (batch_only && gex->persistent_sent &&
+          !(gex->in_batch & batch->batch_bit)) {
+         ++gex_wgpu_persist_skipped;
+         screen->persist_deferred = true;
          continue;
       }
-      if (gex->persistent_sent && gex->persistent_sent_size != size) {
-         FREE(gex->persistent_sent);
-         gex->persistent_sent = NULL;
-      }
-      if (!gex->persistent_sent) {
-         gex->persistent_sent = MALLOC(size);
-         if (!gex->persistent_sent) {
-            /* No record of what was sent, so send all of it, as before. */
-            wgpuQueueWriteBuffer(screen->queue, gex->buffer, 0, gex->shadow,
-                                 size);
-            gex_wgpu_persist_bytes += size;
-            if (gex->bytes_written < size)
-               gex->bytes_written = size;
-            continue;
-         }
-         gex->persistent_sent_size = size;
-         /* Nothing has been sent, so everything differs. */
-         memset(gex->persistent_sent, ~gex->shadow[0], size);
-      }
-      gex_wgpu_persist_compared += size;
-      ++gex_wgpu_persist_gpu_scanned;
-      uint32_t first = gex_wgpu_first_diff(gex->shadow, gex->persistent_sent, size);
-      if (first == size)
-         continue;
-      uint32_t last = gex_wgpu_last_diff(gex->shadow, gex->persistent_sent, first, size);
-      /* wgpuQueueWriteBuffer wants both ends on a four-byte boundary. Widening
-       * can only re-send bytes that already agree. */
-      first &= ~3u;
-      last = MIN2(ALIGN_POT(last, 4), size);
-      if (gex_wgpu_persist_log())
-         fprintf(stderr, "PERSIST upload res=%p [%u,%u) of %u\n",
-                 (void *)&gex->base, first, last, size);
-      wgpuQueueWriteBuffer(screen->queue, gex->buffer, first,
-                           gex->shadow + first, last - first);
-      gex_wgpu_persist_bytes += last - first;
-      memcpy(gex->persistent_sent + first, gex->shadow + first, last - first);
-      /* So a later read map knows the buffer holds something. */
-      if (gex->bytes_written < size)
-         gex->bytes_written = size;
+      gex_wgpu_persist_scan(screen, gex);
    }
+   /* Only now: until then another thread's submit has to wait for this. */
+   if (!batch_only)
+      screen->persist_deferred = false;
 }
 
-/* What a batch submit left unscanned (GEX_WGPU_PERSIST_LAZY), before
- * anything else reaches the GPU. */
-static void
-gex_wgpu_persist_deferred_flush(struct gex_wgpu_screen *screen)
+static int
+gex_wgpu_compare_handles(const struct rb_node *node, const void *buffer)
 {
-   struct gex_wgpu_context *ctx = screen->persist_deferred;
-   screen->persist_deferred = NULL;
-   if (!ctx || ctx->failed)
+   const struct gex_wgpu_resource *gex =
+      rb_node_data(struct gex_wgpu_resource, node, gpu_written_node);
+   const uintptr_t a = (uintptr_t)gex->buffer, b = (uintptr_t)buffer;
+   return (a > b) - (a < b);
+}
+
+static int
+gex_wgpu_compare_written(const struct rb_node *a, const struct rb_node *b)
+{
+   return gex_wgpu_compare_handles(
+      a, rb_node_data(struct gex_wgpu_resource, b, gpu_written_node)->buffer);
+}
+
+/* The GPU may write a buffer from here on: a shader binds it to write, or a
+ * copy puts bytes in it that the CPU does not have. */
+static void
+gex_wgpu_set_gpu_written(struct gex_wgpu_resource *gex)
+{
+   struct gex_wgpu_screen *screen = gex_screen(gex->base.screen);
+   GEX_PERSIST_GUARD(screen);
+   if (gex->gpu_written)
       return;
-   ++gex_wgpu_persist_deferred_runs;
-   gex_wgpu_flush_persistent_maps(ctx, false);
+   gex->gpu_written = true;
+   rb_tree_insert(&screen->gpu_written, &gex->gpu_written_node,
+                  gex_wgpu_compare_written);
+}
+
+/* A command buffer about to be submitted uses `buffer`, and may write it. */
+static void
+gex_wgpu_persist_use(struct gex_wgpu_screen *screen, WGPUBuffer buffer,
+                     bool written)
+{
+   if (!buffer)
+      return;
+   GEX_PERSIST_GUARD(screen);
+   for (unsigned i = 0; i < screen->persistent_count; ++i) {
+      struct gex_wgpu_resource *gex = gex_resource(screen->persistent[i]);
+      if (gex->buffer != buffer)
+         continue;
+      if (gex_wgpu_persist_scanned(gex))
+         gex_wgpu_persist_scan(screen, gex);
+      break;
+   }
+   struct rb_node *node =
+      written ? rb_tree_search(&screen->gpu_written, buffer,
+                               gex_wgpu_compare_handles) : NULL;
+   if (node)
+      rb_node_data(struct gex_wgpu_resource, node,
+                   gpu_written_node)->shadow_behind = true;
+}
+
+/* Whether a buffer's shadow holds all that a pending batch writes to it. A
+ * readback for another context replaces the shadow with what the device has,
+ * which is without it. */
+static bool
+gex_wgpu_batch_write_in_shadow(const struct gex_wgpu_batch_write *write)
+{
+   return write->in_shadow &&
+          write->shadow_reads == gex_resource(write->resource)->shadow_reads;
+}
+
+/* Whether it holds any of it. */
+static bool
+gex_wgpu_batch_write_is_ahead(const struct gex_wgpu_batch_write *write)
+{
+   return write->ahead &&
+          write->shadow_reads == gex_resource(write->resource)->shadow_reads;
+}
+
+/* The pending batch may write a buffer. Its shadow, made by then or not,
+ * falls behind the device when the batch is submitted, unless it was given the
+ * same bytes (`in_shadow`) and still has them. */
+static void
+gex_wgpu_batch_writes(struct gex_wgpu_context *ctx,
+                      struct pipe_resource *resource, bool in_shadow)
+{
+   if (!resource || resource->target != PIPE_BUFFER)
+      return;
+   struct gex_wgpu_resource *gex = gex_resource(resource);
+   GEX_PERSIST_GUARD(gex_screen(ctx->base.screen));
+   unsigned at = gex->batch_written_at;
+   if (at >= ctx->batch_written_count ||
+       ctx->batch_written[at].resource != resource) {
+      at = ctx->batch_written_count;
+      if (at == ctx->batch_written_capacity) {
+         const unsigned want = at ? at * 2 : 64;
+         struct gex_wgpu_batch_write *grown =
+            realloc(ctx->batch_written, want * sizeof(*grown));
+         if (!grown) {
+            gex_fail(ctx);
+            return;
+         }
+         ctx->batch_written = grown;
+         ctx->batch_written_capacity = want;
+      }
+      ctx->batch_written[at] = (struct gex_wgpu_batch_write){
+         .in_shadow = true, .shadow_reads = gex->shadow_reads};
+      pipe_resource_reference(&ctx->batch_written[at].resource, resource);
+      ctx->batch_written_count = at + 1;
+      gex->batch_written_at = at;
+      ++gex->pending_writes;
+   }
+   struct gex_wgpu_batch_write *write = &ctx->batch_written[at];
+   const bool was_in_shadow = gex_wgpu_batch_write_in_shadow(write);
+   const bool was_ahead = gex_wgpu_batch_write_is_ahead(write);
+   gex->unsent_writes += was_in_shadow && !in_shadow;
+   gex->ahead_writes += in_shadow && !was_ahead;
+   write->in_shadow = was_in_shadow && in_shadow;
+   write->ahead = was_ahead || in_shadow;
+   write->shadow_reads = gex->shadow_reads;
+}
+
+/* Whether the pending batch writes bytes the buffer's shadow does not have. */
+static bool
+gex_wgpu_batch_writes_unseen(const struct gex_wgpu_context *ctx,
+                             const struct gex_wgpu_resource *gex)
+{
+   for (unsigned i = 0; i < ctx->batch_written_count; ++i)
+      if (ctx->batch_written[i].resource == &gex->base &&
+          !gex_wgpu_batch_write_in_shadow(&ctx->batch_written[i]))
+         return true;
+   return false;
+}
+
+/* Whether the shadow has bytes that another context's pending batch is still
+ * to write. */
+static bool
+gex_wgpu_shadow_is_ahead(const struct gex_wgpu_context *ctx,
+                         const struct gex_wgpu_resource *gex)
+{
+   uint32_t ahead = gex->ahead_writes;
+   if (!ahead || gex_screen(ctx->base.screen)->live_contexts < 2)
+      return false;
+   for (unsigned i = 0; i < ctx->batch_written_count; ++i)
+      ahead -= ctx->batch_written[i].resource == &gex->base &&
+               gex_wgpu_batch_write_is_ahead(&ctx->batch_written[i]);
+   return ahead != 0;
+}
+
+static void
+gex_wgpu_batch_writes_submitted(struct gex_wgpu_context *ctx)
+{
+   for (unsigned i = 0; i < ctx->batch_written_count; ++i) {
+      struct gex_wgpu_batch_write *write = &ctx->batch_written[i];
+      struct gex_wgpu_resource *gex = gex_resource(write->resource);
+      --gex->pending_writes;
+      gex->ahead_writes -= gex_wgpu_batch_write_is_ahead(write);
+      if (!gex_wgpu_batch_write_in_shadow(write)) {
+         --gex->unsent_writes;
+         gex->shadow_behind = gex->shadow != NULL;
+      }
+      pipe_resource_reference(&write->resource, NULL);
+   }
+   ctx->batch_written_count = 0;
+}
+
+/* Fetches all of a buffer into its shadow. A mapping keeps the words the
+ * application has written and not sent: any thread may be writing it, and the
+ * exchange leaves a word that no longer matches the record alone. The next
+ * scan, or the application's own flush, sends those words. */
+static bool
+gex_wgpu_persist_read_back(struct gex_wgpu_context *ctx,
+                           struct gex_wgpu_resource *gex)
+{
+   const uint32_t size = gex_wgpu_persist_size(gex);
+   if (!gex->persistent_sent)
+      return gex_wgpu_buffer_readback_locked(&ctx->base, gex, 0, size,
+                                             gex->shadow);
+   uint32_t *device = MALLOC(size);
+   if (!device) {
+      fprintf(stderr, "gex-wgpu: no memory to refresh a persistent mapping\n");
+      return false;
+   }
+   if (!gex_wgpu_buffer_readback_locked(&ctx->base, gex, 0, size, device)) {
+      FREE(device);
+      return false;
+   }
+   uint32_t *shadow = (uint32_t *)gex->shadow;
+   const uint32_t *sent = (const uint32_t *)gex->persistent_sent;
+   for (uint32_t i = 0; i < size / 4; ++i) {
+      uint32_t expected = sent[i];
+      if (expected != device[i])
+         __atomic_compare_exchange_n(&shadow[i], &expected, device[i], false,
+                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+   }
+   memcpy(gex->persistent_sent, device, size);
+   FREE(device);
+   return true;
 }
 
 /* And the other direction, which did not exist.
@@ -44125,98 +44501,123 @@ gex_wgpu_persist_deferred_flush(struct gex_wgpu_screen *screen)
  *
  * GL says exactly when those writes become visible to the client:
  * MemoryBarrier with CLIENT_MAPPED_BUFFER_BARRIER_BIT. It is explicit and
- * rare, so a readback per buffer is the right price; the predicate for "the
- * GPU may have written this" is the one buffer_map already uses. */
+ * rare, so a readback per buffer the GPU may have written since the last one
+ * is the right price. */
+uint64_t gex_wgpu_persist_readbacks;
+
 static void
-gex_wgpu_refresh_persistent_maps(struct gex_wgpu_context *ctx,
-                                 bool coherent_only)
+gex_wgpu_refresh_persistent_maps(struct gex_wgpu_context *ctx, bool barrier)
 {
    if (ctx->failed)
       return;
-   for (unsigned i = 0; i < ctx->persistent_count; ++i) {
-      struct pipe_resource *resource = ctx->persistent[i];
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   GEX_PERSIST_GUARD(screen);
+   for (unsigned i = 0; i < screen->persistent_count; ++i) {
+      struct pipe_resource *resource = screen->persistent[i];
       struct gex_wgpu_resource *gex = gex_resource(resource);
-      if (!gex->buffer || !gex->shadow)
+      if (!gex->shadow_behind)
          continue;
-      /* Only a readable mapping has anything to be brought up to date. */
-      if (!(gex->persistent_usage & PIPE_MAP_READ))
-         continue;
-      /* On a flush, only a coherent one: GL promises a coherent mapping is
-         current without being asked, and for any other the application owes
-         a MemoryBarrier, which is the other caller. */
-      if (coherent_only && !(gex->persistent_usage & PIPE_MAP_COHERENT))
-         continue;
-      if (!gex->gpu_written)
-         continue;
-      const uint32_t size = (uint32_t)(gex->allocation_size & ~3u);
-      if (!size)
+      /* At a flush, a coherent one: GL promises it is current without being
+       * asked, and for any other the application owes a MemoryBarrier. And
+       * one it writes: its writes are told from the GPU's by how they differ
+       * from the record, by the scan as by the read-back at a MemoryBarrier
+       * after them, so the record has to hold what the GPU wrote before the
+       * application writes again. */
+      if (!barrier &&
+          !(gex->persistent_usage & (PIPE_MAP_COHERENT | PIPE_MAP_WRITE)))
          continue;
       if (gex_wgpu_persist_log())
          fprintf(stderr, "PERSIST refresh res=%p size=%u\n",
-                 (void *)resource, size);
-      if (!gex_wgpu_buffer_readback_locked(&ctx->base, gex, 0, size,
-                                           gex->shadow))
-         continue;
-      /* The diff above must not now read the device's own bytes as the
-         application's writes and send them straight back. */
-      if (gex->persistent_sent && gex->persistent_sent_size == size)
-         memcpy(gex->persistent_sent, gex->shadow, size);
+                 (void *)resource, gex_wgpu_persist_size(gex));
+      ++gex_wgpu_persist_readbacks;
+      gex_wgpu_shadow_sync(ctx, gex);
    }
 }
 
-static void
-gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
-                              struct pipe_resource *resource, bool add)
+/* Ends a mapping. Returns whether its writes were looked for and sent, which
+ * leaves the unmap nothing to upload. */
+static bool
+gex_wgpu_untrack_persistent_map(struct pipe_resource *resource)
 {
-   for (unsigned i = 0; i < ctx->persistent_count; ++i) {
-      if (ctx->persistent[i] != resource)
+   struct gex_wgpu_resource *gex = gex_resource(resource);
+   struct gex_wgpu_screen *screen = gex_screen(resource->screen);
+   GEX_PERSIST_GUARD(screen);
+   if (!gex->persistent_tracked)
+      return false;
+   const bool scanned = gex_wgpu_persist_scanned(gex);
+   if (scanned)
+      gex_wgpu_persist_scan(screen, gex);
+   gex->persistent_tracked = false;
+   FREE(gex->persistent_sent);
+   gex->persistent_sent = NULL;
+   for (unsigned i = 0; i < screen->persistent_count; ++i) {
+      if (screen->persistent[i] != resource)
          continue;
-      if (add)
-         return;                       /* already tracked */
-      /* The unmap sends the mapped range from the shadow without telling the
-       * diff, so a later mapping's diff would compare against bytes the
-       * device no longer holds, and miss a write that puts one back. With
-       * none, its first scan sends the shadow whole: right for a buffer only
-       * the CPU writes. One the GPU writes keeps its record (the whole-shadow
-       * send would overwrite the shader's writes). */
-      struct gex_wgpu_resource *gex = gex_resource(resource);
-      if (!gex->gpu_written && gex->persistent_sent) {
-         FREE(gex->persistent_sent);
-         gex->persistent_sent = NULL;
-      }
-      ctx->persistent[i] = ctx->persistent[ctx->persistent_count - 1];
-      ctx->persistent[--ctx->persistent_count] = NULL;
-      return;
+      screen->persistent[i] = screen->persistent[screen->persistent_count - 1];
+      screen->persistent[--screen->persistent_count] = NULL;
+      break;
    }
-   if (!add)
-      return;
-   if (ctx->persistent_count >= ctx->persistent_capacity) {
-      const unsigned want = ctx->persistent_capacity ?
-         ctx->persistent_capacity * 2 : 16;
+   return scanned;
+}
+
+/* Starts a mapping whose shadow holds what the buffer does. False when there
+ * is no memory for it: its writes would never arrive, so the map has to
+ * fail. */
+static bool
+gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
+                              struct pipe_resource *resource, unsigned usage)
+{
+   struct gex_wgpu_resource *gex = gex_resource(resource);
+   struct gex_wgpu_screen *screen = gex_screen(resource->screen);
+   GEX_PERSIST_GUARD(screen);
+   if (gex->persistent_tracked)
+      return true;
+   if (screen->persistent_count >= screen->persistent_capacity) {
+      const unsigned want = screen->persistent_capacity ?
+         screen->persistent_capacity * 2 : 16;
       struct pipe_resource **grown =
-         realloc(ctx->persistent, want * sizeof(*grown));
-      if (!grown) {
-         /* Out of memory is the only reason left to drop one, and dropping
-          * one means an application's writes stop arriving -- so say which
-          * one, once, rather than leaving a picture quietly wrong. */
-         static bool said;
-         if (!said) {
-            said = true;
-            fprintf(stderr, "gex-wgpu: out of memory tracking persistent "
-                    "buffer mappings at %u; the rest are not kept coherent\n",
-                    ctx->persistent_count);
-         }
-         return;
-      }
-      ctx->persistent = grown;
-      ctx->persistent_capacity = want;
+         realloc(screen->persistent, want * sizeof(*grown));
+      if (!grown)
+         return false;
+      screen->persistent = grown;
+      screen->persistent_capacity = want;
    }
-   ctx->persistent[ctx->persistent_count++] = resource;
+   /* Its record is what the buffer holds. glthread may have given the
+    * application the mapping of a new buffer already
+    * (gex_wgpu_buffer_adopt_shadow), and then the buffer is zeros, not what
+    * the application may have written by now. One that is written and not
+    * read, and is scanned, makes its record in its first scan, which sends
+    * all of it: the GPU writes nothing before a scan. */
+   gex->persistent_usage = usage;
+   if (gex->shadow_unsent && (usage & PIPE_MAP_WRITE) && gex->buffer) {
+      /* Behind what the batch writes before this map. */
+      gex_wgpu_submit_pending(ctx);
+      wgpuQueueWriteBuffer(screen->queue, gex->buffer, 0, gex->shadow,
+                           gex_wgpu_persist_size(gex));
+      gex->bytes_written += gex_wgpu_persist_size(gex);
+      gex->shadow_unsent = false;
+   }
+   if ((usage & PIPE_MAP_WRITE) &&
+       ((usage & PIPE_MAP_READ) || gex->gpu_written ||
+        !gex_wgpu_persist_scanned(gex))) {
+      const uint32_t size = gex_wgpu_persist_size(gex);
+      const bool zeros = !gex->bytes_written && !gex->gpu_written;
+      gex->persistent_sent = zeros ? CALLOC(1, size) : MALLOC(size);
+      if (!gex->persistent_sent)
+         return false;
+      if (!zeros)
+         memcpy(gex->persistent_sent, gex->shadow, size);
+   }
+   gex->persistent_tracked = true;
+   screen->persistent[screen->persistent_count++] = resource;
+   return true;
 }
 
 static void
 gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
 {
+   /* The scan below and the submit it is for are one step to every thread. */
+   GEX_PERSIST_GUARD(gex_screen(ctx->base.screen));
    GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_SUBMIT);
    gex_wgpu_end_pass(ctx);
    gex_wgpu_index_patch_apply(ctx);
@@ -44234,7 +44635,8 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
     * ring is flushed above: whatever the application has written into a
     * persistently mapped buffer has to reach the device before the work that
     * reads it. */
-   gex_wgpu_flush_persistent_maps(ctx, true);
+   gex_wgpu_flush_persistent_maps(gex_screen(ctx->base.screen), ctx);
+   gex_wgpu_batch_writes_submitted(ctx);
    /* Let the batch go **before** the early return, not after it.
     *
     * Every entry in batch_touched holds a `pipe_resource` reference and sets
@@ -45026,7 +45428,15 @@ gex_wgpu_grow_buffer_for_block(struct gex_wgpu_context *ctx,
    /* The versions are of the old size. */
    gex_wgpu_versions_free(screen, gex);
    gex_wgpu_doom_buffer(screen, gex->buffer);
-   gex->buffer = grown;
+   {
+      GEX_PERSIST_GUARD(screen);
+      if (gex->gpu_written)
+         rb_tree_remove(&screen->gpu_written, &gex->gpu_written_node);
+      gex->buffer = grown;
+      if (gex->gpu_written)
+         rb_tree_insert(&screen->gpu_written, &gex->gpu_written_node,
+                        gex_wgpu_compare_written);
+   }
    gex->gpu_size = want;
    /* Cached bind groups hold the buffer that is now gone. They would keep it
     * alive rather than fault, but they would also keep binding the old
@@ -49540,8 +49950,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          goto bounds_done;
       } else if (index_resource) {
          last_vertex = 0;
-         const uint8_t *shadow = gex_resource(index_resource)->shadow;
-         if (!shadow) {
+         const struct gex_wgpu_resource *index_gex =
+            gex_resource(index_resource);
+         const uint8_t *shadow = index_gex->shadow;
+         if (!shadow || !gex_wgpu_shadow_known(index_gex)) {
             bounds_known = false;
             goto bounds_done;
          }
@@ -53434,6 +53846,20 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       gex_wgpu_batch_touch(
          ctx,
          ctx->shader_buffers[MESA_SHADER_FRAGMENT][ctx->fs->ssbo_slots[i]].buffer);
+   /* What the fragment shader may write. WebGPU has no writable storage in a
+    * vertex shader: its writes are a dispatch's (gex_wgpu_capture_dispatch). */
+   for (unsigned i = 0; i < ctx->fs->ssbo_count; ++i)
+      if (!(ctx->fs->ssbo_readonly_mask & (1u << i)))
+         gex_wgpu_batch_writes(
+            ctx,
+            ctx->shader_buffers[MESA_SHADER_FRAGMENT][ctx->fs->ssbo_slots[i]].buffer,
+            false);
+   for (unsigned i = 0; i < ctx->fs->packed_image_count; ++i)
+      if (ctx->fs->packed_image_write[i])
+         gex_wgpu_batch_writes(
+            ctx,
+            ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->packed_image_slots[i]].resource,
+            false);
    for (unsigned i = 0; i < ctx->vs->buftex_count; ++i) {
       const struct pipe_sampler_view *view =
          ctx->vertex_sampler_views[ctx->vs->buftex_slots[i]];
@@ -53521,10 +53947,10 @@ gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    /* glFinish arrives here, and a coherent persistent mapping has to be
       current afterwards without the application asking for anything: that is
       what "coherent" means, and it is all KHR-GL44.buffer_storage's dispatch
-      and flush cases wait on. Confined to readable coherent mappings, which
-      a streaming vertex or uniform ring is not, so the common pool costs
-      nothing. */
-   gex_wgpu_refresh_persistent_maps(ctx, true);
+      and flush cases wait on. Confined to readable coherent mappings the GPU
+      may have written since the last flush, which a streaming vertex or
+      uniform ring is not, so the common pool costs nothing. */
+   gex_wgpu_refresh_persistent_maps(ctx, false);
    (void)flags;
    if (fence)
       *fence = NULL;
@@ -53548,9 +53974,6 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
       simple_mtx_unlock(&gex->cache_lock);
    }
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
-   if (gex_screen(pipe->screen)->persist_deferred == ctx)
-      gex_wgpu_persist_deferred_flush(gex_screen(pipe->screen));
-   free(ctx->persistent);
    FREE(ctx->pipe_memo);
    for (unsigned rt = 0; rt < 8; ++rt) {
       if (ctx->fetch_views[rt])
@@ -53560,8 +53983,6 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i)
       if (ctx->attachment_views[i].view)
          wgpuTextureViewRelease(ctx->attachment_views[i].view);
-   ctx->persistent = NULL;
-   ctx->persistent_count = ctx->persistent_capacity = 0;
    for (unsigned i = 0; i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
       pipe_so_target_reference(&ctx->so_targets[i], NULL);
    pipe_resource_reference(&ctx->uploaded_indices, NULL);
@@ -53649,6 +54070,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    gex_wgpu_free_buffer(ctx->subdata_stage);
    gex_wgpu_index_patch_apply(ctx);
    FREE(ctx->index_patches);
+   free(ctx->batch_written);
    FREE(ctx->index_patch_cpu);
    gex_wgpu_free_buffer(ctx->index_patch_slab);
    gex_wgpu_free_buffer(ctx->occlusion_readback);
@@ -53866,6 +54288,7 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
    simple_mtx_destroy(&gex_screen(base)->queue_lock);
    mtx_destroy(&gex_screen(base)->device_lock);
    struct gex_wgpu_screen *screen = gex_screen(base);
+   free(screen->persistent);
    for (unsigned i = 0; i < GEX_WGPU_PIPELINE_CACHE_SLOTS; ++i)
       free(screen->pipeline_cache[i].key);
    hash_table_foreach(screen->pl_cache, entry)
@@ -55286,6 +55709,7 @@ gex_wgpu_screen_create(WGPUDevice device)
            (int)screen->float32_filterable, (int)screen->float32_blendable,
            (int)screen->dual_source_blending, (int)screen->timestamp_query);
    screen->queue = wgpuDeviceGetQueue(device);
+   rb_tree_init(&screen->gpu_written);
    screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
    screen->pl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
    if (!screen->queue || !screen->bgl_cache || !screen->pl_cache) {

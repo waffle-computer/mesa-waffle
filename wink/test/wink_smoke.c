@@ -91,6 +91,8 @@ note(const char *fmt, ...)
    X(void *, MapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield))        \
    X(GLboolean, UnmapBuffer, (GLenum))                                         \
    X(void, Finish, (void))                                                     \
+   X(void, Flush, (void))                                                      \
+   X(void, FlushMappedBufferRange, (GLenum, GLintptr, GLsizeiptr))             \
    X(void, DeleteBuffers, (GLsizei, const GLuint *))                            \
    X(void, GetBufferSubData, (GLenum, GLintptr, GLsizeiptr, void *))             \
    X(void, CopyBufferSubData, (GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr))  \
@@ -157,7 +159,17 @@ note(const char *fmt, ...)
    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                        \
    X(GLint, GetAttribLocation, (GLuint, const GLchar *))                         \
    X(void, Uniform1i, (GLint, GLint))                                           \
+   X(void, Uniform1ui, (GLint, GLuint))                                        \
+   X(void, Uniform4ui, (GLint, GLuint, GLuint, GLuint, GLuint))                 \
+   X(void, ClearBufferSubData, (GLenum, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, const void *)) \
    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))               \
+   X(void, BindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))      \
+   X(void, InvalidateBufferData, (GLuint))                                       \
+   X(void, BeginTransformFeedback, (GLenum))                                     \
+   X(void, EndTransformFeedback, (void))                                         \
+   X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
+   X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
+   X(void, DisableVertexAttribArray, (GLuint))                                   \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))
 
 #define DECLARE(ret, name, args) static ret (*p_gl##name) args;
@@ -1030,6 +1042,886 @@ layout_shapes(void)
    for (int i = 0; i < LAYOUT_SHAPES; ++i)
       p_glDeleteProgram(programs[i]);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A buffer one context mapped persistently and a sharing context deleted. The
+ * next flush of the first must not touch it. */
+#define SHARED_MAP_BYTES 4096
+#define SHARED_MAP_BLOCKS 512
+
+static wink_context *
+shared_context_flags(wink_context *original, unsigned flags, const char *label)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   ca.flags = flags;
+   ca.share = original;
+   int status = 0;
+   wink_context *other = wink_context_create(&ca, &status);
+   CHECK(other, "%s: context: %s", label, wink_status_string(status));
+   return other;
+}
+
+static wink_context *
+shared_context(wink_context *original, const char *label)
+{
+   return shared_context_flags(original, 0, label);
+}
+
+static void
+shared_persistent_map(wink_context *original, wink_surface *surface)
+{
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glBufferStorage(GL_COPY_READ_BUFFER, SHARED_MAP_BYTES, NULL,
+                     GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT);
+   CHECK(p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES,
+                            GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT),
+         "shared persistent map");
+   p_glBindBuffer(GL_COPY_READ_BUFFER, 0);
+   p_glFinish();
+
+   wink_context *other = shared_context(original, "shared persistent map");
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   p_glDeleteBuffers(1, &buffer);
+   p_glFinish();
+   /* Mesa holds the buffer for the context that made it, and lets go of it at
+    * that context's next delete. */
+   wink_make_current(original, surface, surface);
+   buffer = 0;
+   p_glDeleteBuffers(1, &buffer);
+   /* Whatever that freed is handed out again here, full of ones. */
+   void *blocks[SHARED_MAP_BLOCKS];
+   for (int i = 0; i < SHARED_MAP_BLOCKS; ++i) {
+      const size_t size = 16 * (size_t)(i + 1);
+      blocks[i] = malloc(size);
+      if (blocks[i])
+         memset(blocks[i], 0xff, size);
+   }
+   p_glClearColor(0, 1, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, 0, 255, 0), "shared persistent map: read %u,%u,%u", px[0], px[1], px[2]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "shared persistent map: context failed");
+   for (int i = 0; i < SHARED_MAP_BLOCKS; ++i)
+      free(blocks[i]);
+   wink_context_destroy(other);
+}
+
+/* One context's mapping, written while another context's calls can be the ones
+ * that mapped, unmapped or draw from the buffer. */
+#define SHARED_MAP_WRITES 4
+
+struct shared_map_case {
+   const char *label;
+   bool maps_first;      /* the original context maps the buffer */
+   bool other_maps;      /* the other unmaps that, if made, and maps it */
+   bool destroys_other;  /* the other is gone before the writes */
+   bool other_draws;     /* the other context draws, not the original */
+};
+
+static void
+shared_map_writes(wink_context *original, wink_surface *surface,
+                  const struct shared_map_case *c)
+{
+   const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   GLuint buffer, vao;
+   float *mapped = NULL;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+   p_glBufferStorage(GL_UNIFORM_BUFFER, SHARED_MAP_BYTES, NULL, flags);
+   GLuint prog = link_program(
+      "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 150 core\n"
+      "layout(std140) uniform Block { vec4 value; };\n"
+      "out vec4 color; void main() { color=value; }\n", c->label);
+   if (c->maps_first)
+      mapped = p_glMapBufferRange(GL_UNIFORM_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   p_glFinish();
+   wink_context *other = shared_context(original, c->label);
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   p_glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+   if (c->other_maps) {
+      if (c->maps_first)
+         p_glUnmapBuffer(GL_UNIFORM_BUFFER);
+      mapped = p_glMapBufferRange(GL_UNIFORM_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   }
+   CHECK(mapped, "%s: map", c->label);
+   p_glFinish();
+   if (!c->other_draws)
+      wink_make_current(original, surface, surface);
+   if (c->destroys_other)
+      wink_context_destroy(other);
+   p_glViewport(0, 0, W, H);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glBindBufferBase(GL_UNIFORM_BUFFER, 0, buffer);
+   p_glUseProgram(prog);
+   int wrong = 0;
+   for (int i = 0; mapped && i < SHARED_MAP_WRITES; ++i) {
+      uint8_t px[4];
+      /* The last write is already with the device: only a new scan finds this. */
+      p_glFinish();
+      mapped[0] = (40 + 50 * i) / 255.0f;
+      mapped[1] = 1;
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_center(px, W, H);
+      wrong += !near(px, 40 + 50 * i, 255, 0);
+   }
+   CHECK(wrong == 0, "%s: %d of %d writes were not drawn", c->label, wrong, SHARED_MAP_WRITES);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", c->label);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glBindBufferBase(GL_UNIFORM_BUFFER, 0, 0);
+   wink_make_current(original, surface, surface);
+   p_glBindBuffer(GL_UNIFORM_BUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteBuffers(1, &buffer);
+   if (!c->destroys_other)
+      wink_context_destroy(other);
+}
+
+/* The other direction: a shader's writes reach a mapping another context made
+ * again, at the flush of the context that dispatched. */
+static void
+shared_map_reads(wink_context *original, wink_surface *surface)
+{
+   const char *label = "shared map read";
+   const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glBufferStorage(GL_COPY_READ_BUFFER, SHARED_MAP_BYTES, NULL, flags);
+   CHECK(p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags), "%s: map", label);
+   p_glFinish();
+   wink_context *other = shared_context(original, label);
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   const volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: second map", label);
+   p_glFinish();
+   wink_make_current(original, surface, surface);
+   GLuint shader = compile(GL_COMPUTE_SHADER,
+      "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(std430, binding=0) buffer Data { uint values[]; };\n"
+      "void main() { values[0] += 17u; }\n");
+   GLuint prog = p_glCreateProgram();
+   p_glAttachShader(prog, shader);
+   p_glLinkProgram(prog);
+   p_glUseProgram(prog);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   for (unsigned i = 1; mapped && i <= 2; ++i) {
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+      p_glFinish();
+      CHECK(mapped[0] == 17 * i, "%s: dispatch %u left %u", label, i, mapped[0]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteShader(shader);
+   p_glDeleteBuffers(1, &buffer);
+   wink_context_destroy(other);
+}
+
+/* What a persistent mapping holds when a shader writes the same buffer. The
+ * buffer's first words: */
+enum { MAP_SHADER_WORD, MAP_APP_WORD, MAP_NEXT_SHADER_WORD, MAP_LAST_WORD, MAP_WORDS };
+#define MAP_APP_VALUE 0xabcdu
+
+/* Persistent mappings the driver has read back, all it has read back of any
+ * buffer, and its submits (gex_wgpu_screen.c). */
+extern uint64_t gex_wgpu_persist_readbacks;
+extern uint64_t gex_wgpu_readbacks;
+extern uint64_t gex_wgpu_queue_submits;
+
+/* Adds 17 to the shader's words. */
+static GLuint
+map_writer_program(void)
+{
+   GLuint shader = compile(GL_COMPUTE_SHADER,
+      "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(std430, binding=0) buffer Data { uint values[]; };\n"
+      "void main() { values[0] += 17u; values[2] += 17u; }\n");
+   GLuint prog = p_glCreateProgram();
+   p_glAttachShader(prog, shader);
+   p_glLinkProgram(prog);
+   p_glDeleteShader(shader);
+   return prog;
+}
+
+static void
+map_write_by_shader(GLuint prog, GLuint buffer)
+{
+   p_glUseProgram(prog);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   p_glDispatchCompute(1, 1, 1);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glUseProgram(0);
+}
+
+static GLuint
+map_storage(GLsizeiptr size, GLbitfield flags)
+{
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glBufferStorage(GL_COPY_READ_BUFFER, size, NULL, flags);
+   return buffer;
+}
+
+static void
+map_check_words(const char *label, uint32_t shader, uint32_t app, uint32_t last)
+{
+   uint32_t words[MAP_WORDS] = {0};
+   p_glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof(words), words);
+   CHECK(words[MAP_SHADER_WORD] == shader && words[MAP_NEXT_SHADER_WORD] == shader &&
+         words[MAP_APP_WORD] == app && words[MAP_LAST_WORD] == last,
+         "%s: the buffer holds %u,%u,%u,%u", label, words[0], words[1], words[2], words[3]);
+}
+
+/* A write the application has not flushed yet stays in an explicitly flushed
+ * mapping when any context brings it up to date, and arrives when flushed. */
+static void
+map_keeps_unflushed(wink_context *original, wink_surface *surface, GLuint prog, bool by_other)
+{
+   const char *label = by_other ? "unflushed map write, another context's barrier"
+                                : "unflushed map write, own barrier";
+   const GLbitfield storage = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, storage);
+   map_write_by_shader(prog, buffer);
+   volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES,
+                         storage | GL_MAP_FLUSH_EXPLICIT_BIT);
+   CHECK(mapped, "%s: map", label);
+   wink_context *other = by_other ? shared_context(original, label) : NULL;
+   if (!mapped || (by_other && !other))
+      return;
+   map_write_by_shader(prog, buffer);
+   mapped[MAP_APP_WORD] = MAP_APP_VALUE;
+   if (other)
+      wink_make_current(other, surface, surface);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   if (other)
+      wink_make_current(original, surface, surface);
+   CHECK(mapped[MAP_APP_WORD] == MAP_APP_VALUE, "%s: left %u", label, mapped[MAP_APP_WORD]);
+   CHECK(mapped[MAP_SHADER_WORD] == 34, "%s: the shader's word is %u", label,
+         mapped[MAP_SHADER_WORD]);
+   p_glFlushMappedBufferRange(GL_COPY_READ_BUFFER, MAP_APP_WORD * 4, 4);
+   map_check_words(label, 34, MAP_APP_VALUE, 0);
+   /* Flushed, it is the GPU's to change again. */
+   uint32_t zero = 0;
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, map_storage(SHARED_MAP_BYTES, GL_DYNAMIC_STORAGE_BIT));
+   p_glBufferSubData(GL_COPY_WRITE_BUFFER, 0, 4, &zero);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glCopyBufferSubData(GL_COPY_WRITE_BUFFER, GL_COPY_READ_BUFFER, 0, MAP_APP_WORD * 4, 4);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   CHECK(mapped[MAP_APP_WORD] == 0, "%s: after a copy over it, %u", label, mapped[MAP_APP_WORD]);
+   GLint scratch = 0;
+   p_glGetIntegerv(GL_COPY_WRITE_BUFFER, &scratch);
+   p_glDeleteBuffers(1, (const GLuint *)&scratch);
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   p_glDeleteBuffers(1, &buffer);
+   if (other)
+      wink_context_destroy(other);
+}
+
+/* A flush reads a mapping back only if the GPU may have written it since the
+ * last one did, whichever context flushes. */
+static void
+map_reads_back_once(wink_context *original, wink_surface *surface, GLuint prog, bool writable)
+{
+   const char *label = writable ? "idle read and write map" : "idle read map";
+   const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT |
+                            (writable ? GL_MAP_WRITE_BIT : 0);
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags);
+   const volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: map", label);
+   map_write_by_shader(prog, buffer);
+   p_glFinish();
+   wink_context *other = shared_context(original, label);
+   if (!mapped || !other)
+      return;
+   wink_make_current(other, surface, surface);
+   p_glFinish();
+   uint64_t before = gex_wgpu_persist_readbacks;
+   for (int i = 0; i < 8; ++i) {
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glFlush();
+      p_glMemoryBarrier(GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT);
+   }
+   CHECK(gex_wgpu_persist_readbacks == before, "%s: read back %u times", label,
+         (unsigned)(gex_wgpu_persist_readbacks - before));
+   CHECK(mapped[MAP_SHADER_WORD] == 17, "%s: holds %u", label, mapped[MAP_SHADER_WORD]);
+   map_write_by_shader(prog, buffer);
+   p_glFlush();
+   CHECK(gex_wgpu_persist_readbacks == before + 1, "%s: read back %u times after a dispatch",
+         label, (unsigned)(gex_wgpu_persist_readbacks - before));
+   CHECK(mapped[MAP_SHADER_WORD] == 34, "%s: holds %u after a dispatch", label,
+         mapped[MAP_SHADER_WORD]);
+   wink_make_current(original, surface, surface);
+   p_glDeleteBuffers(1, &buffer);
+   wink_context_destroy(other);
+}
+
+/* What the application writes goes to the buffer, and nothing around it: the
+ * shader's words lie between, and the mapping never saw them. */
+static void
+map_sends_only_writes(GLuint prog, bool unmaps)
+{
+   const char *label = unmaps ? "unmap after a shader's writes" : "map writes around a shader's";
+   const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags);
+   volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: map", label);
+   if (!mapped)
+      return;
+   map_write_by_shader(prog, buffer);
+   p_glFinish();
+   mapped[MAP_APP_WORD] = MAP_APP_VALUE;
+   mapped[MAP_LAST_WORD] = MAP_APP_VALUE;
+   if (unmaps)
+      p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   map_check_words(label, 17, MAP_APP_VALUE, MAP_APP_VALUE);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* A buffer a shader wrote, mapped to write some of it. */
+static void
+map_made_after_shader(GLuint prog)
+{
+   const char *label = "map made after a shader's writes";
+   const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags);
+   map_write_by_shader(prog, buffer);
+   volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: map", label);
+   if (!mapped)
+      return;
+   mapped[MAP_APP_WORD] = MAP_APP_VALUE;
+   map_check_words(label, 17, MAP_APP_VALUE, 0);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* A mapping that puts a word back to what it held before a shader changed it:
+ * a counter reset between frames. The write has to arrive although nothing
+ * about it looks new. */
+static void
+map_resets(GLuint prog, GLbitfield flags, bool changes_neighbours)
+{
+   const char *label = changes_neighbours ? "map reset between changed words" : "map reset";
+   const GLbitfield storage = flags & ~GL_MAP_FLUSH_EXPLICIT_BIT;
+   const bool coherent = flags & GL_MAP_COHERENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, storage);
+   volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: map 0x%x", label, flags);
+   for (uint32_t frame = 1; mapped && frame <= 4; ++frame) {
+      const uint32_t app = changes_neighbours ? frame : 0;
+      const uint32_t words[MAP_WORDS] = {0, app, 0, app};
+      for (unsigned i = 0; i < MAP_WORDS; ++i)
+         mapped[i] = words[i];
+      if (!coherent)
+         p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+      map_write_by_shader(prog, buffer);
+      if (!coherent)
+         p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+      p_glFinish();
+      map_check_words(label, 17, app, app);
+   }
+   /* And the same at the unmap, and by a mapping made after the shader ran. */
+   for (unsigned i = 0; mapped && i < MAP_WORDS; ++i)
+      mapped[i] = 0;
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   map_check_words(label, 0, 0, 0);
+   map_write_by_shader(prog, buffer);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   mapped = p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   for (unsigned i = 0; mapped && i < MAP_WORDS; ++i)
+      mapped[i] = 0;
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   map_write_by_shader(prog, buffer);
+   map_check_words(label, 17, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* The same through a mapping the application flushes itself. It writes before
+ * it has asked to see what the shader did, and asks before it flushes. */
+static void
+map_resets_flushed(GLuint prog, bool waits_on_fence)
+{
+   const char *label = waits_on_fence ? "flushed map reset after a fence" : "flushed map reset";
+   const GLbitfield storage = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, storage);
+   volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES,
+                         storage | GL_MAP_FLUSH_EXPLICIT_BIT);
+   CHECK(mapped, "%s: map", label);
+   for (unsigned frame = 0; mapped && frame < 3; ++frame) {
+      for (unsigned i = 0; i < MAP_WORDS; ++i)
+         mapped[i] = 0;
+      p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+      p_glFlushMappedBufferRange(GL_COPY_READ_BUFFER, 0, MAP_WORDS * 4);
+      map_check_words(label, 0, 0, 0);
+      map_write_by_shader(prog, buffer);
+      if (waits_on_fence) {
+         GLsync sync = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         p_glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 10000000000ull);
+         p_glDeleteSync(sync);
+      } else {
+         p_glFinish();
+      }
+   }
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* Transform feedback of an indexed draw, whose indices the driver reads to
+ * assemble it. A shader wrote them, and then the application may have. */
+static void
+map_of_captured_indices(void)
+{
+   const char *number = "#version 150 core\n"
+      "flat out uint number;\n"
+      "void main() { number=uint(gl_VertexID); gl_Position=vec4(0,0,0,1); }\n";
+   const char *varying = "number", *label = "captured indices";
+   const GLuint program = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER, number);
+   GLuint fill = compile(GL_COMPUTE_SHADER,
+      "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(std430, binding=0) buffer Data { uint values[]; };\n"
+      "void main() { values[0] += 17u; }\n");
+   const GLuint writer = p_glCreateProgram();
+   p_glAttachShader(writer, fill);
+   p_glLinkProgram(writer);
+   p_glDeleteShader(fill);
+   p_glAttachShader(program, shader);
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   p_glDeleteShader(shader);
+   const uint32_t first[4] = {0, 1, 2, 3};
+   GLuint vao, captured = map_storage(sizeof(first), GL_MAP_READ_BIT), indices;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(first), first, GL_DYNAMIC_DRAW);
+   uint32_t want[4] = {0, 1, 2, 3};
+   /* As made; a shader's; a shader's, looked at through a map; written
+    * through a map that reads too, and one that does not; a shader's again. */
+   static const GLbitfield maps[] = {0, 0, GL_MAP_READ_BIT, GL_MAP_READ_BIT | GL_MAP_WRITE_BIT,
+                                     GL_MAP_WRITE_BIT, 0};
+   for (uint32_t turn = 0; turn < sizeof(maps) / sizeof(maps[0]); ++turn) {
+      if (turn) {
+         map_write_by_shader(writer, indices);
+         p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+         want[0] += 17;
+      }
+      if (maps[turn]) {
+         uint32_t *mapped =
+            p_glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(want), maps[turn]);
+         CHECK(mapped, "%s: map 0x%x", label, maps[turn]);
+         for (uint32_t i = 0; mapped && (maps[turn] & GL_MAP_WRITE_BIT) && i < 4; ++i)
+            mapped[i] = want[i] = 10 * turn - i;
+         p_glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+      }
+      p_glUseProgram(program);
+      p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, captured);
+      p_glBeginTransformFeedback(GL_POINTS);
+      p_glDrawElements(GL_POINTS, 4, GL_UNSIGNED_INT, NULL);
+      p_glEndTransformFeedback();
+      p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+      uint32_t got[4] = {0};
+      p_glBindBuffer(GL_COPY_READ_BUFFER, captured);
+      p_glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof(got), got);
+      CHECK(!memcmp(got, want, sizeof(got)), "%s, turn %u: %u,%u,%u,%u, wanted %u,%u,%u,%u",
+            label, turn, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+   }
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &indices);
+   p_glDeleteBuffers(1, &captured);
+   p_glDeleteProgram(program);
+   p_glDeleteProgram(writer);
+}
+
+/* What common ways of writing a buffer cost a frame in submits and in reading
+ * the buffer back, when the GPU has written it once and when it never has.
+ * Either makes the frame wait, and nothing about the picture shows it. */
+enum { COST_BYTES = 256 * 1024, COST_WRITES = 16, COST_WRITE_BYTES = 64, COST_FRAMES = 4 };
+
+enum cost_writer { COST_GPU_NEVER, COST_GPU_COPY, COST_GPU_SHADER, COST_GPU_WRITERS };
+
+struct cost_case {
+   const char *label;
+   GLbitfield flags;       /* 0 for glBufferSubData */
+   bool idle;              /* the mapping stays, and nothing is written */
+   unsigned reads_back;    /* in the first frame: the driver keeps no copy of a
+                              buffer this large until it is mapped */
+};
+
+static void
+cost_frame(const struct cost_case *c, unsigned frame)
+{
+   uint32_t bytes[COST_WRITE_BYTES / 4];
+   for (unsigned i = 0; i < COST_WRITE_BYTES / 4; ++i)
+      bytes[i] = frame + i;
+   for (unsigned i = 0; !c->idle && i < COST_WRITES; ++i) {
+      const GLintptr at = (GLintptr)i * (COST_BYTES / COST_WRITES);
+      if (!c->flags) {
+         p_glBufferSubData(GL_COPY_READ_BUFFER, at, sizeof(bytes), bytes);
+         continue;
+      }
+      void *mapped = p_glMapBufferRange(GL_COPY_READ_BUFFER, at, sizeof(bytes), c->flags);
+      if (mapped)
+         memcpy(mapped, bytes, sizeof(bytes));
+      if (c->flags & GL_MAP_FLUSH_EXPLICIT_BIT)
+         p_glFlushMappedBufferRange(GL_COPY_READ_BUFFER, 0, sizeof(bytes));
+      p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   }
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glFinish();
+}
+
+static void
+map_cost(const struct cost_case *c, GLuint prog, enum cost_writer writer)
+{
+   static const char *const written[] = {"never written by the GPU", "after a copy",
+                                         "after a dispatch"};
+   const GLbitfield storage = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
+                              GL_MAP_COHERENT_BIT | GL_DYNAMIC_STORAGE_BIT;
+   uint32_t *data = calloc(1, COST_BYTES);
+   GLuint buffer, from;
+   p_glGenBuffers(1, &from);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, from);
+   p_glBufferStorage(GL_COPY_WRITE_BUFFER, COST_BYTES, data, 0);
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glBufferStorage(GL_COPY_READ_BUFFER, COST_BYTES, data, storage);
+   free(data);
+   if (c->idle)
+      CHECK(p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, COST_BYTES, c->flags), "%s: map",
+            c->label);
+   if (writer == COST_GPU_COPY)
+      p_glCopyBufferSubData(GL_COPY_WRITE_BUFFER, GL_COPY_READ_BUFFER, 0, 0, COST_BYTES);
+   if (writer == COST_GPU_SHADER)
+      map_write_by_shader(prog, buffer);
+   if (writer != COST_GPU_NEVER && c->idle)
+      p_glFinish();
+   for (unsigned frame = 0; frame < COST_FRAMES; ++frame) {
+      const uint64_t submits = gex_wgpu_queue_submits, reads = gex_wgpu_readbacks;
+      cost_frame(c, frame);
+      const unsigned submitted = (unsigned)(gex_wgpu_queue_submits - submits);
+      const unsigned read = (unsigned)(gex_wgpu_readbacks - reads);
+      const unsigned once = frame ? 0 : c->reads_back;
+      /* The frame's own, one to read back, and one for a copy before that. */
+      const unsigned most = 1 + once + (!frame && writer == COST_GPU_COPY && !c->idle);
+      CHECK(read == once && submitted <= most,
+            "%s, %s: frame %u took %u submits and %u readbacks, wanted at most %u and %u",
+            c->label, written[writer], frame, submitted, read, most, once);
+   }
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteBuffers(1, &from);
+}
+
+static void
+map_costs(GLuint prog)
+{
+   static const struct cost_case cases[] = {
+      {"write maps", GL_MAP_WRITE_BIT, false, 1},
+      {"unsynchronized write maps", GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT, false, 1},
+      {"flushed write maps",
+       GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT | GL_MAP_FLUSH_EXPLICIT_BIT, false, 1},
+      {"invalidating maps", GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT, false, 0},
+      {"glBufferSubData", 0, false, 0},
+      {"an idle write mapping",
+       GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT, true, 0},
+      {"an idle read mapping",
+       GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT, true, 0},
+   };
+   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+      for (unsigned writer = 0; writer < COST_GPU_WRITERS; ++writer)
+         map_cost(&cases[i], prog, writer);
+}
+
+/* A copy out of a mapped buffer, and a call that writes the buffer before the
+ * copy was submitted. The copy has the old bytes. */
+static void
+map_copies_before_update(GLuint prog, GLbitfield flags, bool clears)
+{
+   const char *label = clears ? "copy before a clear of a mapped buffer"
+                              : "copy before an update of a mapped buffer";
+   const uint32_t hundred = 100;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags | GL_DYNAMIC_STORAGE_BIT);
+   GLuint copy = map_storage(SHARED_MAP_BYTES, GL_MAP_READ_BIT);
+   map_write_by_shader(prog, copy); /* so the driver reads the copy from the GPU */
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: map 0x%x", label, flags);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, copy);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, MAP_WORDS * 4);
+   if (clears)
+      p_glClearBufferSubData(GL_COPY_READ_BUFFER, GL_R32UI, 0, 4, GL_RED_INTEGER,
+                             GL_UNSIGNED_INT, &hundred);
+   else
+      p_glBufferSubData(GL_COPY_READ_BUFFER, 0, 4, &hundred);
+   if (mapped)
+      mapped[MAP_WORDS] = MAP_APP_VALUE;
+   uint32_t copied = hundred, updated = 0;
+   p_glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, 4, &copied);
+   p_glGetBufferSubData(GL_COPY_READ_BUFFER, 0, 4, &updated);
+   CHECK(copied == 0 && updated == hundred, "%s (0x%x): the copy holds %u, the buffer %u",
+         label, flags, copied, updated);
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteBuffers(1, &copy);
+}
+
+/* A write of part of a buffer leaves what a shader wrote around it alone,
+ * however the part is written. */
+static void
+map_keeps_neighbours(GLuint prog)
+{
+   const char *label = "write beside a shader's";
+   const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_DYNAMIC_STORAGE_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags);
+   GLuint copy = map_storage(SHARED_MAP_BYTES, flags);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   /* The first write makes the driver keep a copy of the buffer. */
+   uint8_t byte = 1;
+   p_glBufferSubData(GL_COPY_READ_BUFFER, MAP_LAST_WORD * 4 + 1, 1, &byte);
+   map_write_by_shader(prog, buffer);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   byte = 2;
+   p_glBufferSubData(GL_COPY_READ_BUFFER, MAP_SHADER_WORD * 4 + 1, 1, &byte);
+   p_glBufferSubData(GL_COPY_READ_BUFFER, MAP_NEXT_SHADER_WORD * 4 + 1, 1, &byte);
+   map_check_words(label, 0x211, 0, 0x100);
+   uint32_t *mapped = p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, MAP_WORDS * 4, GL_MAP_WRITE_BIT);
+   CHECK(mapped, "%s: map", label);
+   if (mapped)
+      mapped[MAP_APP_WORD] = MAP_APP_VALUE;
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   map_check_words(label, 0x211, MAP_APP_VALUE, 0x100);
+   uint8_t *bytes = p_glMapBufferRange(GL_COPY_READ_BUFFER, MAP_LAST_WORD * 4 + 1, 2,
+                                       GL_MAP_READ_BIT | GL_MAP_WRITE_BIT);
+   CHECK(bytes && bytes[0] == 1 && bytes[1] == 0, "%s: an unaligned map", label);
+   if (bytes)
+      bytes[1] = 3;
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   map_check_words(label, 0x211, MAP_APP_VALUE, 0x30100);
+   /* Every byte but the first, through a copy that is not of whole words. */
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, copy);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 1, 1, MAP_WORDS * 4 - 1);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, copy);
+   uint32_t copied[MAP_WORDS] = {0};
+   p_glGetBufferSubData(GL_COPY_READ_BUFFER, 0, sizeof(copied), copied);
+   CHECK(copied[MAP_SHADER_WORD] == 0x200 && copied[MAP_NEXT_SHADER_WORD] == 0x211 &&
+         copied[MAP_APP_WORD] == MAP_APP_VALUE && copied[MAP_LAST_WORD] == 0x30100,
+         "%s: the copy holds %x,%x,%x,%x", label, copied[0], copied[1], copied[2], copied[3]);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteBuffers(1, &copy);
+}
+
+/* glBufferSubData or glClearBufferSubData into a mapped buffer, and a shader's
+ * write over it. */
+static void
+map_after_update(GLuint prog, bool clears)
+{
+   const char *label = clears ? "map of a buffer cleared by a call"
+                              : "map of a buffer updated by a call";
+   const GLbitfield storage = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, storage | GL_DYNAMIC_STORAGE_BIT);
+   const volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES,
+                         storage | GL_MAP_FLUSH_EXPLICIT_BIT);
+   CHECK(mapped, "%s: map", label);
+   if (!mapped)
+      return;
+   const uint32_t hundred = 100;
+   if (clears)
+      p_glClearBufferSubData(GL_COPY_READ_BUFFER, GL_R32UI, 0, MAP_WORDS * 4,
+                             GL_RED_INTEGER, GL_UNSIGNED_INT, &hundred);
+   else
+      p_glBufferSubData(GL_COPY_READ_BUFFER, MAP_SHADER_WORD * 4, 4, &hundred);
+   map_write_by_shader(prog, buffer);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   CHECK(mapped[MAP_SHADER_WORD] == 117, "%s: holds %u", label, mapped[MAP_SHADER_WORD]);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* A fragment shader's writes reach the mapping at the flush after the draw. */
+static void
+map_written_by_draw(void)
+{
+   const char *label = "map written by a draw";
+   const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags), vao;
+   const volatile uint32_t *mapped =
+      p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, flags);
+   CHECK(mapped, "%s: map", label);
+   GLuint prog = link_program(
+      "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 430 core\n"
+      "layout(std430, binding=0) buffer Data { uint values[]; };\n"
+      "layout(location=0) uniform uint value;\n"
+      "out vec4 color; void main() { values[0] = value; color=vec4(0,1,0,1); }\n", label);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glViewport(0, 0, W, H);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   for (unsigned i = 1; mapped && i <= 3; ++i) {
+      p_glUseProgram(prog);
+      p_glUniform1ui(0, i);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glFinish();
+      CHECK(mapped[0] == i, "%s: draw %u left %u", label, i, mapped[0]);
+   }
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(prog);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* A mapping that was written and never flushed leaves its bytes undefined. The
+ * next one writes the same value there, and that write has to arrive. */
+static void
+map_after_unflushed(GLuint prog)
+{
+   const uint32_t zeros[SHARED_MAP_BYTES / 4] = {0};
+   const GLbitfield flags = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
+                            GL_MAP_COHERENT_BIT;
+   GLuint buffer = map_storage(SHARED_MAP_BYTES, flags | GL_DYNAMIC_STORAGE_BIT);
+   p_glBufferSubData(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES, zeros);
+   for (unsigned i = 0; i < 2; ++i) {
+      volatile uint32_t *mapped =
+         p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, SHARED_MAP_BYTES,
+                            i ? flags : GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT);
+      CHECK(mapped, "map after an unflushed write: map %u", i);
+      if (mapped)
+         mapped[MAP_APP_WORD] = 5;
+      if (i == 0)
+         p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   }
+   map_write_by_shader(prog, buffer);
+   p_glFinish();
+   map_check_words("map after an unflushed write", 17, 5, 0);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+static void
+map_shared_with_shader(wink_context *original, wink_surface *surface)
+{
+   GLuint prog = map_writer_program();
+   map_keeps_unflushed(original, surface, prog, false);
+   map_keeps_unflushed(original, surface, prog, true);
+   map_reads_back_once(original, surface, prog, false);
+   map_reads_back_once(original, surface, prog, true);
+   map_sends_only_writes(prog, false);
+   map_sends_only_writes(prog, true);
+   map_made_after_shader(prog);
+   map_after_update(prog, false);
+   map_after_update(prog, true);
+   for (unsigned i = 0; i < 2; ++i) {
+      const GLbitfield written = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT;
+      map_resets(prog, written | GL_MAP_COHERENT_BIT, i);
+      map_resets(prog, written | GL_MAP_READ_BIT, i);
+   }
+   const GLbitfield coherent = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   for (unsigned clears = 0; clears < 2; ++clears) {
+      map_copies_before_update(prog, coherent, clears);
+      map_copies_before_update(prog, coherent | GL_MAP_READ_BIT, clears);
+   }
+   map_resets_flushed(prog, false);
+   map_resets_flushed(prog, true);
+   map_after_unflushed(prog);
+   map_keeps_neighbours(prog);
+   map_of_captured_indices();
+   map_written_by_draw();
+   map_costs(prog);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "map shared with a shader: context failed");
+   p_glDeleteProgram(prog);
+}
+
+#include "wink_map_model.h"
+
+static void
+map_model(wink_context *first, wink_context *other, wink_surface *surface, bool holds_batches)
+{
+   static struct model_run run;
+   run = (struct model_run){.surface = surface, .holds_batches = holds_batches};
+   wink_make_current(other, surface, surface);
+   run.contexts[1] = model_context(other);
+   wink_make_current(first, surface, surface);
+   run.contexts[0] = model_context(first);
+   model_held_writes(&run);
+   /* With both batches open, a submit by one context also clears the marks of
+    * what the other's uses (GEX_WGPU_SHARED_BATCH_BIT), which the random
+    * sequences run into. */
+   if (!holds_batches)
+      model_seeds(&run);
+   wink_make_current(other, surface, surface);
+   model_context_end(&run.contexts[1]);
+   wink_make_current(first, surface, surface);
+   model_context_end(&run.contexts[0]);
+}
+
+static void
+shared_map_coherence(wink_context *original, wink_surface *surface)
+{
+   static const struct shared_map_case cases[] = {
+      { "shared map made again", true, true, false, false },
+      { "shared map made again by a destroyed context", true, true, true, false },
+      { "shared map made by another context", false, true, false, false },
+      { "shared map drawn by another context", true, false, false, true },
+   };
+   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+      shared_map_writes(original, surface, &cases[i]);
+   GLint major = 0, minor = 0;
+   p_glGetIntegerv(GL_MAJOR_VERSION, &major);
+   p_glGetIntegerv(GL_MINOR_VERSION, &minor);
+   if (major * 10 + minor < 43)
+      return;
+   shared_map_reads(original, surface);
+   map_shared_with_shader(original, surface);
+   /* Once with a flush each time another context is made current, and once
+    * with what each has recorded left waiting. */
+   static const unsigned release[] = {0, WINK_CONTEXT_RELEASE_NONE};
+   for (unsigned i = 0; i < sizeof(release) / sizeof(release[0]); ++i) {
+      wink_context *first = shared_context_flags(original, release[i], "map model");
+      wink_context *other = shared_context_flags(original, release[i], "map model");
+      if (first && other)
+         map_model(first, other, surface, release[i] == WINK_CONTEXT_RELEASE_NONE);
+      wink_make_current(original, surface, surface);
+      wink_context_destroy(first);
+      wink_context_destroy(other);
+   }
 }
 
 static void
@@ -2684,12 +3576,14 @@ exercise(const char *label, int api, wink_surface *surface)
    }
 
    if (api == WINK_API_OPENGL_CORE) {
+      shared_map_coherence(ctx, surface);
       vertex_input_types();
       snorm_attachments();
       norm16_filtering();
       vertex_depth();
       raw_shadow_depth();
       layout_shapes();
+      shared_persistent_map(ctx, surface);
       buffer_read_sources();
    }
 
