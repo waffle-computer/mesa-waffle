@@ -135,6 +135,7 @@ note(const char *fmt, ...)
    X(void, TexStorage2DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean)) \
    X(void, TexStorage2D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))          \
    X(void, TexStorage3D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei))   \
+   X(void, GetTexImage, (GLenum, GLint, GLenum, GLenum, void *))                 \
    X(void, TextureView, (GLuint, GLenum, GLuint, GLenum, GLuint, GLuint, GLuint, GLuint)) \
    X(void, Scissor, (GLint, GLint, GLsizei, GLsizei))                         \
    X(void, BlitFramebuffer, (GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum)) \
@@ -2693,6 +2694,40 @@ norm16_readback(void)
    p_glDeleteTextures(2, textures);
 }
 
+/* Two textures are uploaded and the first one is read before anything else
+ * runs. The memory of textures deleted in an earlier round is reused, so a
+ * copy that misses the upload returns an earlier round's texels. */
+static void
+first_texture_readback(void)
+{
+   enum { ROUNDS = 16, WIDTH = 5, HEIGHT = 3 };
+   unsigned wrong = 0;
+   for (unsigned round = 1; round <= ROUNDS; ++round) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      for (unsigned i = 0; i < 2; ++i) {
+         float texels[WIDTH * HEIGHT];
+         for (unsigned t = 0; t < WIDTH * HEIGHT; ++t)
+            texels[t] = i ? 0.0f : (float)(round * 100 + t);
+         p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+         p_glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, WIDTH, HEIGHT, 0, GL_RED,
+                        GL_FLOAT, texels);
+      }
+      float read[WIDTH * HEIGHT] = {0};
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, read);
+      bool same = true;
+      for (unsigned t = 0; t < WIDTH * HEIGHT; ++t)
+         same &= read[t] == (float)(round * 100 + t);
+      wrong += !same;
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(wrong == 0, "first texture readback: %u of %u reads missed the upload",
+         wrong, (unsigned)ROUNDS);
+   CHECK(p_glGetError() == GL_NO_ERROR, "first texture readback: GL error");
+}
+
 static void
 mipmap_full_image(void)
 {
@@ -4137,6 +4172,7 @@ exercise(const char *label, int api, wink_surface *surface)
       vertex_input_types();
       snorm_attachments();
       norm16_filtering();
+      first_texture_readback();
       vertex_depth();
       raw_shadow_depth();
       layout_shapes();
