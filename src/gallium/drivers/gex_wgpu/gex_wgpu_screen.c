@@ -1949,6 +1949,8 @@ static_assert(GEX_WGPU_MAX_BUFFER_TEXTURES == GEX_WGPU_MAX_SAMPLERS,
 #define GEX_WGPU_CACHE_MAX_ENTRIES (2 * GEX_WGPU_MAX_SAMPLERS + 8)
 #define GEX_WGPU_BG_CACHE_SLOTS 1024
 #define GEX_WGPU_BG_CACHE_WAYS 4
+#define GEX_WGPU_IMAGE_VIEW_SETS 64
+#define GEX_WGPU_IMAGE_VIEW_WAYS 4
 #define GEX_WGPU_PIPELINE_CACHE_SLOTS 1024
 #define GEX_WGPU_PIPELINE_CACHE_WAYS 4
 #define GEX_WGPU_PIPELINE_KEY_MAX 4096
@@ -2952,6 +2954,17 @@ struct gex_wgpu_context {
       uint32_t level, layer;
    } attachment_views[32];
    unsigned attachment_view_next;
+   /* Shader image views, kept the same way (gex_wgpu_image_view) and found by
+    * hash. */
+   struct gex_wgpu_image_view {
+      WGPUTexture texture;
+      WGPUTextureView view;
+      uint64_t epoch;
+      WGPUTextureFormat format;
+      WGPUTextureViewDimension dimension;
+      uint32_t level, layer, layer_count;
+   } image_views[GEX_WGPU_IMAGE_VIEW_SETS][GEX_WGPU_IMAGE_VIEW_WAYS];
+   unsigned image_view_next;
    struct blitter_context *blitter;
    struct pipe_constant_buffer
       constant_buffers[MESA_SHADER_STAGES][GEX_WGPU_MAX_CONSTANT_BUFFERS];
@@ -7398,6 +7411,51 @@ gex_wgpu_attachment_view(struct gex_wgpu_context *ctx, WGPUTexture texture,
    *slot = (struct gex_wgpu_attachment_view){
       texture, view, epoch, desc->format, desc->dimension,
       desc->baseMipLevel, desc->baseArrayLayer};
+   return view;
+}
+
+/* A view of a shader image, which the caller owns a reference to. A draw or
+ * dispatch that made its own put a new handle in its bind group's key, so the
+ * cache never found that group again and kept it, and the views it names,
+ * until the slot was wanted. Kept like the attachment views above. */
+static WGPUTextureView
+gex_wgpu_image_view(struct gex_wgpu_context *ctx, WGPUTexture texture,
+                    const WGPUTextureViewDescriptor *desc)
+{
+   const uint64_t epoch = p_atomic_read(&gex_wgpu_texture_epoch);
+   const uint32_t key[] = {
+      (uint32_t)(uintptr_t)texture, desc->format, desc->dimension,
+      desc->baseMipLevel, desc->baseArrayLayer, desc->arrayLayerCount,
+   };
+   struct gex_wgpu_image_view *set =
+      ctx->image_views[_mesa_hash_data(key, sizeof(key)) %
+                       ARRAY_SIZE(ctx->image_views)];
+   struct gex_wgpu_image_view *slot = NULL;
+   for (unsigned way = 0; way < GEX_WGPU_IMAGE_VIEW_WAYS; ++way) {
+      struct gex_wgpu_image_view *e = &set[way];
+      if (!e->view || e->epoch != epoch) {
+         slot = e;
+         continue;
+      }
+      if (e->texture == texture && e->format == desc->format &&
+          e->dimension == desc->dimension && e->level == desc->baseMipLevel &&
+          e->layer == desc->baseArrayLayer &&
+          e->layer_count == desc->arrayLayerCount) {
+         wgpuTextureViewAddRef(e->view);
+         return e->view;
+      }
+   }
+   WGPUTextureView view = wgpuTextureCreateView(texture, desc);
+   if (!view)
+      return NULL;
+   if (!slot)
+      slot = &set[ctx->image_view_next++ % GEX_WGPU_IMAGE_VIEW_WAYS];
+   if (slot->view)
+      wgpuTextureViewRelease(slot->view);
+   *slot = (struct gex_wgpu_image_view){
+      texture, view, epoch, desc->format, desc->dimension,
+      desc->baseMipLevel, desc->baseArrayLayer, desc->arrayLayerCount};
+   wgpuTextureViewAddRef(view);
    return view;
 }
 
@@ -28143,7 +28201,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
          view_desc.baseArrayLayer = 0;
    }
    *out_view = gex_wgpu_image_view_fits(image_texture, &view_desc)
-      ? wgpuTextureCreateView(image_texture, &view_desc) : NULL;
+      ? gex_wgpu_image_view(ctx, image_texture, &view_desc) : NULL;
    if (!*out_view) {
       /* The view WebGPU would not make is a combination it does not express
        * -- a slice of a 3D texture bound as a non-layered image2D is one,
@@ -43346,7 +43404,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
       desc.baseMipLevel = 0;
       desc.baseArrayLayer = 0;
    }
-   *out_view = wgpuTextureCreateView(texture, &desc);
+   *out_view = gex_wgpu_image_view(ctx, texture, &desc);
    *owned = *out_view != NULL;
    return *out_view != NULL;
 }
@@ -52919,7 +52977,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          WGPUTextureView view =
             gex_wgpu_image_view_fits(image_texture, &desc)
-               ? wgpuTextureCreateView(image_texture, &desc) : NULL;
+               ? gex_wgpu_image_view(ctx, image_texture, &desc) : NULL;
          if (!view) {
             /* A view WebGPU will not make is a combination it cannot express
              * -- one slice of a 3D texture bound as a non-layered image2D is
@@ -54037,6 +54095,10 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i)
       if (ctx->attachment_views[i].view)
          wgpuTextureViewRelease(ctx->attachment_views[i].view);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->image_views); ++i)
+      for (unsigned way = 0; way < GEX_WGPU_IMAGE_VIEW_WAYS; ++way)
+         if (ctx->image_views[i][way].view)
+            wgpuTextureViewRelease(ctx->image_views[i][way].view);
    for (unsigned i = 0; i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
       pipe_so_target_reference(&ctx->so_targets[i], NULL);
    pipe_resource_reference(&ctx->uploaded_indices, NULL);

@@ -1109,6 +1109,54 @@ fragment_image_access(void)
    p_glDeleteTextures(2, images);
 }
 
+/* The same images drawn for long enough that a view made again for every draw
+ * runs the device out of objects. */
+#define IMAGE_DRAWS 4000
+
+static void
+repeated_image_draws(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(r32f, binding=0) readonly uniform image2D images[4];\n"
+      "out vec4 color;\n"
+      "#define AT(i) imageLoad(images[i], ivec2(0)).r\n"
+      "void main() { color=vec4(AT(0)+AT(3),AT(1),AT(2),1); }\n";
+   GLuint vao, images[4];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(4, images);
+   for (int i = 0; i < 4; ++i) {
+      const float value = 0.125f * (i + 1);
+      p_glBindTexture(GL_TEXTURE_2D, images[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 1, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_FLOAT, &value);
+      p_glBindImageTexture(i, images[i], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   }
+   GLuint prog = link_program(vs, fs, "repeated image draws");
+   p_glUseProgram(prog);
+   for (int i = 0; i < IMAGE_DRAWS; ++i)
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, 159, 64, 96), "repeated image draws: read %u,%u,%u,%u",
+         px[0], px[1], px[2], px[3]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "repeated image draws: context failed");
+   for (int i = 0; i < 4; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(4, images);
+}
+
 /* A buffer one context mapped persistently and a sharing context deleted. The
  * next flush of the first must not touch it. */
 #define SHARED_MAP_BYTES 4096
@@ -3648,8 +3696,10 @@ exercise(const char *label, int api, wink_surface *surface)
       vertex_depth();
       raw_shadow_depth();
       layout_shapes();
-      if (offers_shader_images())
+      if (offers_shader_images()) {
          fragment_image_access();
+         repeated_image_draws();
+      }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
    }
