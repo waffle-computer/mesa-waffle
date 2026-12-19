@@ -1064,6 +1064,73 @@ offers_shader_images(void)
    return major * 10 + minor >= 43;
 }
 
+/* With discard there is no render pass to copy a shader image back. Store
+ * just the middle texel. RGBA8 bytes (0, 0, 128, 63) encode 1.0f in R32F. */
+static void
+stage_image_alias(GLenum stage, const char *label)
+{
+   const char *position = "#version 430 core\n"
+      "void main() { gl_Position=vec4(0,0,0,1); }\n";
+   const char *fragment = "#version 430 core\n"
+      "out vec4 color; void main() { color=vec4(1); }\n";
+   const char *store = "#version 430 core\n"
+      "layout(rgba8, binding=0) writeonly uniform image2D dst;\n"
+      "void main() { gl_Position=vec4(0,0,0,1);"
+      " imageStore(dst,ivec2(1,0),vec4(0,0,128,63)/255.0); }\n";
+   const char *geometry = "#version 430 core\n"
+      "layout(points) in; layout(points, max_vertices=1) out;\n"
+      "layout(rgba8, binding=0) writeonly uniform image2D dst;\n"
+      "void main() { imageStore(dst,ivec2(1,0),vec4(0,0,128,63)/255.0);"
+      " gl_Position=gl_in[0].gl_Position; EmitVertex(); EndPrimitive(); }\n";
+   GLuint writer = link_program(stage == GL_VERTEX_SHADER ? store : position, fragment, label);
+   if (stage == GL_GEOMETRY_SHADER) {
+      GLuint gs = compile(stage, geometry);
+      p_glAttachShader(writer, gs);
+      p_glLinkProgram(writer);
+      p_glDeleteShader(gs);
+      GLint linked = 0;
+      p_glGetProgramiv(writer, GL_LINK_STATUS, &linked);
+      CHECK(linked, "%s: link failed", label);
+   }
+
+   GLuint vao, tex;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 3, 1);
+   const float initial[] = {0.25f, 0.5f, 0.75f};
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, GL_RED, GL_FLOAT, initial);
+   p_glBindImageTexture(0, tex, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(writer);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   float pixels[3] = {0};
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, pixels);
+   CHECK(pixels[0] == initial[0] && pixels[1] == 1.0f && pixels[2] == initial[2],
+         "%s: store left %g %g %g", label, pixels[0], pixels[1], pixels[2]);
+
+   /* A later pass must not replay the alias over a newer upload. */
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   const float newer = 2.0f;
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RED, GL_FLOAT, &newer);
+   GLuint draw = link_program(position, fragment, label);
+   p_glUseProgram(draw);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glFinish();
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, pixels);
+   CHECK(pixels[1] == newer, "%s: later draw left %g", label, pixels[1]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, &tex);
+   p_glDeleteProgram(writer);
+   p_glDeleteProgram(draw);
+}
+
 /* Two images declared plainly, so as far as the linker knows both are read
  * and written and either may alias the other. One is only loaded and the other
  * only stored, which is what the pipeline's shader module is built from. */
@@ -4602,6 +4669,8 @@ exercise(const char *label, int api, wink_surface *surface)
       raw_shadow_depth();
       layout_shapes();
       if (offers_shader_images()) {
+         stage_image_alias(GL_VERTEX_SHADER, "vertex alias");
+         stage_image_alias(GL_GEOMETRY_SHADER, "geometry alias");
          fragment_image_access();
          repeated_image_draws();
          norm16_view_targets();
