@@ -29585,7 +29585,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
                     "the device takes %u per stage)\n", storage_buffers,
                     screen->max_storage_buffers);
          }
-         return;
+         goto release_views;
       }
    }
    WGPUBindGroupLayoutDescriptor layout_desc =
@@ -29620,7 +29620,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       }
       wgpuBindGroupLayoutRelease(layout);
       wgpuPipelineLayoutRelease(pipeline_layout);
-      return;
+      goto release_views;
    }
    pipeline_desc.compute.module = compute_module;
    pipeline_desc.compute.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
