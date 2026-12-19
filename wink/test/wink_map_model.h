@@ -1097,11 +1097,12 @@ model_report(struct model_run *r, uint32_t seed, struct model_op *ops, unsigned 
  * does next makes the driver send bytes of its copy of the buffer, or replace
  * that with what the GPU has. A's draw still has to come before its write, and
  * A, and B once A has finished, have to see the write. */
-enum { MODEL_LAST_WORD = (MODEL_WORDS - 1) * 4, MODEL_HELD_OPS = 4, MODEL_AFTER_OPS = 5 };
+enum { MODEL_LAST_WORD = (MODEL_WORDS - 1) * 4, MODEL_HELD_OPS = 8, MODEL_AFTER_OPS = 5 };
 
 #define MODEL_HELD_DRAW {.kind = MODEL_DRAW_VERTICES, .length = 16, .waits = true}
-#define MODEL_HELD_WRITE                                                                  \
-   {.kind = MODEL_SUBDATA, .offset = 4, .length = 4, .value = 34, .waits = true}
+#define MODEL_HELD_WRITE_AT(at)                                                           \
+   {.kind = MODEL_SUBDATA, .offset = at, .length = 4, .value = 34, .waits = true}
+#define MODEL_HELD_WRITE MODEL_HELD_WRITE_AT(4)
 #define MODEL_HELD_SHADER                                                                 \
    {.kind = MODEL_ADD, .picks = 1, .pick = {4}, .value = 1, .waits = true},               \
    {.kind = MODEL_SERVER_BARRIER, .waits = true}
@@ -1119,6 +1120,14 @@ static const struct {
    {"A writes it and then copies into it", {
       MODEL_HELD_DRAW, MODEL_HELD_WRITE,
       {.kind = MODEL_COPY_IN, .offset = 4096, .length = 4, .to = 4096, .waits = true}}, 3},
+   /* B's map reads the buffer back between A's two writes. */
+   {"A writes it, B maps a word and A writes it again", {
+      MODEL_HELD_SHADER, MODEL_HELD_DRAW, MODEL_HELD_WRITE,
+      {.kind = MODEL_MAP, .ctx = 1, .offset = MODEL_LAST_WORD, .length = 4,
+       .flags = GL_MAP_WRITE_BIT},
+      {.kind = MODEL_UNMAP, .ctx = 1},
+      {.kind = MODEL_FINISH, .ctx = 1},
+      MODEL_HELD_WRITE_AT(8)}, 8},
 };
 
 static const struct model_op model_meanwhile[][3] = {
@@ -1185,6 +1194,52 @@ model_held_writes(struct model_run *r)
       model_end(r);
       CHECK(!r->m.failure[0], "%s in an open batch, B %s, then %s: %s",
             model_held[held].name, ways[way], model_then[then].name, r->m.failure);
+   }
+}
+
+/* One context draws from a buffer. The other one uses it too and submits, and
+ * the first then writes what its own draw, still not submitted, reads. */
+enum { MODEL_BOTH_OPS = 5 };
+static const struct {
+   bool immutable, large;
+   struct model_op ops[MODEL_BOTH_OPS];
+   unsigned count;
+} model_both_use[] = {
+   {true, true, {
+      {.kind = MODEL_COPY_OUT, .ctx = 1, .length = 4},
+      {.kind = MODEL_FRAME, .ctx = 1, .waits = true},
+      {.kind = MODEL_DRAW_INDICES, .offset = 12, .length = 4, .to = 12, .waits = true},
+      {.kind = MODEL_CLEAR_BYTES, .ctx = 1, .offset = 8189, .length = 3, .value = 17,
+       .waits = true},
+      {.kind = MODEL_SUBDATA, .offset = 12, .length = 8, .value = 17}}, 5},
+   {false, false, {
+      {.kind = MODEL_DRAW_STORE, .ctx = 1, .value = 34, .picks = 3, .pick = {6, 7, 8}},
+      {.kind = MODEL_FRAME, .ctx = 1, .waits = true},
+      {.kind = MODEL_DRAW_VERTICES, .offset = 8188, .length = 4, .to = 4, .waits = true},
+      {.kind = MODEL_ADD, .ctx = 1, .value = 1, .picks = 1, .pick = {3}, .waits = true},
+      {.kind = MODEL_SUBDATA, .offset = 8188, .length = 4, .value = 1}}, 5},
+   {false, false, {
+      {.kind = MODEL_DRAW_VERTICES, .offset = 4096, .length = 16, .to = 4096, .waits = true},
+      {.kind = MODEL_DRAW_VERTICES, .ctx = 1, .offset = 4092, .length = 16, .to = 8176,
+       .waits = true},
+      {.kind = MODEL_FENCE, .waits = true},
+      {.kind = MODEL_SUBDATA, .ctx = 1, .offset = 4096, .length = 16, .value = 1,
+       .waits = true}}, 4},
+   {true, true, {
+      {.kind = MODEL_DRAW_INDICES, .offset = 8188, .length = 4, .to = 20, .waits = true},
+      {.kind = MODEL_DRAW_STORE, .ctx = 1, .value = 2, .picks = 3, .pick = {2, 3, 4},
+       .waits = true},
+      {.kind = MODEL_SUBDATA, .offset = 8188, .length = 4, .value = 34}}, 3},
+};
+
+static void
+model_both_write(struct model_run *r)
+{
+   for (unsigned i = 0; i < MODEL_COUNT(model_both_use); ++i) {
+      model_start(r, model_both_use[i].immutable | model_both_use[i].large << 2);
+      model_run_all(r, model_both_use[i].ops, model_both_use[i].count);
+      model_end(r);
+      CHECK(!r->m.failure[0], "both contexts use a buffer, sequence %u: %s", i, r->m.failure);
    }
 }
 

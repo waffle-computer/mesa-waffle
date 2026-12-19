@@ -2392,6 +2392,94 @@ map_after_unflushed(GLuint prog)
    p_glDeleteBuffers(1, &buffer);
 }
 
+enum { IDLE_DRAWS_FIRST, IDLE_DRAWS_LAST, IDLE_ORDERS };
+/* Wink keeps its own copy of small buffers and writes those another way. */
+enum { SMALL_BUFFER_BYTES = 4, LARGE_BUFFER_BYTES = 128 << 10 };
+
+/* A red point at the centre, its color from the first texel of `buffer`. */
+static void
+draw_colored_point(GLuint prog, GLuint vao, GLuint buffer, bool center)
+{
+   if (center) {
+      p_glClearColor(0, 0, 0, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+   }
+   p_glViewport(0, 0, center ? W : 8, center ? H : 8);
+   p_glBindVertexArray(vao);
+   p_glUseProgram(prog);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffer);
+   const GLuint color = p_glGetAttribLocation(prog, "color");
+   p_glVertexAttribPointer(color, 4, GL_UNSIGNED_BYTE, GL_TRUE, 4, NULL);
+   p_glEnableVertexAttribArray(color);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+}
+
+/* Two contexts with work recorded that uses one buffer, neither flushed as the
+ * other is made current. One submits; the other's next write to the buffer
+ * still comes after its own draw. */
+static void
+open_batches_share_buffer(wink_context *original, wink_surface *surface)
+{
+   static const char *const order[IDLE_ORDERS] = {"the other drew first", "the other drew last"};
+   static const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255};
+   const GLuint prog = link_program(
+      "#version 150 core\nin vec4 color; out vec4 shown;\n"
+      "void main() { shown = color; gl_Position = vec4(0.001, 0.001, 0, 1); }\n",
+      "#version 150 core\nin vec4 shown; out vec4 color; void main() { color = shown; }\n",
+      "open batches share a buffer");
+   wink_context *contexts[2];
+   GLuint vao[2];
+   unsigned created = 0;
+   uint8_t *bytes = calloc(1, LARGE_BUFFER_BYTES);
+   CHECK(bytes, "open batches share a buffer: allocation failed");
+   if (!bytes)
+      goto cleanup;
+   for (; created < 2; ++created) {
+      contexts[created] = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE,
+                                               "open batches share a buffer");
+      if (!contexts[created])
+         goto cleanup;
+      wink_make_current(contexts[created], surface, surface);
+      p_glGenVertexArrays(1, &vao[created]);
+   }
+   memcpy(bytes, red, sizeof(red));
+   for (unsigned i = 0; i < IDLE_ORDERS * 2; ++i) {
+      const GLsizeiptr size = i < IDLE_ORDERS ? SMALL_BUFFER_BYTES : LARGE_BUFFER_BYTES;
+      GLuint buffer;
+      uint8_t px[4];
+      const unsigned first = i % IDLE_ORDERS == IDLE_DRAWS_FIRST;
+      wink_make_current(contexts[0], surface, surface);
+      p_glGenBuffers(1, &buffer);
+      p_glBindBuffer(GL_ARRAY_BUFFER, buffer);
+      p_glBufferData(GL_ARRAY_BUFFER, size, bytes, GL_STATIC_DRAW);
+      p_glFinish();
+      for (unsigned turn = 0; turn < 2; ++turn) {
+         const unsigned who = turn ^ first;
+         wink_make_current(contexts[who], surface, surface);
+         draw_colored_point(prog, vao[who], buffer, who == 0);
+      }
+      wink_make_current(contexts[1], surface, surface);
+      p_glFinish();
+      wink_make_current(contexts[0], surface, surface);
+      p_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(green), green);
+      read_center(px, W, H);
+      CHECK(near(px, 255, 0, 0), "open batches share a buffer of %d bytes, %s: drew %u,%u,%u, wanted 255,0,0",
+            (int)size, order[i % IDLE_ORDERS], px[0], px[1], px[2]);
+      p_glDeleteBuffers(1, &buffer);
+   }
+cleanup:
+   for (unsigned i = 0; i < created; ++i) {
+      wink_make_current(contexts[i], surface, surface);
+      p_glDeleteVertexArrays(1, &vao[i]);
+      CHECK(p_glGetError() == GL_NO_ERROR, "open batches share a buffer: GL error");
+   }
+   wink_make_current(original, surface, surface);
+   for (unsigned i = 0; i < created; ++i)
+      wink_context_destroy(contexts[i]);
+   p_glDeleteProgram(prog);
+   free(bytes);
+}
+
 static void
 map_shared_with_shader(wink_context *original, wink_surface *surface)
 {
@@ -2439,11 +2527,8 @@ map_model(wink_context *first, wink_context *other, wink_surface *surface, bool 
    wink_make_current(first, surface, surface);
    run.contexts[0] = model_context(first);
    model_held_writes(&run);
-   /* With both batches open, a submit by one context also clears the marks of
-    * what the other's uses (GEX_WGPU_SHARED_BATCH_BIT), which the random
-    * sequences run into. */
-   if (!holds_batches)
-      model_seeds(&run);
+   model_both_write(&run);
+   model_seeds(&run);
    wink_make_current(other, surface, surface);
    model_context_end(&run.contexts[1]);
    wink_make_current(first, surface, surface);
@@ -4169,6 +4254,7 @@ exercise(const char *label, int api, wink_surface *surface)
 
    if (api == WINK_API_OPENGL_CORE) {
       shared_map_coherence(ctx, surface);
+      open_batches_share_buffer(ctx, surface);
       vertex_input_types();
       snorm_attachments();
       norm16_filtering();

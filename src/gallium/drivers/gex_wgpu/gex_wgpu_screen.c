@@ -3150,8 +3150,7 @@ struct gex_wgpu_context {
    bool batch_touched_overflowed;
    /* The buffers the pending batch may write, for the shadows its submit
     * leaves behind the device (gex_wgpu_batch_writes). Their own references:
-    * with a shared batch_bit, batch_touched may be another context's to
-    * hold. */
+    * batch_touched may have had no room for one. */
    struct gex_wgpu_batch_write {
       struct pipe_resource *resource;
       /* Whether the shadow was given all the bytes, or any, and shadow_reads
@@ -3166,9 +3165,11 @@ struct gex_wgpu_context {
    /* Moves each time the touched list is let go of. */
    uint64_t batch_serial;
    /* This context's bit in a resource's in_batch and staged_by and a buffer
-    * version's readers. A screen driven from one thread gives each context
-    * its own; otherwise every context shares GEX_WGPU_SHARED_BATCH_BIT, and
-    * one context's submit clears them all, as a single flag did. */
+    * version's readers. Past 31 live contexts the rest share
+    * GEX_WGPU_SHARED_BATCH_BIT, which any of them clears for all: their
+    * batches are taken to use everything (gex_wgpu_batch_conflicts).
+    * Setting and clearing bits is not atomic: the frontend runs the driver
+    * on one thread at a time, as Wink does. */
    uint32_t batch_bit;
    /* gex_wgpu_batch_touch_range is touching: the range is noted by it. */
    bool touch_ranged;
@@ -20123,7 +20124,10 @@ gex_wgpu_batch_touch(struct gex_wgpu_context *ctx,
    /* Read with no known extent: all of it. */
    if (!ctx->touch_ranged && gex_wgpu_ranges_on())
       gex->read_whole |= ctx->batch_bit;
-   if (gex->in_batch & ctx->batch_bit)
+   /* Another context that shares the bit may have set it, and does not hold
+    * the resource for this one. */
+   if ((gex->in_batch & ctx->batch_bit) &&
+       ctx->batch_bit != GEX_WGPU_SHARED_BATCH_BIT)
       return;
    if (ctx->batch_touched_count >= ARRAY_SIZE(ctx->batch_touched)) {
       /* Nowhere left to hold a reference, so the batch can no longer promise
@@ -20175,6 +20179,7 @@ gex_wgpu_batch_conflicts(struct gex_wgpu_context *ctx,
     * error. Overflow has to mean "assume everything conflicts". */
    return ctx->pending_encoder &&
           (!resource || ctx->batch_touched_overflowed ||
+           ctx->batch_bit == GEX_WGPU_SHARED_BATCH_BIT ||
            (gex_resource(resource)->in_batch & ctx->batch_bit));
 }
 
@@ -22744,8 +22749,8 @@ gex_wgpu_subdata_rename(struct gex_wgpu_context *ctx,
        resource->target != PIPE_BUFFER || !gex->buffer ||
        (uint64_t)offset + size > resource->width0)
       return gex_wgpu_refuse_rename(GEX_WGPU_NORENAME_OTHER);
-   /* Versions are shared out by the contexts' pending batches, which only a
-    * screen driven from one thread can tell apart; elsewhere one context. */
+   /* Nothing locks the versions, so only a screen that promises one thread
+    * shares them out between contexts; elsewhere one context. */
    if (screen->one_thread ? screen->batch_bit_shared != 0
                           : screen->live_contexts > 1)
       return gex_wgpu_refuse_rename(GEX_WGPU_NORENAME_CONTEXTS);
@@ -54547,12 +54552,10 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
       simple_mtx_lock(&gex->cache_lock);
       --gex->live_contexts;
       struct gex_wgpu_context *dying = (struct gex_wgpu_context *)pipe;
-      if (dying->batch_bit == GEX_WGPU_SHARED_BATCH_BIT) {
-         if (gex->one_thread)
-            --gex->batch_bit_shared;
-      } else {
+      if (dying->batch_bit == GEX_WGPU_SHARED_BATCH_BIT)
+         --gex->batch_bit_shared;
+      else
          gex->batch_bits_used &= ~dying->batch_bit;
-      }
       simple_mtx_unlock(&gex->cache_lock);
    }
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
@@ -54703,13 +54706,12 @@ gex_wgpu_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
       simple_mtx_lock(&gex->cache_lock);
       const uint32_t free_bits =
          ~gex->batch_bits_used & ~GEX_WGPU_SHARED_BATCH_BIT;
-      if (gex->one_thread && free_bits) {
+      if (free_bits) {
          ctx->batch_bit = free_bits & -free_bits;
          gex->batch_bits_used |= ctx->batch_bit;
       } else {
          ctx->batch_bit = GEX_WGPU_SHARED_BATCH_BIT;
-         if (gex->one_thread)
-            ++gex->batch_bit_shared;
+         ++gex->batch_bit_shared;
       }
       simple_mtx_unlock(&gex->cache_lock);
    }
