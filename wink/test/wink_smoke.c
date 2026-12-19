@@ -2257,6 +2257,63 @@ map_copies_before_update(GLuint prog, GLbitfield flags, bool clears)
    p_glDeleteBuffers(1, &copy);
 }
 
+/* OpenGL 4.6 section 6.3 leaves overlapping operations undefined for an
+ * unsynchronized map. Wink goes further: writing a different word through
+ * the map preserves the order of an earlier draw and update. */
+static void
+map_over_update(void)
+{
+   const char *label = "unsynchronized map after a draw and an update";
+   /* Too big for the driver to give it new storage for a small update. */
+   const GLsizeiptr size = 128 << 10;
+   const uint32_t before = 5, after = 100;
+   const GLbitfield storage = GL_MAP_READ_BIT | GL_MAP_WRITE_BIT | GL_DYNAMIC_STORAGE_BIT;
+   GLuint buffer = map_storage(size, storage);
+   GLuint copy = map_storage(SHARED_MAP_BYTES, storage);
+   GLuint prog = link_program(
+      "#version 430 core\n"
+      "layout(location=0) in uint value; flat out uint passed;\n"
+      "void main() { passed = value; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 430 core\n"
+      "layout(std430, binding=0) buffer Data { uint values[]; };\n"
+      "flat in uint passed; void main() { values[0] = passed; }\n", label);
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffer);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, copy);
+   /* A write that is not of whole words makes the driver keep a copy. */
+   p_glBufferSubData(GL_COPY_READ_BUFFER, MAP_LAST_WORD * 4 + 1, 1, &before);
+   p_glBufferSubData(GL_COPY_READ_BUFFER, 0, 4, &before);
+   p_glFinish();
+   p_glUseProgram(prog);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, copy);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffer);
+   p_glVertexAttribIPointer(0, 1, GL_UNSIGNED_INT, 4, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glBufferSubData(GL_COPY_READ_BUFFER, 0, 4, &after);
+   uint32_t *mapped = p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, size,
+                                         GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+   CHECK(mapped, "%s: map", label);
+   if (mapped)
+      mapped[MAP_APP_WORD] = MAP_APP_VALUE;
+   p_glUnmapBuffer(GL_COPY_READ_BUFFER);
+   uint32_t read = 0, updated = 0, written = 0;
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   p_glGetBufferSubData(GL_COPY_WRITE_BUFFER, 0, 4, &read);
+   p_glGetBufferSubData(GL_COPY_READ_BUFFER, 0, 4, &updated);
+   p_glGetBufferSubData(GL_COPY_READ_BUFFER, MAP_APP_WORD * 4, 4, &written);
+   CHECK(read == before && updated == after && written == MAP_APP_VALUE,
+         "%s: it read %u, and the buffer holds %u and %u", label, read, updated, written);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteBuffers(1, &copy);
+}
+
 /* A write of part of a buffer leaves what a shader wrote around it alone,
  * however the part is written. */
 static void
@@ -2506,6 +2563,7 @@ map_shared_with_shader(wink_context *original, wink_surface *surface)
    map_resets_flushed(prog, false);
    map_resets_flushed(prog, true);
    map_after_unflushed(prog);
+   map_over_update();
    map_keeps_neighbours(prog);
    map_of_captured_indices();
    map_written_by_draw();

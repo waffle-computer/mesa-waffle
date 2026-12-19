@@ -26123,6 +26123,14 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
    const bool takes_nothing =
       overwrites_whole_range && !(usage & PIPE_MAP_PERSISTENT) &&
       (((uint32_t)box->x | (uint32_t)box->width) & 3u) == 0;
+   /* The unmap sends the whole range from the shadow, ahead of the batch. An
+    * unsynchronized map does not submit the batch there, and what the batch
+    * writes is in the shadow already: a draw recorded before that write would
+    * see it. */
+   if (!takes_nothing && (usage & PIPE_MAP_WRITE) &&
+       (usage & PIPE_MAP_UNSYNCHRONIZED) && gex->ahead_writes &&
+       gex_wgpu_batch_conflicts(ctx, resource))
+      gex_wgpu_submit_pending(ctx);
    if (!gex->shadow) {
       if (usage & PIPE_MAP_READ) ++gex_wgpu_shadow_cause_read;
       else if (resource->bind &
