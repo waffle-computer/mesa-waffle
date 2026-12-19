@@ -160,6 +160,11 @@ note(const char *fmt, ...)
    X(void, ColorPointer, (GLint, GLenum, GLsizei, const void *))                 \
    X(void, BlendFunc, (GLenum, GLenum))                                          \
    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                        \
+   X(void, GenQueries, (GLsizei, GLuint *))                                  \
+   X(void, DeleteQueries, (GLsizei, const GLuint *))                         \
+   X(void, BeginQuery, (GLenum, GLuint))                                     \
+   X(void, EndQuery, (GLenum))                                               \
+   X(void, GetQueryObjectuiv, (GLuint, GLenum, GLuint *))                    \
    X(GLint, GetAttribLocation, (GLuint, const GLchar *))                         \
    X(void, Uniform1i, (GLint, GLint))                                           \
    X(void, Uniform1ui, (GLint, GLuint))                                        \
@@ -1109,6 +1114,199 @@ fragment_image_access(void)
    p_glDeleteProgram(shown);
    p_glDeleteVertexArrays(1, &vao);
    p_glDeleteTextures(2, images);
+}
+
+/* Images in a format WebGPU cannot store, so each is written through a buffer
+ * and found by a description the driver passes beside it. Every draw has to get
+ * the description of its own images, whatever the draws around it bind. */
+static GLuint
+packed_image(GLsizei width, const float *fill)
+{
+   static float texels[200 * 4 * 3];
+   GLuint image;
+   for (int i = 0; i < width * 4 * 3; ++i)
+      texels[i] = fill[i % 3];
+   p_glGenTextures(1, &image);
+   p_glBindTexture(GL_TEXTURE_2D, image);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R11F_G11F_B10F, width, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, 4, GL_RGB, GL_FLOAT, texels);
+   return image;
+}
+
+static void
+check_packed_texel(const char *what, GLuint show, GLuint image, int x, int y,
+                   int r, int g, int b)
+{
+   uint8_t px[4];
+   p_glBindTexture(GL_TEXTURE_2D, image);
+   p_glUseProgram(show);
+   p_glUniform4f(p_glGetUniformLocation(show, "at"), x, y, 0, 0);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   read_center(px, W, H);
+   CHECK(near(px, r, g, b), "packed images: %s holds %u,%u,%u, wanted %d,%d,%d",
+         what, px[0], px[1], px[2], r, g, b);
+}
+
+static void
+packed_image_headers(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=0) uniform image2D image;\n"
+      "uniform vec4 value; out vec4 color;\n"
+      "void main() { color=imageLoad(image, ivec2(1));\n"
+      "imageStore(image, ivec2(2), value); }\n";
+   const char *pair = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=0) writeonly uniform image2D none;\n"
+      "layout(r11f_g11f_b10f, binding=1) writeonly uniform image2D image;\n"
+      "out vec4 color;\n"
+      "void main() { color=vec4(0); imageStore(none, ivec2(2), vec4(1));\n"
+      "imageStore(image, ivec2(2), vec4(0,0,1,0)); }\n";
+   const char *show = "#version 150 core\n"
+      "uniform sampler2D tex; uniform vec4 at; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(tex,ivec2(at.xy),0).rgb,1); }\n";
+   const float gray[3] = {0.5f, 0.5f, 0.5f};
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   const GLuint small = packed_image(4, gray), wide = packed_image(200, gray);
+   const GLuint lone = packed_image(200, gray);
+   const GLuint prog = link_program(vs, fs, "packed images: two draws");
+   const GLuint both = link_program(vs, pair, "packed images: one unbound");
+   const GLuint shown = link_program(vs, show, "packed images: stored value");
+   const GLint value = p_glGetUniformLocation(prog, "value");
+
+   p_glUseProgram(prog);
+   p_glBindImageTexture(0, small, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R11F_G11F_B10F);
+   p_glUniform4f(value, 1, 0, 0, 0);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindImageTexture(0, wide, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R11F_G11F_B10F);
+   p_glUniform4f(value, 0, 1, 0, 0);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   check_packed_texel("the first draw's image", shown, small, 2, 2, 255, 0, 0);
+   check_packed_texel("the second draw's image", shown, wide, 2, 2, 0, 255, 0);
+
+   p_glUseProgram(both);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R11F_G11F_B10F);
+   p_glBindImageTexture(1, lone, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R11F_G11F_B10F);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   check_packed_texel("an image beside an unbound one", shown, lone, 2, 2, 0, 0, 255);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "packed images: context failed");
+   for (int i = 0; i < 2; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteProgram(both);
+   p_glDeleteProgram(shown);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, &small);
+   p_glDeleteTextures(1, &wide);
+   p_glDeleteTextures(1, &lone);
+}
+
+/* Draws that only write such images, and so have nothing else to make them
+ * part ways: ones over images of different sizes, programs taking turns over
+ * the same images, and a stage reading one while the next writes another. */
+extern uint64_t gex_wgpu_packed_header_writes;
+
+static void
+packed_image_switches(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *load_vs = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=0) readonly uniform image2D source;\n"
+      "flat out vec4 held;\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "held=imageLoad(source, ivec2(2)); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *one = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=0) writeonly uniform image2D image;\n"
+      "uniform vec4 value; out vec4 color;\n"
+      "void main() { color=vec4(0); imageStore(image, ivec2(2), value); }\n";
+   const char *two = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=0) writeonly uniform image2D image;\n"
+      "layout(r11f_g11f_b10f, binding=1) writeonly uniform image2D other;\n"
+      "uniform vec4 value; out vec4 color;\n"
+      "void main() { color=vec4(0); imageStore(image, ivec2(2), value);\n"
+      "imageStore(other, ivec2(2), value); }\n";
+   const char *store = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=1) writeonly uniform image2D into;\n"
+      "flat in vec4 held; out vec4 color;\n"
+      "void main() { color=vec4(0); imageStore(into, ivec2(2), held.brga); }\n";
+   const char *show = "#version 150 core\n"
+      "uniform sampler2D tex; uniform vec4 at; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(tex,ivec2(at.xy),0).rgb,1); }\n";
+   enum { TURNS = 20 };
+   const float gray[3] = {0.5f, 0.5f, 0.5f};
+   GLuint vao, query, generated = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenQueries(1, &query);
+   const GLuint small = packed_image(4, gray), wide = packed_image(200, gray);
+   const GLuint progs[2] = {link_program(vs, one, "packed images: one"),
+                            link_program(vs, two, "packed images: two")};
+   const GLuint across = link_program(load_vs, store, "packed images: both stages");
+   const GLuint shown = link_program(vs, show, "packed images: stored value");
+   const GLint value = p_glGetUniformLocation(progs[0], "value");
+
+   p_glUseProgram(progs[0]);
+   p_glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+   for (int i = 0; i < 3; ++i) {
+      p_glBindImageTexture(0, i == 1 ? wide : small, 0, GL_FALSE, 0,
+                           GL_WRITE_ONLY, GL_R11F_G11F_B10F);
+      p_glUniform4f(value, i == 0, i == 1, i == 2, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glEndQuery(GL_PRIMITIVES_GENERATED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &generated);
+   CHECK(generated == 3, "packed images: 3 draws made %u primitives", generated);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   check_packed_texel("the write-only second draw's image", shown, wide, 2, 2, 0, 255, 0);
+   check_packed_texel("the write-only third draw's image", shown, small, 2, 2, 0, 0, 255);
+
+   p_glBindImageTexture(1, wide, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R11F_G11F_B10F);
+   const uint64_t before = gex_wgpu_packed_header_writes;
+   for (int i = 0; i < TURNS; ++i) {
+      p_glUseProgram(progs[i & 1]);
+      p_glUniform4f(p_glGetUniformLocation(progs[i & 1], "value"), 1, 1, 0, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   const unsigned writes = (unsigned)(gex_wgpu_packed_header_writes - before);
+   CHECK(writes <= 1, "packed images: %d draws over the same images described "
+         "them %u times", TURNS, writes);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   check_packed_texel("an image of two programs", shown, small, 2, 2, 255, 255, 0);
+   check_packed_texel("an image of the second program", shown, wide, 2, 2, 255, 255, 0);
+
+   p_glBindImageTexture(0, small, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R11F_G11F_B10F);
+   p_glUseProgram(across);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   check_packed_texel("an image written with what the vertex stage read", shown,
+                      wide, 2, 2, 0, 255, 255);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "packed image switches: context failed");
+   for (int i = 0; i < 2; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteQueries(1, &query);
+   p_glDeleteProgram(progs[0]);
+   p_glDeleteProgram(progs[1]);
+   p_glDeleteProgram(across);
+   p_glDeleteProgram(shown);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, &small);
+   p_glDeleteTextures(1, &wide);
 }
 
 /* The same images drawn for long enough that a view made again for every draw
@@ -3787,6 +3985,8 @@ exercise(const char *label, int api, wink_surface *surface)
          fragment_image_access();
          repeated_image_draws();
          norm16_view_targets();
+         packed_image_headers();
+         packed_image_switches();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
