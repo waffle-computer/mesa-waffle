@@ -186,7 +186,9 @@ WINK_EXPORT void *wink_get_proc_address(const char *name);
  * this never suspends and pacing is the caller's (requestAnimationFrame).
  * With WINK_INIT_GL_ON_MAIN_THREAD the swap is queued behind the frame and
  * paced on the main thread instead, and this waits for the frame before it:
- * at most two in flight. */
+ * at most two in flight.
+ * On Waffle, a swap that returns WINK_OK is on its way to the window without
+ * a turn of any event loop, and only a newer frame can take its place. */
 WINK_EXPORT int wink_swap_buffers(wink_surface *surface);
 
 /* How each swap of this surface waits: for `interval` animation frames, or
@@ -194,7 +196,10 @@ WINK_EXPORT int wink_swap_buffers(wink_surface *surface);
  * and what a loop that never returns to the browser needs. On the owning
  * thread that suspends through JSPI, like a readback. WINK_SWAP_UNPACED
  * never waits; it is the default, except with WINK_INIT_GL_ON_MAIN_THREAD,
- * where the main thread paces with a default of 1 and UNPACED means 0. */
+ * where the main thread paces with a default of 1 and UNPACED means 0.
+ * On Waffle, with 1 or more a swap first waits until the window has shown the
+ * frame before it, for at most a second, as a hidden window shows none. With
+ * 0 or UNPACED it does not wait for the window, and the newest frame wins. */
 #define WINK_SWAP_UNPACED (-1)
 WINK_EXPORT int wink_swap_interval(wink_surface *surface, int interval);
 

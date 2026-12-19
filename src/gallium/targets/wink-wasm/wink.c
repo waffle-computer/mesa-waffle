@@ -1757,6 +1757,10 @@ swap_here(wink_surface *s)
 #endif
 
 #ifdef __wasi__
+   /* The frame before this one is shown first. Without an interval this one
+    * replaces it if it still waits. */
+   if (s->swap_interval > 0)
+      wink_waffle_wait_shown(s->canvas);
    WinkWaffleSwapResult sw = wink_waffle_swap_surface(
       wink.device, s->canvas, s->waffle_format, from, s->width, s->height, s->opaque,
       &s->configured, &s->configure_confirmed);
@@ -1768,7 +1772,7 @@ swap_here(wink_surface *s)
          wink.device, s->canvas, s->waffle_format, from, s->width, s->height, s->opaque,
          &s->configured, &s->configure_confirmed);
    }
-   if (sw == WINK_WAFFLE_SWAP_OK || sw == WINK_WAFFLE_SWAP_TIMEOUT)
+   if (sw == WINK_WAFFLE_SWAP_OK)
       return WINK_OK;
    if (sw == WINK_WAFFLE_SWAP_DEVICE_LOST || wink_device_lost())
       return WINK_ERROR_DEVICE_LOST;
