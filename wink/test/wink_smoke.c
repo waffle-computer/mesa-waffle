@@ -2709,6 +2709,228 @@ store_without_rasterization(void)
    p_glDisable(GL_RASTERIZER_DISCARD);
 }
 
+/* Pack four half-float values (two per float32 texel) into a GL_RG32F pair. */
+static void
+pack_half4_to_rg32f(const uint16_t h[4], float out[2])
+{
+   const uint32_t words[2] = {
+      (uint32_t)h[0] | ((uint32_t)h[1] << 16),
+      (uint32_t)h[2] | ((uint32_t)h[3] << 16),
+   };
+   memcpy(out, words, sizeof(words));
+}
+
+static void
+fill_rg32f_mip(GLenum target, GLint level, GLsizei w, GLsizei h,
+               GLint layer, const uint16_t halfs[4])
+{
+   float texel[2];
+   pack_half4_to_rg32f(halfs, texel);
+   float buf[16 * 16 * 2];
+   const int count = w * h;
+   for (int i = 0; i < count; ++i) {
+      buf[i * 2] = texel[0];
+      buf[i * 2 + 1] = texel[1];
+   }
+   if (target == GL_TEXTURE_2D) {
+      p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, w, h,
+                        GL_RG, GL_FLOAT, buf);
+      return;
+   }
+   p_glTexSubImage3D(target, level, 0, 0, layer, w, h, 1,
+                     GL_RG, GL_FLOAT, buf);
+}
+
+static void
+check_reinterpret_lod(GLuint prog, GLint lod_loc, GLint alpha_loc, int lod,
+                      const int want[4], const char *label)
+{
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(prog);
+   p_glUniform1i(lod_loc, lod);
+   p_glUniform1i(alpha_loc, 0);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t rgb[4];
+   read_center(rgb, W, H);
+   p_glUniform1i(alpha_loc, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t alpha_px[4];
+   read_center(alpha_px, W, H);
+   const int ok = near(rgb, want[0], want[1], want[2]) &&
+                  abs((int)alpha_px[0] - want[3]) <= 2;
+   CHECK(ok, "multimip reinterpret %s lod %d read %u,%u,%u,%u, wanted %d,%d,%d,%d",
+         label, lod, rgb[0], rgb[1], rgb[2], alpha_px[0],
+         want[0], want[1], want[2], want[3]);
+}
+
+/* Multi-mip cross-class sampler views (e.g. GL_RGBA16F over GL_RG32F across
+ * levels 0..3 for EEVEE's DoF pyramid) must create, sample every mip via
+ * textureLod, cache across draws, and refresh coherently after CPU uploads,
+ * FBO draws, and compute image stores -- including non-POT sub-ranges. */
+static void
+multimip_reinterpret_views(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *sample_fs = "#version 330 core\n"
+      "uniform sampler2D tex; uniform int lod; uniform int show_alpha;\n"
+      "out vec4 color;\n"
+      "void main() {\n"
+      "  vec4 v = textureLod(tex, vec2(0.5), float(lod));\n"
+      "  color = show_alpha != 0 ? vec4(v.a, 0.0, 0.0, 1.0) : vec4(v.rgb, 1.0);\n"
+      "}\n";
+   const char *write_fs = "#version 330 core\n"
+      "uniform vec4 value; layout(location=0) out vec4 color;\n"
+      "void main() { color = value; }\n";
+   const char *store_cs = "#version 430 core\n"
+      "layout(local_size_x=2,local_size_y=2) in;\n"
+      "layout(rg32f, binding=0) writeonly uniform image2D image;\n"
+      "uniform vec4 value;\n"
+      "void main() { imageStore(image, ivec2(gl_GlobalInvocationID.xy), value); }\n";
+
+   static const uint16_t init_halfs[4][4] = {
+      {0x3000, 0x3400, 0x3800, 0x3c00},
+      {0x3400, 0x3800, 0x3a00, 0x3c00},
+      {0x3800, 0x3a00, 0x3400, 0x3c00},
+      {0x3a00, 0x3000, 0x3b00, 0x3800},
+   };
+   int expect[4][4] = {
+      {32, 64, 128, 255},
+      {64, 128, 191, 255},
+      {128, 191, 64, 255},
+      {191, 32, 223, 128},
+   };
+
+   GLuint vao, fbo, textures[4];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   p_glGenTextures(4, textures);
+   const GLuint sample_prog = link_program(vs, sample_fs, "multimip sample");
+   const GLuint write_prog = link_program(vs, write_fs, "multimip draw write");
+   const GLuint store_prog = view_compute_program(store_cs);
+   const GLint lod_loc = p_glGetUniformLocation(sample_prog, "lod");
+   const GLint alpha_loc = p_glGetUniformLocation(sample_prog, "show_alpha");
+
+   /* 1. Exact 4-mip (levels 0..3) GL_RGBA16F view of GL_RG32F 2D texture. */
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 4, GL_RG32F, 16, 16);
+   for (int m = 0; m < 4; ++m)
+      fill_rg32f_mip(GL_TEXTURE_2D, m, 16 >> m, 16 >> m, 0, init_halfs[m]);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16F, 0, 4, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+   uint64_t before = gex_wgpu_view_conversions;
+   for (int m = 0; m < 4; ++m)
+      check_reinterpret_lod(sample_prog, lod_loc, alpha_loc, m, expect[m], "init");
+   CHECK(gex_wgpu_view_conversions - before == 1,
+         "multimip reinterpret init: %u conversions, wanted 1",
+         (unsigned)(gex_wgpu_view_conversions - before));
+
+   /* 2. CPU upload to mip 2 triggers one coherent refresh across all mips. */
+   static const uint16_t upload_h[4] = {0x3b00, 0x3600, 0x3000, 0x3c00};
+   const int upload_want[4] = {223, 96, 32, 255};
+   memcpy(expect[2], upload_want, sizeof(upload_want));
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   fill_rg32f_mip(GL_TEXTURE_2D, 2, 4, 4, 0, upload_h);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   before = gex_wgpu_view_conversions;
+   for (int m = 0; m < 4; ++m)
+      check_reinterpret_lod(sample_prog, lod_loc, alpha_loc, m, expect[m], "upload");
+   CHECK(gex_wgpu_view_conversions - before == 1,
+         "multimip reinterpret upload: %u conversions, wanted 1",
+         (unsigned)(gex_wgpu_view_conversions - before));
+
+   /* 3. FBO render write to mip 1 refreshes the multi-mip view coherently. */
+   static const uint16_t draw_h[4] = {0x3900, 0x3400, 0x3b00, 0x3c00};
+   const int draw_want[4] = {159, 64, 223, 255};
+   memcpy(expect[1], draw_want, sizeof(draw_want));
+   float draw_rg[2];
+   pack_half4_to_rg32f(draw_h, draw_rg);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D, textures[0], 1);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "multimip reinterpret: mip 1 framebuffer incomplete");
+   p_glViewport(0, 0, 8, 8);
+   p_glUseProgram(write_prog);
+   p_glUniform4f(p_glGetUniformLocation(write_prog, "value"),
+                 draw_rg[0], draw_rg[1], 0.0f, 1.0f);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   before = gex_wgpu_view_conversions;
+   for (int m = 0; m < 4; ++m)
+      check_reinterpret_lod(sample_prog, lod_loc, alpha_loc, m, expect[m], "draw");
+   CHECK(gex_wgpu_view_conversions - before == 1,
+         "multimip reinterpret draw: %u conversions, wanted 1",
+         (unsigned)(gex_wgpu_view_conversions - before));
+
+   /* 4. Compute imageStore to mip 3 refreshes the multi-mip view coherently. */
+   static const uint16_t cs_h[4] = {0x3600, 0x3900, 0x3400, 0x3a00};
+   const int cs_want[4] = {96, 159, 64, 191};
+   memcpy(expect[3], cs_want, sizeof(cs_want));
+   float cs_rg[2];
+   pack_half4_to_rg32f(cs_h, cs_rg);
+   p_glUseProgram(store_prog);
+   p_glUniform4f(p_glGetUniformLocation(store_prog, "value"),
+                 cs_rg[0], cs_rg[1], 0.0f, 0.0f);
+   p_glBindImageTexture(0, textures[0], 3, GL_FALSE, 0, GL_WRITE_ONLY, GL_RG32F);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RG32F);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   before = gex_wgpu_view_conversions;
+   for (int m = 0; m < 4; ++m)
+      check_reinterpret_lod(sample_prog, lod_loc, alpha_loc, m, expect[m], "compute");
+   CHECK(gex_wgpu_view_conversions - before == 1,
+         "multimip reinterpret compute: %u conversions, wanted 1",
+         (unsigned)(gex_wgpu_view_conversions - before));
+
+   /* 5. Non-POT 13x11 2D array subset (levels 1..3, layer 1) down to 1x1. */
+   static const uint16_t npot_h[3][4] = {
+      {0x3400, 0x3a00, 0x3000, 0x3c00},
+      {0x3a00, 0x3600, 0x3800, 0x3800},
+      {0x3800, 0x3000, 0x3c00, 0x3a00},
+   };
+   static const int npot_want[3][4] = {
+      {64, 191, 32, 255},
+      {191, 96, 128, 128},
+      {128, 32, 255, 191},
+   };
+   static const GLsizei npot_w[3] = {6, 3, 1};
+   static const GLsizei npot_hgt[3] = {5, 2, 1};
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[2]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 4, GL_RG32F, 13, 11, 2);
+   for (int m = 0; m < 3; ++m)
+      fill_rg32f_mip(GL_TEXTURE_2D_ARRAY, 1 + m, npot_w[m], npot_hgt[m], 1, npot_h[m]);
+   p_glTextureView(textures[3], GL_TEXTURE_2D, textures[2], GL_RGBA16F, 1, 3, 1, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[3]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   for (int m = 0; m < 3; ++m)
+      check_reinterpret_lod(sample_prog, lod_loc, alpha_loc, m, npot_want[m], "npot-array");
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "multimip reinterpret views: context failed");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(4, textures);
+   p_glDeleteProgram(sample_prog);
+   p_glDeleteProgram(write_prog);
+   p_glDeleteProgram(store_prog);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 static void
 view_follows_writes(GLenum format, GLuint word, int red, int green)
 {
@@ -5870,6 +6092,7 @@ exercise(const char *label, int api, wink_surface *surface)
           * bytes give the first two channels of each view. */
          view_follows_writes(GL_RGBA8, 0x3e802010, 16, 32);
          view_follows_writes(GL_RG16, 0x20001000, 16, 32);
+         multimip_reinterpret_views();
          view_follows_other_context(ctx, surface);
          swizzled_compute();
          packed_image_headers();

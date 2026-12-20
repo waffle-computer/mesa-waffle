@@ -4564,9 +4564,10 @@ struct gex_wgpu_sampler_view {
    /* What the buffers hold at once: this many layers, of this many rows. */
    uint32_t reinterpret_step_layers;
    uint32_t reinterpret_step_rows;
-   /* How many layers the scratch carries. One for an ordinary 2D view; the
-    * view's whole range for an array, which is what st's canonical-format
-    * blit asks for when glCopyImageSubData crosses format classes. */
+   /* How many mip levels and layers the scratch carries. Layers is one for an
+    * ordinary 2D view; the view's whole range for an array or cube, or the
+    * base-level depth of a 3D volume. */
+   uint32_t reinterpret_levels;
    uint32_t reinterpret_layers;
    /* The source's write_serial the copy was taken at; UINT64_MAX means never. */
    uint64_t reinterpret_serial;
@@ -23772,9 +23773,8 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
          * ARB_texture_view's format-class rule allows. WebGPU has no view
          * across classes, so this is served by copying the bytes into a
          * scratch texture of the view's format -- see the reinterpret fields
-         * on gex_wgpu_sampler_view. Restricted to a single level of a single
-         * layer of a 2D texture, which is what the cases that ask for it use;
-         * a wider view still refuses rather than serving part of itself. */
+         * on gex_wgpu_sampler_view. The scratch holds every mip level and
+         * layer of the view, refreshing all levels when the source writes. */
         !(util_format_get_blocksize(templ->format) ==
              util_format_get_blocksize(texture->format) &&
           !util_format_is_depth_or_stencil(templ->format) &&
@@ -23783,37 +23783,19 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
           !util_format_is_compressed(texture->format) &&
           gex_wgpu_texture_format(templ->format) !=
              WGPUTextureFormat_Undefined &&
-          /* Any target the scratch can stand in for, which is any that comes
-           * down to one layer of a 2D texture -- the single-level and
-           * single-layer conditions beside this do the real restricting. It
-           * used to insist on PIPE_TEXTURE_2D exactly, and Blender's EEVEE
-           * spells the very same thing as a *one-layer 2D array*: an r32ui
-           * view of one layer of an r32f array, refused for the name of its
-           * target rather than for anything about it. A cube view cannot
-           * reach here, needing six layers, and the driver already views 1D
-           * as 2D. */
           (templ->target == PIPE_TEXTURE_2D ||
            templ->target == PIPE_TEXTURE_2D_ARRAY ||
            templ->target == PIPE_TEXTURE_RECT ||
            templ->target == PIPE_TEXTURE_1D ||
            templ->target == PIPE_TEXTURE_1D_ARRAY ||
-           /* ...and 3D, whose scratch is a 3D texture of the same depth. It
-            * was left out when the scratch could only be one 2D layer, and
-            * that is the last of KHR-GL46.copy_image's cross-class copies:
-            * st views a 3D source in a canonical format like any other. */
+           templ->target == PIPE_TEXTURE_CUBE ||
+           templ->target == PIPE_TEXTURE_CUBE_ARRAY ||
            templ->target == PIPE_TEXTURE_3D) &&
-          templ->u.tex.first_level == templ->u.tex.last_level &&
-          /* A layer *range* is served too, not just a single layer. st
-           * implements a cross-class glCopyImageSubData by blitting between
-           * canonical formats -- an r8g8b8a8_unorm view of an r11g11b10_float
-           * array, all twelve layers -- and refusing that left 72 copy_image
-           * cases with a blit declined for want of a source view. The scratch
-           * below is an array of the same depth, so nothing about the range
-           * needs restricting; only a cube, which needs its own six-layer
-           * rule, is kept out by the target list above. */
           (templ->u.tex.first_layer == templ->u.tex.last_layer ||
            templ->target == PIPE_TEXTURE_2D_ARRAY ||
            templ->target == PIPE_TEXTURE_1D_ARRAY ||
+           templ->target == PIPE_TEXTURE_CUBE ||
+           templ->target == PIPE_TEXTURE_CUBE_ARRAY ||
            templ->target == PIPE_TEXTURE_3D)) &&
         /* A stencil-aspect view names a different format from its texture by
          * construction -- X24S8_UINT of a Z24_UNORM_S8_UINT texture -- so the
@@ -24039,6 +24021,8 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
       const uint32_t layers =
          volume ? MAX2(u_minify(texture->depth0, templ->u.tex.first_level), 1u)
                 : templ->u.tex.last_layer - templ->u.tex.first_layer + 1;
+      const uint32_t levels =
+         templ->u.tex.last_level - templ->u.tex.first_level + 1;
       /* As large as the application's own texture, or twice that where the
        * format is stored wider, and no bound on it: a view refused for its
        * size samples as zero with no GL error to say so. */
@@ -24047,7 +24031,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
                                       : WGPUTextureDimension_2D;
       scratch_desc.size = (WGPUExtent3D){width, height, layers};
       scratch_desc.format = gex_wgpu_texture_format(templ->format);
-      scratch_desc.mipLevelCount = 1;
+      scratch_desc.mipLevelCount = levels;
       scratch_desc.sampleCount = 1;
       scratch_desc.usage = WGPUTextureUsage_CopyDst |
                            WGPUTextureUsage_TextureBinding;
@@ -24056,6 +24040,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
                                  &scratch_desc);
       view->reinterpret_width = width;
       view->reinterpret_height = height;
+      view->reinterpret_levels = levels;
       view->reinterpret_layers = layers;
       view->reinterpret_serial = UINT64_MAX;
       if (!view->reinterpret ||
@@ -24068,7 +24053,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
       }
       view_source = view->reinterpret;
       desc.baseMipLevel = 0;
-      desc.mipLevelCount = 1;
+      desc.mipLevelCount = levels;
       /* The scratch holds the view's whole layer range starting at zero, so
        * the view over it covers all of them from zero -- not the one layer it
        * used to assume, which would have shown a twelve-layer array as one. */
@@ -24154,12 +24139,15 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
       return NULL;
    }
    if (texture->target == PIPE_TEXTURE_CUBE ||
-       texture->target == PIPE_TEXTURE_CUBE_ARRAY) {
+       texture->target == PIPE_TEXTURE_CUBE_ARRAY ||
+       templ->target == PIPE_TEXTURE_CUBE ||
+       templ->target == PIPE_TEXTURE_CUBE_ARRAY) {
       desc.dimension = WGPUTextureViewDimension_2DArray;
-      /* Of what the view is of: the decoded scratch where there is one. */
+      /* Of what the view is of: the decoded or reinterpreted scratch where there is one. */
       view->array_view = wgpuTextureCreateView(view_source, &desc);
       if (!view->array_view) {
          wgpuTextureViewRelease(view->view);
+         gex_wgpu_reinterpret_release(gex_screen(pipe->screen), view);
          gex_wgpu_free_texture(view->decoded);
          FREE(view);
          return NULL;
@@ -30176,18 +30164,18 @@ static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                                     WGPUBuffer wide, WGPUCommandEncoder encoder,
                                     bool pack);
 
-/* One step of it: the texels of `extent` at `at` of the view's level, through
- * the view's buffers. */
+/* One step of it: the texels of `extent` at `at` of `level`, through the
+ * view's buffers. */
 static void
 gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
                           const struct gex_wgpu_sampler_view *view,
-                          WGPUCommandEncoder encoder, WGPUOrigin3D at,
-                          WGPUExtent3D extent)
+                          WGPUCommandEncoder encoder, uint32_t level,
+                          WGPUOrigin3D at, WGPUExtent3D extent)
 {
    const struct pipe_resource *texture = view->base.texture;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    from.texture = gex_resource((struct pipe_resource *)texture)->texture;
-   from.mipLevel = view->base.u.tex.first_level;
+   from.mipLevel = view->base.u.tex.first_level + level;
    from.origin = at;
    if (texture->target != PIPE_TEXTURE_3D)
       from.origin.z += view->base.u.tex.first_layer;
@@ -30196,7 +30184,7 @@ gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
    staging.buffer = view->reinterpret_staging;
    staging.layout.offset = 0;
    staging.layout.bytesPerRow = view->reinterpret_row_bytes;
-   staging.layout.rowsPerImage = view->reinterpret_step_rows;
+   staging.layout.rowsPerImage = extent.height;
    const struct gex_wgpu_norm16 *pack = &view->reinterpret_pack;
    const struct gex_wgpu_norm16 *unpack = &view->reinterpret_unpack;
    /* Where the bytes GL defines the view over go, whatever stores them. */
@@ -30221,10 +30209,37 @@ gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
       gex_wgpu_norm16_convert(screen, unpack, staging.buffer, encoder, false);
    WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    into.texture = view->reinterpret;
-   into.mipLevel = 0;
+   into.mipLevel = level;
    into.origin = at;
    into.aspect = WGPUTextureAspect_All;
    wgpuCommandEncoderCopyBufferToTexture(encoder, &staging, &into, &extent);
+}
+
+/* Copy one mip level of a reinterpreting view from its source texture into
+ * the scratch texture, stepping in row/layer bands that fit the view's
+ * staging buffers. */
+static void
+gex_wgpu_reinterpret_level(struct gex_wgpu_screen *screen,
+                           const struct gex_wgpu_sampler_view *view,
+                           WGPUCommandEncoder encoder, uint32_t level)
+{
+   const uint32_t mip_w = u_minify(view->reinterpret_width, level);
+   const uint32_t mip_h = u_minify(view->reinterpret_height, level);
+   const uint32_t mip_layers =
+      view->base.target == PIPE_TEXTURE_3D
+         ? u_minify(view->reinterpret_layers, level)
+         : view->reinterpret_layers;
+   const uint32_t step_rows = MIN2(mip_h, view->reinterpret_step_rows);
+   const uint32_t step_layers = MIN2(mip_layers, view->reinterpret_step_layers);
+   for (uint32_t z = 0; z < mip_layers; z += step_layers) {
+      const uint32_t layers = MIN2(step_layers, mip_layers - z);
+      for (uint32_t y = 0; y < mip_h; y += step_rows) {
+         const WGPUExtent3D extent = {
+            mip_w, MIN2(step_rows, mip_h - y), layers};
+         gex_wgpu_reinterpret_step(screen, view, encoder, level,
+                                   (WGPUOrigin3D){0, y, z}, extent);
+      }
+   }
 }
 
 static void
@@ -30248,15 +30263,8 @@ gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
       gex_wgpu_local_encoder(screen);
    if (!encoder)
       return;
-   const uint32_t step_rows = view->reinterpret_step_rows;
-   const uint32_t step_layers = view->reinterpret_step_layers;
-   for (uint32_t z = 0; z < view->reinterpret_layers; z += step_layers)
-      for (uint32_t y = 0; y < view->reinterpret_height; y += step_rows)
-         gex_wgpu_reinterpret_step(
-            screen, view, encoder, (WGPUOrigin3D){0, y, z},
-            (WGPUExtent3D){view->reinterpret_width,
-                           MIN2(step_rows, view->reinterpret_height - y),
-                           MIN2(step_layers, view->reinterpret_layers - z)});
+   for (uint32_t level = 0; level < view->reinterpret_levels; ++level)
+      gex_wgpu_reinterpret_level(screen, view, encoder, level);
    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!commands)
