@@ -1882,6 +1882,139 @@ compute_image_aliases(void)
 }
 
 static void
+packed_image_multimip(void)
+{
+   const char *r8_cs = "#version 430 core\n"
+      "layout(local_size_x=1,local_size_y=1) in;\n"
+      "layout(r8,binding=0) readonly uniform image2D src;\n"
+      "layout(r8,binding=1) writeonly uniform image2D out1;\n"
+      "layout(r8,binding=2) writeonly uniform image2D out2;\n"
+      "void main() {\n"
+      "  ivec2 p=ivec2(gl_GlobalInvocationID.xy);\n"
+      "  ivec2 s1=imageSize(out1);\n"
+      "  if (p.x<s1.x && p.y<s1.y) {\n"
+      "    float v=0.25*(imageLoad(src,p*2).r+imageLoad(src,p*2+ivec2(1,0)).r\n"
+      "      +imageLoad(src,p*2+ivec2(0,1)).r+imageLoad(src,p*2+ivec2(1,1)).r);\n"
+      "    imageStore(out1,p,vec4(v,0.0,0.0,1.0));\n"
+      "  }\n"
+      "  ivec2 s2=imageSize(out2);\n"
+      "  if (p.x<s2.x && p.y<s2.y) {\n"
+      "    float sum=0.0;\n"
+      "    for (int dy=0;dy<4;++dy) for (int dx=0;dx<4;++dx)\n"
+      "      sum+=imageLoad(src,p*4+ivec2(dx,dy)).r;\n"
+      "    imageStore(out2,p,vec4(sum/16.0,0.0,0.0,1.0));\n"
+      "  }\n"
+      "}\n";
+   const char *r16f_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(r16f,binding=0) writeonly uniform image2D small_mip;\n"
+      "layout(r16f,binding=1) writeonly uniform image2D large_mip;\n"
+      "void main() {\n"
+      "  imageStore(small_mip,ivec2(0,0),vec4(0.5,0.0,0.0,1.0));\n"
+      "  imageStore(large_mip,ivec2(0,0),vec4(0.75,0.0,0.0,1.0));\n"
+      "}\n";
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "uniform sampler2D tex; out vec4 color;\n"
+      "void main() { color=vec4(textureLod(tex,vec2(0.25,0.5),3.0).r,"
+      "textureLod(tex,vec2(0.75,0.5),3.0).r,textureLod(tex,vec2(0.5),4.0).r,1.0); }\n";
+   const GLuint r8_prog = view_compute_program(r8_cs);
+   const GLuint r16f_prog = view_compute_program(r16f_cs);
+   const GLuint sample_prog = link_program(vs, fs, "packed multimip sample");
+   GLuint r8_tex, r8_views[5], r16f_tex, vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glGenTextures(1, &r8_tex);
+   p_glBindTexture(GL_TEXTURE_2D, r8_tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 5, GL_R8, 16, 16);
+   uint8_t base[16 * 16];
+   for (unsigned y = 0; y < 16; ++y)
+      for (unsigned x = 0; x < 16; ++x)
+         base[y * 16 + x] = x < 8 ? 200 : 80;
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 16, 16, GL_RED, GL_UNSIGNED_BYTE, base);
+   p_glGenTextures(5, r8_views);
+   for (unsigned m = 0; m < 5; ++m)
+      p_glTextureView(r8_views[m], GL_TEXTURE_2D, r8_tex, GL_R8, m, 1, 0, 1);
+
+   p_glUseProgram(r8_prog);
+   p_glBindImageTexture(0, r8_views[0], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glBindImageTexture(1, r8_views[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glBindImageTexture(2, r8_views[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glDispatchCompute(8, 8, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   p_glBindImageTexture(0, r8_views[2], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glBindImageTexture(1, r8_views[3], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glBindImageTexture(2, r8_views[4], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glDispatchCompute(2, 2, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+                     GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t m1[8 * 8] = {0}, m2[4 * 4] = {0}, m3[2 * 2] = {0}, m4[1] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, r8_tex);
+   p_glGetTexImage(GL_TEXTURE_2D, 1, GL_RED, GL_UNSIGNED_BYTE, m1);
+   p_glGetTexImage(GL_TEXTURE_2D, 2, GL_RED, GL_UNSIGNED_BYTE, m2);
+   p_glGetTexImage(GL_TEXTURE_2D, 3, GL_RED, GL_UNSIGNED_BYTE, m3);
+   p_glGetTexImage(GL_TEXTURE_2D, 4, GL_RED, GL_UNSIGNED_BYTE, m4);
+   CHECK(abs((int)m1[0] - 200) <= 2 && abs((int)m1[7] - 80) <= 2 &&
+         abs((int)m2[0] - 200) <= 2 && abs((int)m2[3] - 80) <= 2 &&
+         abs((int)m3[0] - 200) <= 2 && abs((int)m3[1] - 80) <= 2 &&
+         abs((int)m4[0] - 140) <= 2,
+         "packed r8 multimip read m1=%u/%u m2=%u/%u m3=%u/%u m4=%u",
+         m1[0], m1[7], m2[0], m2[3], m3[0], m3[1], m4[0]);
+
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glBindVertexArray(vao);
+   p_glUseProgram(sample_prog);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, r8_tex);
+   p_glUniform1i(p_glGetUniformLocation(sample_prog, "tex"), 0);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4] = {0};
+   read_center(px, W, H);
+   CHECK(near(px, 200, 80, 140),
+         "packed r8 mip sample read %u,%u,%u, wanted 200,80,140",
+         px[0], px[1], px[2]);
+
+   /* Smaller mip bound before larger mip on two writable r16f slots. */
+   p_glGenTextures(1, &r16f_tex);
+   p_glBindTexture(GL_TEXTURE_2D, r16f_tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 3, GL_R16F, 8, 8);
+   p_glUseProgram(r16f_prog);
+   p_glBindImageTexture(0, r16f_tex, 2, GL_FALSE, 0, GL_WRITE_ONLY, GL_R16F);
+   p_glBindImageTexture(1, r16f_tex, 1, GL_FALSE, 0, GL_WRITE_ONLY, GL_R16F);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+   float f1[4 * 4] = {0}, f2[2 * 2] = {0};
+   p_glGetTexImage(GL_TEXTURE_2D, 1, GL_RED, GL_FLOAT, f1);
+   p_glGetTexImage(GL_TEXTURE_2D, 2, GL_RED, GL_FLOAT, f2);
+   CHECK(fabsf(f1[0] - 0.75f) < 0.02f && fabsf(f2[0] - 0.5f) < 0.02f,
+         "packed r16f small-before-large read %.3f, %.3f", f1[0], f2[0]);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "packed multimip context failed");
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   for (unsigned i = 0; i < 3; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(r8_prog);
+   p_glDeleteProgram(r16f_prog);
+   p_glDeleteProgram(sample_prog);
+   p_glDeleteTextures(5, r8_views);
+   p_glDeleteTextures(1, &r8_tex);
+   p_glDeleteTextures(1, &r16f_tex);
+}
+
+static void
 compute_layer_aliases(void)
 {
    const char *cs = "#version 430 core\n"
@@ -5259,6 +5392,7 @@ exercise(const char *label, int api, wink_surface *surface)
          swizzled_compute();
          packed_image_headers();
          packed_image_switches();
+         packed_image_multimip();
          compute_image_aliases();
          compute_layer_aliases();
          r11g11b10_image_alias();
