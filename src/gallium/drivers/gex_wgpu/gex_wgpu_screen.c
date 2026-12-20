@@ -1019,6 +1019,10 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
 /* GL 4.0 requires at least this many and no GL version asks for more. */
 #define GEX_WGPU_MAX_VERTEX_STREAMS 4
 #define GEX_WGPU_GS_GROUP 32
+/* WebGPU guaranteed minimum for limits.maxComputeWorkgroupsPerDimension, and
+ * largest workgroup size among 1D-folded emulated compute stages (64). */
+#define GEX_WGPU_DEFAULT_MAX_WORKGROUPS_PER_DIM 65535u
+#define GEX_WGPU_EMULATED_MAX_GROUP 64u
 
 /* Bindings of the scan that turns those per-invocation counts into the offset
  * each invocation's primitives start at, so the compaction below can write
@@ -1287,6 +1291,9 @@ gex_wgpu_getenv_cached(const char *name, const char **slot, bool *read)
  * while everything that *addresses* a patch counts across the whole
  * dispatch, so the two cannot be the same number. */
 #define GEX_WGPU_TCS_PARAM_PATCHES 2
+/* Starting patch index when a large control-shader dispatch is split into
+ * exact-size slices so storageBarrier() stays in uniform control flow. */
+#define GEX_WGPU_TCS_PARAM_PATCH_BASE 3
 #define GEX_WGPU_TCS_PARAM_WORDS 4
 
 #define GEX_WGPU_TES_PARAMS_BINDING 0
@@ -2380,6 +2387,8 @@ struct gex_wgpu_screen {
     * sampler bindings, after reserving textures for images and copies. */
    uint32_t max_fs_samplers;
    uint32_t max_storage_buffer_size;
+   /* Per-dimension compute workgroup cap from limits.maxComputeWorkgroupsPerDimension. */
+   uint32_t max_compute_workgroups_per_dimension;
    /* Buffers and textures let go of, destroyed once nothing recorded may
     * still use them: see gex_wgpu_doom. `doom_serial` counts them, and
     * `open_encoders` is each context whose pending encoder is open, with
@@ -7152,6 +7161,14 @@ static inline struct gex_wgpu_screen *
 gex_screen(struct pipe_screen *screen)
 {
    return (struct gex_wgpu_screen *)screen;
+}
+
+static inline uint32_t
+gex_wgpu_max_workgroups_per_dim(const struct gex_wgpu_screen *screen)
+{
+   return (screen && screen->max_compute_workgroups_per_dimension)
+             ? screen->max_compute_workgroups_per_dimension
+             : GEX_WGPU_DEFAULT_MAX_WORKGROUPS_PER_DIM;
 }
 
 /* Whether an active conditional render lets this command through. Defined
@@ -12879,13 +12896,28 @@ gex_wgpu_param(nir_builder *b, struct gex_wgpu_capture *state, unsigned word)
       b, nir_build_deref_array(b, words, nir_imm_int(b, word)));
 }
 
+/* Linear invocation index for a 1D-logical compute pass folded onto a 2D
+ * WebGPU grid (gx, gy, 1) with workgroup_size = (wg_x, 1, 1). When gy == 1
+ * this collapses to global_invocation_id.x; when a large draw exceeds
+ * maxComputeWorkgroupsPerDimension, the 2D fold keeps every dimension within
+ * the device cap without changing any parameter buffer layout. */
+static nir_def *
+gex_wgpu_linear_invocation(nir_builder *b, unsigned wg_x)
+{
+   nir_def *gid = nir_load_global_invocation_id(b, 32);
+   nir_def *nwg = nir_load_num_workgroups(b);
+   nir_def *row_stride = nir_imul_imm(b, nir_channel(b, nwg, 0), wg_x);
+   return nir_iadd(b, nir_imul(b, nir_channel(b, gid, 1), row_stride),
+                   nir_channel(b, gid, 0));
+}
+
 /* Which vertex this invocation stands for.  The slot it captures into is the
  * invocation index; the vertex it reads is that plus the draw's first vertex,
  * because gl_VertexID counts from there. */
 static nir_def *
 gex_wgpu_capture_slot(nir_builder *b)
 {
-   return nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   return gex_wgpu_linear_invocation(b, GEX_WGPU_CAPTURE_GROUP);
 }
 
 /* An instanced capture is instance-major, so the slot splits into the two
@@ -29251,6 +29283,18 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       if (!counts[0] || !counts[1] || !counts[2])
          return;
    }
+   const uint32_t max_grid = gex_wgpu_max_workgroups_per_dim(screen);
+   if (info->grid[0] > max_grid || info->grid[1] > max_grid ||
+       info->grid[2] > max_grid) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: dispatch declined (grid %ux%ux%u exceeds "
+                 "device limit %u)\n", info->grid[0], info->grid[1],
+                 info->grid[2], max_grid);
+      }
+      return;
+   }
 
    /* 3 * the image maximum: an image is either a storage texture or a packed
     * buffer, never both, and a packed one takes two bindings -- a read-only
@@ -33707,7 +33751,7 @@ struct gex_wgpu_gs_lowering {
 static nir_def *
 gex_wgpu_gs_invocation(nir_builder *b)
 {
-   return nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   return gex_wgpu_linear_invocation(b, GEX_WGPU_GS_GROUP);
 }
 
 static nir_def *
@@ -35444,9 +35488,17 @@ struct gex_wgpu_tess_lowering {
 
 /* The linear invocation number, which both stages derive everything from. */
 static nir_def *
-gex_wgpu_tess_invocation(nir_builder *b)
+gex_wgpu_tess_invocation(nir_builder *b,
+                         const struct gex_wgpu_tess_lowering *state)
 {
-   return nir_channel(b, nir_load_global_invocation_id(b, 32), 0);
+   if (state->evaluation)
+      return gex_wgpu_linear_invocation(b, GEX_WGPU_TESS_GROUP);
+   nir_def *linear = gex_wgpu_linear_invocation(b, state->vertices_out);
+   nir_deref_instr *params = gex_wgpu_block_words(b, state->params);
+   nir_def *patch_base = nir_load_deref(
+      b, nir_build_deref_array(
+            b, params, nir_imm_int(b, GEX_WGPU_TCS_PARAM_PATCH_BASE)));
+   return nir_iadd(b, linear, nir_imul_imm(b, patch_base, state->vertices_out));
 }
 
 /* The patch this invocation belongs to.
@@ -35463,9 +35515,9 @@ gex_wgpu_tess_patch(nir_builder *b, struct gex_wgpu_tess_lowering *state)
    if (state->evaluation)
       return gex_wgpu_tess_load_word(
          b, state->coords,
-         nir_iadd_imm(b, nir_imul_imm(b, gex_wgpu_tess_invocation(b),
+         nir_iadd_imm(b, nir_imul_imm(b, gex_wgpu_tess_invocation(b, state),
                                       GEX_WGPU_TESS_COORD_WORDS), 3));
-   return nir_udiv(b, gex_wgpu_tess_invocation(b),
+   return nir_udiv(b, gex_wgpu_tess_invocation(b, state),
                    nir_imm_int(b, state->vertices_out));
 }
 
@@ -35473,7 +35525,7 @@ static nir_def *
 gex_wgpu_tess_local_invocation(nir_builder *b,
                                struct gex_wgpu_tess_lowering *state)
 {
-   return nir_umod(b, gex_wgpu_tess_invocation(b),
+   return nir_umod(b, gex_wgpu_tess_invocation(b, state),
                    nir_imm_int(b, state->vertices_out));
 }
 
@@ -35672,7 +35724,7 @@ gex_wgpu_tess_builtin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_tess_coord: {
       if (!state->evaluation)
          return false;
-      nir_def *base = nir_imul_imm(b, gex_wgpu_tess_invocation(b),
+      nir_def *base = nir_imul_imm(b, gex_wgpu_tess_invocation(b, state),
                                    GEX_WGPU_TESS_COORD_WORDS);
       nir_def *comps[3];
       for (unsigned c = 0; c < 3; ++c)
@@ -35730,7 +35782,7 @@ gex_wgpu_tess_finish_module(struct pipe_context *pipe, nir_shader *nir,
       nir_deref_instr *params = gex_wgpu_block_words(&b, state->params);
       nir_def *limit = nir_load_deref(
          &b, nir_build_deref_array(&b, params, nir_imm_int(&b, limit_word)));
-      nir_push_if(&b, nir_uge(&b, gex_wgpu_tess_invocation(&b), limit));
+      nir_push_if(&b, nir_uge(&b, gex_wgpu_tess_invocation(&b, state), limit));
       nir_jump(&b, nir_jump_return);
       nir_pop_if(&b, NULL);
       nir_progress(true, impl, nir_metadata_none);
@@ -35817,7 +35869,7 @@ static nir_def *
 gex_wgpu_tess_slot_of(nir_builder *b, struct gex_wgpu_capture *state)
 {
    (void)state;
-   return gex_wgpu_tess_invocation(b);
+   return gex_wgpu_linear_invocation(b, GEX_WGPU_TESS_GROUP);
 }
 
 /* The evaluation shader as compute: one invocation per generated vertex,
@@ -37070,6 +37122,48 @@ gex_wgpu_assembled_vertex(enum mesa_prim mode, unsigned prim, unsigned vertex,
       goto cleanup;                                                           \
    } while (0)
 
+/* Compute 1D workgroup count in 64-bit arithmetic so large invocation counts
+ * cannot wrap 32-bit addition before folding into a 2D WebGPU grid. */
+static inline uint32_t
+gex_wgpu_workgroups_1d(uint64_t count, uint32_t group)
+{
+   if (!count || !group)
+      return 0u;
+   const uint64_t groups = (count + (uint64_t)group - 1ull) / (uint64_t)group;
+   return groups > UINT32_MAX ? UINT32_MAX : (uint32_t)groups;
+}
+
+/* Fold a 1D workgroup count into a 2D WebGPU grid (gx, gy, 1) with both
+ * dimensions <= max_dim, gx * gy >= workgroups (wasting at most gy - 1
+ * workgroups), and gx * gy * group_x <= UINT32_MAX so 32-bit linear indices
+ * never wrap. Returns false if either bound would be exceeded. */
+static bool
+gex_wgpu_dispatch_grid_2d(uint32_t workgroups, uint32_t max_dim,
+                          uint32_t group_x, uint32_t *out_x, uint32_t *out_y)
+{
+   if (!workgroups) {
+      *out_x = 0u;
+      *out_y = 0u;
+      return true;
+   }
+   const uint64_t cap =
+      max_dim ? (uint64_t)max_dim : GEX_WGPU_DEFAULT_MAX_WORKGROUPS_PER_DIM;
+   const uint64_t stride = group_x ? (uint64_t)group_x : 1ull;
+   uint64_t gx = workgroups;
+   uint64_t gy = 1ull;
+   if ((uint64_t)workgroups > cap) {
+      if ((uint64_t)workgroups > cap * cap)
+         return false;
+      gy = ((uint64_t)workgroups + cap - 1ull) / cap;
+      gx = ((uint64_t)workgroups + gy - 1ull) / gy;
+   }
+   if (gx * gy > (uint64_t)UINT32_MAX / stride)
+      return false;
+   *out_x = (uint32_t)gx;
+   *out_y = (uint32_t)gy;
+   return true;
+}
+
 static bool
 gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
                           const struct pipe_draw_info *info,
@@ -37762,6 +37856,12 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
          GEX_CAPTURE_LIMIT("more storage buffers than the device takes for "
                            "one compute stage");
    }
+   uint32_t capture_gx = 0, capture_gy = 0;
+   if (!gex_wgpu_dispatch_grid_2d(
+          gex_wgpu_workgroups_1d(written, GEX_WGPU_CAPTURE_GROUP),
+          gex_wgpu_max_workgroups_per_dim(screen), GEX_WGPU_CAPTURE_GROUP,
+          &capture_gx, &capture_gy))
+      GEX_CAPTURE_LIMIT("dispatch workgroups exceed device 2D grid limit");
    WGPUBindGroupLayoutDescriptor layout_desc =
       WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
    layout_desc.entryCount = count;
@@ -37825,7 +37925,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
          wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
          wgpuComputePassEncoderSetBindGroup(pass, 1, ubo_group, 0, NULL);
          wgpuComputePassEncoderDispatchWorkgroups(
-            pass, DIV_ROUND_UP(written, GEX_WGPU_CAPTURE_GROUP), 1, 1);
+            pass, capture_gx, capture_gy, 1);
          wgpuComputePassEncoderEnd(pass);
          wgpuComputePassEncoderRelease(pass);
       } else {
@@ -38539,17 +38639,32 @@ gex_wgpu_persist_use_group(struct gex_wgpu_screen *screen,
 }
 
 static bool
-gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
-                  WGPUShaderModule module,
-                  const struct gex_wgpu_bindings *g0,
-                  const struct gex_wgpu_bindings *g1,
-                  struct pipe_resource *zero, unsigned workgroups)
+gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
+                       WGPUShaderModule module,
+                       const struct gex_wgpu_bindings *g0,
+                       const struct gex_wgpu_bindings *g1,
+                       struct pipe_resource *zero,
+                       uint32_t grid_x, uint32_t grid_y)
 {
    GEX_DEVICE_GUARD(gex_screen(ctx->base.screen));
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const uint32_t max_dim = gex_wgpu_max_workgroups_per_dim(screen);
+   if (grid_x > max_dim || grid_y > max_dim) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: dispatch declined (grid %ux%u exceeds "
+                 "device limit %u)\n", grid_x, grid_y, max_dim);
+      }
+      if (!ctx->pending_pass)
+         gex_wgpu_discard_packed_copies(ctx, 0);
+      ctx->dispatch_declined = true;
+      return false;
+   }
    {
       const unsigned wanted = gex_wgpu_group_storage_buffers(g0) +
                               gex_wgpu_group_storage_buffers(g1);
-      const unsigned have = gex_screen(ctx->base.screen)->max_storage_buffers;
+      const unsigned have = screen->max_storage_buffers;
       if (have && wanted > have) {
          static bool said;
          if (!said) {
@@ -38578,7 +38693,6 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
    /* Submits its own command buffer, so anything already recorded has to
     * reach the queue first or it would run after this. */
    gex_wgpu_submit_pending(ctx);
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    /* Every object this dispatch creates is named after the pass, because a
     * validation message otherwise reads "(unlabeled)" and there are fifteen
     * callers. The buffers are locals: WGPUStringView does not own its bytes
@@ -38630,7 +38744,7 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
          wgpuComputePassEncoderSetPipeline(pass, pipeline);
          wgpuComputePassEncoderSetBindGroup(pass, 0, group0, 0, NULL);
          wgpuComputePassEncoderSetBindGroup(pass, 1, group1, 0, NULL);
-         wgpuComputePassEncoderDispatchWorkgroups(pass, workgroups, 1, 1);
+         wgpuComputePassEncoderDispatchWorkgroups(pass, grid_x, grid_y, 1);
          wgpuComputePassEncoderEnd(pass);
          wgpuComputePassEncoderRelease(pass);
       } else {
@@ -38676,6 +38790,32 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
    if (layout1)
       wgpuBindGroupLayoutRelease(layout1);
    return ok;
+}
+
+static bool
+gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
+                  WGPUShaderModule module,
+                  const struct gex_wgpu_bindings *g0,
+                  const struct gex_wgpu_bindings *g1,
+                  struct pipe_resource *zero, unsigned workgroups)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const uint32_t max_dim = gex_wgpu_max_workgroups_per_dim(screen);
+   uint32_t gx = 0, gy = 0;
+   if (!gex_wgpu_dispatch_grid_2d(workgroups, max_dim,
+                                  GEX_WGPU_EMULATED_MAX_GROUP, &gx, &gy)) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: dispatch declined (%u workgroups exceed "
+                 "device 2D grid limit %u^2)\n", workgroups, max_dim);
+      }
+      if (!ctx->pending_pass)
+         gex_wgpu_discard_packed_copies(ctx, 0);
+      ctx->dispatch_declined = true;
+      return false;
+   }
+   return gex_wgpu_dispatch_grid(ctx, what, module, g0, g1, zero, gx, gy);
 }
 
 /* A small storage buffer holding the parameter words, valid for one dispatch. */
@@ -39235,7 +39375,7 @@ gex_wgpu_gather_module(struct gex_wgpu_context *ctx)
                                 nir_imm_int(&b,
                                             GEX_WGPU_GATHER_PARAM_DWORDS)));
 
-   nir_def *slot = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *slot = gex_wgpu_linear_invocation(&b, GEX_WGPU_GATHER_GROUP);
    /* The dispatch is rounded up to a whole workgroup, so the tail has to be
     * dropped rather than allowed to address past either buffer. */
    nir_push_if(&b, nir_uge(&b, slot, dwords));
@@ -40363,7 +40503,7 @@ gex_wgpu_gs_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    nir_def *offset_base = GEX_GSXFB_PARAM(GEX_WGPU_GSXFB_PARAM_OFFSET_BASE);
    nir_def *prim_base = GEX_GSXFB_PARAM(GEX_WGPU_GSXFB_PARAM_PRIM_BASE);
 
-   nir_def *id = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *id = gex_wgpu_linear_invocation(&b, GEX_WGPU_GSXFB_GROUP);
    nir_push_if(&b, nir_uge(&b, id, nir_imul(&b, invocations, slots)));
    nir_jump(&b, nir_jump_return);
    nir_pop_if(&b, NULL);
@@ -41405,7 +41545,7 @@ gex_wgpu_tes_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
    nir_def *prims = GEX_TESXFB_PARAM(GEX_WGPU_TESXFB_PARAM_PRIMS);
    nir_def *writable = GEX_TESXFB_PARAM(GEX_WGPU_TESXFB_PARAM_WRITABLE);
 
-   nir_def *prim = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *prim = gex_wgpu_linear_invocation(&b, GEX_WGPU_TESXFB_GROUP);
    nir_push_if(&b, nir_uge(&b, prim, prims));
    nir_jump(&b, nir_jump_return);
    nir_pop_if(&b, NULL);
@@ -41586,6 +41726,118 @@ gex_wgpu_tes_capture(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
    if (recorded < prims)
       gex_wgpu_query_overflow(ctx, 0);
    return true;
+}
+
+static bool
+gex_wgpu_tcs_dispatch_slice(struct gex_wgpu_context *ctx,
+                            struct gex_wgpu_tcs *tcs,
+                            WGPUShaderModule tcs_module,
+                            unsigned patches, unsigned verts_in,
+                            unsigned patches_per_instance, unsigned instances,
+                            unsigned patch_base, uint32_t gx, uint32_t gy,
+                            struct pipe_resource *zero)
+{
+   uint32_t tcs_params[GEX_WGPU_TCS_PARAM_WORDS] = {0};
+   tcs_params[GEX_WGPU_TCS_PARAM_INVOCATIONS] = patches * tcs->vertices_out;
+   tcs_params[GEX_WGPU_TCS_PARAM_VERTS_IN] = verts_in;
+   tcs_params[GEX_WGPU_TCS_PARAM_PATCHES] =
+      instances > 1 ? patches_per_instance : 0;
+   tcs_params[GEX_WGPU_TCS_PARAM_PATCH_BASE] = patch_base;
+   struct gex_wgpu_bindings tcs_group0 = {0}, tcs_group1 = {0};
+   struct pipe_resource *tcs_param_buffer =
+      gex_wgpu_params_buffer(ctx, tcs_params, GEX_WGPU_TCS_PARAM_WORDS);
+   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_PARAMS_BINDING,
+                         tcs_param_buffer);
+   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_VSOUT_BINDING,
+                         ctx->tess_vs_out);
+   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_OUT_BINDING,
+                         ctx->tess_tcs_out);
+   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_PATCH_BINDING,
+                         ctx->tess_patch_out);
+   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_LEVEL_BINDING,
+                         ctx->tess_levels);
+   WGPUTextureView tcs_image_views[GEX_WGPU_MAX_SHADER_IMAGES];
+   unsigned tcs_image_view_count = 0;
+   const unsigned saved_packed_copies = ctx->packed_copy_count;
+   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
+   bool ok = tcs_param_buffer &&
+             gex_wgpu_bind_stage_textures(
+                &ctx->base,
+                gex_wgpu_compute_stage_index(MESA_SHADER_TESS_CTRL),
+                &tcs->textures, &tcs_group0) &&
+             gex_wgpu_bind_stage_images(ctx, MESA_SHADER_TESS_CTRL,
+                                        &tcs->images, "tcs dispatch",
+                                        &tcs_group0, tcs_image_views,
+                                        &tcs_image_view_count) &&
+             gex_wgpu_bind_stage_packed_images(ctx, MESA_SHADER_TESS_CTRL,
+                                               &tcs->images, "tcs dispatch",
+                                               &tcs_group0) &&
+             gex_wgpu_bind_constants(ctx, &tcs_group1, MESA_SHADER_TESS_CTRL,
+                                     tcs->ubo_count, tcs->ubo_slots,
+                                     tcs->ubo_bindings,
+                                     tcs->ubo_storage_mask) &&
+             gex_wgpu_bind_stage_ssbos(ctx, &tcs_group1, MESA_SHADER_TESS_CTRL,
+                                       "tcs dispatch", tcs->ssbo_count,
+                                       tcs->ssbo_slots, tcs->ssbo_bindings,
+                                       tcs->ssbo_readonly_mask);
+   if (ok)
+      ok = gex_wgpu_dispatch_grid(ctx, "tcs stage", tcs_module,
+                                  &tcs_group0, &tcs_group1, zero, gx, gy);
+   for (unsigned i = 0; i < tcs_image_view_count; ++i)
+      wgpuTextureViewRelease(tcs_image_views[i]);
+   pipe_resource_reference(&tcs_param_buffer, NULL);
+   if (!ok)
+      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
+                                    saved_packed_serial);
+   return ok;
+}
+
+static bool
+gex_wgpu_tcs_dispatch(struct gex_wgpu_context *ctx, struct gex_wgpu_tcs *tcs,
+                      unsigned patches, unsigned verts_in,
+                      unsigned patches_per_instance, unsigned instances)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const uint32_t max_dim = gex_wgpu_max_workgroups_per_dim(screen);
+   if ((uint64_t)patches > (uint64_t)max_dim * max_dim) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: tessellated draw declined (%u patches "
+                 "exceed device 2D grid limit %u^2)\n", patches, max_dim);
+      }
+      ctx->dispatch_declined = true;
+      return false;
+   }
+   WGPUShaderModule tcs_module = gex_wgpu_tcs_variant_module(ctx, tcs);
+   if (!tcs_module) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: tessellated draw declined (could not "
+                 "build the control variant)\n");
+      }
+      return false;
+   }
+   if (patches <= max_dim)
+      return gex_wgpu_tcs_dispatch_slice(ctx, tcs, tcs_module, patches,
+                                         verts_in, patches_per_instance,
+                                         instances, 0u, patches, 1u,
+                                         ctx->tess_levels);
+   /* Split into an exact full-width 2D rectangle plus an exact remainder row
+    * so every dispatched workgroup owns a real patch and storageBarrier()
+    * stays in uniform control flow without a tail-guard early return. */
+   const uint32_t full_rows = patches / max_dim;
+   const uint32_t rem = patches % max_dim;
+   if (!gex_wgpu_tcs_dispatch_slice(ctx, tcs, tcs_module, patches, verts_in,
+                                    patches_per_instance, instances, 0u,
+                                    max_dim, full_rows, ctx->tess_levels))
+      return false;
+   if (!rem)
+      return true;
+   return gex_wgpu_tcs_dispatch_slice(ctx, tcs, tcs_module, patches, verts_in,
+                                      patches_per_instance, instances,
+                                      full_rows * max_dim, rem, 1u, NULL);
 }
 
 /* The five-pass tessellated draw. See the tessellation comment above the
@@ -41862,73 +42114,11 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
     * rather than tessellating to whatever was in the buffer -- GL requires
     * every level of the domain to be written, and reading stale ones back
     * would make one draw's geometry depend on the last one's. */
-   if (tcs) {
-   uint32_t tcs_params[GEX_WGPU_TCS_PARAM_WORDS] = {0};
-   tcs_params[GEX_WGPU_TCS_PARAM_INVOCATIONS] = patches * tcs->vertices_out;
-   tcs_params[GEX_WGPU_TCS_PARAM_VERTS_IN] = verts_in;
-   tcs_params[GEX_WGPU_TCS_PARAM_PATCHES] =
-      instances > 1 ? patches_per_instance : 0;
-   struct gex_wgpu_bindings tcs_group0 = {0}, tcs_group1 = {0};
-   struct pipe_resource *tcs_param_buffer =
-      gex_wgpu_params_buffer(ctx, tcs_params, GEX_WGPU_TCS_PARAM_WORDS);
-   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_PARAMS_BINDING,
-                         tcs_param_buffer);
-   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_VSOUT_BINDING,
-                         ctx->tess_vs_out);
-   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_OUT_BINDING,
-                         ctx->tess_tcs_out);
-   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_PATCH_BINDING,
-                         ctx->tess_patch_out);
-   gex_wgpu_bind_storage(&tcs_group0, GEX_WGPU_TCS_LEVEL_BINDING,
-                         ctx->tess_levels);
-   WGPUTextureView tcs_image_views[GEX_WGPU_MAX_SHADER_IMAGES];
-   unsigned tcs_image_view_count = 0;
-   const unsigned tcs_saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t tcs_saved_packed_serial = ctx->packed_copy_flush_serial;
-   ok = tcs_param_buffer &&
-        gex_wgpu_bind_stage_textures(&ctx->base,
-                                     gex_wgpu_compute_stage_index(MESA_SHADER_TESS_CTRL),
-                                     &tcs->textures, &tcs_group0) &&
-        gex_wgpu_bind_stage_images(ctx, MESA_SHADER_TESS_CTRL, &tcs->images,
-                                   "tcs dispatch", &tcs_group0,
-                                   tcs_image_views, &tcs_image_view_count) &&
-        gex_wgpu_bind_stage_packed_images(ctx, MESA_SHADER_TESS_CTRL,
-                                          &tcs->images,
-                                          "tcs dispatch",
-                                          &tcs_group0) &&
-        gex_wgpu_bind_constants(ctx, &tcs_group1, MESA_SHADER_TESS_CTRL,
-                                tcs->ubo_count, tcs->ubo_slots,
-                                tcs->ubo_bindings, tcs->ubo_storage_mask) &&
-        gex_wgpu_bind_stage_ssbos(ctx, &tcs_group1, MESA_SHADER_TESS_CTRL,
-                                  "tcs dispatch", tcs->ssbo_count,
-                                  tcs->ssbo_slots, tcs->ssbo_bindings,
-                                  tcs->ssbo_readonly_mask);
-   if (ok) {
-      WGPUShaderModule tcs_module = gex_wgpu_tcs_variant_module(ctx, tcs);
-      if (!tcs_module) {
-         static bool said;
-         if (!said) {
-            said = true;
-            fprintf(stderr, "gex-wgpu: tessellated draw declined (could not "
-                    "build the control variant)\n");
-         }
-         ok = false;
-      } else {
-         ok = gex_wgpu_dispatch(ctx, "tcs stage", tcs_module,
-                                &tcs_group0, &tcs_group1,
-                                ctx->tess_levels, patches);
-      }
-   }
-   for (unsigned i = 0; i < tcs_image_view_count; ++i)
-      wgpuTextureViewRelease(tcs_image_views[i]);
-   pipe_resource_reference(&tcs_param_buffer, NULL);
-   if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, tcs_saved_packed_copies,
-                                    tcs_saved_packed_serial);
+   if (tcs && !gex_wgpu_tcs_dispatch(ctx, tcs, patches, verts_in,
+                                     patches_per_instance, instances)) {
       free(default_levels);
       gex_dispatch_gave_up(ctx);
       return false;
-   }
    }
 
    /* Pass three: the tessellator, on the CPU.
@@ -44572,17 +44762,19 @@ static const char gex_wgpu_norm16_wgsl[] =
    "@group(0) @binding(0) var<storage, read_write> wide: array<u32>;\n"
    "@group(0) @binding(1) var<storage, read_write> narrow: array<u32>;\n"
    "@group(0) @binding(2) var<uniform> p: P;\n"
-   "@compute @workgroup_size(8, 8) fn pack(@builtin(global_invocation_id) g: vec3u) {\n"
-   "  if (g.x >= p.width || g.y >= p.rows) { return; }\n"
-   "  let w = g.y * p.wide_row + g.x * 2u;\n"
+   "@compute @workgroup_size(8, 8) fn pack(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {\n"
+   "  let row = g.y + g.z * nw.y * 8u;\n"
+   "  if (g.x >= p.width || row >= p.rows) { return; }\n"
+   "  let w = row * p.wide_row + g.x * 2u;\n"
    "  let v = vec2f(bitcast<f32>(wide[w]), bitcast<f32>(wide[w + 1u]));\n"
-   "  narrow[g.y * p.narrow_row + g.x] = select(pack2x16unorm(v), pack2x16snorm(v), p.mode == 2u);\n"
+   "  narrow[row * p.narrow_row + g.x] = select(pack2x16unorm(v), pack2x16snorm(v), p.mode == 2u);\n"
    "}\n"
-   "@compute @workgroup_size(8, 8) fn unpack(@builtin(global_invocation_id) g: vec3u) {\n"
-   "  if (g.x >= p.width || g.y >= p.rows) { return; }\n"
-   "  let b = narrow[g.y * p.narrow_row + g.x];\n"
+   "@compute @workgroup_size(8, 8) fn unpack(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {\n"
+   "  let row = g.y + g.z * nw.y * 8u;\n"
+   "  if (g.x >= p.width || row >= p.rows) { return; }\n"
+   "  let b = narrow[row * p.narrow_row + g.x];\n"
    "  let v = select(unpack2x16unorm(b), unpack2x16snorm(b), p.mode == 2u);\n"
-   "  let w = g.y * p.wide_row + g.x * 2u;\n"
+   "  let w = row * p.wide_row + g.x * 2u;\n"
    "  wide[w] = bitcast<u32>(v.x);\n"
    "  wide[w + 1u] = bitcast<u32>(v.y);\n"
    "}\n";
@@ -44701,6 +44893,13 @@ gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
       }
       return;
    }
+   const uint32_t max_dim = gex_wgpu_max_workgroups_per_dim(screen);
+   const uint32_t gx = gex_wgpu_workgroups_1d(norm16->width, 8u);
+   uint32_t gy = 0, gz = 0;
+   if (gx > max_dim ||
+       !gex_wgpu_dispatch_grid_2d(gex_wgpu_workgroups_1d(norm16->rows, 8u),
+                                  max_dim, 8u, &gy, &gz))
+      return;
    WGPUBindGroupEntry bindings[3];
    const WGPUBuffer buffers[3] = {wide, norm16->narrow, norm16->params};
    for (unsigned i = 0; i < 3; ++i) {
@@ -44718,8 +44917,7 @@ gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
    wgpuComputePassEncoderSetPipeline(pass, pack ? screen->norm16_pack : screen->norm16_unpack);
    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
-   wgpuComputePassEncoderDispatchWorkgroups(
-      pass, DIV_ROUND_UP(norm16->width, 8), DIV_ROUND_UP(norm16->rows, 8), 1);
+   wgpuComputePassEncoderDispatchWorkgroups(pass, gx, gy, gz);
    wgpuComputePassEncoderEnd(pass);
    wgpuComputePassEncoderRelease(pass);
    wgpuBindGroupRelease(group);
@@ -56651,6 +56849,8 @@ gex_wgpu_screen_create(WGPUDevice device)
    screen->max_samplers = GEX_WGPU_MAX_STAGE_SAMPLERS;
    screen->max_fs_samplers = GEX_WGPU_MAX_STAGE_SAMPLERS;
    screen->max_storage_buffer_size = 0;
+   screen->max_compute_workgroups_per_dimension =
+      GEX_WGPU_DEFAULT_MAX_WORKGROUPS_PER_DIM;
    screen->uniform_offset_alignment = 256;   /* WebGPU's default, the worst */
    screen->storage_offset_alignment = 256;
    const bool got_limits =
@@ -56759,6 +56959,10 @@ gex_wgpu_screen_create(WGPUDevice device)
          limits.maxStorageBufferBindingSize == WGPU_LIMIT_U64_UNDEFINED
             ? 0 : (uint32_t)MIN2(limits.maxStorageBufferBindingSize,
                                  (uint64_t)UINT32_MAX);
+      if (limits.maxComputeWorkgroupsPerDimension != WGPU_LIMIT_U32_UNDEFINED &&
+          limits.maxComputeWorkgroupsPerDimension > 0)
+         screen->max_compute_workgroups_per_dimension =
+            limits.maxComputeWorkgroupsPerDimension;
    }
    /* The caps are sized from these, so a limit the device did not grant is a
     * GL feature the frontend will not enable. Report them rather than leaving

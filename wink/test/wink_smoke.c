@@ -2297,6 +2297,221 @@ r11g11b10_image_alias(void)
    p_glDeleteTextures(1, &tex_arr);
 }
 
+static GLuint
+link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
+                const char *label)
+{
+   GLuint v = compile(GL_VERTEX_SHADER, vs_src);
+   GLuint g = compile(GL_GEOMETRY_SHADER, gs_src);
+   GLuint f = compile(GL_FRAGMENT_SHADER, fs_src);
+   GLuint p = p_glCreateProgram();
+   p_glAttachShader(p, v);
+   p_glAttachShader(p, g);
+   p_glAttachShader(p, f);
+   p_glLinkProgram(p);
+   GLint ok = 0;
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      char log[512];
+      p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      note("FAIL %s: link: %s", label, log);
+      ++failures;
+   }
+   p_glDeleteShader(v);
+   p_glDeleteShader(g);
+   p_glDeleteShader(f);
+   return p;
+}
+
+static GLuint
+link_tess_program(const char *vs_src, const char *tcs_src,
+                  const char *tes_src, const char *fs_src, const char *label)
+{
+   GLuint v = compile(GL_VERTEX_SHADER, vs_src);
+   GLuint tc = compile(GL_TESS_CONTROL_SHADER, tcs_src);
+   GLuint te = compile(GL_TESS_EVALUATION_SHADER, tes_src);
+   GLuint f = compile(GL_FRAGMENT_SHADER, fs_src);
+   GLuint p = p_glCreateProgram();
+   p_glAttachShader(p, v);
+   p_glAttachShader(p, tc);
+   p_glAttachShader(p, te);
+   p_glAttachShader(p, f);
+   p_glLinkProgram(p);
+   GLint ok = 0;
+   p_glGetProgramiv(p, GL_LINK_STATUS, &ok);
+   if (!ok) {
+      char log[512];
+      p_glGetProgramInfoLog(p, sizeof(log), NULL, log);
+      note("FAIL %s: link: %s", label, log);
+      ++failures;
+   }
+   p_glDeleteShader(v);
+   p_glDeleteShader(tc);
+   p_glDeleteShader(te);
+   p_glDeleteShader(f);
+   return p;
+}
+
+/* Emulated compute passes (gs stage, side-effect vertex capture, tcs stage)
+ * must fold workgroup counts > maxComputeWorkgroupsPerDimension (65535) onto
+ * a 2D WebGPU dispatch grid without validation errors, and indirect compute
+ * dispatches exceeding the device grid limit must decline cleanly. */
+static void
+emulated_compute_2d_dispatch(void)
+{
+   GLuint vao = 0, ssbo = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &ssbo);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   const uint32_t zeros[4] = {0u, 0u, 0u, 0u};
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, GL_DYNAMIC_READ);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+
+   /* 1. Side-effects-only GS: 66,000 points x 32 invocations = 2,112,000 runs
+    * -> 66,000 workgroups (> 65,535) in gs stage. */
+   const char *gs_se_vs = "#version 430 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+   const char *gs_se_gs = "#version 430 core\n"
+      "layout(points, invocations=32) in;\n"
+      "layout(points, max_vertices=1) out;\n"
+      "layout(std430, binding=0) buffer Out { uint vals[4]; };\n"
+      "void main() {\n"
+      "  if (gl_PrimitiveIDIn == 0 && gl_InvocationID == 0) vals[0] = 0x11223344u;\n"
+      "  if (gl_PrimitiveIDIn == 65999 && gl_InvocationID == 31) vals[1] = 0x55aa1234u;\n"
+      "  if ((gl_PrimitiveIDIn & 1023) == 0 && gl_InvocationID == 0) atomicAdd(vals[2], 1u);\n"
+      "}\n";
+   const char *solid_fs = "#version 430 core\nout vec4 color;\nvoid main() { color = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+   GLuint gs_se_prog = link_gs_program(gs_se_vs, gs_se_gs, solid_fs, "gs 2d dispatch side-effects");
+   p_glUseProgram(gs_se_prog);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glDrawArrays(GL_POINTS, 0, 66000);
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   uint32_t got[4] = {0};
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+   CHECK(got[0] == 0x11223344u && got[1] == 0x55aa1234u && got[2] == 65u,
+         "gs 2d dispatch side-effects: got 0x%x,0x%x,%u want 0x11223344,0x55aa1234,65",
+         got[0], got[1], got[2]);
+
+   /* 2. Rasterizing GS: 35,000 points x 2 instances x 32 invocations = 2,240,000
+    * runs -> 70,000 workgroups (> 65,535) even with non-instanced GS chunking,
+    * emitting the center pixel on the last run. */
+   const char *gs_rast_gs = "#version 430 core\n"
+      "layout(points, invocations=32) in;\n"
+      "layout(points, max_vertices=1) out;\n"
+      "void main() {\n"
+      "  if (gl_PrimitiveIDIn == 69999 && gl_InvocationID == 31) {\n"
+      "    gl_Position = vec4(1.0 / 128.0, 1.0 / 128.0, 0.0, 1.0);\n"
+      "    EmitVertex(); EndPrimitive();\n"
+      "  }\n"
+      "}\n";
+   GLuint gs_rast_prog = link_gs_program(gs_se_vs, gs_rast_gs, solid_fs, "gs 2d dispatch raster");
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(gs_rast_prog);
+   p_glDrawArraysInstanced(GL_POINTS, 0, 35000, 2);
+   uint8_t px[4] = {0};
+   read_center(px, W, H);
+   CHECK(near(px, 0, 255, 0),
+         "gs 2d dispatch raster (70000 prims): read %u,%u,%u want 0,255,0",
+         px[0], px[1], px[2]);
+
+   /* 3. Side-effect vertex capture: 66,000 vertices x 64 instances = 4,224,000
+    * invocations -> 66,000 workgroups (> 65,535) with only a 264 KiB slot table. */
+   p_glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(zeros), zeros);
+   const char *vs_cap = "#version 430 core\n"
+      "layout(std430, binding=0) buffer Out { uint vals[4]; };\n"
+      "void main() {\n"
+      "  if (gl_VertexID == 0 && gl_InstanceID == 0) vals[0] = 0xa1b2c3d4u;\n"
+      "  if (gl_VertexID == 65999 && gl_InstanceID == 63) vals[1] = 0xdeadbeefu;\n"
+      "  if (gl_VertexID == 0) atomicAdd(vals[2], 1u);\n"
+      "  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n"
+      "}\n";
+   GLuint vs_cap_prog = link_program(vs_cap, solid_fs, "vs capture 2d dispatch");
+   p_glUseProgram(vs_cap_prog);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glDrawArraysInstanced(GL_POINTS, 0, 66000, 64);
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   memset(got, 0, sizeof(got));
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+   CHECK(got[0] == 0xa1b2c3d4u && got[1] == 0xdeadbeefu && got[2] == 64u,
+         "vs capture 2d dispatch: got 0x%x,0x%x,%u want 0xa1b2c3d4,0xdeadbeef,64",
+         got[0], got[1], got[2]);
+
+   /* 4. TCS + TES with 65,537 (prime > 65,535) patches + barrier() in TCS:
+    * exact 2-slice dispatch (65535 + 2) keeps storageBarrier() uniform. */
+   void (*p_glPatchParameteri_local)(GLenum, GLint) =
+      (void (*)(GLenum, GLint))wink_get_proc_address("glPatchParameteri");
+   const char *tcs_src = "#version 430 core\n"
+      "layout(vertices=1) out;\n"
+      "void main() {\n"
+      "  gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;\n"
+      "  barrier();\n"
+      "  float on = (gl_PrimitiveID == 65536) ? 1.0 : 0.0;\n"
+      "  gl_TessLevelOuter[0] = on; gl_TessLevelOuter[1] = on;\n"
+      "  gl_TessLevelOuter[2] = on; gl_TessLevelInner[0] = on;\n"
+      "}\n";
+   const char *tes_src = "#version 430 core\n"
+      "layout(triangles, equal_spacing, ccw) in;\n"
+      "void main() {\n"
+      "  vec2 pos[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));\n"
+      "  vec2 p = pos[0] * gl_TessCoord.x + pos[1] * gl_TessCoord.y + pos[2] * gl_TessCoord.z;\n"
+      "  gl_Position = vec4(p, 0.0, 1.0);\n"
+      "}\n";
+   const char *cyan_fs = "#version 430 core\nout vec4 color;\nvoid main() { color = vec4(0.0, 1.0, 1.0, 1.0); }\n";
+   GLuint tess_prog = link_tess_program(gs_se_vs, tcs_src, tes_src, cyan_fs, "tcs 2d dispatch");
+   if (p_glPatchParameteri_local) {
+      p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glPatchParameteri_local(GL_PATCH_VERTICES, 1);
+      p_glUseProgram(tess_prog);
+      p_glDrawArrays(GL_PATCHES, 0, 65537);
+      read_center(px, W, H);
+      CHECK(near(px, 0, 255, 255),
+            "tcs 2d dispatch (65537 patches): read %u,%u,%u want 0,255,255",
+            px[0], px[1], px[2]);
+   }
+
+   /* 5. Indirect glDispatchComputeIndirect > 65535 must decline with 0 WebGPU errors. */
+   void (*p_glDispatchComputeIndirect_local)(GLintptr) =
+      (void (*)(GLintptr))wink_get_proc_address("glDispatchComputeIndirect");
+   GLuint ind_buf = 0, ind_prog = 0;
+   if (p_glDispatchComputeIndirect_local) {
+      const char *ind_cs = "#version 430 core\n"
+         "layout(local_size_x=1) in;\n"
+         "layout(std430, binding=0) buffer Out { uint vals[4]; };\n"
+         "void main() { vals[3] = 99u; }\n";
+      ind_prog = view_compute_program(ind_cs);
+      const uint32_t over_grid[3] = {70000u, 1u, 1u};
+      p_glGenBuffers(1, &ind_buf);
+      p_glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, ind_buf);
+      p_glBufferData(GL_DISPATCH_INDIRECT_BUFFER, sizeof(over_grid), over_grid, GL_STATIC_DRAW);
+      p_glUseProgram(ind_prog);
+      p_glDispatchComputeIndirect_local(0);
+      p_glFinish();
+      p_glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
+      p_glDeleteBuffers(1, &ind_buf);
+      p_glDeleteProgram(ind_prog);
+   }
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "emulated_compute_2d_dispatch: err=0x%x lost=%d",
+         p_glGetError(), wink_device_lost());
+
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(gs_se_prog);
+   p_glDeleteProgram(gs_rast_prog);
+   p_glDeleteProgram(vs_cap_prog);
+   p_glDeleteProgram(tess_prog);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 extern uint64_t gex_wgpu_view_conversions;
 extern uint64_t wink_test_written_serial(uint32_t texture);
 
@@ -5478,6 +5693,7 @@ exercise(const char *label, int api, wink_surface *surface)
          compute_image_aliases();
          compute_layer_aliases();
          r11g11b10_image_alias();
+         emulated_compute_2d_dispatch();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
