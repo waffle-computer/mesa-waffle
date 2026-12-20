@@ -1132,6 +1132,144 @@ stage_image_alias(GLenum stage, const char *label)
    p_glDeleteProgram(draw);
 }
 
+/* A dropped fragment draw that created a writable image alias before failing
+ * view validation (such as a 2D slice of a 3D texture) must not leave a stale
+ * alias copy queued for a later render pass to replay over newer uploads. */
+static void
+dropped_fragment_image_alias(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *plain_fs = "#version 430 core\n"
+      "out vec4 color; void main() { color=vec4(1); }\n";
+   const char *one_fs = "#version 430 core\n"
+      "layout(rgba8, binding=0) writeonly uniform image2D dst;\n"
+      "out vec4 color;\n"
+      "void main() { imageStore(dst,ivec2(1,0),vec4(0,0,128,63)/255.0);"
+      " color=vec4(1); }\n";
+   const char *two_fs = "#version 430 core\n"
+      "layout(rgba8, binding=0) writeonly uniform image2D first;\n"
+      "layout(rgba8, binding=1) writeonly uniform image2D second;\n"
+      "out vec4 color;\n"
+      "void main() { imageStore(first,ivec2(1,0),vec4(0,0,128,63)/255.0);"
+      " imageStore(second,ivec2(1,0),vec4(0,0,128,63)/255.0); color=vec4(1); }\n";
+
+   const GLuint plain = link_program(vs, plain_fs, "dropped fragment alias plain");
+   const GLuint one = link_program(vs, one_fs, "dropped fragment alias one");
+   const GLuint two = link_program(vs, two_fs, "dropped fragment alias two");
+
+   GLuint vao = 0, tex2d[2] = {0, 0}, tex3d = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, tex2d);
+   const float init2d[3] = {0.25f, 0.5f, 0.75f};
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, tex2d[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 3, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, GL_RED, GL_FLOAT, init2d);
+   }
+
+   p_glGenTextures(1, &tex3d);
+   p_glBindTexture(GL_TEXTURE_3D, tex3d);
+   p_glTexStorage3D(GL_TEXTURE_3D, 1, GL_R32F, 3, 1, 2);
+   const float init3d[2][3] = {{0.25f, 0.5f, 0.75f}, {0.125f, 0.375f, 0.625f}};
+   p_glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, 3, 1, 2, GL_RED, GL_FLOAT, init3d);
+
+   /* 1. Single unsupported 2D slice of a 3D texture drops after aliasing. */
+   p_glBindImageTexture(0, tex3d, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(one);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   const float newer = 2.0f;
+   p_glBindTexture(GL_TEXTURE_3D, tex3d);
+   p_glTexSubImage3D(GL_TEXTURE_3D, 0, 1, 0, 0, 1, 1, 1, GL_RED, GL_FLOAT, &newer);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFinish();
+   float px3d[2][3] = {0};
+   p_glGetTexImage(GL_TEXTURE_3D, 0, GL_RED, GL_FLOAT, px3d);
+   CHECK(px3d[0][0] == init3d[0][0] && px3d[0][1] == newer &&
+         px3d[0][2] == init3d[0][2] && px3d[1][1] == init3d[1][1],
+         "dropped fragment alias (3D slice): slice0=%g %g %g slice1=%g, wanted middle %g",
+         px3d[0][0], px3d[0][1], px3d[0][2], px3d[1][1], newer);
+
+   /* 2. Valid 2D alias in slot 0 followed by unsupported 3D slice in slot 1. */
+   p_glBindTexture(GL_TEXTURE_3D, tex3d);
+   p_glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, 3, 1, 2, GL_RED, GL_FLOAT, init3d);
+   p_glBindTexture(GL_TEXTURE_2D, tex2d[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, GL_RED, GL_FLOAT, init2d);
+   p_glBindImageTexture(0, tex2d[0], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glBindImageTexture(1, tex3d, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(two);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   const float newer2 = 3.0f;
+   p_glBindTexture(GL_TEXTURE_2D, tex2d[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RED, GL_FLOAT, &newer2);
+   p_glBindTexture(GL_TEXTURE_3D, tex3d);
+   p_glTexSubImage3D(GL_TEXTURE_3D, 0, 1, 0, 0, 1, 1, 1, GL_RED, GL_FLOAT, &newer2);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFinish();
+   float px2d[3] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, tex2d[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, px2d);
+   p_glBindTexture(GL_TEXTURE_3D, tex3d);
+   p_glGetTexImage(GL_TEXTURE_3D, 0, GL_RED, GL_FLOAT, px3d);
+   CHECK(px2d[0] == init2d[0] && px2d[1] == newer2 && px2d[2] == init2d[2],
+         "dropped fragment alias (slot 0 2D): read %g %g %g, wanted middle %g",
+         px2d[0], px2d[1], px2d[2], newer2);
+   CHECK(px3d[0][0] == init3d[0][0] && px3d[0][1] == newer2 && px3d[0][2] == init3d[0][2],
+         "dropped fragment alias (slot 1 3D): read %g %g %g, wanted middle %g",
+         px3d[0][0], px3d[0][1], px3d[0][2], newer2);
+
+   /* 3. Valid fragment alias writes still land (after an open pass and with
+    * two writable aliases in one draw) and do not replay over later uploads. */
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, tex2d[i]);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, GL_RED, GL_FLOAT, init2d);
+   }
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindImageTexture(0, tex2d[0], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glBindImageTexture(1, tex2d[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(two);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, tex2d[i]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, px2d);
+      CHECK(px2d[0] == init2d[0] && px2d[1] == 1.0f && px2d[2] == init2d[2],
+            "valid fragment alias %d: store left %g %g %g",
+            i, px2d[0], px2d[1], px2d[2]);
+   }
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   const float newer3 = 4.0f;
+   p_glBindTexture(GL_TEXTURE_2D, tex2d[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RED, GL_FLOAT, &newer3);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFinish();
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, px2d);
+   CHECK(px2d[1] == newer3, "valid fragment alias: later draw left %g", px2d[1]);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "dropped fragment alias: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindTexture(GL_TEXTURE_3D, 0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(2, tex2d);
+   p_glDeleteTextures(1, &tex3d);
+   p_glDeleteProgram(plain);
+   p_glDeleteProgram(one);
+   p_glDeleteProgram(two);
+}
+
 /* Two images declared plainly, so as far as the linker knows both are read
  * and written and either may alias the other. One is only loaded and the other
  * only stored, which is what the pipeline's shader module is built from. */
@@ -4943,6 +5081,7 @@ exercise(const char *label, int api, wink_surface *surface)
       if (offers_shader_images()) {
          stage_image_alias(GL_VERTEX_SHADER, "vertex alias");
          stage_image_alias(GL_GEOMETRY_SHADER, "geometry alias");
+         dropped_fragment_image_alias();
          fragment_image_access();
          repeated_image_draws();
          norm16_view_targets();

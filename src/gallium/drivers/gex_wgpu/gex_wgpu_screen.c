@@ -44489,6 +44489,51 @@ gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
  *
  * The buffer hop is not avoidable: copyTextureToTexture requires equal
  * formats, which is the very thing that differs. */
+static bool
+gex_wgpu_record_image_alias(struct gex_wgpu_image_aliases *writes,
+                            struct pipe_resource *resource,
+                            unsigned level, unsigned first_layer,
+                            bool ref)
+{
+   for (unsigned i = 0; i < writes->count; ++i) {
+      if (writes->copies[i].resource == resource &&
+          writes->copies[i].level == level &&
+          writes->copies[i].first_layer == first_layer)
+         return true;
+   }
+   if (writes->count >= ARRAY_SIZE(writes->copies))
+      return false;
+   const unsigned at = writes->count++;
+   writes->copies[at].resource = NULL;
+   if (ref)
+      pipe_resource_reference(&writes->copies[at].resource, resource);
+   else
+      writes->copies[at].resource = resource;
+   writes->copies[at].level = level;
+   writes->copies[at].first_layer = first_layer;
+   return true;
+}
+
+static void
+gex_wgpu_commit_render_aliases(struct gex_wgpu_context *ctx,
+                               const struct gex_wgpu_image_aliases *writes)
+{
+   for (unsigned i = 0; i < writes->count; ++i) {
+      gex_wgpu_record_image_alias(&ctx->render_aliases,
+                                  writes->copies[i].resource,
+                                  writes->copies[i].level,
+                                  writes->copies[i].first_layer, true);
+   }
+}
+
+static void
+gex_wgpu_release_image_views(WGPUTextureView *views, unsigned *count)
+{
+   for (unsigned i = 0; i < *count; ++i)
+      wgpuTextureViewRelease(views[i]);
+   *count = 0;
+}
+
 static WGPUTexture
 gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                      const struct pipe_image_view *iv,
@@ -44664,21 +44709,10 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
 
    if (!writes)
       return gex->image_alias;
-   for (unsigned i = 0; i < writes->count; ++i) {
-      if (writes->copies[i].resource == resource &&
-          writes->copies[i].level == level &&
-          writes->copies[i].first_layer == iv->u.tex.first_layer)
-         return gex->image_alias;
-   }
-   if (writes->count >= ARRAY_SIZE(writes->copies))
+   if (!gex_wgpu_record_image_alias(writes, resource, level,
+                                    iv->u.tex.first_layer,
+                                    writes == &ctx->render_aliases))
       return NULL;
-   const unsigned at = writes->count++;
-   if (writes == &ctx->render_aliases)
-      pipe_resource_reference(&writes->copies[at].resource, resource);
-   else
-      writes->copies[at].resource = resource;
-   writes->copies[at].level = level;
-   writes->copies[at].first_layer = iv->u.tex.first_layer;
    return gex->image_alias;
 }
 
@@ -53192,6 +53226,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Both stages put views here now, so it is sized for two. */
    WGPUTextureView image_views[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned image_view_count = 0;
+   /* Writable fragment image aliases stay draw-local until a render pass
+    * actually records the draw, so dropped draws leave ctx->render_aliases
+    * untouched. */
+   struct gex_wgpu_image_aliases draw_aliases = {0};
+#define GEX_DRAW_DROP_VIEWS()                                                 \
+   do {                                                                       \
+      gex_wgpu_release_image_views(image_views, &image_view_count);           \
+      GEX_DRAW_DROP();                                                        \
+   } while (0)
    struct gex_wgpu_dynamic_offsets dynamic[4] = {{0}, {0}, {0}, {0}};
    if (pipeline && needs_texture) {
       /* Zeroed whole: the cache hashes the padding with the fields. */
@@ -53454,7 +53497,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                fprintf(stderr, "gex-wgpu: draw declined (no view for vertex "
                        "image %u)\n", ctx->vs->image_slots[i]);
             }
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
          entries[at] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
          entries[at].binding = ctx->vs->image_bindings[i];
@@ -53500,7 +53543,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       }
       if (gex_wgpu_trace_buffer_aliasing("vertex", vertex_layout_entries,
                                         entries, vertex_group_count))
-         GEX_DRAW_DROP();
+         GEX_DRAW_DROP_VIEWS();
       WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
       bind_desc.layout = group_layouts[1];
       bind_desc.entryCount = vertex_group_count;
@@ -53584,7 +53627,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             sb_size = ctx->placeholder_storage->width0;
             if (!sb_buffer) {
                gex_fail(ctx);
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             }
          }
          entries[at] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
@@ -53608,7 +53651,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        "the same texture, which WebGPU refuses)\n",
                        alias_a, alias_b);
             }
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
       }
       /* One view per image, built here rather than cached on the resource:
@@ -53641,7 +53684,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                   fprintf(stderr, "gex-wgpu: draw declined (no stand-in for "
                           "fragment image %u)\n", slot);
                }
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             }
             continue;
          }
@@ -53663,7 +53706,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
               gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
             image_texture = gex_wgpu_image_alias(
                ctx, iv, ctx->fs->image_access[i] == WGPUStorageTextureAccess_ReadOnly
-                  ? NULL : &ctx->render_aliases);
+                  ? NULL : &draw_aliases);
             if (!image_texture) {
                static bool said;
                if (!said) {
@@ -53673,7 +53716,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                           util_format_short_name(iv->format),
                           util_format_short_name(iv->resource->format));
                }
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             }
          }
          WGPUTextureViewDescriptor desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
@@ -53720,7 +53763,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        iv->resource->array_size,
                        util_format_short_name(iv->resource->format));
             }
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
          if (image_view_count < ARRAY_SIZE(image_views))
             image_views[image_view_count++] = view;
@@ -53750,7 +53793,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             }
             buftex_buffer = gex_wgpu_placeholder_storage(ctx, 0);
             if (!buftex_buffer)
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             buftex_offset = 0;
             /* The whole placeholder; an explicit zero is a rejected binding. */
             buftex_size = ctx->placeholder_storage->width0;
@@ -53796,7 +53839,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                fprintf(stderr, "gex-wgpu: draw declined (no buffer for packed "
                        "fragment image %u)\n", slot);
             }
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
          for (unsigned half = 0; half < 2; ++half) {
             /* The header is one shared block, so its entry is emitted once
@@ -53818,7 +53861,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       }
       if (gex_wgpu_trace_buffer_aliasing("fragment", fragment_layout_entries,
                                         entries, fragment_group_count))
-         GEX_DRAW_DROP();
+         GEX_DRAW_DROP_VIEWS();
       WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
       bind_desc.layout = group_layouts[2];
       bind_desc.entryCount = fragment_group_count;
@@ -53883,9 +53926,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * next view malloc'd at that pointer could be handed this draw's bind
     * group. Views are built per draw -- glBindImageTexture names a level and
     * a layer the next draw may change -- so that reuse is ordinary. */
-   for (unsigned i = 0; i < image_view_count; ++i)
-      wgpuTextureViewRelease(image_views[i]);
-   image_view_count = 0;
+#undef GEX_DRAW_DROP_VIEWS
+   gex_wgpu_release_image_views(image_views, &image_view_count);
    /* explicit_pipeline_layout, group_layouts[] and bind_groups[] all belong
     * to the screen's caches; releasing them here would free objects the next
     * draw expects to find. */
@@ -54474,6 +54516,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          GEX_SET_CALL(GEX_SET_DRAW);
          GEX_SET_MARK(GEX_SET_DRAW);
          const int64_t t_end_start = gex_timing ? gex_wgpu_clock() : 0;
+         if (draw_aliases.count)
+            gex_wgpu_commit_render_aliases(ctx, &draw_aliases);
          /* Left open for the next draw. Whatever stops recording -- a different
           * framebuffer, a clear, a map, the submit -- closes it. */
          if (counting) {
