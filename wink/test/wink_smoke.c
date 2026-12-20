@@ -2512,6 +2512,192 @@ emulated_compute_2d_dispatch(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* Large geometry-shader draws exceeding the 32 MiB per-buffer chunk budget
+ * must split cleanly across chunks (both non-indexed and indexed) preserving
+ * gl_PrimitiveIDIn and vertex index lookups, and oversized buffer allocations
+ * must report GL_OUT_OF_MEMORY with zero WebGPU validation errors. */
+static void
+gs_chunking_and_oom_guard(void)
+{
+   GLuint vao = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+
+   const char *vs_src = "#version 430 core\n"
+      "flat out int v_id;\n"
+      "void main() {\n"
+      "  v_id = gl_VertexID;\n"
+      "  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n"
+      "}\n";
+   /* 8 vec4 outputs + gl_Position = 144 B/vertex -> 432 B/prim;
+    * 120,000 prims => ~51.8 MiB (> 32 MiB chunk cap => 2 chunks). */
+   const char *gs_src = "#version 430 core\n"
+      "layout(points) in;\n"
+      "layout(triangle_strip, max_vertices=3) out;\n"
+      "flat in int v_id[];\n"
+      "out vec4 g_c0; out vec4 g_c1; out vec4 g_c2; out vec4 g_c3;\n"
+      "out vec4 g_c4; out vec4 g_c5; out vec4 g_c6; out vec4 g_c7;\n"
+      "uniform int u_use_vid;\n"
+      "void emit_half(float x0, float x1, vec4 col) {\n"
+      "  g_c0 = col; g_c1 = col; g_c2 = col; g_c3 = col;\n"
+      "  g_c4 = col; g_c5 = col; g_c6 = col; g_c7 = col;\n"
+      "  gl_Position = vec4(x0, -1.0, 0.0, 1.0); EmitVertex();\n"
+      "  gl_Position = vec4(x1, -1.0, 0.0, 1.0); EmitVertex();\n"
+      "  gl_Position = vec4(x0,  3.0, 0.0, 1.0); EmitVertex();\n"
+      "  EndPrimitive();\n"
+      "}\n"
+      "void main() {\n"
+      "  if (u_use_vid == 0) {\n"
+      "    if (gl_PrimitiveIDIn == 0) emit_half(-1.0, 0.0, vec4(1.0, 0.0, 0.0, 1.0));\n"
+      "    if (gl_PrimitiveIDIn == 119999) emit_half(0.0, 2.0, vec4(0.0, 1.0, 0.0, 1.0));\n"
+      "    return;\n"
+      "  }\n"
+      "  if (gl_PrimitiveIDIn == 0 && v_id[0] == 7) emit_half(-1.0, 0.0, vec4(0.0, 0.0, 1.0, 1.0));\n"
+      "  if (gl_PrimitiveIDIn == 119999 && v_id[0] == 13) emit_half(0.0, 2.0, vec4(1.0, 1.0, 0.0, 1.0));\n"
+      "}\n";
+   const char *fs_src = "#version 430 core\n"
+      "in vec4 g_c0; in vec4 g_c1; in vec4 g_c2; in vec4 g_c3;\n"
+      "in vec4 g_c4; in vec4 g_c5; in vec4 g_c6; in vec4 g_c7;\n"
+      "out vec4 color;\n"
+      "void main() { color = (g_c0 + g_c1 + g_c2 + g_c3 + g_c4 + g_c5 + g_c6 + g_c7) * 0.125; }\n";
+
+   GLuint prog = link_gs_program(vs_src, gs_src, fs_src, "gs chunked raster");
+   GLint u_use_vid = p_glGetUniformLocation(prog, "u_use_vid");
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(prog);
+
+   /* 1. Non-indexed 120,000-prim chunked draw. */
+   p_glUniform1i(u_use_vid, 0);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_POINTS, 0, 120000);
+   uint8_t left[4] = {0}, right[4] = {0};
+   p_glReadPixels(W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+   p_glReadPixels(3 * W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
+   CHECK(near(left, 255, 0, 0) && near(right, 0, 255, 0),
+         "gs chunked non-indexed: left=%u,%u,%u right=%u,%u,%u",
+         left[0], left[1], left[2], right[0], right[1], right[2]);
+
+   /* 2. Indexed 120,000-prim chunked draw (slot table built per chunk). */
+   uint32_t *idx_data = calloc(120000u, sizeof(uint32_t));
+   CHECK(idx_data != NULL, "gs chunked idx alloc");
+   if (idx_data) {
+      idx_data[0] = 7u;
+      idx_data[119999] = 13u;
+      GLuint ibo = 0;
+      p_glGenBuffers(1, &ibo);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, 120000u * sizeof(uint32_t),
+                     idx_data, GL_STATIC_DRAW);
+      free(idx_data);
+      p_glUniform1i(u_use_vid, 1);
+      p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawElements(GL_POINTS, 120000, GL_UNSIGNED_INT, NULL);
+      memset(left, 0, sizeof(left));
+      memset(right, 0, sizeof(right));
+      p_glReadPixels(W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+      p_glReadPixels(3 * W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
+      CHECK(near(left, 0, 0, 255) && near(right, 255, 255, 0),
+            "gs chunked indexed: left=%u,%u,%u right=%u,%u,%u",
+            left[0], left[1], left[2], right[0], right[1], right[2]);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+      p_glDeleteBuffers(1, &ibo);
+   }
+
+   /* 3. Chunked MESA_PRIM_POINTS GS: unemitted zeroed index slots must hit an
+    * off-screen clipped sentinel at gs_vertices[0], never redrawing chunk 0's
+    * or chunk 1's invocation-0 point or leaking stale gs_vertices[0] across
+    * chunks or draws. 32 inv x 32 B/vert = 1024 B/prim -> max_chunk = 32,767;
+    * 40,000 prims splits into chunk 0 (0..32766) and chunk 1 (32767..39999). */
+   const char *pts_vs = "#version 430 core\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+   const char *pts_gs = "#version 430 core\n"
+      "layout(points, invocations=32) in;\n"
+      "layout(points, max_vertices=1) out;\n"
+      "uniform int u_mode;\n"
+      "out vec4 g_col;\n"
+      "void emit_pt(float x, float y, vec4 col) {\n"
+      "  g_col = col;\n"
+      "  gl_Position = vec4(x, y, 0.0, 1.0);\n"
+      "  EmitVertex(); EndPrimitive();\n"
+      "}\n"
+      "void main() {\n"
+      "  if (u_mode == 0) {\n"
+      "    if (gl_PrimitiveIDIn == 0 && gl_InvocationID == 0)\n"
+      "      emit_pt(1.0 / 128.0, 1.0 / 128.0, vec4(1.0, 0.0, 0.0, 1.0));\n"
+      "    if (gl_PrimitiveIDIn == 1 && gl_InvocationID == 0)\n"
+      "      emit_pt(1.0 / 128.0, 1.0 / 128.0, vec4(0.0, 1.0, 0.0, 1.0));\n"
+      "    if (gl_PrimitiveIDIn == 32767 && gl_InvocationID == 0)\n"
+      "      emit_pt(-0.5 + 1.0 / 128.0, 1.0 / 128.0, vec4(1.0, 0.0, 0.0, 1.0));\n"
+      "    if (gl_PrimitiveIDIn == 32768 && gl_InvocationID == 0)\n"
+      "      emit_pt(-0.5 + 1.0 / 128.0, 1.0 / 128.0, vec4(0.0, 0.0, 1.0, 1.0));\n"
+      "    return;\n"
+      "  }\n"
+      "  if (gl_PrimitiveIDIn == 39999 && gl_InvocationID == 31)\n"
+      "    emit_pt(-0.5 + 1.0 / 128.0, 1.0 / 128.0, vec4(0.0, 1.0, 1.0, 1.0));\n"
+      "}\n";
+   const char *pts_fs = "#version 430 core\nin vec4 g_col;\nout vec4 color;\nvoid main() { color = g_col; }\n";
+   GLuint pts_prog = link_gs_program(pts_vs, pts_gs, pts_fs, "gs chunked points sentinel");
+   GLint u_mode = p_glGetUniformLocation(pts_prog, "u_mode");
+   p_glUseProgram(pts_prog);
+   p_glUniform1i(u_mode, 0);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_POINTS, 0, 40000);
+   uint8_t center[4] = {0};
+   memset(left, 0, sizeof(left));
+   read_center(center, W, H);
+   p_glReadPixels(W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+   CHECK(near(center, 0, 255, 0) && near(left, 0, 0, 255),
+         "gs chunked points boundary: center=%u,%u,%u want 0,255,0 left=%u,%u,%u want 0,0,255",
+         center[0], center[1], center[2], left[0], left[1], left[2]);
+
+   p_glUniform1i(u_mode, 1);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_POINTS, 0, 40000);
+   memset(center, 0, sizeof(center));
+   memset(left, 0, sizeof(left));
+   read_center(center, W, H);
+   p_glReadPixels(W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+   CHECK(near(center, 0, 0, 0) && near(left, 0, 255, 255),
+         "gs chunked points no stale leak: center=%u,%u,%u want 0,0,0 left=%u,%u,%u want 0,255,255",
+         center[0], center[1], center[2], left[0], left[1], left[2]);
+   p_glDeleteProgram(pts_prog);
+   p_glUseProgram(prog);
+
+   /* 4. Oversized buffer (> 1 GiB) must report GL_OUT_OF_MEMORY with 0 WebGPU
+    * errors, and a follow-up draw must succeed cleanly. */
+   while (p_glGetError() != GL_NO_ERROR) {}
+   GLuint big = 0;
+   p_glGenBuffers(1, &big);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, big);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)((1u << 30) + 16u),
+                  NULL, GL_STATIC_DRAW);
+   GLenum oom_err = p_glGetError();
+   CHECK(oom_err == GL_OUT_OF_MEMORY,
+         "oversized buffer error: got 0x%x want GL_OUT_OF_MEMORY (0x505)",
+         oom_err);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glDeleteBuffers(1, &big);
+
+   p_glUniform1i(u_use_vid, 0);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   memset(left, 0, sizeof(left));
+   p_glReadPixels(W / 4, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+   CHECK(near(left, 255, 0, 0) && p_glGetError() == GL_NO_ERROR &&
+         !wink_device_lost(),
+         "post-oom gs recovery: left=%u,%u,%u err=0x%x lost=%d",
+         left[0], left[1], left[2], p_glGetError(), wink_device_lost());
+
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 extern uint64_t gex_wgpu_view_conversions;
 extern uint64_t wink_test_written_serial(uint32_t texture);
 
@@ -5694,6 +5880,7 @@ exercise(const char *label, int api, wink_surface *surface)
          compute_layer_aliases();
          r11g11b10_image_alias();
          emulated_compute_2d_dispatch();
+         gs_chunking_and_oom_guard();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
