@@ -7981,6 +7981,8 @@ static void gex_wgpu_packed_image_seed(struct gex_wgpu_context *ctx,
                                        const struct pipe_image_view *iv,
                                        enum pipe_format format);
 static bool gex_wgpu_image_is_bound(const struct pipe_image_view *iv);
+static uint32_t gex_wgpu_packed_buffer_image_span(
+   const struct pipe_image_view *iv);
 static void gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
                                          WGPUCommandEncoder encoder);
 static WGPUTexture gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
@@ -28067,6 +28069,7 @@ struct gex_wgpu_compute_variant {
    uint8_t buftex_words[GEX_WGPU_MAX_BUFFER_TEXTURES];
    enum pipe_format image_formats[GEX_WGPU_MAX_SHADER_IMAGES];
    uint8_t image_slots[GEX_WGPU_MAX_SHADER_IMAGES];
+   uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
@@ -28470,6 +28473,8 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
    unsigned writable = 0;
    for (unsigned i = 0; i < compute->images.count; ++i)
       writable += compute->images.access[i] != WGPUStorageTextureAccess_ReadOnly;
+   for (unsigned i = 0; i < compute->images.packed_count; ++i)
+      writable += compute->images.packed_write[i];
    if (compute->texture_count || writable > 1) {
       compute->nir = nir_shader_clone(NULL, nir);
       if (!compute->nir) {
@@ -28733,14 +28738,136 @@ gex_wgpu_share_compute_images(nir_shader *nir, const struct gex_wgpu_stage_image
    nir_remove_dead_variables(nir, nir_var_image, NULL);
 }
 
+static bool
+gex_wgpu_packed_views_match(const struct pipe_image_view *a,
+                            enum pipe_format fmt_a,
+                            const struct pipe_image_view *b,
+                            enum pipe_format fmt_b)
+{
+   const bool a_bound = gex_wgpu_image_is_bound(a);
+   const bool b_bound = gex_wgpu_image_is_bound(b);
+   if (!a_bound && !b_bound)
+      return true;
+   if (!a_bound || !b_bound || a->resource != b->resource)
+      return false;
+   if (a->resource->target == PIPE_BUFFER)
+      return a->u.buf.offset == b->u.buf.offset &&
+             gex_wgpu_packed_buffer_image_span(a) ==
+                gex_wgpu_packed_buffer_image_span(b);
+   if (util_format_get_blocksize(fmt_a) != util_format_get_blocksize(fmt_b))
+      return false;
+   return a->u.tex.level == b->u.tex.level &&
+          a->u.tex.first_layer == b->u.tex.first_layer &&
+          a->u.tex.last_layer == b->u.tex.last_layer;
+}
+
+static int
+gex_wgpu_find_matching_packed_slot(const struct pipe_image_view *views,
+                                   unsigned index, const uint8_t *orig_slots,
+                                   const enum pipe_format *formats,
+                                   const bool *writes)
+{
+   const struct pipe_image_view *a = &views[orig_slots[index]];
+   for (unsigned j = 0; j < index; ++j) {
+      if (!writes[j])
+         continue;
+      const struct pipe_image_view *b = &views[orig_slots[j]];
+      if (gex_wgpu_packed_views_match(a, formats[index], b, formats[j]))
+         return (int)j;
+   }
+   return -1;
+}
+
+/* Two writable packed compute image units bound to the exact same subresource
+ * (for example an even-mip-count texture's odd mip tail binding the last level
+ * twice) or both unbound share one storage buffer binding so WebGPU does not
+ * reject the pair. */
+static void
+gex_wgpu_compute_packed_slots(const struct gex_wgpu_context *ctx,
+                              unsigned count, const uint8_t *orig_slots,
+                              const enum pipe_format *formats,
+                              const bool *writes, bool *reads,
+                              uint8_t *bind_slots)
+{
+   const struct pipe_image_view *views =
+      ctx->shader_images[MESA_SHADER_COMPUTE];
+   memset(bind_slots, 0, 2 * GEX_WGPU_MAX_SHADER_IMAGES);
+   for (unsigned i = 0; i < count; ++i)
+      bind_slots[i] = orig_slots[i];
+   for (unsigned i = 1; i < count; ++i) {
+      if (!writes[i])
+         continue;
+      const int match = gex_wgpu_find_matching_packed_slot(
+         views, i, orig_slots, formats, writes);
+      if (match < 0)
+         continue;
+      bind_slots[i] = bind_slots[match];
+      reads[match] |= reads[i];
+   }
+}
+
+static bool
+gex_wgpu_redirect_packed_ssbo(nir_builder *b, nir_deref_instr *deref,
+                              void *data)
+{
+   (void)b;
+   if (deref->deref_type != nir_deref_type_var ||
+       deref->var->data.mode != nir_var_mem_ssbo)
+      return false;
+   const unsigned binding = deref->var->data.binding;
+   if (binding < GEX_WGPU_PACKED_IMAGE_DATA_FIRST_BINDING)
+      return false;
+   const unsigned slot = binding - GEX_WGPU_PACKED_IMAGE_DATA_FIRST_BINDING;
+   if (slot >= GEX_WGPU_MAX_SHADER_IMAGES)
+      return false;
+   nir_variable **vars = data;
+   nir_variable *target = vars[slot];
+   if (!target || target == deref->var)
+      return false;
+   deref->var = target;
+   deref->type = target->type;
+   return true;
+}
+
+static void
+gex_wgpu_share_compute_packed_images(nir_shader *nir, unsigned count,
+                                     const uint8_t *orig_slots,
+                                     const uint8_t *bind_slots)
+{
+   nir_variable *vars[GEX_WGPU_MAX_SHADER_IMAGES] = {0};
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ssbo) {
+      if (var->data.binding < GEX_WGPU_PACKED_IMAGE_DATA_FIRST_BINDING)
+         continue;
+      const unsigned slot =
+         var->data.binding - GEX_WGPU_PACKED_IMAGE_DATA_FIRST_BINDING;
+      if (slot < GEX_WGPU_MAX_SHADER_IMAGES)
+         vars[slot] = var;
+   }
+   for (unsigned i = 0; i < count; ++i) {
+      if (orig_slots[i] < GEX_WGPU_MAX_SHADER_IMAGES &&
+          bind_slots[i] < GEX_WGPU_MAX_SHADER_IMAGES)
+         vars[orig_slots[i]] = vars[bind_slots[i]];
+   }
+   nir_shader_deref_pass(nir, gex_wgpu_redirect_packed_ssbo,
+                         nir_metadata_control_flow, vars);
+   nir_remove_dead_variables(nir, nir_var_mem_ssbo, NULL);
+}
+
 static WGPUShaderModule
 gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
                         struct gex_wgpu_compute_state *compute,
-                        const uint8_t *image_slots)
+                        const uint8_t *image_slots,
+                        unsigned packed_count,
+                        const uint8_t *packed_orig_slots,
+                        const uint8_t *packed_bind_slots)
 {
    const bool shared = memcmp(image_slots, compute->images.slots,
                               sizeof(compute->images.slots)) != 0;
-   if (!shared && !compute->buftex_count && !compute->images.unformatted &&
+   const bool packed_shared =
+      packed_count &&
+      memcmp(packed_bind_slots, packed_orig_slots, packed_count) != 0;
+   if (!shared && !packed_shared && !compute->buftex_count &&
+       !compute->images.unformatted &&
        !gex_wgpu_stage_wants_texture_variant(
           compute->texture_count, compute->texture_slots,
           compute->integer_sampled_slots, ctx->compute_samplers,
@@ -28758,6 +28885,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       bool match = memcmp(cached->buftex_words, want_buftex,
                           sizeof(want_buftex)) == 0 &&
                    memcmp(cached->image_slots, image_slots, sizeof(cached->image_slots)) == 0 &&
+                   memcmp(cached->packed_bind_slots, packed_bind_slots,
+                          sizeof(cached->packed_bind_slots)) == 0 &&
                    memcmp(cached->image_formats, compute->images.formats,
                           sizeof(cached->image_formats)) == 0;
       for (unsigned i = 0; match && i < compute->texture_count; ++i) {
@@ -28835,6 +28964,10 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          return NULL;
       }
    }
+   if (packed_shared)
+      gex_wgpu_share_compute_packed_images(clone, packed_count,
+                                           packed_orig_slots,
+                                           packed_bind_slots);
    if (!gex_wgpu_lower_texture_variant(clone, compute->texture_count,
                                        compute->texture_slots,
                                        compute->integer_sampled_slots,
@@ -28898,6 +29031,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
    }
    memcpy(cached->buftex_words, want_buftex, sizeof(cached->buftex_words));
    memcpy(cached->image_slots, image_slots, sizeof(cached->image_slots));
+   memcpy(cached->packed_bind_slots, packed_bind_slots,
+          sizeof(cached->packed_bind_slots));
    memcpy(cached->image_formats, compute->images.formats,
           sizeof(cached->image_formats));
    cached->module = module;
@@ -29319,7 +29454,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
     * (dyn_packed), as one list: they share the header block, whose entry is
     * emitted once. */
    unsigned packed_total = compute->images.packed_count;
-   uint8_t packed_slot_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   uint8_t packed_slot_of[2 * GEX_WGPU_MAX_SHADER_IMAGES] = {0};
+   uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES] = {0};
    enum pipe_format packed_format_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    bool packed_read_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    bool packed_write_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
@@ -29341,12 +29477,17 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       packed_write_of[packed_total] = true;
       ++packed_total;
    }
+   gex_wgpu_compute_packed_slots(ctx, packed_total, packed_slot_of,
+                                 packed_format_of, packed_write_of,
+                                 packed_read_of, packed_bind_slots);
    WGPUBuffer header = gex_wgpu_packed_image_headers(
       ctx, MESA_SHADER_COMPUTE, packed_total, packed_slot_of,
       packed_format_of, packed_read_of);
    saved_packed_copies = ctx->packed_copy_count;
    saved_packed_serial = ctx->packed_copy_flush_serial;
    for (unsigned i = 0; i < packed_total; ++i) {
+      if (packed_bind_slots[i] != packed_slot_of[i])
+         continue;
       const unsigned slot = packed_slot_of[i];
       const struct pipe_image_view *iv =
          &ctx->shader_images[MESA_SHADER_COMPUTE][slot];
@@ -29649,7 +29790,9 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
    pipeline_desc.label = (WGPUStringView){"launch_grid", WGPU_STRLEN};
    pipeline_desc.layout = pipeline_layout;
-   WGPUShaderModule compute_module = gex_wgpu_compute_module(ctx, compute, image_slots);
+   WGPUShaderModule compute_module = gex_wgpu_compute_module(
+      ctx, compute, image_slots, packed_total, packed_slot_of,
+      packed_bind_slots);
    if (!compute_module) {
       /* Declined, not latched: a sampler configuration this shader's
        * lowering cannot serve is this dispatch's problem. */

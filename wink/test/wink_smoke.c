@@ -2015,6 +2015,87 @@ packed_image_multimip(void)
 }
 
 static void
+packed_image_aliases(void)
+{
+   const char *cs = "#version 430 core\n"
+      "layout(local_size_x=1) in; uniform int second_x;\n"
+      "layout(r8,binding=0) readonly uniform image2D src;\n"
+      "layout(r8,binding=1) writeonly uniform image2D first;\n"
+      "layout(r8,binding=2) writeonly uniform image2D second;\n"
+      "void main() {\n"
+      "  float v=imageLoad(src,ivec2(0)).r;\n"
+      "  imageStore(first,ivec2(0,0),vec4(v,0.0,0.0,1.0));\n"
+      "  if (second_x>0)\n"
+      "    imageStore(second,ivec2(second_x,0),vec4(v*0.5,0.0,0.0,1.0));\n"
+      "}\n";
+   const GLuint prog = view_compute_program(cs);
+   const GLint second_x = p_glGetUniformLocation(prog, "second_x");
+   GLuint tex, views[4];
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 4, GL_R8, 8, 8);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   uint8_t m0[8 * 8], m2[2 * 2];
+   memset(m0, 200, sizeof(m0));
+   memset(m2, 160, sizeof(m2));
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, 8, GL_RED, GL_UNSIGNED_BYTE, m0);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 2, 0, 0, 2, 2, GL_RED, GL_UNSIGNED_BYTE, m2);
+   p_glGenTextures(4, views);
+   for (unsigned m = 0; m < 4; ++m)
+      p_glTextureView(views[m], GL_TEXTURE_2D, tex, GL_R8, m, 1, 0, 1);
+
+   p_glUseProgram(prog);
+   /* Odd mip tail: last level bound to both writable packed outputs. */
+   p_glBindImageTexture(0, views[2], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glBindImageTexture(1, views[3], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glBindImageTexture(2, views[3], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glUniform1i(second_x, 0);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   /* Distinct mips: switch back to the base module between aliased passes. */
+   p_glBindImageTexture(0, views[0], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glBindImageTexture(1, views[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glBindImageTexture(2, views[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glUniform1i(second_x, 1);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   /* Switch back to the cached shared variant: both aliased outputs active on
+    * adjacent bytes of the same 32-bit word. */
+   p_glBindImageTexture(0, views[0], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glBindImageTexture(1, views[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glBindImageTexture(2, views[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glUniform1i(second_x, 1);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t tail[1] = {0}, m2_out[2 * 2] = {0}, m1[4 * 4] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glGetTexImage(GL_TEXTURE_2D, 3, GL_RED, GL_UNSIGNED_BYTE, tail);
+   p_glGetTexImage(GL_TEXTURE_2D, 2, GL_RED, GL_UNSIGNED_BYTE, m2_out);
+   p_glGetTexImage(GL_TEXTURE_2D, 1, GL_RED, GL_UNSIGNED_BYTE, m1);
+   CHECK(abs((int)tail[0] - 160) <= 2,
+         "packed r8 odd mip tail read %u, wanted 160", tail[0]);
+   CHECK(abs((int)m2_out[1] - 100) <= 2,
+         "packed r8 distinct mip switch read %u, wanted 100", m2_out[1]);
+   CHECK(abs((int)m1[0] - 200) <= 2 && abs((int)m1[1] - 100) <= 2,
+         "packed r8 aliased word read %u,%u, wanted 200,100", m1[0], m1[1]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "packed image alias context failed");
+
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   for (unsigned i = 0; i < 3; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteTextures(4, views);
+   p_glDeleteTextures(1, &tex);
+}
+
+static void
 compute_layer_aliases(void)
 {
    const char *cs = "#version 430 core\n"
@@ -5393,6 +5474,7 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_image_headers();
          packed_image_switches();
          packed_image_multimip();
+         packed_image_aliases();
          compute_image_aliases();
          compute_layer_aliases();
          r11g11b10_image_alias();
