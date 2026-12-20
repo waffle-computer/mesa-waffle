@@ -1505,6 +1505,22 @@ wink_get_current_surface(void)
    return tls_draw;
 }
 
+#if defined(__wasi__) && !MESA_GLTHREAD_REMOTE
+/* Only linked by wink_smoke, which runs GL synchronously. */
+uint64_t wink_test_written_serial(uint32_t);
+uint64_t
+wink_test_written_serial(uint32_t texture)
+{
+   extern uint64_t gex_wgpu_test_written_serial(struct pipe_resource *);
+   if (!tls_current)
+      return 0;
+   struct gl_texture_object *obj = _mesa_lookup_texture(tls_current->st->ctx, texture);
+   if (!obj || !obj->Image[0][0])
+      return 0;
+   return gex_wgpu_test_written_serial(obj->Image[0][0]->pt);
+}
+#endif
+
 struct image_create_rpc {
    struct st_context *st;
    uint32_t texture;

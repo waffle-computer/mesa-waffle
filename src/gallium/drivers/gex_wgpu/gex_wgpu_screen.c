@@ -21099,6 +21099,18 @@ gex_wgpu_resource_texture(struct pipe_resource *resource)
    return resource ? gex_resource(resource)->texture : NULL;
 }
 
+#if defined(__wasi__) && !MESA_GLTHREAD_REMOTE
+/* The single-threaded smoke test queries a specific texture on demand. */
+uint64_t gex_wgpu_test_written_serial(struct pipe_resource *);
+uint64_t
+gex_wgpu_test_written_serial(struct pipe_resource *resource)
+{
+   if (!resource || !gex_resource(resource)->texture_written)
+      return 0;
+   return gex_resource(resource)->write_serial;
+}
+#endif
+
 WGPUDevice
 gex_wgpu_screen_device(struct pipe_screen *screen)
 {
@@ -24811,6 +24823,8 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
       if (commands) {
          gex_wgpu_queue_submit(screen, 1, &commands);
          wgpuCommandBufferRelease(commands);
+         gex_resource(dst)->texture_written = true;
+         gex_resource(dst)->write_serial++;
       }
    }
    if (bind) wgpuBindGroupRelease(bind);
@@ -31266,6 +31280,8 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
       return false;
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
+   gex_resource(dst)->texture_written = true;
+   gex_resource(dst)->write_serial++;
    return true;
 }
 
