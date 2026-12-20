@@ -44531,6 +44531,38 @@ gex_wgpu_release_image_views(WGPUTextureView *views, unsigned *count)
    *count = 0;
 }
 
+static WGPUTextureFormat
+gex_wgpu_image_alias_format(enum pipe_format format, bool writable,
+                            WGPUTextureUsage *usage)
+{
+   const enum pipe_format stored = gex_wgpu_stored_format(format);
+   const WGPUTextureFormat storage = gex_wgpu_storage_texture_format(stored);
+   if (storage != WGPUTextureFormat_Undefined) {
+      *usage = WGPUTextureUsage_StorageBinding |
+               WGPUTextureUsage_TextureBinding |
+               WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+      return storage;
+   }
+   /* A read-only shader image binds as a sampled texture (textureLoad) rather
+    * than a storage texture, so formats without WebGPU StorageBinding support
+    * -- notably RG11B10Ufloat and RGB10A2Unorm over pooled R32F/R32UI
+    * textures -- only need TextureBinding and CopyDst. Storable formats above
+    * keep StorageBinding so cached aliases stay reusable across read-only and
+    * writable binds of the same format. */
+   if (writable || util_format_is_depth_or_stencil(stored) ||
+       util_format_is_compressed(stored)) {
+      *usage = 0;
+      return WGPUTextureFormat_Undefined;
+   }
+   const WGPUTextureFormat sampled = gex_wgpu_texture_format(stored);
+   if (sampled == WGPUTextureFormat_Undefined) {
+      *usage = 0;
+      return WGPUTextureFormat_Undefined;
+   }
+   *usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+   return sampled;
+}
+
 static WGPUTexture
 gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                      const struct pipe_image_view *iv,
@@ -44574,6 +44606,11 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       }
       return NULL;
    }
+   WGPUTextureUsage alias_usage = 0;
+   const WGPUTextureFormat alias_format =
+      gex_wgpu_image_alias_format(iv->format, writes != NULL, &alias_usage);
+   if (alias_format == WGPUTextureFormat_Undefined)
+      return NULL;
    const uint32_t width = MAX2(u_minify(resource->width0, level), 1);
    const uint32_t height =
       (resource->target == PIPE_TEXTURE_1D ||
@@ -44598,28 +44635,10 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       desc.dimension = resource->target == PIPE_TEXTURE_3D
          ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
       desc.size = (WGPUExtent3D){width, height, layers};
-      desc.format = gex_wgpu_storage_texture_format(
-         gex_wgpu_stored_format(iv->format));
+      desc.format = alias_format;
       desc.mipLevelCount = 1;
       desc.sampleCount = 1;
-      desc.usage = WGPUTextureUsage_StorageBinding |
-                   /* And bindable, for the same reason the allocation path
-                    * gives the two usages together: Tint lowers a SPIR-V
-                    * storage image that is only ever *read* to a plain
-                    * texture_2d<T> read with textureLoad, so a read-only
-                    * image binds as a sampled texture and not as a storage
-                    * one. The alias had StorageBinding alone, so a cast image
-                    * the shader only read was rejected --
-                    *
-                    *   [TextureView of Texture (R32Sint)] usage (CopySrc|
-                    *   CopyDst|StorageBinding) doesn't include TextureBinding
-                    *
-                    * -- and, as always, the message names the bind group and
-                    * the command buffer rather than this allocation. */
-                   WGPUTextureUsage_TextureBinding |
-                   WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
-      if (desc.format == WGPUTextureFormat_Undefined)
-         return NULL;
+      desc.usage = alias_usage;
       gex->image_alias = wgpuDeviceCreateTexture(screen->device, &desc);
       if (!gex->image_alias)
          return NULL;

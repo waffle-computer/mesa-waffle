@@ -1919,6 +1919,170 @@ compute_layer_aliases(void)
    p_glDeleteTextures(1, &texture);
 }
 
+static int
+r11g11b10_vec4_close(const float got[4], float r, float g, float b, float a)
+{
+   return fabsf(got[0] - r) <= 1e-3f && fabsf(got[1] - g) <= 1e-3f &&
+          fabsf(got[2] - b) <= 1e-3f && fabsf(got[3] - a) <= 1e-3f;
+}
+
+static void
+r11g11b10_read_dispatch(GLuint program, GLuint ssbo, GLuint tex,
+                        GLint layer, float out_vals[2][4])
+{
+   const float sentinel[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sentinel), sentinel);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glBindImageTexture(1, tex, 0, GL_FALSE, layer, GL_READ_ONLY, GL_R11F_G11F_B10F);
+   p_glUseProgram(program);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 8 * sizeof(float), out_vals);
+}
+
+/* EEVEE binds pooled 32-bit textures (GL_R32F / GL_R32UI) as read-only and
+ * read-write GL_R11F_G11F_B10F shader images. WebGPU has no storage texture
+ * format for RG11B10Ufloat, so a read-only alias must use a sampleable texture
+ * alias while read-write uses the packed buffer path and invalidates cached
+ * reads on the same texture. */
+static void
+r11g11b10_image_alias(void)
+{
+   const char *read_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(r11f_g11f_b10f, binding=1) readonly uniform image2D src;\n"
+      "layout(std430, binding=0) writeonly buffer Out { vec4 values[2]; };\n"
+      "void main() {\n"
+      "  values[0] = imageLoad(src, ivec2(0, 0));\n"
+      "  values[1] = imageLoad(src, ivec2(1, 0));\n"
+      "}\n";
+   const char *rw_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(r11f_g11f_b10f, binding=0) uniform image2D img;\n"
+      "void main() {\n"
+      "  vec4 v = imageLoad(img, ivec2(0, 0));\n"
+      "  imageStore(img, ivec2(0, 0), vec4(v.r + 0.25, v.g + 0.5, v.b + 0.25, 1.0));\n"
+      "}\n";
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(r11f_g11f_b10f, binding=0) readonly uniform image2D src;\n"
+      "out vec4 color;\n"
+      "void main() { color = vec4(imageLoad(src, ivec2(0, 0)).rgb, 1.0); }\n";
+
+   /* Packed R11F_G11F_B10F words whose IEEE-754 float32 bit patterns are
+    * finite normal floats (exponents 0xd0 and 0xe0):
+    *   word0 = (0.5, 1.0, 0.25) -> 0x681e0380
+    *   word1 = (2.0, 0.75, 0.5) -> 0x701d0400
+    *   updated0 = (0.75, 1.5, 0.5) -> 0x701f03a0 */
+   const uint32_t init_words[2] = {0x681e0380u, 0x701d0400u};
+   const uint32_t expected_updated = 0x701f03a0u;
+
+   const GLuint read_prog = view_compute_program(read_cs);
+   const GLuint rw_prog = view_compute_program(rw_cs);
+   const GLuint draw_prog = link_program(vs, fs, "r11g11b10 fragment alias");
+
+   GLuint ssbo = 0, vao = 0, tex_r32f = 0, tex_r32ui = 0, tex_arr = 0;
+   p_glGenBuffers(1, &ssbo);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, 8 * sizeof(float), NULL, GL_DYNAMIC_READ);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+
+   p_glGenTextures(1, &tex_r32f);
+   p_glBindTexture(GL_TEXTURE_2D, tex_r32f);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 2, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED, GL_FLOAT, init_words);
+
+   /* 1. Compute read-only r11g11b10_float alias over r32_float 2D texture. */
+   float out_vals[2][4] = {{0}};
+   r11g11b10_read_dispatch(read_prog, ssbo, tex_r32f, 0, out_vals);
+   CHECK(r11g11b10_vec4_close(out_vals[0], 0.5f, 1.0f, 0.25f, 1.0f) &&
+         r11g11b10_vec4_close(out_vals[1], 2.0f, 0.75f, 0.5f, 1.0f),
+         "r11g11b10 compute ro over r32f: got (%g,%g,%g,%g) (%g,%g,%g,%g)",
+         out_vals[0][0], out_vals[0][1], out_vals[0][2], out_vals[0][3],
+         out_vals[1][0], out_vals[1][1], out_vals[1][2], out_vals[1][3]);
+
+   /* 2. Compute read-write r11g11b10_float over r32_float, then verify both
+    * raw bits and fresh re-seeding on a subsequent read-only alias dispatch. */
+   p_glBindImageTexture(0, tex_r32f, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R11F_G11F_B10F);
+   p_glUseProgram(rw_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint32_t readback[2] = {0, 0};
+   p_glBindTexture(GL_TEXTURE_2D, tex_r32f);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, readback);
+   CHECK(readback[0] == expected_updated && readback[1] == init_words[1],
+         "r11g11b10 compute rw bits over r32f: got 0x%08x 0x%08x, want 0x%08x 0x%08x",
+         readback[0], readback[1], expected_updated, init_words[1]);
+
+   r11g11b10_read_dispatch(read_prog, ssbo, tex_r32f, 0, out_vals);
+   CHECK(r11g11b10_vec4_close(out_vals[0], 0.75f, 1.5f, 0.5f, 1.0f) &&
+         r11g11b10_vec4_close(out_vals[1], 2.0f, 0.75f, 0.5f, 1.0f),
+         "r11g11b10 compute ro after rw: got (%g,%g,%g,%g) (%g,%g,%g,%g)",
+         out_vals[0][0], out_vals[0][1], out_vals[0][2], out_vals[0][3],
+         out_vals[1][0], out_vals[1][1], out_vals[1][2], out_vals[1][3]);
+
+   /* 3. Compute read-only r11g11b10_float over r32_uint 2D and r32_float array layer 1. */
+   p_glGenTextures(1, &tex_r32ui);
+   p_glBindTexture(GL_TEXTURE_2D, tex_r32ui);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 2, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, init_words);
+   r11g11b10_read_dispatch(read_prog, ssbo, tex_r32ui, 0, out_vals);
+   CHECK(r11g11b10_vec4_close(out_vals[0], 0.5f, 1.0f, 0.25f, 1.0f) &&
+         r11g11b10_vec4_close(out_vals[1], 2.0f, 0.75f, 0.5f, 1.0f),
+         "r11g11b10 compute ro over r32ui: got (%g,%g,%g,%g) (%g,%g,%g,%g)",
+         out_vals[0][0], out_vals[0][1], out_vals[0][2], out_vals[0][3],
+         out_vals[1][0], out_vals[1][1], out_vals[1][2], out_vals[1][3]);
+
+   p_glGenTextures(1, &tex_arr);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, tex_arr);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 2, 1, 2);
+   const uint32_t arr_words[2][2] = {{0u, 0u}, {init_words[1], init_words[0]}};
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 2, 1, 2, GL_RED, GL_FLOAT, arr_words);
+   r11g11b10_read_dispatch(read_prog, ssbo, tex_arr, 1, out_vals);
+   CHECK(r11g11b10_vec4_close(out_vals[0], 2.0f, 0.75f, 0.5f, 1.0f) &&
+         r11g11b10_vec4_close(out_vals[1], 0.5f, 1.0f, 0.25f, 1.0f),
+         "r11g11b10 compute ro over r32f array layer 1: got (%g,%g,%g,%g) (%g,%g,%g,%g)",
+         out_vals[0][0], out_vals[0][1], out_vals[0][2], out_vals[0][3],
+         out_vals[1][0], out_vals[1][1], out_vals[1][2], out_vals[1][3]);
+
+   /* 4. Fragment read-only r11g11b10_float alias over r32_float. */
+   p_glBindImageTexture(0, tex_r32f, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R11F_G11F_B10F);
+   p_glUseProgram(draw_prog);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4] = {0};
+   read_center(px, W, H);
+   CHECK(near(px, 191, 255, 128),
+         "r11g11b10 fragment ro over r32f: read %u,%u,%u, want 191,255,128",
+         px[0], px[1], px[2]);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "r11g11b10 image alias: context failed");
+
+   for (unsigned i = 0; i < 2; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteProgram(read_prog);
+   p_glDeleteProgram(rw_prog);
+   p_glDeleteProgram(draw_prog);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, &tex_r32f);
+   p_glDeleteTextures(1, &tex_r32ui);
+   p_glDeleteTextures(1, &tex_arr);
+}
+
 extern uint64_t gex_wgpu_view_conversions;
 extern uint64_t wink_test_written_serial(uint32_t texture);
 
@@ -5097,6 +5261,7 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_image_switches();
          compute_image_aliases();
          compute_layer_aliases();
+         r11g11b10_image_alias();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
