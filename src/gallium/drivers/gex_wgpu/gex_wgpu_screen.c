@@ -7218,6 +7218,12 @@ gex_wgpu_lower_gallium_ubos(nir_shader *nir,
       }
    }
 
+   /* All block indices, including length queries and dynamic selections,
+    * now have derefs. Drop unused declarations before collecting bindings,
+    * while vertex stores for the capture shader are still present. */
+   if (ssbo_seen)
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_mem_ssbo, NULL);
+
    bool moved = false;
    nir_foreach_variable_with_modes(var, nir, nir_var_mem_ubo) {
       if (var->data.driver_location < uniform_slots)
