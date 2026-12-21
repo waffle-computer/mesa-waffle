@@ -2414,6 +2414,8 @@ struct gex_wgpu_screen {
    /* Encoders closed so far, pending or a function's own: how long another
     * has been open is counted in these (gex_wgpu_submit_idle). */
    uint64_t encoders_closed;
+   /* Monotonic use counter for per-resource image alias LRU eviction. */
+   uint64_t image_alias_serial;
 };
 
 /* What carries 16-bit normalized texels between the bytes GL keeps them in and
@@ -2432,6 +2434,24 @@ struct gex_wgpu_norm16 {
    uint32_t narrow_row_bytes;
    /* Pairs of channels in a row, and rows over every layer. */
    uint32_t width, rows;
+};
+
+#define GEX_WGPU_MAX_RESOURCE_IMAGE_ALIASES (2 * GEX_WGPU_MAX_SHADER_IMAGES)
+
+struct gex_wgpu_image_alias {
+   WGPUTexture texture;
+   WGPUBuffer staging;
+   enum pipe_format format;
+   uint32_t row_bytes;
+   uint32_t width;
+   uint32_t height;
+   uint32_t level;
+   uint32_t first_layer;
+   uint32_t layers;
+   bool writable;
+   uint32_t pinned;
+   uint64_t use_serial;
+   struct gex_wgpu_norm16 norm16;
 };
 
 struct gex_wgpu_resource {
@@ -2616,15 +2636,12 @@ struct gex_wgpu_resource {
     * overlap a writable one -- see gex_wgpu_alias_snapshot. */
    WGPUBuffer alias_snapshot;
    uint64_t alias_snapshot_bytes;
-   WGPUTexture image_alias;
-   WGPUBuffer image_alias_staging;
-   enum pipe_format image_alias_format;
-   uint32_t image_alias_row_bytes;
-   uint32_t image_alias_width;
-   uint32_t image_alias_height;
-   uint32_t image_alias_layers;
-   /* For an alias whose texels are not the texture's bytes. */
-   struct gex_wgpu_norm16 image_alias_norm16;
+   /* Per-subresource textures of the image's format standing in for this one,
+    * for images bound at another format in its GL format class or written
+    * while the same texture is sampled -- see gex_wgpu_image_alias. */
+   struct gex_wgpu_image_alias *image_aliases;
+   unsigned image_alias_count;
+   unsigned image_alias_cap;
 };
 
 struct gex_wgpu_query;
@@ -2696,8 +2713,10 @@ struct gex_wgpu_repeat_cmd {
 struct gex_wgpu_image_aliases {
    struct {
       struct pipe_resource *resource;
+      enum pipe_format format;
       unsigned level;
       unsigned first_layer;
+      unsigned layers;
    } copies[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned count;
 };
@@ -8025,6 +8044,8 @@ static uint32_t gex_wgpu_packed_buffer_image_span(
    const struct pipe_image_view *iv);
 static void gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
                                          WGPUCommandEncoder encoder);
+static void gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
+                                         struct gex_wgpu_image_alias *alias);
 static WGPUTexture gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                         const struct pipe_image_view *iv,
                                         struct gex_wgpu_image_aliases *writes);
@@ -22247,9 +22268,9 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
       gex_wgpu_doom_buffer(gscreen, gex->packed_image_buffers[i]);
    FREE(gex->packed_image_buffers);
    FREE(gex->packed_image_bytes);
-   gex_wgpu_doom_texture(gscreen, gex->image_alias);
-   gex_wgpu_doom_buffer(gscreen, gex->image_alias_staging);
-   gex_wgpu_norm16_release(gscreen, &gex->image_alias_norm16);
+   for (unsigned i = 0; i < gex->image_alias_count; ++i)
+      gex_wgpu_image_alias_release(gscreen, &gex->image_aliases[i]);
+   FREE(gex->image_aliases);
    if (gex->shadow) {
       gex_wgpu_shadow_live -= gex->allocation_size;
       --gex_wgpu_buffers_live;
@@ -45142,28 +45163,212 @@ gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
  *
  * The buffer hop is not avoidable: copyTextureToTexture requires equal
  * formats, which is the very thing that differs. */
+static void
+gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
+                             struct gex_wgpu_image_alias *alias)
+{
+   gex_wgpu_doom_texture(screen, alias->texture);
+   gex_wgpu_doom_buffer(screen, alias->staging);
+   gex_wgpu_norm16_release(screen, &alias->norm16);
+   memset(alias, 0, sizeof(*alias));
+}
+
+static struct gex_wgpu_image_alias *
+gex_wgpu_find_image_alias(struct gex_wgpu_resource *gex,
+                          enum pipe_format format, unsigned level,
+                          unsigned first_layer, unsigned layers, bool writable)
+{
+   for (unsigned i = 0; i < gex->image_alias_count; ++i) {
+      struct gex_wgpu_image_alias *a = &gex->image_aliases[i];
+      if (!a->texture)
+         continue;
+      if (a->format == format && a->level == level &&
+          a->first_layer == first_layer && a->layers == layers &&
+          a->writable == writable)
+         return a;
+   }
+   return NULL;
+}
+
+static struct gex_wgpu_image_alias *
+gex_wgpu_evict_image_alias(struct gex_wgpu_screen *screen,
+                           struct gex_wgpu_resource *gex)
+{
+   struct gex_wgpu_image_alias *victim = NULL;
+   for (unsigned i = 0; i < gex->image_alias_count; ++i) {
+      struct gex_wgpu_image_alias *a = &gex->image_aliases[i];
+      if (!a->texture || a->pinned)
+         continue;
+      if (!victim || a->use_serial < victim->use_serial)
+         victim = a;
+   }
+   if (!victim)
+      return NULL;
+   gex_wgpu_image_alias_release(screen, victim);
+   return victim;
+}
+
+static struct gex_wgpu_image_alias *
+gex_wgpu_alloc_image_alias_slot(struct gex_wgpu_screen *screen,
+                                struct gex_wgpu_resource *gex)
+{
+   unsigned unpinned = 0;
+   for (unsigned i = 0; i < gex->image_alias_count; ++i) {
+      if (!gex->image_aliases[i].texture)
+         return &gex->image_aliases[i];
+      if (!gex->image_aliases[i].pinned)
+         ++unpinned;
+   }
+   if (unpinned >= GEX_WGPU_MAX_RESOURCE_IMAGE_ALIASES) {
+      struct gex_wgpu_image_alias *evicted =
+         gex_wgpu_evict_image_alias(screen, gex);
+      if (evicted)
+         return evicted;
+   }
+   if (gex->image_alias_count >= gex->image_alias_cap) {
+      const unsigned next_cap =
+         gex->image_alias_cap ? gex->image_alias_cap * 2 : 4;
+      struct gex_wgpu_image_alias *grown =
+         realloc(gex->image_aliases, next_cap * sizeof(*grown));
+      if (!grown)
+         return NULL;
+      gex->image_aliases = grown;
+      gex->image_alias_cap = next_cap;
+   }
+   struct gex_wgpu_image_alias *slot =
+      &gex->image_aliases[gex->image_alias_count++];
+   memset(slot, 0, sizeof(*slot));
+   return slot;
+}
+
+static bool
+gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
+                          struct gex_wgpu_image_alias *alias,
+                          const struct pipe_resource *resource,
+                          enum pipe_format format,
+                          WGPUTextureFormat alias_format,
+                          WGPUTextureUsage alias_usage,
+                          unsigned level, unsigned first_layer,
+                          unsigned layers, uint32_t width, uint32_t height,
+                          uint32_t row_bytes, bool convert, bool writable)
+{
+   WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   desc.dimension = resource->target == PIPE_TEXTURE_3D
+      ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
+   desc.size = (WGPUExtent3D){width, height, layers};
+   desc.format = alias_format;
+   desc.mipLevelCount = 1;
+   desc.sampleCount = 1;
+   desc.usage = alias_usage;
+   alias->texture = wgpuDeviceCreateTexture(screen->device, &desc);
+   if (!alias->texture)
+      return false;
+   WGPUBufferDescriptor staging = WGPU_BUFFER_DESCRIPTOR_INIT;
+   staging.size = (uint64_t)row_bytes * height * layers;
+   staging.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
+                   (convert ? WGPUBufferUsage_Storage : 0);
+   alias->staging = gex_wgpu_create_buffer(screen, &staging);
+   if (!alias->staging) {
+      gex_wgpu_free_texture(alias->texture);
+      alias->texture = NULL;
+      return false;
+   }
+   if (convert &&
+       !gex_wgpu_norm16_init(screen, &alias->norm16, format, width,
+                             height * layers, row_bytes)) {
+      gex_wgpu_free_texture(alias->texture);
+      gex_wgpu_free_buffer(alias->staging);
+      memset(alias, 0, sizeof(*alias));
+      return false;
+   }
+   alias->format = format;
+   alias->row_bytes = row_bytes;
+   alias->width = width;
+   alias->height = height;
+   alias->level = level;
+   alias->first_layer = first_layer;
+   alias->layers = layers;
+   alias->writable = writable;
+   return true;
+}
+
+static void
+gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
+                          struct gex_wgpu_resource *gex,
+                          const struct gex_wgpu_image_alias *alias)
+{
+   if (!gex->texture)
+      return;
+   WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
+   if (!encoder)
+      return;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gex->texture;
+   from.mipLevel = alias->level;
+   from.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
+   from.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyBufferInfo through = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   through.buffer = alias->staging;
+   through.layout.offset = 0;
+   through.layout.bytesPerRow = alias->row_bytes;
+   through.layout.rowsPerImage = alias->height;
+   const WGPUExtent3D extent = {alias->width, alias->height, alias->layers};
+   if (alias->norm16.mode) {
+      WGPUTexelCopyBufferInfo narrow = through;
+      narrow.buffer = alias->norm16.narrow;
+      narrow.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &narrow, &extent);
+      gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging, encoder,
+                              false);
+   } else {
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
+   }
+   WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   into.texture = alias->texture;
+   into.mipLevel = 0;
+   into.origin = (WGPUOrigin3D){0, 0, 0};
+   into.aspect = WGPUTextureAspect_All;
+   wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
+   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+   gex_wgpu_local_encoder_release(screen, encoder);
+   if (!commands)
+      return;
+   gex_wgpu_queue_submit(screen, 1, &commands);
+   wgpuCommandBufferRelease(commands);
+}
+
 static bool
 gex_wgpu_record_image_alias(struct gex_wgpu_image_aliases *writes,
                             struct pipe_resource *resource,
+                            enum pipe_format format,
                             unsigned level, unsigned first_layer,
-                            bool ref)
+                            unsigned layers, bool ref)
 {
    for (unsigned i = 0; i < writes->count; ++i) {
       if (writes->copies[i].resource == resource &&
+          writes->copies[i].format == format &&
           writes->copies[i].level == level &&
-          writes->copies[i].first_layer == first_layer)
+          writes->copies[i].first_layer == first_layer &&
+          writes->copies[i].layers == layers)
          return true;
    }
    if (writes->count >= ARRAY_SIZE(writes->copies))
       return false;
    const unsigned at = writes->count++;
    writes->copies[at].resource = NULL;
-   if (ref)
+   if (ref) {
       pipe_resource_reference(&writes->copies[at].resource, resource);
-   else
+      struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
+         gex_resource(resource), format, level, first_layer, layers, true);
+      if (alias)
+         ++alias->pinned;
+   } else {
       writes->copies[at].resource = resource;
+   }
+   writes->copies[at].format = format;
    writes->copies[at].level = level;
    writes->copies[at].first_layer = first_layer;
+   writes->copies[at].layers = layers;
    return true;
 }
 
@@ -45174,9 +45379,26 @@ gex_wgpu_commit_render_aliases(struct gex_wgpu_context *ctx,
    for (unsigned i = 0; i < writes->count; ++i) {
       gex_wgpu_record_image_alias(&ctx->render_aliases,
                                   writes->copies[i].resource,
+                                  writes->copies[i].format,
                                   writes->copies[i].level,
-                                  writes->copies[i].first_layer, true);
+                                  writes->copies[i].first_layer,
+                                  writes->copies[i].layers, true);
    }
+}
+
+static void
+gex_wgpu_clear_render_aliases(struct gex_wgpu_image_aliases *writes)
+{
+   for (unsigned i = 0; i < writes->count; ++i) {
+      struct gex_wgpu_resource *gex = gex_resource(writes->copies[i].resource);
+      struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
+         gex, writes->copies[i].format, writes->copies[i].level,
+         writes->copies[i].first_layer, writes->copies[i].layers, true);
+      if (alias && alias->pinned)
+         --alias->pinned;
+      pipe_resource_reference(&writes->copies[i].resource, NULL);
+   }
+   writes->count = 0;
 }
 
 static void
@@ -45203,8 +45425,8 @@ gex_wgpu_image_alias_format(enum pipe_format format, bool writable,
     * than a storage texture, so formats without WebGPU StorageBinding support
     * -- notably RG11B10Ufloat and RGB10A2Unorm over pooled R32F/R32UI
     * textures -- only need TextureBinding and CopyDst. Storable formats above
-    * keep StorageBinding so cached aliases stay reusable across read-only and
-    * writable binds of the same format. */
+    * keep StorageBinding, while read-only and writable binds use separate
+    * alias slots keyed by `writable` to avoid synchronization-scope conflicts. */
    if (writable || util_format_is_depth_or_stencil(stored) ||
        util_format_is_compressed(stored)) {
       *usage = 0;
@@ -45228,6 +45450,8 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    struct pipe_resource *resource = iv->resource;
    struct gex_wgpu_resource *gex = gex_resource(resource);
    const unsigned level = iv->u.tex.level;
+   const unsigned first_layer = iv->u.tex.first_layer;
+   const bool writable = writes != NULL;
    /* The *stored* sizes on both sides, because the copy moves bytes between
     * the two real textures and either may be held in a wider format than its
     * Gallium one says. GL's format classes guarantee the Gallium sizes match;
@@ -45264,7 +45488,7 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    }
    WGPUTextureUsage alias_usage = 0;
    const WGPUTextureFormat alias_format =
-      gex_wgpu_image_alias_format(iv->format, writes != NULL, &alias_usage);
+      gex_wgpu_image_alias_format(iv->format, writable, &alias_usage);
    if (alias_format == WGPUTextureFormat_Undefined)
       return NULL;
    const uint32_t width = MAX2(u_minify(resource->width0, level), 1);
@@ -45273,119 +45497,76 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
        resource->target == PIPE_TEXTURE_1D_ARRAY)
       ? 1 : MAX2(u_minify(resource->height0, level), 1);
    const uint32_t layers =
-      MAX2(iv->u.tex.last_layer - iv->u.tex.first_layer + 1, 1);
+      MAX2(iv->u.tex.last_layer - first_layer + 1, 1);
    const uint32_t row_bytes = align(width * bytes, 256);
 
-   if (gex->image_alias &&
-       (gex->image_alias_format != iv->format ||
-        gex->image_alias_width != width || gex->image_alias_height != height ||
-        gex->image_alias_layers != layers)) {
-      gex_wgpu_doom_texture(screen, gex->image_alias);
-      gex->image_alias = NULL;
-      gex_wgpu_doom_buffer(screen, gex->image_alias_staging);
-      gex->image_alias_staging = NULL;
-      gex_wgpu_norm16_release(screen, &gex->image_alias_norm16);
+   /* Submit any open render pass before looking up, evicting, or seeding an
+    * alias: flushing ctx->render_aliases first ensures prior draws copy back
+    * their own aliases into gex->texture before this pass seeds from it and
+    * unpins them before LRU eviction runs. */
+   gex_wgpu_submit_pending(ctx);
+
+   struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
+      gex, iv->format, level, first_layer, layers, writable);
+   if (!alias) {
+      alias = gex_wgpu_alloc_image_alias_slot(screen, gex);
+      if (!alias)
+         return NULL;
+      if (!gex_wgpu_image_alias_init(screen, alias, resource, iv->format,
+                                     alias_format, alias_usage, level,
+                                     first_layer, layers, width, height,
+                                     row_bytes, convert, writable))
+         return NULL;
    }
-   if (!gex->image_alias) {
-      WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-      desc.dimension = resource->target == PIPE_TEXTURE_3D
-         ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
-      desc.size = (WGPUExtent3D){width, height, layers};
-      desc.format = alias_format;
-      desc.mipLevelCount = 1;
-      desc.sampleCount = 1;
-      desc.usage = alias_usage;
-      gex->image_alias = wgpuDeviceCreateTexture(screen->device, &desc);
-      if (!gex->image_alias)
-         return NULL;
-      WGPUBufferDescriptor staging = WGPU_BUFFER_DESCRIPTOR_INIT;
-      staging.size = (uint64_t)row_bytes * height * layers;
-      staging.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
-                      (convert ? WGPUBufferUsage_Storage : 0);
-      gex->image_alias_staging =
-         gex_wgpu_create_buffer(screen, &staging);
-      if (!gex->image_alias_staging) {
-         gex_wgpu_free_texture(gex->image_alias);
-         gex->image_alias = NULL;
-         return NULL;
-      }
-      gex->image_alias_format = iv->format;
-      gex->image_alias_row_bytes = row_bytes;
-      gex->image_alias_width = width;
-      gex->image_alias_height = height;
-      gex->image_alias_layers = layers;
-      if (convert &&
-          !gex_wgpu_norm16_init(screen, &gex->image_alias_norm16, iv->format,
-                                width, height * layers, row_bytes)) {
-         gex_wgpu_free_texture(gex->image_alias);
-         gex->image_alias = NULL;
-         gex_wgpu_free_buffer(gex->image_alias_staging);
-         gex->image_alias_staging = NULL;
-         return NULL;
-      }
-   }
+   alias->use_serial = ++screen->image_alias_serial;
 
    /* Seeded whatever the access says, and *not* only when the image is read.
     * The copy back below writes the whole subresource, so a texel the shader
     * never stores to would take the alias's contents rather than keeping its
-    * own -- and GL is explicit that a store touches only the texel it names.
-    * A write-only image over a texture with content is exactly the case that
-    * exposed it: the two stored texels were right and every other one came
-    * back zero.
-    *
-    * Before the copy back is registered, for the reason
-    * gex_wgpu_packed_image_bind spells out: this submits, and a submit closes
-    * the open pass and drains the copies it owes. */
-   if (gex->texture) {
-      gex_wgpu_submit_pending(ctx);
-      WGPUCommandEncoder encoder =
-         gex_wgpu_local_encoder(screen);
-      if (encoder) {
-         WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         from.texture = gex->texture;
-         from.mipLevel = level;
-         from.origin = (WGPUOrigin3D){0, 0, iv->u.tex.first_layer};
-         from.aspect = WGPUTextureAspect_All;
-         WGPUTexelCopyBufferInfo through = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-         through.buffer = gex->image_alias_staging;
-         through.layout.offset = 0;
-         through.layout.bytesPerRow = row_bytes;
-         through.layout.rowsPerImage = height;
-         const WGPUExtent3D extent = {width, height, layers};
-         if (gex->image_alias_norm16.mode) {
-            WGPUTexelCopyBufferInfo narrow = through;
-            narrow.buffer = gex->image_alias_norm16.narrow;
-            narrow.layout.bytesPerRow = gex->image_alias_norm16.narrow_row_bytes;
-            gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &narrow,
-                                            &extent);
-            gex_wgpu_norm16_convert(screen, &gex->image_alias_norm16,
-                                    gex->image_alias_staging, encoder, false);
-         } else
-         gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through,
-                                         &extent);
-         WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         into.texture = gex->image_alias;
-         into.mipLevel = 0;
-         into.origin = (WGPUOrigin3D){0, 0, 0};
-         into.aspect = WGPUTextureAspect_All;
-         wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into,
-                                               &extent);
-         WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-         gex_wgpu_local_encoder_release(screen, encoder);
-         if (commands) {
-            gex_wgpu_queue_submit(screen, 1, &commands);
-            wgpuCommandBufferRelease(commands);
-         }
-      }
-   }
+    * own -- and GL is explicit that a store touches only the texel it names. */
+   gex_wgpu_image_alias_seed(screen, gex, alias);
 
    if (!writes)
-      return gex->image_alias;
-   if (!gex_wgpu_record_image_alias(writes, resource, level,
-                                    iv->u.tex.first_layer,
+      return alias->texture;
+   if (!gex_wgpu_record_image_alias(writes, resource, iv->format, level,
+                                    first_layer, layers,
                                     writes == &ctx->render_aliases))
       return NULL;
-   return gex->image_alias;
+   return alias->texture;
+}
+
+static void
+gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
+                               WGPUCommandEncoder encoder,
+                               struct gex_wgpu_resource *gex,
+                               const struct gex_wgpu_image_alias *alias)
+{
+   const WGPUExtent3D extent = {alias->width, alias->height, alias->layers};
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = alias->texture;
+   from.mipLevel = 0;
+   from.origin = (WGPUOrigin3D){0, 0, 0};
+   from.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyBufferInfo through = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   through.buffer = alias->staging;
+   through.layout.offset = 0;
+   through.layout.bytesPerRow = alias->row_bytes;
+   through.layout.rowsPerImage = alias->height;
+   gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
+   WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   into.texture = gex->texture;
+   into.mipLevel = alias->level;
+   into.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
+   into.aspect = WGPUTextureAspect_All;
+   if (alias->norm16.mode) {
+      gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging, encoder,
+                              true);
+      through.buffer = alias->norm16.narrow;
+      through.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
+   }
+   wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
+   gex->texture_written = true;
+   ++gex->write_serial;
 }
 
 /* Copy back only the writable aliases of the pass that just ended. */
@@ -45396,40 +45577,15 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
 {
    if (!encoder)
       return;
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    for (unsigned i = 0; i < writes->count; ++i) {
       struct gex_wgpu_resource *gex = gex_resource(writes->copies[i].resource);
-      if (!gex->image_alias || !gex->texture || !gex->image_alias_staging)
+      const struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
+         gex, writes->copies[i].format, writes->copies[i].level,
+         writes->copies[i].first_layer, writes->copies[i].layers, true);
+      if (!alias || !alias->texture || !gex->texture || !alias->staging)
          continue;
-      const WGPUExtent3D extent = {gex->image_alias_width,
-                                   gex->image_alias_height,
-                                   gex->image_alias_layers};
-      WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-      from.texture = gex->image_alias;
-      from.mipLevel = 0;
-      from.origin = (WGPUOrigin3D){0, 0, 0};
-      from.aspect = WGPUTextureAspect_All;
-      WGPUTexelCopyBufferInfo through = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-      through.buffer = gex->image_alias_staging;
-      through.layout.offset = 0;
-      through.layout.bytesPerRow = gex->image_alias_row_bytes;
-      through.layout.rowsPerImage = gex->image_alias_height;
-      gex_wgpu_copy_texture_to_buffer(gex_screen(ctx->base.screen), encoder,
-                                      &from, &through, &extent);
-      WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-      into.texture = gex->texture;
-      into.mipLevel = writes->copies[i].level;
-      into.origin =
-         (WGPUOrigin3D){0, 0, writes->copies[i].first_layer};
-      into.aspect = WGPUTextureAspect_All;
-      if (gex->image_alias_norm16.mode) {
-         gex_wgpu_norm16_convert(gex_screen(ctx->base.screen),
-                                 &gex->image_alias_norm16,
-                                 gex->image_alias_staging, encoder, true);
-         through.buffer = gex->image_alias_norm16.narrow;
-         through.layout.bytesPerRow = gex->image_alias_norm16.narrow_row_bytes;
-      }
-      wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
-      ++gex->write_serial;
+      gex_wgpu_flush_one_image_alias(screen, encoder, gex, alias);
    }
 }
 
@@ -45500,9 +45656,7 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    gex_wgpu_flush_packed_images(ctx, ctx->pending_encoder);
    struct gex_wgpu_image_aliases *writes = &ctx->render_aliases;
    gex_wgpu_flush_image_aliases(ctx, ctx->pending_encoder, writes);
-   for (unsigned i = 0; i < writes->count; ++i)
-      pipe_resource_reference(&writes->copies[i].resource, NULL);
-   writes->count = 0;
+   gex_wgpu_clear_render_aliases(writes);
 }
 
 /* ARB_buffer_storage: hand the device whatever has been written into a

@@ -2937,6 +2937,282 @@ multimip_reinterpret_views(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+static int
+alias_vec4_close(const float got[4], float r, float g, float b, float a)
+{
+   return fabsf(got[0] - r) <= 1e-3f && fabsf(got[1] - g) <= 1e-3f &&
+          fabsf(got[2] - b) <= 1e-3f && fabsf(got[3] - a) <= 1e-3f;
+}
+
+static void
+read_four_rgba16f_mips(GLuint prog, GLuint ssbo, GLuint tex, float out_vals[4][4])
+{
+   const float sentinel[16] = {
+      -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+   };
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sentinel), sentinel);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   for (GLint mip = 0; mip < 4; ++mip)
+      p_glBindImageTexture((GLuint)mip, tex, mip, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+   p_glUseProgram(prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 16 * sizeof(float), out_vals);
+}
+
+/* EEVEE DoF reduce binds 4 mip levels (128x128..16x16) of a pooled RG32F
+ * texture as RGBA16F shader images in a single dispatch. Each subresource
+ * (format, level, layer range, access) must keep its own live image alias
+ * rather than dooming and destroying earlier aliases before submit, and
+ * every writable alias must flush back to its own mip level and layer. */
+static void
+multimip_image_aliases(void)
+{
+   const char *reduce_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(rgba16f, binding=0) uniform image2D lod0;\n"
+      "layout(rgba16f, binding=1) writeonly uniform image2D lod1;\n"
+      "layout(rgba16f, binding=2) writeonly uniform image2D lod2;\n"
+      "layout(rgba16f, binding=3) writeonly uniform image2D lod3;\n"
+      "void main() {\n"
+      "  vec4 v = imageLoad(lod0, ivec2(0, 0));\n"
+      "  imageStore(lod0, ivec2(0, 0), v + vec4(0.5));\n"
+      "  imageStore(lod1, ivec2(0, 0), v * 2.0);\n"
+      "  imageStore(lod2, ivec2(0, 0), v * 3.0);\n"
+      "  imageStore(lod3, ivec2(0, 0), v * 4.0);\n"
+      "}\n";
+   const char *read4_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(rgba16f, binding=0) readonly uniform image2D lod0;\n"
+      "layout(rgba16f, binding=1) readonly uniform image2D lod1;\n"
+      "layout(rgba16f, binding=2) readonly uniform image2D lod2;\n"
+      "layout(rgba16f, binding=3) readonly uniform image2D lod3;\n"
+      "layout(std430, binding=0) writeonly buffer Out { vec4 values[4]; };\n"
+      "void main() {\n"
+      "  values[0] = imageLoad(lod0, ivec2(0, 0));\n"
+      "  values[1] = imageLoad(lod1, ivec2(0, 0));\n"
+      "  values[2] = imageLoad(lod2, ivec2(0, 0));\n"
+      "  values[3] = imageLoad(lod3, ivec2(0, 0));\n"
+      "}\n";
+   const char *layers_write_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(rgba16f, binding=0) writeonly uniform image2D l0;\n"
+      "layout(rgba16f, binding=1) writeonly uniform image2D l1;\n"
+      "void main() {\n"
+      "  imageStore(l0, ivec2(0, 0), vec4(1.0, 2.0, 3.0, 4.0));\n"
+      "  imageStore(l1, ivec2(0, 0), vec4(4.0, 3.0, 2.0, 1.0));\n"
+      "}\n";
+   const char *layers_read_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(rgba16f, binding=0) readonly uniform image2D l0;\n"
+      "layout(rgba16f, binding=1) readonly uniform image2D l1;\n"
+      "layout(std430, binding=0) writeonly buffer Out { vec4 values[2]; };\n"
+      "void main() {\n"
+      "  values[0] = imageLoad(l0, ivec2(0, 0));\n"
+      "  values[1] = imageLoad(l1, ivec2(0, 0));\n"
+      "}\n";
+   const char *ro_rw_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(rgba16f, binding=0) readonly uniform image2D src;\n"
+      "layout(rgba16f, binding=1) writeonly uniform image2D dst;\n"
+      "void main() {\n"
+      "  imageStore(dst, ivec2(0, 0), imageLoad(src, ivec2(0, 0)) + vec4(1.0));\n"
+      "}\n";
+   const char *sampled_multi_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "uniform sampler2D src_tex;\n"
+      "layout(rgba16f, binding=0) writeonly uniform image2D out1;\n"
+      "layout(rgba16f, binding=1) writeonly uniform image2D out2;\n"
+      "void main() {\n"
+      "  vec4 v = texelFetch(src_tex, ivec2(0, 0), 0);\n"
+      "  imageStore(out1, ivec2(0, 0), v * 2.0);\n"
+      "  imageStore(out2, ivec2(0, 0), v * 3.0);\n"
+      "}\n";
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *frag_multi_fs = "#version 430 core\n"
+      "layout(rgba16f, binding=0) writeonly uniform image2D m1;\n"
+      "layout(rgba16f, binding=1) writeonly uniform image2D m2;\n"
+      "out vec4 color;\n"
+      "void main() {\n"
+      "  if (ivec2(gl_FragCoord.xy) == ivec2(0, 0)) {\n"
+      "    imageStore(m1, ivec2(0, 0), vec4(6.0, 5.0, 4.0, 3.0));\n"
+      "    imageStore(m2, ivec2(0, 0), vec4(3.0, 4.0, 5.0, 6.0));\n"
+      "  }\n"
+      "  color = vec4(0.0, 1.0, 0.0, 1.0);\n"
+      "}\n";
+
+   const GLuint reduce_prog = view_compute_program(reduce_cs);
+   const GLuint read4_prog = view_compute_program(read4_cs);
+   const GLuint layers_write_prog = view_compute_program(layers_write_cs);
+   const GLuint layers_read_prog = view_compute_program(layers_read_cs);
+   const GLuint ro_rw_prog = view_compute_program(ro_rw_cs);
+   const GLuint sampled_multi_prog = view_compute_program(sampled_multi_cs);
+   const GLuint frag_multi_prog = link_program(vs, frag_multi_fs, "frag multimip image alias");
+
+   GLuint ssbo = 0, vao = 0, tex_rg32f = 0, tex_arr = 0, tex_rgba16f = 0;
+   p_glGenBuffers(1, &ssbo);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, 16 * sizeof(float), NULL, GL_DYNAMIC_READ);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+
+   /* 1. 4-mip GL_RG32F (128x128 -> 64x64 -> 32x32 -> 16x16) aliased as GL_RGBA16F. */
+   p_glGenTextures(1, &tex_rg32f);
+   p_glBindTexture(GL_TEXTURE_2D, tex_rg32f);
+   p_glTexStorage2D(GL_TEXTURE_2D, 4, GL_RG32F, 128, 128);
+   const uint16_t init_h[4] = {0x3c00u, 0x4000u, 0x4200u, 0x4400u}; /* 1, 2, 3, 4 */
+   float init_rg32f[2];
+   pack_half4_to_rg32f(init_h, init_rg32f);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RG, GL_FLOAT, init_rg32f);
+
+   for (GLint mip = 0; mip < 4; ++mip) {
+      p_glBindImageTexture((GLuint)mip, tex_rg32f, mip, GL_FALSE, 0,
+                           mip == 0 ? GL_READ_WRITE : GL_WRITE_ONLY, GL_RGBA16F);
+   }
+   p_glUseProgram(reduce_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   float got4[4][4] = {{0}};
+   read_four_rgba16f_mips(read4_prog, ssbo, tex_rg32f, got4);
+   CHECK(alias_vec4_close(got4[0], 1.5f, 2.5f, 3.5f, 4.5f) &&
+         alias_vec4_close(got4[1], 2.0f, 4.0f, 6.0f, 8.0f) &&
+         alias_vec4_close(got4[2], 3.0f, 6.0f, 9.0f, 12.0f) &&
+         alias_vec4_close(got4[3], 4.0f, 8.0f, 12.0f, 16.0f),
+         "multimip alias pass 1: m0=(%g,%g,%g,%g) m1=(%g,%g,%g,%g) m2=(%g,%g,%g,%g) m3=(%g,%g,%g,%g)",
+         got4[0][0], got4[0][1], got4[0][2], got4[0][3],
+         got4[1][0], got4[1][1], got4[1][2], got4[1][3],
+         got4[2][0], got4[2][1], got4[2][2], got4[2][3],
+         got4[3][0], got4[3][1], got4[3][2], got4[3][3]);
+
+   /* Second dispatch reuses all 4 cached per-mip aliases and re-seeds mip 0. */
+   for (GLint mip = 0; mip < 4; ++mip) {
+      p_glBindImageTexture((GLuint)mip, tex_rg32f, mip, GL_FALSE, 0,
+                           mip == 0 ? GL_READ_WRITE : GL_WRITE_ONLY, GL_RGBA16F);
+   }
+   p_glUseProgram(reduce_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+   read_four_rgba16f_mips(read4_prog, ssbo, tex_rg32f, got4);
+   CHECK(alias_vec4_close(got4[0], 2.0f, 3.0f, 4.0f, 5.0f) &&
+         alias_vec4_close(got4[1], 3.0f, 5.0f, 7.0f, 9.0f) &&
+         alias_vec4_close(got4[2], 4.5f, 7.5f, 10.5f, 13.5f) &&
+         alias_vec4_close(got4[3], 6.0f, 10.0f, 14.0f, 18.0f),
+         "multimip alias pass 2: m0=(%g,%g,%g,%g) m1=(%g,%g,%g,%g) m2=(%g,%g,%g,%g) m3=(%g,%g,%g,%g)",
+         got4[0][0], got4[0][1], got4[0][2], got4[0][3],
+         got4[1][0], got4[1][1], got4[1][2], got4[1][3],
+         got4[2][0], got4[2][1], got4[2][2], got4[2][3],
+         got4[3][0], got4[3][1], got4[3][2], got4[3][3]);
+
+   /* 2. Disjoint array layers of the same GL_RG32F texture bound as GL_RGBA16F. */
+   p_glGenTextures(1, &tex_arr);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, tex_arr);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RG32F, 16, 16, 2);
+   p_glBindImageTexture(0, tex_arr, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glBindImageTexture(1, tex_arr, 0, GL_FALSE, 1, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glUseProgram(layers_write_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   float got2[2][4] = {{0}};
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glBindImageTexture(0, tex_arr, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+   p_glBindImageTexture(1, tex_arr, 0, GL_FALSE, 1, GL_READ_ONLY, GL_RGBA16F);
+   p_glUseProgram(layers_read_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 8 * sizeof(float), got2);
+   CHECK(alias_vec4_close(got2[0], 1.0f, 2.0f, 3.0f, 4.0f) &&
+         alias_vec4_close(got2[1], 4.0f, 3.0f, 2.0f, 1.0f),
+         "disjoint layer aliases: l0=(%g,%g,%g,%g) l1=(%g,%g,%g,%g)",
+         got2[0][0], got2[0][1], got2[0][2], got2[0][3],
+         got2[1][0], got2[1][1], got2[1][2], got2[1][3]);
+
+   /* 3. Read-only + write-only alias on the same subresource in one dispatch. */
+   p_glBindImageTexture(0, tex_rg32f, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+   p_glBindImageTexture(1, tex_rg32f, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glUseProgram(ro_rw_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+   read_four_rgba16f_mips(read4_prog, ssbo, tex_rg32f, got4);
+   CHECK(alias_vec4_close(got4[0], 3.0f, 4.0f, 5.0f, 6.0f),
+         "ro+rw same-subresource alias: got (%g,%g,%g,%g) want (3,4,5,6)",
+         got4[0][0], got4[0][1], got4[0][2], got4[0][3]);
+
+   /* 4. Fragment multi-mip aliases (mips 1 and 2) flushed on render pass end. */
+   p_glBindImageTexture(0, tex_rg32f, 1, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glBindImageTexture(1, tex_rg32f, 2, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(frag_multi_prog);
+   p_glClearColor(0, 0, 0, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+   read_four_rgba16f_mips(read4_prog, ssbo, tex_rg32f, got4);
+   CHECK(alias_vec4_close(got4[1], 6.0f, 5.0f, 4.0f, 3.0f) &&
+         alias_vec4_close(got4[2], 3.0f, 4.0f, 5.0f, 6.0f),
+         "fragment multimip aliases: m1=(%g,%g,%g,%g) m2=(%g,%g,%g,%g)",
+         got4[1][0], got4[1][1], got4[1][2], got4[1][3],
+         got4[2][0], got4[2][1], got4[2][2], got4[2][3]);
+
+   /* 5. Same-format GL_RGBA16F sampled + multi-mip writable (image_also_sampled). */
+   p_glGenTextures(1, &tex_rgba16f);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, tex_rgba16f);
+   p_glTexStorage2D(GL_TEXTURE_2D, 3, GL_RGBA16F, 64, 64);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_HALF_FLOAT, init_h);
+   p_glBindImageTexture(0, tex_rgba16f, 1, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glBindImageTexture(1, tex_rgba16f, 2, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16F);
+   p_glUseProgram(sampled_multi_prog);
+   p_glUniform1i(p_glGetUniformLocation(sampled_multi_prog, "src_tex"), 0);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glBindImageTexture(0, tex_rgba16f, 1, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+   p_glBindImageTexture(1, tex_rgba16f, 2, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+   p_glUseProgram(layers_read_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   memset(got2, 0, sizeof(got2));
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 8 * sizeof(float), got2);
+   CHECK(alias_vec4_close(got2[0], 2.0f, 4.0f, 6.0f, 8.0f) &&
+         alias_vec4_close(got2[1], 3.0f, 6.0f, 9.0f, 12.0f),
+         "sampled + multimip writable aliases: m1=(%g,%g,%g,%g) m2=(%g,%g,%g,%g)",
+         got2[0][0], got2[0][1], got2[0][2], got2[0][3],
+         got2[1][0], got2[1][1], got2[1][2], got2[1][3]);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "multimip_image_aliases: err=0x%x lost=%d",
+         p_glGetError(), wink_device_lost());
+
+   for (unsigned i = 0; i < 4; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA16F);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteProgram(reduce_prog);
+   p_glDeleteProgram(read4_prog);
+   p_glDeleteProgram(layers_write_prog);
+   p_glDeleteProgram(layers_read_prog);
+   p_glDeleteProgram(ro_rw_prog);
+   p_glDeleteProgram(sampled_multi_prog);
+   p_glDeleteProgram(frag_multi_prog);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, &tex_rg32f);
+   p_glDeleteTextures(1, &tex_arr);
+   p_glDeleteTextures(1, &tex_rgba16f);
+}
+
 static void
 view_follows_writes(GLenum format, GLuint word, int red, int green)
 {
@@ -6556,6 +6832,7 @@ exercise(const char *label, int api, wink_surface *surface)
          r11g11b10_image_alias();
          emulated_compute_2d_dispatch();
          gs_chunking_and_oom_guard();
+         multimip_image_aliases();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
