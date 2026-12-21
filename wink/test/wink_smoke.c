@@ -115,6 +115,7 @@ note(const char *fmt, ...)
    X(void, VertexAttribPointer, (GLuint, GLint, GLenum, GLboolean, GLsizei, const void *)) \
    X(void, VertexAttribIPointer, (GLuint, GLint, GLenum, GLsizei, const void *)) \
    X(void, DrawArrays, (GLenum, GLint, GLsizei))                                 \
+   X(void, DrawArraysInstancedBaseInstance, (GLenum, GLint, GLsizei, GLsizei, GLuint)) \
    X(void, DrawArraysInstanced, (GLenum, GLint, GLsizei, GLsizei))               \
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
@@ -2544,6 +2545,65 @@ link_tess_program(const char *vs_src, const char *tcs_src,
    return p;
 }
 
+/* Keep the first and last primitive of every instance visible. The large
+ * draw reserves 32 invocations x 32 bytes x 35000 triangles per instance,
+ * so even one instance spans more than one geometry capture. */
+static void
+gs_instanced_capture(void)
+{
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in float tag; flat out ivec3 ids;\n"
+      "void main() { ids = ivec3(gl_VertexID, gl_InstanceID, int(tag));"
+      " gl_Position = vec4(0,0,0,1); }\n";
+   const char *gs = "#version 430 core\n"
+      "layout(triangles, invocations=32) in; layout(points, max_vertices=1) out;\n"
+      "flat in ivec3 ids[]; out vec4 tint; uniform int last;\n"
+      "void main() {\n"
+      "  int prim = ids[0].x / 3, inst = ids[0].y;\n"
+      "  if (gl_InvocationID != 31 || (prim != 0 && prim != last)) return;\n"
+      "  bool id = gl_PrimitiveIDIn == prim, tag = ids[0].z == 1 + inst / 2;\n"
+      "  tint = vec4(float(!id), float(id && tag), float(!tag), 1);\n"
+      "  gl_Position = vec4(-0.75 + 0.5 * inst, prim == 0 ? -0.5 : 0.0, 0, 1);\n"
+      "  gl_Position.xy += vec2(1.0/128.0); EmitVertex(); EndPrimitive();\n"
+      "}\n";
+   const char *fs = "#version 430 core\n"
+      "in vec4 tint; out vec4 color; void main() { color = tint; }\n";
+   GLuint prog = link_gs_program(vs, gs, fs, "instanced geometry capture");
+   p_glUseProgram(prog);
+   GLuint vbo;
+   const float tags[] = {0, 1, 2};
+   p_glGenBuffers(1, &vbo);
+   p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(tags), tags, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, sizeof(float), NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribDivisor(0, 2);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 0, 1);
+   /* One batch, a partially filled last batch, then two slices per instance. */
+   const int primitives[] = {2, 12000, 35000};
+   for (unsigned i = 0; i < 3; ++i) {
+      const int instances = 4 - i;
+      p_glUniform1i(p_glGetUniformLocation(prog, "last"), primitives[i] - 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, primitives[i] * 3, instances, 1);
+      for (int j = 0; j < instances; ++j) {
+         uint8_t first[4] = {0}, last[4] = {0};
+         int x = (2 * j + 1) * W / 8;
+         p_glReadPixels(x, H / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, first);
+         p_glReadPixels(x, H / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, last);
+         CHECK(near(first, 0, 255, 0) && near(last, 0, 255, 0),
+               "gs %d triangles, instance %d: first=%u,%u,%u last=%u,%u,%u",
+               primitives[i], j, first[0], first[1], first[2], last[0], last[1], last[2]);
+      }
+   }
+   p_glVertexAttribDivisor(0, 0);
+   p_glDisableVertexAttribArray(0);
+   p_glDeleteBuffers(1, &vbo);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+}
+
 /* Emulated compute passes (gs stage, side-effect vertex capture, tcs stage)
  * must fold workgroup counts > maxComputeWorkgroupsPerDimension (65535) onto
  * a 2D WebGPU dispatch grid without validation errors, and indirect compute
@@ -2585,29 +2645,9 @@ emulated_compute_2d_dispatch(void)
          "gs 2d dispatch side-effects: got 0x%x,0x%x,%u want 0x11223344,0x55aa1234,65",
          got[0], got[1], got[2]);
 
-   /* 2. Rasterizing GS: 35,000 points x 2 instances x 32 invocations = 2,240,000
-    * runs -> 70,000 workgroups (> 65,535) even with non-instanced GS chunking,
-    * emitting the center pixel on the last run. */
-   const char *gs_rast_gs = "#version 430 core\n"
-      "layout(points, invocations=32) in;\n"
-      "layout(points, max_vertices=1) out;\n"
-      "void main() {\n"
-      "  if (gl_PrimitiveIDIn == 69999 && gl_InvocationID == 31) {\n"
-      "    gl_Position = vec4(1.0 / 128.0, 1.0 / 128.0, 0.0, 1.0);\n"
-      "    EmitVertex(); EndPrimitive();\n"
-      "  }\n"
-      "}\n";
-   GLuint gs_rast_prog = link_gs_program(gs_se_vs, gs_rast_gs, solid_fs, "gs 2d dispatch raster");
-   p_glViewport(0, 0, W, H);
-   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-   p_glClear(GL_COLOR_BUFFER_BIT);
-   p_glUseProgram(gs_rast_prog);
-   p_glDrawArraysInstanced(GL_POINTS, 0, 35000, 2);
+   /* 2. Rasterizing GS, including a split within one instance. */
+   gs_instanced_capture();
    uint8_t px[4] = {0};
-   read_center(px, W, H);
-   CHECK(near(px, 0, 255, 0),
-         "gs 2d dispatch raster (70000 prims): read %u,%u,%u want 0,255,0",
-         px[0], px[1], px[2]);
 
    /* 3. Side-effect vertex capture: 66,000 vertices x 64 instances = 4,224,000
     * invocations -> 66,000 workgroups (> 65,535) with only a 264 KiB slot table. */
@@ -2697,7 +2737,6 @@ emulated_compute_2d_dispatch(void)
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glDeleteProgram(gs_se_prog);
-   p_glDeleteProgram(gs_rast_prog);
    p_glDeleteProgram(vs_cap_prog);
    p_glDeleteProgram(tess_prog);
    p_glDeleteBuffers(1, &ssbo);

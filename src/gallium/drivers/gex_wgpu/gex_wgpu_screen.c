@@ -897,17 +897,16 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
 #define GEX_WGPU_PARAM_COUNT 1
 #define GEX_WGPU_PARAM_SO_OFFSET 2
 #define GEX_WGPU_PARAM_VB_OFFSET (GEX_WGPU_PARAM_SO_OFFSET + GEX_WGPU_MAX_SO_BUFFERS)
-/* First index (in elements) and the base vertex added to every fetched index,
- * which are glDrawElements' `indices` offset and its basevertex. */
-#define GEX_WGPU_PARAM_FIRST_INDEX \
+/* Draw-relative first instance of a geometry capture slice. The slot
+ * table already contains fully resolved vertex indices. */
+#define GEX_WGPU_PARAM_INSTANCE_OFFSET \
    (GEX_WGPU_PARAM_VB_OFFSET + GEX_WGPU_MAX_VERTEX_BUFFERS)
-#define GEX_WGPU_PARAM_INDEX_BIAS (GEX_WGPU_PARAM_FIRST_INDEX + 1)
 /* How many capture slots one instance occupies, and the draw's first
  * instance. A capture of an instanced draw is laid out instance-major --
  * slot = instance * VERTS_PER_INSTANCE + vertex -- so these two turn a slot
  * back into the pair it stands for. Zero means the draw is not instanced,
  * which is what every caller that never sets them gets. */
-#define GEX_WGPU_PARAM_VERTS_PER_INSTANCE (GEX_WGPU_PARAM_INDEX_BIAS + 1)
+#define GEX_WGPU_PARAM_VERTS_PER_INSTANCE (GEX_WGPU_PARAM_INSTANCE_OFFSET + 1)
 #define GEX_WGPU_PARAM_FIRST_INSTANCE (GEX_WGPU_PARAM_VERTS_PER_INSTANCE + 1)
 /* ARB_shader_draw_parameters, for a vertex shader replayed as compute.
  *
@@ -1016,11 +1015,11 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
  * of which only stream zero is rasterized. Rather than give each stream its
  * own buffers -- the dispatch has ten storage bindings and already spends
  * five -- the three geometry buffers are *partitioned*, one span per stream,
- * and these two words carry the span. They cost nothing: GS_PARAM_WORDS was
- * already 4 with two words spare. */
+ * and these two words carry the span. */
 #define GEX_WGPU_GS_PARAM_STREAM_VERTS 2
 #define GEX_WGPU_GS_PARAM_STREAM_PRIMS 3
-#define GEX_WGPU_GS_PARAM_WORDS 4
+#define GEX_WGPU_GS_PARAM_PER_INSTANCE 4
+#define GEX_WGPU_GS_PARAM_WORDS (GEX_WGPU_GS_PARAM_PER_INSTANCE + 1)
 /* GL 4.0 requires at least this many and no GL version asks for more. */
 #define GEX_WGPU_MAX_VERTEX_STREAMS 4
 #define GEX_WGPU_GS_GROUP 32
@@ -13135,7 +13134,9 @@ gex_wgpu_capture_instance(nir_builder *b, struct gex_wgpu_capture *state)
    nir_def *per = gex_wgpu_param(b, state, GEX_WGPU_PARAM_VERTS_PER_INSTANCE);
    nir_def *instance =
       nir_udiv(b, gex_wgpu_capture_slot(b), nir_umax(b, per, nir_imm_int(b, 1)));
-   return nir_bcsel(b, nir_ieq_imm(b, per, 0), nir_imm_int(b, 0), instance);
+   nir_def *local = nir_bcsel(b, nir_ieq_imm(b, per, 0), nir_imm_int(b, 0), instance);
+   return nir_iadd(b, gex_wgpu_param(b, state, GEX_WGPU_PARAM_INSTANCE_OFFSET),
+                   local);
 }
 
 /* Which vertex of its instance this slot stands for: the slot itself unless
@@ -35184,9 +35185,14 @@ gex_wgpu_gs_builtin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    switch (intr->intrinsic) {
    case nir_intrinsic_load_primitive_id: {
       nir_deref_instr *words = gex_wgpu_block_words(b, state->params);
+      /* Primitive IDs restart at each instance, but keep counting across
+       * both slice boundaries and primitive-restart ranges. */
+      nir_def *per = nir_load_deref(b, nir_build_deref_array(
+         b, words, nir_imm_int(b, GEX_WGPU_GS_PARAM_PER_INSTANCE)));
+      nir_def *prim = nir_udiv_imm(b, gex_wgpu_gs_invocation(b),
+                                    state->gs->invocations);
       value = nir_iadd(
-         b, nir_udiv_imm(b, gex_wgpu_gs_invocation(b),
-                         state->gs->invocations),
+         b, nir_umod(b, prim, per),
          nir_load_deref(b, nir_build_deref_array(
                               b, words,
                               nir_imm_int(b, GEX_WGPU_GS_PARAM_ID_BASE))));
@@ -42220,7 +42226,8 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        unsigned drawid_offset,
                        const struct pipe_draw_start_count_bias *draw,
                        unsigned prim_start, unsigned chunk_prims,
-                       unsigned instances, unsigned vs_stride,
+                       unsigned instance_start, unsigned instances,
+                       unsigned vs_stride,
                        unsigned gs_stride, bool needs_table)
 {
    struct pipe_resource *slot_table = NULL;
@@ -42274,6 +42281,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    params[GEX_WGPU_PARAM_FIRST_VERTEX] =
       needs_table ? 0u : draw->start + prim_start * gs->verts_per_input_prim;
    params[GEX_WGPU_PARAM_COUNT] = captured;
+   params[GEX_WGPU_PARAM_INSTANCE_OFFSET] = instance_start;
    params[GEX_WGPU_PARAM_VERTS_PER_INSTANCE] = instances > 1 ? assembled : 0;
    params[GEX_WGPU_PARAM_FIRST_INSTANCE] = info->start_instance;
    struct gex_wgpu_bindings vs_group0 = {0}, vs_group1 = {0};
@@ -42329,6 +42337,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
     * writes holds three equal indices -- a degenerate triangle. */
    uint32_t gs_params[GEX_WGPU_GS_PARAM_WORDS] = {0};
    gs_params[GEX_WGPU_GS_PARAM_PRIMITIVES] = runs;
+   gs_params[GEX_WGPU_GS_PARAM_PER_INSTANCE] = chunk_prims;
    gs_params[GEX_WGPU_GS_PARAM_STREAM_VERTS] =
       gs->side_effects_only ? 0u : runs * gs->max_vertices;
    gs_params[GEX_WGPU_GS_PARAM_STREAM_PRIMS] =
@@ -42545,31 +42554,30 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
    if (!variant)
       GEX_GS_DECLINE("could not build the variant or its buffers");
 
-   if (instances > 1) {
-      const bool ok = gex_wgpu_gs_draw_slice(
-         ctx, gs, variant, info, drawid_offset, draw, 0u, prims_per_instance,
-         instances, vs_stride, gs_stride, needs_table);
-      if (ok && ctx->gs_primitive_base_active)
-         ctx->gs_primitive_base += prims_per_instance * instances;
-      return ok;
-   }
-
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const unsigned max_chunk = gex_wgpu_gs_chunk_prims(
       screen, gs, vs_stride, gs_stride, needs_table);
    if (!max_chunk)
       GEX_GS_DECLINE("single geometry primitive exceeds buffer limits");
-   for (unsigned prim_start = 0; prim_start < prims_per_instance; ) {
-      const unsigned chunk_prims =
-         MIN2(prims_per_instance - prim_start, max_chunk);
+   /* Batch whole instances when they fit. If a single instance is too
+    * large, finish its primitive ranges before starting the next one. */
+   const unsigned batch = MAX2(1u, max_chunk / prims_per_instance);
+   unsigned prim_start = 0;
+   for (unsigned first = 0; first < instances; ) {
+      const unsigned count = MIN2(batch, instances - first);
+      const unsigned chunk = MIN2(max_chunk, prims_per_instance - prim_start);
       if (!gex_wgpu_gs_draw_slice(ctx, gs, variant, info, drawid_offset, draw,
-                                  prim_start, chunk_prims, 1u, vs_stride,
+                                  prim_start, chunk, first, count, vs_stride,
                                   gs_stride, needs_table)) {
          if (ctx->gs_primitive_base_active)
             ctx->gs_primitive_base += prim_start;
          return false;
       }
-      prim_start += chunk_prims;
+      prim_start += chunk;
+      if (prim_start != prims_per_instance)
+         continue;
+      first += count;
+      prim_start = 0;
    }
    if (ctx->gs_primitive_base_active)
       ctx->gs_primitive_base += prims_per_instance;
@@ -50375,7 +50383,9 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
     * KHR-GL45.draw_indirect instancing cases took the frame with them. */
    struct pipe_resource *saved_divisor[GEX_WGPU_MAX_BOUND_VERTEX_BUFFERS];
    memset(saved_divisor, 0, sizeof(saved_divisor));
-   const unsigned expanded_divisors = !ctx->divisor_expansion_active
+   /* A geometry capture fetches attributes in compute. Its shader
+    * already applies the divisor before adding the base instance. */
+   const unsigned expanded_divisors = !ctx->gs && !ctx->divisor_expansion_active
       ? gex_wgpu_expand_instance_divisors(ctx, info, saved_divisor) : 0;
    /* Only a *successful* expansion closes the door. A level that declined --
     * because it could not yet know the instance count -- must leave a deeper
