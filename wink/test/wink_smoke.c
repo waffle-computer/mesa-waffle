@@ -182,7 +182,13 @@ note(const char *fmt, ...)
    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
    X(void, DisableVertexAttribArray, (GLuint))                                   \
-   X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))
+   X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))         \
+   X(void, GenSamplers, (GLsizei, GLuint *))                                     \
+   X(void, DeleteSamplers, (GLsizei, const GLuint *))                            \
+   X(void, BindSampler, (GLuint, GLuint))                                        \
+   X(void, SamplerParameteri, (GLuint, GLenum, GLint))                           \
+   X(void, SamplerParameterf, (GLuint, GLenum, GLfloat))                         \
+   X(void, SamplerParameterIuiv, (GLuint, GLenum, const GLuint *))
 
 #define DECLARE(ret, name, args) static ret (*p_gl##name) args;
 GL_FUNCS(DECLARE)
@@ -3278,6 +3284,451 @@ swizzled_compute(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+static uint8_t
+clamp_float_u8(float v)
+{
+   if (v <= 0.0f)
+      return 0;
+   if (v >= 1.0f)
+      return 255;
+   return (uint8_t)(v * 255.0f + 0.5f);
+}
+
+static void
+check_sss_border_case(GLuint program, GLuint ssbo, GLuint sampler,
+                      const char *label, uint32_t want_border)
+{
+   static const uint32_t sentinel[4] = {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu};
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sentinel), sentinel);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glBindSampler(0, sampler);
+   p_glUseProgram(program);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   uint32_t got[4] = {0};
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+   CHECK(got[0] == 42u && got[1] == want_border &&
+         got[2] == want_border && got[3] == 0x12345678u,
+         "integer clamp-to-border %s: read %u,%u,%u,0x%x want 42,%u,%u,0x12345678",
+         label, got[0], got[1], got[2], got[3], want_border, want_border);
+}
+
+static void
+sss_zero_border_compute(void)
+{
+   const char *cs = "#version 430 core\n"
+      "layout(local_size_x = 1) in;\n"
+      "layout(binding = 0) uniform usampler2D object_id_tx;\n"
+      "layout(std430, binding = 0) writeonly buffer Out { uint vals[4]; };\n"
+      "void main() {\n"
+      "  vals[0] = texture(object_id_tx, vec2(0.5, 0.5)).r;\n"
+      "  vals[1] = texture(object_id_tx, vec2(-0.5, 0.5)).r;\n"
+      "  vals[2] = texture(object_id_tx, vec2(1.5, 0.5)).r;\n"
+      "  vals[3] = 0x12345678u;\n"
+      "}\n";
+   const GLuint program = view_compute_program(cs);
+   GLuint tex = 0, ssbo = 0, samplers[3] = {0};
+   p_glGenTextures(1, &tex);
+   p_glGenBuffers(1, &ssbo);
+   p_glGenSamplers(3, samplers);
+
+   uint16_t ids[16];
+   for (unsigned i = 0; i < 16; ++i)
+      ids[i] = 42u;
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16UI, 4, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RED_INTEGER, GL_UNSIGNED_SHORT, ids);
+
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, 16, NULL, GL_DYNAMIC_COPY);
+
+   for (unsigned i = 0; i < 3; ++i) {
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_R, GL_CLAMP_TO_BORDER);
+   }
+   static const GLuint zero_border[4] = {0u, 0u, 0u, 0u};
+   static const GLuint nonzero_border[4] = {77u, 0u, 0u, 0u};
+   p_glSamplerParameterIuiv(samplers[1], GL_TEXTURE_BORDER_COLOR, zero_border);
+   p_glSamplerParameterIuiv(samplers[2], GL_TEXTURE_BORDER_COLOR, nonzero_border);
+
+   /* Default GL border color {0,0,0,0} leaves pipe_sampler_state::border_color_is_integer == 0
+    * in Mesa st_atom_sampler.c; explicit {0,0,0,0} does the same. */
+   check_sss_border_case(program, ssbo, samplers[0], "default-zero", 0u);
+   check_sss_border_case(program, ssbo, samplers[1], "explicit-zero", 0u);
+   check_sss_border_case(program, ssbo, samplers[2], "nonzero-77", 77u);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "sss zero border compute: context failed");
+   p_glBindSampler(0, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glUseProgram(0);
+   p_glDeleteSamplers(3, samplers);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteTextures(1, &tex);
+   p_glDeleteProgram(program);
+}
+
+static void
+fill_rgba8_mip(int level, int size, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+   uint8_t pixels[8 * 8 * 4];
+   const unsigned count = (unsigned)(size * size);
+   for (unsigned i = 0; i < count; ++i) {
+      pixels[4 * i + 0] = r;
+      pixels[4 * i + 1] = g;
+      pixels[4 * i + 2] = b;
+      pixels[4 * i + 3] = a;
+   }
+   p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, size, size, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+static void
+check_null_view_compute_case(GLuint program, GLint read_opt_loc, GLuint ssbo,
+                             GLuint unit1_tex, GLuint unit1_sampler, int read_opt,
+                             const char *label, const uint8_t want[3])
+{
+   static const float sentinel[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sentinel), sentinel);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(GL_TEXTURE_2D, unit1_tex);
+   p_glBindSampler(1, unit1_sampler);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glUseProgram(program);
+   p_glUniform1i(read_opt_loc, read_opt);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   float got[4] = {0};
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+   uint8_t px[4] = {
+      clamp_float_u8(got[0]),
+      clamp_float_u8(got[1]),
+      clamp_float_u8(got[2]),
+      255,
+   };
+   CHECK(got[3] > 0.5f && near(px, want[0], want[1], want[2]),
+         "null-view compute %s: read %.2f,%.2f,%.2f,%.2f (%u,%u,%u) want %u,%u,%u",
+         label, got[0], got[1], got[2], got[3], px[0], px[1], px[2],
+         want[0], want[1], want[2]);
+}
+
+static void
+check_null_view_draw_case(GLuint program, GLint read_opt_loc, GLuint unit1_tex,
+                          GLuint unit1_sampler, int read_opt,
+                          const char *label, const uint8_t want[3])
+{
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(GL_TEXTURE_2D, unit1_tex);
+   p_glBindSampler(1, unit1_sampler);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glUseProgram(program);
+   p_glUniform1i(read_opt_loc, read_opt);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4] = {0};
+   read_center(px, W, H);
+   CHECK(near(px, want[0], want[1], want[2]),
+         "null-view draw %s: read %u,%u,%u want %u,%u,%u",
+         label, px[0], px[1], px[2], want[0], want[1], want[2]);
+}
+
+static void
+null_view_sampler_lowering(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+   const char *cs = "#version 430 core\n"
+      "layout(local_size_x = 1) in;\n"
+      "layout(binding = 0) uniform sampler2D swizzled_tx;\n"
+      "layout(binding = 1) uniform sampler2D opt_tx;\n"
+      "uniform int read_opt;\n"
+      "layout(std430, binding = 0) writeonly buffer Out { vec4 out_val; };\n"
+      "void main() {\n"
+      "  vec4 a = textureLod(swizzled_tx, vec2(0.5), 0.0);\n"
+      "  vec4 b = read_opt != 0 ? textureLod(opt_tx, vec2(0.5), 0.0) : vec4(0.0);\n"
+      "  out_val = read_opt != 0 ? b : a;\n"
+      "}\n";
+   const char *fs = "#version 430 core\n"
+      "layout(binding = 0) uniform sampler2D swizzled_tx;\n"
+      "layout(binding = 1) uniform sampler2D opt_tx;\n"
+      "uniform int read_opt;\n"
+      "out vec4 color;\n"
+      "void main() {\n"
+      "  vec4 a = textureLod(swizzled_tx, vec2(0.5), 0.0);\n"
+      "  vec4 b = read_opt != 0 ? textureLod(opt_tx, vec2(0.5), 0.0) : vec4(0.0);\n"
+      "  color = vec4((read_opt != 0 ? b : a).rgb, 1.0);\n"
+      "}\n";
+
+   const GLuint cs_prog = view_compute_program(cs);
+   const GLuint fs_prog = link_program(vs, fs, "null-view lod-bias fs");
+   const GLint cs_opt_loc = p_glGetUniformLocation(cs_prog, "read_opt");
+   const GLint fs_opt_loc = p_glGetUniformLocation(fs_prog, "read_opt");
+   GLuint vao = 0, ssbo = 0, textures[4] = {0}, samplers[3] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &ssbo);
+   p_glGenTextures(4, textures);
+   p_glGenSamplers(3, samplers);
+
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, 16, NULL, GL_DYNAMIC_COPY);
+
+   /* Unit 0: swizzled RGBA8 texture forcing gex_wgpu_lower_texture_variant. */
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2);
+   fill_rgba8_mip(0, 2, 64, 192, 32, 255);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R, GL_GREEN);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_RED);
+
+   /* textures[1] -> textures[2]: cross-class compressed view refused by
+    * gex_wgpu_create_sampler_view, producing views[1] == NULL with GL_NO_ERROR. */
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RED_RGTC1, 4, 4);
+   p_glTextureView(textures[2], GL_TEXTURE_2D, textures[1],
+                   GL_COMPRESSED_SIGNED_RED_RGTC1, 0, 1, 0, 1);
+
+   /* textures[3]: real 4-mip RGBA8 texture with distinct mip colors. */
+   p_glBindTexture(GL_TEXTURE_2D, textures[3]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 4, GL_RGBA8, 8, 8);
+   fill_rgba8_mip(0, 8, 255, 0, 0, 255);
+   fill_rgba8_mip(1, 4, 0, 255, 0, 255);
+   fill_rgba8_mip(2, 2, 0, 0, 255, 255);
+   fill_rgba8_mip(3, 1, 255, 255, 0, 255);
+
+   /* samplers[0]: LOD bias +2.0 (selects mip 2 from textureLod(..., 0.0)). */
+   p_glSamplerParameteri(samplers[0], GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glSamplerParameteri(samplers[0], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glSamplerParameterf(samplers[0], GL_TEXTURE_LOD_BIAS, 2.0f);
+
+   /* samplers[1]: LOD bias 0.0 (selects mip 0). */
+   p_glSamplerParameteri(samplers[1], GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glSamplerParameteri(samplers[1], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glSamplerParameterf(samplers[1], GL_TEXTURE_LOD_BIAS, 0.0f);
+
+   /* samplers[2]: refused by gex_wgpu_create_sampler_state (border + mismatched filters),
+    * producing samplers[1] == NULL. */
+   p_glSamplerParameteri(samplers[2], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glSamplerParameteri(samplers[2], GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   p_glSamplerParameteri(samplers[2], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+   p_glSamplerParameteri(samplers[2], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+
+   static const uint8_t swizzled_want[3] = {192, 64, 32};
+   static const uint8_t mip0_want[3] = {255, 0, 0};
+   static const uint8_t mip2_want[3] = {0, 0, 255};
+
+   check_null_view_compute_case(cs_prog, cs_opt_loc, ssbo, textures[2], samplers[0], 0,
+                                "refused-view-with-bias-sampler", swizzled_want);
+   check_null_view_compute_case(cs_prog, cs_opt_loc, ssbo, textures[3], samplers[0], 1,
+                                "real-view-preserves-lod-bias-2", mip2_want);
+   check_null_view_compute_case(cs_prog, cs_opt_loc, ssbo, textures[3], samplers[2], 1,
+                                "refused-sampler-no-stale-bias", mip0_want);
+   check_null_view_compute_case(cs_prog, cs_opt_loc, ssbo, textures[3], samplers[1], 1,
+                                "real-view-lod-bias-0", mip0_want);
+
+   check_null_view_draw_case(fs_prog, fs_opt_loc, textures[2], samplers[0], 0,
+                             "refused-view-with-bias-sampler", swizzled_want);
+   check_null_view_draw_case(fs_prog, fs_opt_loc, textures[3], samplers[0], 1,
+                             "real-view-preserves-lod-bias-2", mip2_want);
+   check_null_view_draw_case(fs_prog, fs_opt_loc, textures[3], samplers[2], 1,
+                             "refused-sampler-no-stale-bias", mip0_want);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "null view sampler lowering: context failed");
+   p_glBindSampler(1, 0);
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteSamplers(3, samplers);
+   p_glDeleteTextures(4, textures);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteProgram(cs_prog);
+   p_glDeleteProgram(fs_prog);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+check_capture_lod_bias_step(GLuint xfb_prog, GLuint xfb_buf, GLuint sampler,
+                            const char *label, const uint8_t want[3])
+{
+   static const float sentinel[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb_buf);
+   p_glBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(sentinel), sentinel);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, xfb_buf);
+   p_glBindSampler(0, sampler);
+   p_glUseProgram(xfb_prog);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glBeginTransformFeedback(GL_POINTS);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glEndTransformFeedback();
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   float got[4] = {0};
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+   uint8_t px[4] = {
+      clamp_float_u8(got[0]),
+      clamp_float_u8(got[1]),
+      clamp_float_u8(got[2]),
+      255,
+   };
+   CHECK(got[3] > 0.5f && near(px, want[0], want[1], want[2]),
+         "capture lod-bias %s: read %.2f,%.2f,%.2f,%.2f (%u,%u,%u) want %u,%u,%u",
+         label, got[0], got[1], got[2], got[3], px[0], px[1], px[2],
+         want[0], want[1], want[2]);
+}
+
+static void
+check_varying_lod_bias_step(GLuint gs_prog, GLuint sampler,
+                            const char *label, const uint8_t want[3])
+{
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glBindSampler(0, sampler);
+   p_glUseProgram(gs_prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4] = {0};
+   read_center(px, W, H);
+   CHECK(near(px, want[0], want[1], want[2]),
+         "varying lod-bias %s: read %u,%u,%u want %u,%u,%u",
+         label, px[0], px[1], px[2], want[0], want[1], want[2]);
+}
+
+/* Capture (XFB) and varying (GS) vertex-stage variants must not reuse a
+ * +2.0-biased specialized module after switching back to a 0.0-bias sampler
+ * with no other texture slot forcing specialization (+2 -> 0 -> +2). */
+static void
+capture_and_varying_lod_bias_cache(void)
+{
+   const char *xfb_vs = "#version 430 core\n"
+      "layout(binding = 0) uniform sampler2D tex;\n"
+      "out vec4 captured_color;\n"
+      "void main() {\n"
+      "  captured_color = textureLod(tex, vec2(0.5), 0.0);\n"
+      "  gl_Position = vec4(0.0, 0.0, 0.0, 1.0);\n"
+      "}\n";
+   const char *gs_vs = "#version 430 core\n"
+      "layout(binding = 0) uniform sampler2D tex;\n"
+      "out vec4 v_color;\n"
+      "void main() {\n"
+      "  v_color = textureLod(tex, vec2(0.5), 0.0);\n"
+      "  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+      "}\n";
+   const char *gs_src = "#version 430 core\n"
+      "layout(triangles) in;\n"
+      "layout(triangle_strip, max_vertices = 3) out;\n"
+      "in vec4 v_color[];\n"
+      "out vec4 g_color;\n"
+      "void main() {\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    g_color = v_color[i];\n"
+      "    gl_Position = gl_in[i].gl_Position;\n"
+      "    EmitVertex();\n"
+      "  }\n"
+      "  EndPrimitive();\n"
+      "}\n";
+   const char *gs_fs = "#version 430 core\n"
+      "in vec4 g_color;\n"
+      "out vec4 color;\n"
+      "void main() { color = vec4(g_color.rgb, 1.0); }\n";
+
+   const GLuint xfb_prog = p_glCreateProgram();
+   const GLuint xfb_sh = compile(GL_VERTEX_SHADER, xfb_vs);
+   const char *varying_name = "captured_color";
+   p_glAttachShader(xfb_prog, xfb_sh);
+   p_glTransformFeedbackVaryings(xfb_prog, 1, &varying_name, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(xfb_prog);
+   p_glDeleteShader(xfb_sh);
+   GLint xfb_ok = 0;
+   p_glGetProgramiv(xfb_prog, GL_LINK_STATUS, &xfb_ok);
+   CHECK(xfb_ok, "capture lod-bias cache: XFB program link failed");
+
+   const GLuint gs_prog = link_gs_program(gs_vs, gs_src, gs_fs, "varying lod-bias cache");
+
+   GLuint vao = 0, tex = 0, xfb_buf = 0, samplers[2] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &tex);
+   p_glGenBuffers(1, &xfb_buf);
+   p_glGenSamplers(2, samplers);
+
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 4, GL_RGBA8, 8, 8);
+   fill_rgba8_mip(0, 8, 255, 0, 0, 255);
+   fill_rgba8_mip(1, 4, 0, 255, 0, 255);
+   fill_rgba8_mip(2, 2, 0, 0, 255, 255);
+   fill_rgba8_mip(3, 1, 255, 255, 0, 255);
+
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, xfb_buf);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 16, NULL, GL_DYNAMIC_COPY);
+
+   /* samplers[0]: +2.0 bias -> mip 2; samplers[1]: 0.0 bias (default repeat) -> mip 0. */
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_S, GL_REPEAT);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_T, GL_REPEAT);
+      p_glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_R, GL_REPEAT);
+   }
+   p_glSamplerParameterf(samplers[0], GL_TEXTURE_LOD_BIAS, 2.0f);
+   p_glSamplerParameterf(samplers[1], GL_TEXTURE_LOD_BIAS, 0.0f);
+
+   static const uint8_t mip0_want[3] = {255, 0, 0};
+   static const uint8_t mip2_want[3] = {0, 0, 255};
+
+   check_capture_lod_bias_step(xfb_prog, xfb_buf, samplers[0], "step1-bias-2", mip2_want);
+   check_capture_lod_bias_step(xfb_prog, xfb_buf, samplers[1], "step2-bias-0", mip0_want);
+   check_capture_lod_bias_step(xfb_prog, xfb_buf, samplers[0], "step3-bias-2", mip2_want);
+
+   check_varying_lod_bias_step(gs_prog, samplers[0], "step1-bias-2", mip2_want);
+   check_varying_lod_bias_step(gs_prog, samplers[1], "step2-bias-0", mip0_want);
+   check_varying_lod_bias_step(gs_prog, samplers[0], "step3-bias-2", mip2_want);
+
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "capture/varying lod-bias cache: context failed");
+   p_glBindSampler(0, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteSamplers(2, samplers);
+   p_glDeleteBuffers(1, &xfb_buf);
+   p_glDeleteTextures(1, &tex);
+   p_glDeleteProgram(xfb_prog);
+   p_glDeleteProgram(gs_prog);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+compute_sampler_state_lowering(void)
+{
+   sss_zero_border_compute();
+   null_view_sampler_lowering();
+   capture_and_varying_lod_bias_cache();
+}
+
 /* A buffer one context mapped persistently and a sharing context deleted. The
  * next flush of the first must not touch it. */
 #define SHARED_MAP_BYTES 4096
@@ -6095,6 +6546,7 @@ exercise(const char *label, int api, wink_surface *surface)
          multimip_reinterpret_views();
          view_follows_other_context(ctx, surface);
          swizzled_compute();
+         compute_sampler_state_lowering();
          packed_image_headers();
          packed_image_switches();
          packed_image_multimip();
