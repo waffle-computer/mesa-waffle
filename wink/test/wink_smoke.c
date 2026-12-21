@@ -125,6 +125,7 @@ note(const char *fmt, ...)
    X(void, Enable, (GLenum))                                                   \
    X(void, Disable, (GLenum))                                                  \
    X(void, GenTextures, (GLsizei, GLuint *))                                     \
+   X(void, TexBuffer, (GLenum, GLenum, GLuint))                                  \
    X(void, BindTexture, (GLenum, GLuint))                                        \
    X(void, ActiveTexture, (GLenum))                                             \
    X(void, TexParameteri, (GLenum, GLenum, GLint))                               \
@@ -3332,17 +3333,24 @@ eft_test_same_draw_overdraw_and_nested(GLuint vbo)
    /* Consumed atomic return inside nested if/for + packed sub-word r8 imageStore. */
    const char *vs = "#version 430 core\n"
       "layout(location=0) in vec3 a_pos;\n"
+      "layout(r32ui, binding=1) uniform readonly uimageBuffer vertex_word;\n"
+      "flat out uint v_word;\n"
+      "uniform int u_last;\n"
       "flat out int v_inst;\n"
       "void main() {\n"
+      "  v_word = imageLoad(vertex_word, 0).x;\n"
       "  v_inst = gl_InstanceID;\n"
       "  float z = (gl_InstanceID == 0) ? a_pos.z : 0.4;\n"
+      "  if (u_last > 0 && v_inst == u_last) z = -0.8;\n"
       "  gl_Position = vec4(a_pos.xy, z, 1.0);\n"
       "}\n";
    const char *fs = "#version 430 core\n"
       "layout(early_fragment_tests) in;\n"
       "layout(r8, binding=0) uniform writeonly image2D u_r8;\n"
-      "layout(std430, binding=0) buffer Data { uint count; uint sum; uint inst_count; uint pad; };\n"
+      "layout(std430, binding=0) buffer Data { uint count; uint sum; uint inst_count; uint total; };\n"
       "uniform int u_mode;\n"
+      "layout(r32ui, binding=2) uniform readonly uimageBuffer fragment_word;\n"
+      "flat in uint v_word;\n"
       "flat in int v_inst;\n"
       "out vec4 o_col;\n"
       "void main() {\n"
@@ -3358,12 +3366,26 @@ eft_test_same_draw_overdraw_and_nested(GLuint vbo)
       "    imageStore(u_r8, ivec2(gl_FragCoord.xy), vec4(gl_FragCoord.z < 0.5 ? 0.8 : 0.2, 0.0, 0.0, 1.0));\n"
       "  } else {\n"
       "    atomicAdd(inst_count, 1u);\n"
+      "    atomicAdd(total, uint(v_inst));\n"
       "    imageStore(u_r8, ivec2(gl_FragCoord.xy), vec4(v_inst == 0 ? 0.8 : 0.2, 0.0, 0.0, 1.0));\n"
       "  }\n"
-      "  o_col = vec4(0.0, 1.0, 0.0, 1.0);\n"
+      "  bool changed = v_word != 1u || imageLoad(fragment_word, 0).x != 1u;\n"
+      "  o_col = v_inst == 0 ? vec4(0,1,0,1) : vec4(1,0,float(changed),1);\n"
       "}\n";
    GLuint prog = link_program(vs, fs, "eft same-draw overdraw");
    GLint u_mode = p_glGetUniformLocation(prog, "u_mode");
+
+   GLuint words[2], images[2];
+   const uint32_t original = 1, replacement = 2;
+   p_glGenBuffers(2, words);
+   p_glGenTextures(2, images);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_TEXTURE_BUFFER, words[i]);
+      p_glBufferData(GL_TEXTURE_BUFFER, sizeof(original), &original, GL_DYNAMIC_DRAW);
+      p_glBindTexture(GL_TEXTURE_BUFFER, images[i]);
+      p_glTexBuffer(GL_TEXTURE_BUFFER, GL_R32UI, words[i]);
+      p_glBindImageTexture(i + 1, images[i], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   }
 
    p_glViewport(0, 0, 16, 16);
    p_glDisable(GL_STENCIL_TEST);
@@ -3419,6 +3441,59 @@ eft_test_same_draw_overdraw_and_nested(GLuint vbo)
    CHECK(abs((int)left_r - 204) <= 2 && abs((int)right_r - 204) <= 2,
          "eft packed r8 imageStore overdraw: left=%u right=%u want ~204",
          left_r, right_r);
+
+   /* Each triangle and instance needs a fresh depth snapshot. No single
+    * command encoder can hold this many passes. The first batch must
+    * see the coherent vertex update. Only the first and last quads pass. */
+   enum { INSTANCES = 8193 };
+   GLuint stream = 0;
+   p_glGenBuffers(1, &stream);
+   p_glBindBuffer(GL_ARRAY_BUFFER, stream);
+   const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   const float empty[6 * 3] = {0};
+   p_glBufferStorage(GL_ARRAY_BUFFER, sizeof(empty), empty, flags);
+   float *mapped = p_glMapBufferRange(GL_ARRAY_BUFFER, 0, sizeof(empty), flags);
+   CHECK(mapped, "eft ordered batches: coherent vertex map");
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), NULL);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glFinish();
+   if (mapped)
+      memcpy(mapped, right_quad, sizeof(right_quad));
+   p_glUniform1i(p_glGetUniformLocation(prog, "u_last"), INSTANCES - 1);
+   p_glDrawArraysInstanced(GL_TRIANGLES, 0, 6, INSTANCES);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT |
+                     GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data), data);
+   CHECK(data[2] == 384 && data[3] == 128 * (INSTANCES - 1),
+         "eft ordered batches: %u writes, instance sum %u", data[2], data[3]);
+   uint8_t px[4] = {0};
+   p_glReadPixels(12, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(near(px, 255, 0, 0), "eft ordered batches: missing last instance");
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDrawArrays(GL_TRIANGLES, 0, 6);
+   p_glReadPixels(12, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(near(px, 0, 255, 0), "eft ordered batches: missing follow-up draw");
+   /* Leave the last quad in a fresh batch. Update only one stage at a
+    * time so a submit for the other buffer cannot hide a missing dependency. */
+   enum { TAIL_INSTANCES = 513 };
+   p_glEnable(GL_DEPTH_TEST);
+   p_glUniform1i(p_glGetUniformLocation(prog, "u_last"), TAIL_INSTANCES - 1);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_TEXTURE_BUFFER, words[i]);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glDrawArraysInstanced(GL_TRIANGLES, 0, 6, TAIL_INSTANCES);
+      p_glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof(replacement), &replacement);
+      p_glReadPixels(12, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(near(px, 255, 0, 0), "eft ordered image %u: got %u,%u,%u", i, px[0], px[1], px[2]);
+      p_glBufferSubData(GL_TEXTURE_BUFFER, 0, sizeof(original), &original);
+   }
+   p_glDeleteTextures(2, images);
+   p_glDeleteBuffers(2, words);
+   if (mapped)
+      p_glUnmapBuffer(GL_ARRAY_BUFFER);
+   p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), NULL);
+   p_glDeleteBuffers(1, &stream);
 
    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
    p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);

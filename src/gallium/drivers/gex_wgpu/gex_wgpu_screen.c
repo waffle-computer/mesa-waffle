@@ -7828,7 +7828,7 @@ gex_wgpu_pending_encoder(struct gex_wgpu_context *ctx)
 }
 
 static void gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx,
-                                          const char *why);
+                                          const char *why, bool mid_draw);
 
 /* What has to wait, and how many encoders other contexts have to close
  * meanwhile, before an open one counts as idle. Two contexts that both draw a
@@ -7868,7 +7868,7 @@ gex_wgpu_submit_idle(struct gex_wgpu_screen *screen)
    }
    simple_mtx_unlock(&screen->doom_lock);
    if (idle)
-      gex_wgpu_submit_pending_named(idle, "idle");
+      gex_wgpu_submit_pending_named(idle, "idle", false);
 }
 
 /* After the pending encoder's work was submitted, or thrown away. */
@@ -8110,7 +8110,7 @@ static void gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
 static void gex_wgpu_release_image_views(WGPUTextureView *views,
                                          unsigned *count);
 #define gex_wgpu_submit_pending(ctx) \
-   gex_wgpu_submit_pending_named((ctx), __func__)
+   gex_wgpu_submit_pending_named((ctx), __func__, false)
 
 /* The body, for callers that already hold the device guard. It is not a
    recursive mutex, and it is taken as soon as a process has a second GL
@@ -47266,7 +47266,8 @@ gex_wgpu_track_persistent_map(struct gex_wgpu_context *ctx,
 }
 
 static void
-gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
+gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why,
+                              bool mid_draw)
 {
    /* The scan below and the submit it is for are one step to every thread. */
    GEX_PERSIST_GUARD(gex_screen(ctx->base.screen));
@@ -47287,7 +47288,9 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why)
     * ring is flushed above: whatever the application has written into a
     * persistently mapped buffer has to reach the device before the work that
     * reads it. */
-   gex_wgpu_flush_persistent_maps(gex_screen(ctx->base.screen), ctx);
+   /* The resource list is complete only at the draw epilogue. An earlier
+    * submit must also see coherent updates to this draw's buffers. */
+   gex_wgpu_flush_persistent_maps(gex_screen(ctx->base.screen), mid_draw ? NULL : ctx);
    gex_wgpu_batch_writes_submitted(ctx);
    /* Let the batch go **before** the early return, not after it.
     *
@@ -51135,6 +51138,57 @@ gex_wgpu_pipe_memo_mismatch_note(const struct gex_wgpu_context *ctx,
       fprintf(stderr, "gex-wgpu: pipeline memo verify MISMATCH: %s (mode %u, "
               "index %u, vs %p fs %p)\n", what, (unsigned)info->mode,
               (unsigned)info->index_size, (void *)ctx->vs, (void *)ctx->fs);
+}
+
+/* An ordered draw may have submitted the batch that bound these
+ * images. Buffer images read the original buffer through the last pass. */
+static void
+gex_wgpu_batch_packed_images(struct gex_wgpu_context *ctx,
+                              const struct gex_wgpu_shader *shader)
+{
+   for (unsigned i = 0; i < shader->packed_image_count; ++i) {
+      const unsigned slot = shader->packed_image_slots[i];
+      struct pipe_resource *image = ctx->shader_images[shader->stage][slot].resource;
+      if (image && image->target == PIPE_BUFFER)
+         gex_wgpu_batch_touch(ctx, image);
+      if (shader->stage == MESA_SHADER_FRAGMENT && shader->packed_image_write[i])
+         gex_wgpu_batch_writes(ctx, image, false);
+   }
+}
+
+static inline bool
+gex_wgpu_batch_full(struct gex_wgpu_context *ctx)
+{
+   static int batch_limit = -1;
+   if (batch_limit < 0) {
+      const char *want = GEX_GETENV_ONCE("GEX_WGPU_MAX_BATCH");
+      batch_limit = want ? MAX2(1, atoi(want)) : GEX_WGPU_MAX_BATCHED_DRAWS;
+   }
+   return (int)ctx->pending_draws >= batch_limit || ctx->batch_touched_overflowed;
+}
+
+/* A pass stays owned by its encoder after End. Charge the previous
+ * primitive before recording the next snapshot, which must use the
+ * new encoder if the batch filled up. The draw epilogue accounts for
+ * the final primitive after tracking the resources of the open batch. */
+static WGPUCommandEncoder
+gex_wgpu_next_ordered_encoder(struct gex_wgpu_context *ctx, uint8_t dst_mask,
+                               bool early_used_snapshot)
+{
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
+   gex_wgpu_end_pass(ctx);
+   ++ctx->pending_draws;
+   if (gex_wgpu_batch_full(ctx))
+      gex_wgpu_submit_pending_named(ctx, __func__, true);
+   if (ctx->failed)
+      return NULL;
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      if ((dst_mask & BITFIELD_BIT(rt)) && !gex_wgpu_fetch_snapshot(ctx, rt))
+         return NULL;
+   }
+   if (early_used_snapshot && !gex_wgpu_early_ds_snapshot(ctx))
+      return NULL;
+   return gex_wgpu_pending_encoder(ctx);
 }
 
 /* `gex_draws_at_entry` is a local of draw_vbo_inner, which is the only
@@ -55947,18 +56001,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       }
    }
    WGPURenderPassEncoder pass = NULL;
-   for (uint64_t ordered = 0; ordered < ordered_draws; ++ordered) {
+   uint64_t ordered = 0;
+   for (; ordered < ordered_draws; ++ordered) {
       const uint32_t ordered_primitive = serial_ordered ? ordered % ordered_primitives : 0;
       const uint32_t ordered_instance = serial_ordered ? ordered / ordered_primitives : 0;
-      if (ordered) {
-         GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
-         gex_wgpu_end_pass(ctx);
-         for (unsigned rt = 0; rt < 8; ++rt)
-            if (dst_mask & BITFIELD_BIT(rt))
-               gex_wgpu_fetch_snapshot(ctx, rt);
-         if (early_used_snapshot)
-            (void)gex_wgpu_early_ds_snapshot(ctx);
-         encoder = gex_wgpu_pending_encoder(ctx);
+      if (ordered)
+         encoder = gex_wgpu_next_ordered_encoder(ctx, dst_mask, early_used_snapshot);
+      if (!encoder) {
+         pass = NULL;
+         break;
       }
       WGPURenderPipeline draw_pipeline = ordered_strip && (ordered_primitive & 1) ? odd_pipeline : pipeline;
       const bool counting =
@@ -56029,6 +56080,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          ctx->emitted_handle_epoch = screen->handle_epoch;
       }
       pass = ctx->pending_pass;
+      if (!pass)
+         break;
       if (gex_timing) gex_wgpu_time_begin += (gex_wgpu_clock() - t_begin_start) * gex_wgpu_timing_every();
       if (gex_timing)
          t_set = gex_wgpu_clock();
@@ -56402,6 +56455,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!pipeline_cached)
       wgpuRenderPipelineRelease(pipeline);
    /* bind_groups[] and, when cached, the pipeline belong to the screen. */
+   if (!pass && ordered) {
+      /* Earlier primitives may already have executed. Replaying them
+       * would duplicate shader writes, and skipping the rest is unsafe. */
+      gex_fail(ctx);
+      GEX_DRAW_DROP();
+   }
    if (!pass && ordered_draws > 0) {
       /* Declined, not latched -- the 23rd site to be moved across the line
        * gex_wgpu_declined draws, and for the same reason as the other 22.
@@ -56602,12 +56661,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             ctx,
             ctx->shader_buffers[MESA_SHADER_FRAGMENT][ctx->fs->ssbo_slots[i]].buffer,
             false);
-   for (unsigned i = 0; i < ctx->fs->packed_image_count; ++i)
-      if (ctx->fs->packed_image_write[i])
-         gex_wgpu_batch_writes(
-            ctx,
-            ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->packed_image_slots[i]].resource,
-            false);
+   gex_wgpu_batch_packed_images(ctx, ctx->vs);
+   gex_wgpu_batch_packed_images(ctx, ctx->fs);
    for (unsigned i = 0; i < ctx->vs->buftex_count; ++i) {
       const struct pipe_sampler_view *view =
          ctx->vertex_sampler_views[ctx->vs->buftex_slots[i]];
@@ -56654,21 +56709,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                  (uint64_t)cb->buffer_offset + cb->buffer_size);
       }
    }
-   /* Bounded, so one command buffer cannot grow without limit and the GPU
-    * always has something to be getting on with -- and submitted at once if
-    * the batch ran out of room to keep this draw's resources alive. */
-   /* GEX_WGPU_MAX_BATCH overrides the bound, down to submitting every draw.
-    * For telling a batching or synchronisation problem from everything else:
-    * a fault that survives a batch of one is not about how much is in flight.
-    */
-   static int batch_limit = -1;
-   if (batch_limit < 0) {
-      const char *want = GEX_GETENV_ONCE("GEX_WGPU_MAX_BATCH");
-      batch_limit = want ? MAX2(1, atoi(want)) : GEX_WGPU_MAX_BATCHED_DRAWS;
-   }
    ++gex_wgpu_draws_recorded;
-   if ((int)++ctx->pending_draws >= batch_limit ||
-       ctx->batch_touched_overflowed)
+   ++ctx->pending_draws;
+   if (gex_wgpu_batch_full(ctx))
       gex_wgpu_submit_pending(ctx);
    if (gex_timing) {
       gex_wgpu_time_submit += (gex_wgpu_clock() - t_submit_start) * gex_wgpu_timing_every();
