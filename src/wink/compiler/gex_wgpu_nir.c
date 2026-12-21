@@ -811,6 +811,71 @@ gex_wgpu_clone_deref(nir_builder *b, nir_deref_instr *deref)
    }
 }
 
+static bool
+gex_wgpu_deref_cloneable(nir_deref_instr *deref)
+{
+   while (deref) {
+      switch (deref->deref_type) {
+      case nir_deref_type_var:
+         return true;
+      case nir_deref_type_struct:
+      case nir_deref_type_array:
+         deref = nir_deref_instr_parent(deref);
+         break;
+      default:
+         return false;
+      }
+   }
+   return false;
+}
+
+/* Storage blocks and packed images are flattened to array<u32>, which Tint
+ * turns into array<atomic<u32>>. As with shared memory above, OpAtomicSMin
+ * and OpAtomicSMax on a u32 pointer come out as WGSL atomicMin/atomicMax on
+ * atomic<u32>, which compare unsigned. Lower 32-bit signed min/max on
+ * uint-backed derefs to a signed compare-and-swap loop with fresh per-use
+ * derefs so neither crosses a block boundary or shares an atomic pointer. */
+static bool
+gex_wgpu_lower_signed_deref_atomic(nir_builder *b, nir_intrinsic_instr *intr,
+                                   void *data)
+{
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_deref_atomic)
+      return false;
+   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   if ((op != nir_atomic_op_imin && op != nir_atomic_op_imax) ||
+       intr->def.bit_size != 32)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!deref || !deref->type ||
+       glsl_get_base_type(deref->type) != GLSL_TYPE_UINT ||
+       !gex_wgpu_deref_cloneable(deref))
+      return false;
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   nir_def *value = intr->src[1].ssa;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_deref_instr *load_deref = gex_wgpu_clone_deref(b, deref);
+   nir_variable *old =
+      nir_local_variable_create(b->impl, glsl_uint_type(), "deref_old");
+   nir_store_var(b, old, nir_load_deref_with_access(b, load_deref, access),
+                 0x1);
+   nir_loop *loop = nir_push_loop(b);
+   {
+      nir_def *cur = nir_load_var(b, old);
+      nir_def *want = op == nir_atomic_op_imin ? nir_imin(b, cur, value)
+                                               : nir_imax(b, cur, value);
+      nir_deref_instr *swap_deref = gex_wgpu_clone_deref(b, deref);
+      nir_def *prev = nir_deref_atomic_swap(b, 32, &swap_deref->def, cur, want,
+                                            .access = access,
+                                            .atomic_op = nir_atomic_op_cmpxchg);
+      nir_store_var(b, old, prev, 0x1);
+      nir_break_if(b, nir_ieq(b, prev, cur));
+   }
+   nir_pop_loop(b, loop);
+   nir_def_replace(&intr->def, nir_load_var(b, old));
+   return true;
+}
+
 /* No atomic may share its deref with another instruction.
  *
  * This is the same class of defect as the block-crossing deref above, and it
@@ -1709,9 +1774,21 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
    }
    /* Out of SSA by now: the loops' variable stays one, which the emitter
     * takes as a function variable. */
+   bool lowered_signed_atomic = false;
    if (nir->info.stage == MESA_SHADER_COMPUTE)
-      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+      NIR_PASS(lowered_signed_atomic, nir, nir_shader_intrinsics_pass,
                gex_wgpu_lower_signed_shared_atomic, nir_metadata_none, NULL);
+   NIR_PASS(lowered_signed_atomic, nir, nir_shader_intrinsics_pass,
+            gex_wgpu_lower_signed_deref_atomic, nir_metadata_none, NULL);
+   if (lowered_signed_atomic) {
+      /* Inserting CAS loops splits blocks and orphans original atomic derefs;
+       * re-materialize any deref that now crosses a split and keep atomic
+       * derefs unshared before nir_to_spirv. */
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_foreach_function_impl(impl, nir)
+         nir_rematerialize_derefs_in_use_blocks_impl(impl);
+      gex_wgpu_split_atomic_derefs(nir);
+   }
    /* Word indices, not byte offsets; see the note above. Last, so anything
     * this file added earlier is scaled too. */
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, gex_wgpu_scale_shared_offset,

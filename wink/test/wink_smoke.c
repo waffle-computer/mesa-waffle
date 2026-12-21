@@ -2704,6 +2704,250 @@ gs_chunking_and_oom_guard(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+static int32_t
+float_bits_to_ordered_int(float v)
+{
+   int32_t bits = 0;
+   memcpy(&bits, &v, sizeof(bits));
+   return bits < 0 ? (bits ^ 0x7fffffff) : bits;
+}
+
+/* Signed 32-bit atomicMin/atomicMax on SSBOs and packed iimage2D textures.
+ *
+ * gex_wgpu flattens storage blocks and packed images to array<u32>, so raw
+ * OpAtomicSMin/OpAtomicSMax lower in Tint to WGSL atomicMin/atomicMax on
+ * atomic<u32>, which compare unsigned. EEVEE's eevee_shadow_tilemap_bounds
+ * (and eevee_lightprobe_volume_bake) initialize signed ordered-float SSBO
+ * bounds to +FLT_MAX (0x7F7FFFFF) and -FLT_MAX (0x80800000) and reduce via
+ * signed atomicMin/atomicMax; under unsigned comparison clip_far stays
+ * -FLT_MAX and negative depths never tighten clip_near, dropping directional
+ * sun shadows silently. */
+static void
+signed_deref_atomics(void)
+{
+   /* 1. EEVEE shadow tilemap bounds pattern: shared + SSBO ordered-int min/max. */
+   const char *bounds_cs =
+      "#version 430 core\n"
+      "layout(local_size_x = 16) in;\n"
+      "layout(std430, binding = 0) buffer Bounds {\n"
+      "  int clip_near;\n"
+      "  int clip_far;\n"
+      "};\n"
+      "shared int s_min;\n"
+      "shared int s_max;\n"
+      "int floatBitsToOrderedInt(float value) {\n"
+      "  int v = floatBitsToInt(value);\n"
+      "  return v < 0 ? (v ^ 0x7fffffff) : v;\n"
+      "}\n"
+      "void main() {\n"
+      "  if (gl_LocalInvocationIndex == 0u) {\n"
+      "    s_min = 0x7f7fffff;\n"
+      "    s_max = int(0x80800000u);\n"
+      "  }\n"
+      "  barrier();\n"
+      "  uint gid = gl_GlobalInvocationID.x;\n"
+      "  float sample_z = float(int(gid) - 32) * 0.25;\n"
+      "  if (gid == 7u) sample_z = -12.5;\n"
+      "  if (gid == 53u) sample_z = 9.25;\n"
+      "  int ord = floatBitsToOrderedInt(sample_z);\n"
+      "  atomicMin(s_min, ord);\n"
+      "  atomicMax(s_max, ord);\n"
+      "  barrier();\n"
+      "  if (gl_LocalInvocationIndex == 0u) {\n"
+      "    atomicMin(clip_near, s_min);\n"
+      "    atomicMax(clip_far, s_max);\n"
+      "  }\n"
+      "}\n";
+   GLuint bounds_prog = view_compute_program(bounds_cs);
+   GLuint ssbo = 0;
+   p_glGenBuffers(1, &ssbo);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   const int32_t init_bounds[2] = {0x7f7fffff, (int32_t)0x80800000u};
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(init_bounds), init_bounds, GL_DYNAMIC_READ);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glUseProgram(bounds_prog);
+   p_glDispatchCompute(4, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   int32_t got_bounds[2] = {0, 0};
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got_bounds), got_bounds);
+   const int32_t want_near = float_bits_to_ordered_int(-12.5f);
+   const int32_t want_far = float_bits_to_ordered_int(9.25f);
+   CHECK(got_bounds[0] == want_near && got_bounds[1] == want_far,
+         "signed deref bounds: got near=0x%08x far=0x%08x want near=0x%08x far=0x%08x",
+         (uint32_t)got_bounds[0], (uint32_t)got_bounds[1],
+         (uint32_t)want_near, (uint32_t)want_far);
+
+   /* 2. Direct SSBO signed min/max (edge values + return values including
+    * no-change calls, plus a nested branch/loop dynamic-index update),
+    * unsigned guard, and uvec2 bitmask64_test SSBO load sanity check. */
+   const char *direct_cs =
+      "#version 430 core\n"
+      "layout(local_size_x = 1) in;\n"
+      "layout(std430, binding = 0) buffer Direct {\n"
+      "  int smin_val;\n"
+      "  int smax_val;\n"
+      "  int ret_min_a;\n"
+      "  int ret_min_b;\n"
+      "  int ret_min_c;\n"
+      "  int ret_max_a;\n"
+      "  int ret_max_b;\n"
+      "  int ret_max_c;\n"
+      "  uint umin_val;\n"
+      "  uint umax_val;\n"
+      "  uvec2 mask_in;\n"
+      "  uint mask_bits;\n"
+      "  int dyn_vals[2];\n"
+      "};\n"
+      "bool bitmask64_test(uvec2 bitmask, uint bit_index) {\n"
+      "  uint w = (bit_index >= 32u) ? bitmask.y : bitmask.x;\n"
+      "  return (w & (1u << (bit_index & 31u))) != 0u;\n"
+      "}\n"
+      "void main() {\n"
+      "  ret_min_a = atomicMin(smin_val, -10);\n"
+      "  ret_min_b = atomicMin(smin_val, int(0x80000000u));\n"
+      "  ret_min_c = atomicMin(smin_val, 5);\n"
+      "  ret_max_a = atomicMax(smax_val, -20);\n"
+      "  ret_max_b = atomicMax(smax_val, 2147483647);\n"
+      "  ret_max_c = atomicMax(smax_val, -1);\n"
+      "  atomicMin(umin_val, 0x7fffffffu);\n"
+      "  atomicMax(umax_val, 0x80000000u);\n"
+      "  uint bits = 0u;\n"
+      "  if (bitmask64_test(mask_in, 0u)) bits |= 1u;\n"
+      "  if (bitmask64_test(mask_in, 1u)) bits |= 2u;\n"
+      "  if (bitmask64_test(mask_in, 32u)) bits |= 4u;\n"
+      "  if (bitmask64_test(mask_in, 33u)) bits |= 8u;\n"
+      "  mask_bits = bits;\n"
+      "  int dyn_idx = 0;\n"
+      "  for (int i = 0; i < 2; ++i) {\n"
+      "    if ((i & 1) == 0)\n"
+      "      atomicMin(dyn_vals[dyn_idx++], -77);\n"
+      "    else\n"
+      "      atomicMax(dyn_vals[dyn_idx++], 88);\n"
+      "  }\n"
+      "}\n";
+   GLuint direct_prog = view_compute_program(direct_cs);
+   const uint32_t init_direct[15] = {
+      5u, 0x80000000u, 0u, 0u, 0u, 0u, 0u, 0u,
+      0x80000000u, 0x7fffffffu,
+      2u, 1u, 0u,
+      12u, (uint32_t)-33,
+   };
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(init_direct), init_direct, GL_DYNAMIC_READ);
+   p_glUseProgram(direct_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+   uint32_t got_direct[15] = {0};
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got_direct), got_direct);
+   CHECK((int32_t)got_direct[0] == (int32_t)0x80000000u &&
+         (int32_t)got_direct[1] == 0x7fffffff &&
+         (int32_t)got_direct[2] == 5 &&
+         (int32_t)got_direct[3] == -10 &&
+         (int32_t)got_direct[4] == (int32_t)0x80000000u &&
+         (int32_t)got_direct[5] == (int32_t)0x80000000u &&
+         (int32_t)got_direct[6] == -20 &&
+         (int32_t)got_direct[7] == 0x7fffffff,
+         "signed deref direct: min=%d max=%d rets=%d,%d,%d,%d,%d,%d",
+         (int32_t)got_direct[0], (int32_t)got_direct[1],
+         (int32_t)got_direct[2], (int32_t)got_direct[3], (int32_t)got_direct[4],
+         (int32_t)got_direct[5], (int32_t)got_direct[6], (int32_t)got_direct[7]);
+   CHECK(got_direct[8] == 0x7fffffffu && got_direct[9] == 0x80000000u,
+         "unsigned deref guard: umin=0x%08x umax=0x%08x want 0x7fffffff,0x80000000",
+         got_direct[8], got_direct[9]);
+   CHECK(got_direct[12] == 6u,
+         "uvec2 bitmask64_test: got 0x%x want 0x6", got_direct[12]);
+   CHECK((int32_t)got_direct[13] == -77 && (int32_t)got_direct[14] == 88,
+         "signed deref dynamic loop: got %d,%d want -77,88",
+         (int32_t)got_direct[13], (int32_t)got_direct[14]);
+
+   /* 3. Packed iimage2D (GL_R32I) signed imageAtomicMin/Max in compute and fragment. */
+   GLuint img_tex = 0;
+   p_glGenTextures(1, &img_tex);
+   p_glBindTexture(GL_TEXTURE_2D, img_tex);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32I, 2, 1);
+   const int32_t init_img[2] = {0x7f7fffff, (int32_t)0x80800000u};
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_INT, init_img);
+
+   const char *img_cs =
+      "#version 430 core\n"
+      "layout(local_size_x = 1) in;\n"
+      "layout(r32i, binding = 0) uniform iimage2D img;\n"
+      "layout(std430, binding = 0) buffer Out { int ret_min; int ret_max; };\n"
+      "void main() {\n"
+      "  ret_min = imageAtomicMin(img, ivec2(0, 0), -42);\n"
+      "  ret_max = imageAtomicMax(img, ivec2(1, 0), 17);\n"
+      "}\n";
+   GLuint img_cs_prog = view_compute_program(img_cs);
+   const int32_t zero_ret[2] = {0, 0};
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero_ret), zero_ret, GL_DYNAMIC_READ);
+   p_glBindImageTexture(0, img_tex, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32I);
+   p_glUseProgram(img_cs_prog);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                     GL_SHADER_STORAGE_BARRIER_BIT |
+                     GL_TEXTURE_UPDATE_BARRIER_BIT |
+                     GL_BUFFER_UPDATE_BARRIER_BIT);
+   int32_t got_img_ret[2] = {0, 0};
+   int32_t got_img[2] = {0, 0};
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got_img_ret), got_img_ret);
+   p_glBindTexture(GL_TEXTURE_2D, img_tex);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_INT, got_img);
+   CHECK(got_img[0] == -42 && got_img[1] == 17 &&
+         got_img_ret[0] == 0x7f7fffff && got_img_ret[1] == (int32_t)0x80800000u,
+         "signed iimage compute: tex=%d,%d ret=0x%08x,0x%08x want -42,17,0x7f7fffff,0x80800000",
+         got_img[0], got_img[1], (uint32_t)got_img_ret[0], (uint32_t)got_img_ret[1]);
+
+   const char *img_vs =
+      "#version 430 core\n"
+      "void main() {\n"
+      "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+      "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+      "}\n";
+   const char *img_fs =
+      "#version 430 core\n"
+      "layout(r32i, binding = 0) uniform iimage2D img;\n"
+      "out vec4 color;\n"
+      "void main() {\n"
+      "  imageAtomicMin(img, ivec2(0, 0), -100);\n"
+      "  imageAtomicMax(img, ivec2(1, 0), 99);\n"
+      "  color = vec4(0.0, 1.0, 0.0, 1.0);\n"
+      "}\n";
+   const int32_t init_img_fs[2] = {10, -10};
+   p_glBindTexture(GL_TEXTURE_2D, img_tex);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_INT, init_img_fs);
+   GLuint img_fs_prog = link_program(img_vs, img_fs, "signed iimage fragment");
+   GLuint vao = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(img_fs_prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+   memset(got_img, 0, sizeof(got_img));
+   p_glBindTexture(GL_TEXTURE_2D, img_tex);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_INT, got_img);
+   CHECK(got_img[0] == -100 && got_img[1] == 99,
+         "signed iimage fragment: tex=%d,%d want -100,99", got_img[0], got_img[1]);
+
+   const GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR && !wink_device_lost(),
+         "signed_deref_atomics: err=0x%x lost=%d", err, wink_device_lost());
+
+   p_glViewport(0, 0, W, H);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(bounds_prog);
+   p_glDeleteProgram(direct_prog);
+   p_glDeleteProgram(img_cs_prog);
+   p_glDeleteProgram(img_fs_prog);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteTextures(1, &img_tex);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 extern uint64_t gex_wgpu_view_conversions;
 extern uint64_t wink_test_written_serial(uint32_t texture);
 
@@ -6833,6 +7077,7 @@ exercise(const char *label, int api, wink_surface *surface)
          emulated_compute_2d_dispatch();
          gs_chunking_and_oom_guard();
          multimip_image_aliases();
+         signed_deref_atomics();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
