@@ -2173,6 +2173,120 @@ packed_image_aliases(void)
    p_glDeleteTextures(1, &tex);
 }
 
+/* The R32F parent stores one normalized pair per word. Exercise
+ * nonzero layer offsets and padded rows. */
+static void
+packed_norm16_roundtrip(GLuint prog, GLenum format, bool compute)
+{
+   enum { WIDTH = 80, HEIGHT = 3, LAYERS = 4 };
+   uint32_t words[LAYERS][HEIGHT][WIDTH];
+   for (unsigned i = 0; i < LAYERS; ++i)
+      memset(words[i], 0x30 + i, sizeof(words[i]));
+   words[2][1][71] = 0x4000a000u;
+   words[2][0][5] = 0x40008000u; /* Preserve the alternate SNORM -1. */
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, WIDTH, HEIGHT, LAYERS);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, WIDTH, HEIGHT, LAYERS,
+                     GL_RED, GL_FLOAT, words);
+   p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], format, 0, 1, 1, 2);
+   p_glBindImageTexture(0, textures[1], 0, GL_TRUE, 0, GL_READ_WRITE, format);
+   p_glUseProgram(prog);
+   if (compute)
+      p_glDispatchCompute(1, 1, 1);
+   else
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   uint32_t result[LAYERS][HEIGHT][WIDTH] = {0};
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, result);
+   words[1][2][69] = 0xa0004000u;
+   CHECK(!memcmp(words, result, sizeof(words)),
+         "packed image %#x: target %#x, untouched %#x, wanted %#x and %#x", format,
+         result[1][2][69], result[2][0][5], words[1][2][69], words[2][0][5]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "packed norm16 context failed");
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glUseProgram(0);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(prog);
+}
+
+static void
+packed_norm16_view(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main(){ vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);"
+      "gl_Position = vec4(p * 2.0 - 1.0, 0, 1); }";
+   const char *fs = "#version 430 core\n"
+      "layout(binding=0, rg16) uniform image2DArray img;\n"
+      "out vec4 color; void main(){ color = vec4(1);"
+      "if (all(equal(ivec2(gl_FragCoord.xy),ivec2(0)))) {"
+      "vec4 v = imageLoad(img, ivec3(71, 1, 1));"
+      "imageStore(img, ivec3(69, 2, 0), v.yxzw); }}";
+   const char *cs = "#version 430 core\n"
+      "layout(local_size_x=1) in; layout(binding=0, rg16_snorm) uniform image2DArray img;\n"
+      "void main(){ vec4 v = imageLoad(img, ivec3(71, 1, 1));"
+      "imageStore(img, ivec3(69, 2, 0), v.yxzw); }";
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   packed_norm16_roundtrip(link_program(vs, fs, "packed norm16 view"), GL_RG16, false);
+   packed_norm16_roundtrip(view_compute_program(cs), GL_RG16_SNORM, true);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* Both writable views share one buffer. Check their independent decoding
+ * before storing to distinct words through each view. */
+static void
+packed_norm16_mixed(void)
+{
+   const char *cs = "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "layout(binding=0, rg16) uniform image2D u;\n"
+      "layout(binding=1, rg16_snorm) uniform image2D s;\n"
+      "void main(){ vec4 a = imageLoad(u, ivec2(0));"
+      "vec4 b = imageLoad(s, ivec2(0));"
+      "if (a.x > 0.6 && b.x < -0.7) {"
+      "imageStore(u, ivec2(1,0), vec4(a.y, 0.5, 0, 0));"
+      "imageStore(s, ivec2(2,0), vec4(b.y, -0.5, 0, 0)); }}";
+   const GLuint prog = view_compute_program(cs);
+   p_glUseProgram(prog);
+   const GLenum views[] = {GL_RG16, GL_RG16_SNORM};
+   const struct { GLenum parent, format, type; } cases[] = {
+      {GL_R32F, GL_RED, GL_FLOAT},
+      {GL_RG16, GL_RG, GL_UNSIGNED_SHORT},
+   };
+   for (unsigned i = 0; i < 2; i++) {
+      enum { WIDTH = 80 };
+      uint32_t words[WIDTH] = {0x4000a000u, 0, 0, 0x40008000u};
+      GLuint tex[3];
+      p_glGenTextures(3, tex);
+      p_glBindTexture(GL_TEXTURE_2D, tex[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[i].parent, WIDTH, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WIDTH, 1, cases[i].format, cases[i].type, words);
+      for (unsigned j = 0; j < 2; ++j) {
+         p_glTextureView(tex[j+1], GL_TEXTURE_2D, tex[0], views[j], 0, 1, 0, 1);
+         p_glBindImageTexture(j, tex[j+1], 0, GL_FALSE, 0, GL_READ_WRITE, views[j]);
+      }
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      uint32_t got[WIDTH] = {0};
+      p_glGetTexImage(GL_TEXTURE_2D, 0, cases[i].format, cases[i].type, got);
+      words[1] = 0x80004000u;
+      words[2] = 0xc0004000u;
+      CHECK(!memcmp(words, got, sizeof(words)),
+            "mixed norm16 parent %#x read %#x %#x %#x %#x", cases[i].parent,
+            got[0], got[1], got[2], got[3]);
+      CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "mixed norm16 context failed");
+      for (unsigned j = 0; j < 2; ++j)
+         p_glBindImageTexture(j, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+      p_glDeleteTextures(3, tex);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+}
+
 static void
 compute_layer_aliases(void)
 {
@@ -8130,6 +8244,8 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_image_multimip();
          packed_image_aliases();
          compute_image_aliases();
+         packed_norm16_view();
+         packed_norm16_mixed();
          compute_layer_aliases();
          r11g11b10_image_alias();
          emulated_compute_2d_dispatch();
