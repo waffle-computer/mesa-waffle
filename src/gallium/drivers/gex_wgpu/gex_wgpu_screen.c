@@ -536,6 +536,9 @@ extern void gex_wgpu_jspi_signal(void);
  * zero, so this sits just above the last unit's pair. It needs no sampler:
  * the read is a texelFetch at gl_FragCoord. */
 #define GEX_WGPU_LOGICOP_BINDING (2 * GEX_WGPU_MAX_SAMPLERS)
+/* Emulated early_fragment_tests depth/stencil read-only views in group 0. */
+#define GEX_WGPU_EARLY_DEPTH_BINDING (GEX_WGPU_LOGICOP_BINDING + 8)
+#define GEX_WGPU_EARLY_STENCIL_BINDING (GEX_WGPU_LOGICOP_BINDING + 9)
 
 /* Application shader images, again in a range of their own.
  *
@@ -1963,7 +1966,7 @@ static_assert(GEX_WGPU_MAX_BUFFER_TEXTURES == GEX_WGPU_MAX_SAMPLERS,
  * render target for framebuffer fetch and logic ops (GEX_WGPU_LOGICOP_BINDING
  * + rt). Without those eight a draw that used every unit and read the
  * framebuffer would have found no cache slot wide enough. */
-#define GEX_WGPU_CACHE_MAX_ENTRIES (2 * GEX_WGPU_MAX_SAMPLERS + 8)
+#define GEX_WGPU_CACHE_MAX_ENTRIES (2 * GEX_WGPU_MAX_SAMPLERS + 10)
 #define GEX_WGPU_BG_CACHE_SLOTS 1024
 #define GEX_WGPU_BG_CACHE_WAYS 4
 #define GEX_WGPU_IMAGE_VIEW_SETS 64
@@ -2058,6 +2061,11 @@ struct gex_wgpu_screen {
     * `texture_depth_multisampled_2d` and writes `frag_depth`. */
    WGPURenderPipeline msaa_depth[5];
    WGPUBindGroupLayout msaa_depth_layout;
+   uint32_t max_sampled_textures;
+   /* Backing precision of Depth24Plus [0] and Depth24PlusStencil8 [1] on this
+    * device, probed once on demand via raster draw for early_fragment_tests. */
+   uint8_t depth24_quant[2];
+   bool depth24_quant_probed[2];
    bool texture_compression_bc;
    /* ASTC LDR and ETC2/EAC, which is what GL ES 3.2 names for texture
     * compression. st/mesa can decode either on the CPU, and without these it
@@ -3015,6 +3023,7 @@ struct gex_wgpu_context {
    struct pipe_framebuffer_state framebuffer;
    struct pipe_resource *fetch_copies[8];
    WGPUTextureView fetch_views[8];
+   struct pipe_resource *early_ds_copy;
    /* Render-pass attachment views, kept (gex_wgpu_attachment_view): a draw
     * that begins a pass used to create a view per attachment and release it
     * after recording -- a GPUTextureView object, and the garbage behind it,
@@ -3025,6 +3034,7 @@ struct gex_wgpu_context {
       uint64_t epoch;
       WGPUTextureFormat format;
       WGPUTextureViewDimension dimension;
+      WGPUTextureAspect aspect;
       uint32_t level, layer;
    } attachment_views[32];
    unsigned attachment_view_next;
@@ -3675,6 +3685,9 @@ struct gex_wgpu_shader {
    uint8_t fb_fetch_mask;
    /* Native raster-order colour inputs, specialized to attachment formats. */
    uint8_t fb_fetch_native;
+   /* Fragment shader declares layout(early_fragment_tests) in and performs
+    * storage/image/atomic side effects; see gex_wgpu_lower_early_fragment_tests. */
+   bool early_fragment_tests_writes;
    /* The rasterising copy of this vertex shader computes the wrong thing --
     * an atomic it cannot perform reads as zero -- so no draw that would
     * rasterise it may run. Its stores still happen, in the capture dispatch.
@@ -3786,6 +3799,36 @@ struct gex_wgpu_interp_variant {
    struct gex_wgpu_interp_variant *next;
 };
 
+enum gex_wgpu_depth_quant {
+   GEX_WGPU_DEPTH_QUANT_FLOAT = 0,
+   GEX_WGPU_DEPTH_QUANT_UNORM16 = 1,
+   GEX_WGPU_DEPTH_QUANT_UNORM24_ROUND = 2,
+   GEX_WGPU_DEPTH_QUANT_UNORM24_TRUNC = 3,
+};
+
+struct gex_wgpu_early_test_key {
+   bool active;
+   bool test_depth;
+   bool test_stencil;
+   bool needs_depth_tex;
+   bool needs_stencil_tex;
+   bool stencil_two_sided;
+   bool clamp_depth;
+   bool offset_clamp;
+   uint8_t samples;
+   uint8_t depth_func;
+   uint8_t depth_quant;
+   uint8_t stencil_func[2];
+   uint8_t stencil_ref[2];
+   uint8_t stencil_mask[2];
+   float min_depth;
+   float max_depth;
+   float offset_clamp_factor;
+   float offset_clamp_units;
+   float offset_clamp_value;
+   float offset_clamp_r;
+};
+
 struct gex_wgpu_shader_variant {
    WGPUShaderModule module;
    enum pipe_format fetch_formats[8];
@@ -3892,6 +3935,7 @@ struct gex_wgpu_shader_variant {
    float offset_clamp_value;
    float offset_clamp_r;
    uint32_t stipple[32];
+   struct gex_wgpu_early_test_key early_test;
    uint32_t sampler_present_mask;
    struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
@@ -7585,8 +7629,8 @@ gex_wgpu_attachment_view(struct gex_wgpu_context *ctx, WGPUTexture texture,
          continue;
       }
       if (e->texture == texture && e->format == desc->format &&
-          e->dimension == desc->dimension && e->level == desc->baseMipLevel &&
-          e->layer == desc->baseArrayLayer)
+          e->dimension == desc->dimension && e->aspect == desc->aspect &&
+          e->level == desc->baseMipLevel && e->layer == desc->baseArrayLayer)
          return e->view;
    }
    WGPUTextureView view = wgpuTextureCreateView(texture, desc);
@@ -7600,7 +7644,7 @@ gex_wgpu_attachment_view(struct gex_wgpu_context *ctx, WGPUTexture texture,
    if (slot->view)
       wgpuTextureViewRelease(slot->view);
    *slot = (struct gex_wgpu_attachment_view){
-      texture, view, epoch, desc->format, desc->dimension,
+      texture, view, epoch, desc->format, desc->dimension, desc->aspect,
       desc->baseMipLevel, desc->baseArrayLayer};
    return view;
 }
@@ -10810,6 +10854,24 @@ gex_wgpu_depth_offset_r(const struct gex_wgpu_context *ctx)
                      util_format_description(ctx->depth->format)));
 }
 
+static nir_def *
+gex_wgpu_compute_polygon_offset_clamp(nir_builder *b, nir_def *z,
+                                      float factor, float units,
+                                      float clamp_value, float r)
+{
+   nir_def *m = nir_fmax(b, nir_fabs(b, nir_ddx(b, z)),
+                         nir_fabs(b, nir_ddy(b, z)));
+   nir_def *o = nir_fadd(b, nir_fmul_imm(b, m, factor),
+                         nir_imm_float(b, r * units));
+   /* GL: a positive clamp is an upper bound, a negative one a lower bound,
+    * and zero -- or a non-finite value -- clamps nothing. The caller has
+    * already excluded those, so there is no infinity to build here; WGSL has
+    * no way to spell one. */
+   o = clamp_value > 0.0f ? nir_fmin(b, o, nir_imm_float(b, clamp_value))
+                          : nir_fmax(b, o, nir_imm_float(b, clamp_value));
+   return nir_fsat(b, nir_fadd(b, z, o));
+}
+
 static bool
 gex_wgpu_lower_polygon_offset_clamp(nir_shader *nir, float factor, float units,
                                     float clamp_value, float r)
@@ -10826,19 +10888,11 @@ gex_wgpu_lower_polygon_offset_clamp(nir_shader *nir, float factor, float units,
    nir_variable *pos = nir_get_variable_with_location(
       nir, nir_var_shader_in, VARYING_SLOT_POS, glsl_vec4_type());
    nir_def *z = nir_channel(&b, nir_load_var(&b, pos), 2);
-   nir_def *m = nir_fmax(&b, nir_fabs(&b, nir_ddx(&b, z)),
-                         nir_fabs(&b, nir_ddy(&b, z)));
-   nir_def *o = nir_fadd(&b, nir_fmul_imm(&b, m, factor),
-                         nir_imm_float(&b, r * units));
-   /* GL: a positive clamp is an upper bound, a negative one a lower bound,
-    * and zero -- or a non-finite value -- clamps nothing. The caller has
-    * already excluded those, so there is no infinity to build here; WGSL has
-    * no way to spell one. */
-   o = clamp_value > 0.0f ? nir_fmin(&b, o, nir_imm_float(&b, clamp_value))
-                          : nir_fmax(&b, o, nir_imm_float(&b, clamp_value));
+   nir_def *biased = gex_wgpu_compute_polygon_offset_clamp(
+      &b, z, factor, units, clamp_value, r);
    nir_variable *depth = nir_get_variable_with_location(
       nir, nir_var_shader_out, FRAG_RESULT_DEPTH, glsl_float_type());
-   nir_store_var(&b, depth, nir_fsat(&b, nir_fadd(&b, z, o)), 0x1);
+   nir_store_var(&b, depth, biased, 0x1);
    nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
    nir_progress(true, impl, nir_metadata_none);
    return true;
@@ -14764,6 +14818,83 @@ gex_wgpu_uses_storage_atomic_result(nir_shader *nir, uint32_t direct_images)
  * intrinsics st/mesa emits, and the deref form that survives in shaders whose
  * accesses were never lowered away. */
 static bool
+gex_wgpu_is_storage_side_effect(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+      return true;
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap: {
+      nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
+      return var && var->data.mode == nir_var_mem_ssbo;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+gex_wgpu_drop_frag_depth_store(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   (void)b;
+   (void)data;
+   if (intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
+   if (!var || var->data.mode != nir_var_shader_out ||
+       var->data.location != FRAG_RESULT_DEPTH)
+      return false;
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* OpenGL 4.6 §15.2.4: when layout(early_fragment_tests) in is declared,
+ * writes to gl_FragDepth are ignored. Strip them at shader creation so both
+ * hardware depth testing and the emulated early predicate use raster depth. */
+static void
+gex_wgpu_drop_frag_depth_writes(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return;
+   nir_shader_intrinsics_pass(nir, gex_wgpu_drop_frag_depth_store,
+                              nir_metadata_control_flow, NULL);
+   nir_remove_dead_derefs(nir);
+   nir_foreach_shader_out_variable_safe(var, nir)
+      if (var->data.location == FRAG_RESULT_DEPTH)
+         exec_node_remove(&var->node);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
+static bool
+gex_wgpu_has_storage_side_effects(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         if (gex_wgpu_is_storage_side_effect(nir_instr_as_intrinsic(instr)))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 gex_wgpu_writes_storage(nir_shader *nir, uint32_t direct_images)
 {
    nir_foreach_function_impl(impl, nir) {
@@ -16178,46 +16309,10 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          shader->fb_fetch = shader->fb_fetch_mask != 0;
    }
 
-   /* layout(early_fragment_tests) in, which cannot be honoured here.
-    *
-    * GL's early fragment tests run the depth and stencil tests *before* the
-    * shader, so a fragment they kill performs none of the shader's side
-    * effects. The tests themselves happen either way and the colour is right
-    * either way; the only observable difference is whether a killed
-    * fragment's image stores, image atomics and storage writes happen. So
-    * this is silent for every shader that has none, and wrong for one that
-    * does.
-    *
-    * There is no way to ask for it. SPIR-V has the EarlyFragmentTests
-    * execution mode and NIR carries the request in
-    * info.fs.early_fragment_tests, but the module reaches Dawn as WGSL and
-    * WGSL has no attribute for it, so the round trip through Tint drops it
-    * whatever the SPIR-V said. WebGPU's own rule is the opposite of what is
-    * wanted: an implementation may test early only when the shader has no
-    * side effects, which is exactly the case where it would not matter.
-    *
-    * Not emulated. A snapshot of the depth attachment compared in the shader
-    * would be exact only where nothing writes depth during the draw, and
-    * approximating the rest is how this driver has produced its worst bugs.
-    * Not refused either: declining the draw would lose the rendering as well,
-    * and over-applying side effects is the lesser wrong. Said once per shader
-    * so it is not silent.
-    *
-    * KHR-GL44.shader_image_load_store.early-fragment-tests and
-    * basic-glsl-earlyFragTests are this, and only this. */
-   if (expected_stage == MESA_SHADER_FRAGMENT &&
-       nir->info.fs.early_fragment_tests &&
-       (nir->info.num_images || nir->info.num_ssbos)) {
-      static bool said;
-      if (!said) {
-         said = true;
-         fprintf(stderr,
-                 "gex-wgpu: a fragment shader asks for early_fragment_tests "
-                 "and writes images or storage buffers; WGSL cannot express "
-                 "the request, so side effects of depth-killed fragments "
-                 "still happen\n");
-      }
-   }
+   /* layout(early_fragment_tests) in with storage/image/atomic side effects
+    * is emulated in draw-time fragment variants by reading the active
+    * depth/stencil attachment (or a snapshot when written) and guarding each
+    * storage write or atomic while preserving 2x2 quad derivatives. */
 
    if (expected_stage == MESA_SHADER_FRAGMENT) {
       shader->color_output_type = nir_type_float;
@@ -16366,6 +16461,13 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          gex_wgpu_set_compile_error(mutable_state, detail);
          return NULL;
       }
+   }
+   if (expected_stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.early_fragment_tests) {
+      if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
+         gex_wgpu_drop_frag_depth_writes(nir);
+      if (gex_wgpu_has_storage_side_effects(nir))
+         shader->early_fragment_tests_writes = true;
    }
    if (expected_stage == MESA_SHADER_FRAGMENT ||
        expected_stage == MESA_SHADER_VERTEX) {
@@ -17510,9 +17612,246 @@ gex_wgpu_apply_sampler_sharing(nir_shader *nir, const uint8_t *share,
    nir_remove_dead_variables(nir, nir_var_uniform, &options);
 }
 
+static nir_def *
+gex_wgpu_early_compare_f32(nir_builder *b, unsigned func,
+                           nir_def *lhs, nir_def *rhs)
+{
+   switch (func) {
+   case PIPE_FUNC_NEVER:    return nir_imm_false(b);
+   case PIPE_FUNC_LESS:     return nir_flt(b, lhs, rhs);
+   case PIPE_FUNC_EQUAL:    return nir_feq(b, lhs, rhs);
+   case PIPE_FUNC_LEQUAL:   return nir_fge(b, rhs, lhs);
+   case PIPE_FUNC_GREATER:  return nir_flt(b, rhs, lhs);
+   case PIPE_FUNC_NOTEQUAL: return nir_fneu(b, lhs, rhs);
+   case PIPE_FUNC_GEQUAL:   return nir_fge(b, lhs, rhs);
+   case PIPE_FUNC_ALWAYS:
+   default:                 return nir_imm_true(b);
+   }
+}
+
+static nir_def *
+gex_wgpu_early_compare_u32(nir_builder *b, unsigned func,
+                           nir_def *lhs, nir_def *rhs)
+{
+   switch (func) {
+   case PIPE_FUNC_NEVER:    return nir_imm_false(b);
+   case PIPE_FUNC_LESS:     return nir_ult(b, lhs, rhs);
+   case PIPE_FUNC_EQUAL:    return nir_ieq(b, lhs, rhs);
+   case PIPE_FUNC_LEQUAL:   return nir_uge(b, rhs, lhs);
+   case PIPE_FUNC_GREATER:  return nir_ult(b, rhs, lhs);
+   case PIPE_FUNC_NOTEQUAL: return nir_ine(b, lhs, rhs);
+   case PIPE_FUNC_GEQUAL:   return nir_uge(b, lhs, rhs);
+   case PIPE_FUNC_ALWAYS:
+   default:                 return nir_imm_true(b);
+   }
+}
+
+static nir_def *
+gex_wgpu_early_texel_load(nir_builder *b, nir_variable *tex_var,
+                          nir_def *coord, nir_def *sample,
+                          bool multisampled, nir_alu_type dest_type)
+{
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = multisampled ? nir_texop_txf_ms : nir_texop_txf;
+   tex->sampler_dim = multisampled ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+   tex->is_array = false;
+   tex->dest_type = dest_type;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
+                                     &nir_build_deref_var(b, tex_var)->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[2] = nir_tex_src_for_ssa(
+      multisampled ? nir_tex_src_ms_index : nir_tex_src_lod,
+      multisampled ? sample : nir_imm_int(b, 0));
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return nir_channel(b, &tex->def, 0);
+}
+
+static nir_def *
+gex_wgpu_early_eval_depth(nir_builder *b,
+                          const struct gex_wgpu_early_test_key *key,
+                          nir_def *frag_z, nir_def *coord, nir_def *sample)
+{
+   if (!key->needs_depth_tex)
+      return key->depth_func == PIPE_FUNC_NEVER
+         ? nir_imm_false(b) : nir_imm_true(b);
+   const bool ms = key->samples > 1;
+   const enum glsl_sampler_dim dim =
+      ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+   nir_variable *var = nir_variable_create(
+      b->shader, nir_var_uniform,
+      glsl_texture_type(dim, false, GLSL_TYPE_FLOAT), "gex_early_depth");
+   var->data.descriptor_set = 0;
+   var->data.binding = GEX_WGPU_EARLY_DEPTH_BINDING;
+   var->data.explicit_binding = true;
+   var->data.driver_location = GEX_WGPU_MAX_SAMPLERS;
+
+   nir_def *ref_z = gex_wgpu_early_texel_load(
+      b, var, coord, sample, ms, nir_type_float32);
+   nir_def *z = frag_z;
+   if (key->offset_clamp)
+      z = gex_wgpu_compute_polygon_offset_clamp(
+         b, z, key->offset_clamp_factor, key->offset_clamp_units,
+         key->offset_clamp_value, key->offset_clamp_r);
+   else if (key->clamp_depth)
+      z = nir_fmin(b, nir_fmax(b, z, nir_imm_float(b, key->min_depth)),
+                   nir_imm_float(b, key->max_depth));
+   if (key->depth_quant == GEX_WGPU_DEPTH_QUANT_FLOAT)
+      return gex_wgpu_early_compare_f32(b, key->depth_func, z, ref_z);
+
+   const double scale =
+      key->depth_quant == GEX_WGPU_DEPTH_QUANT_UNORM16 ? 65535.0 : 16777215.0;
+   nir_def *z_scaled = nir_fmul_imm(b, nir_fsat(b, z), scale);
+   nir_def *z_q = key->depth_quant == GEX_WGPU_DEPTH_QUANT_UNORM24_TRUNC
+      ? nir_ffloor(b, z_scaled) : nir_fround_even(b, z_scaled);
+   nir_def *r_q = nir_fround_even(b, nir_fmul_imm(b, nir_fsat(b, ref_z), scale));
+   return gex_wgpu_early_compare_u32(
+      b, key->depth_func, nir_f2u32(b, z_q), nir_f2u32(b, r_q));
+}
+
+static nir_def *
+gex_wgpu_early_eval_stencil_face(nir_builder *b, unsigned func,
+                                 uint8_t ref, uint8_t mask, nir_def *buf)
+{
+   if (func == PIPE_FUNC_NEVER)
+      return nir_imm_false(b);
+   if (func == PIPE_FUNC_ALWAYS)
+      return nir_imm_true(b);
+   nir_def *lhs = nir_imm_int(b, (uint32_t)(ref & mask));
+   nir_def *rhs = nir_iand_imm(b, buf, (uint32_t)mask);
+   return gex_wgpu_early_compare_u32(b, func, lhs, rhs);
+}
+
+static nir_def *
+gex_wgpu_early_eval_stencil(nir_builder *b,
+                            const struct gex_wgpu_early_test_key *key,
+                            nir_def *coord, nir_def *sample)
+{
+   nir_def *buf = NULL;
+   if (key->needs_stencil_tex) {
+      const bool ms = key->samples > 1;
+      const enum glsl_sampler_dim dim =
+         ms ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+      nir_variable *var = nir_variable_create(
+         b->shader, nir_var_uniform,
+         glsl_texture_type(dim, false, GLSL_TYPE_UINT), "gex_early_stencil");
+      var->data.descriptor_set = 0;
+      var->data.binding = GEX_WGPU_EARLY_STENCIL_BINDING;
+      var->data.explicit_binding = true;
+      var->data.driver_location = GEX_WGPU_MAX_SAMPLERS;
+      buf = gex_wgpu_early_texel_load(
+         b, var, coord, sample, ms, nir_type_uint32);
+   }
+   nir_def *front = gex_wgpu_early_eval_stencil_face(
+      b, key->stencil_func[0], key->stencil_ref[0], key->stencil_mask[0], buf);
+   if (!key->stencil_two_sided)
+      return front;
+   nir_def *back = gex_wgpu_early_eval_stencil_face(
+      b, key->stencil_func[1], key->stencil_ref[1], key->stencil_mask[1], buf);
+   return nir_bcsel(b, nir_load_front_face(b, 1), front, back);
+}
+
+static void
+gex_wgpu_wrap_side_effect(nir_builder *b, nir_intrinsic_instr *intr,
+                          nir_def *cond)
+{
+   const bool has_def = nir_intrinsic_infos[intr->intrinsic].has_dest;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *zero = has_def
+      ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+   nir_if *nif = nir_push_if(b, cond);
+   nir_instr_move(nir_after_cf_list(&nif->then_list), &intr->instr);
+   nir_pop_if(b, nif);
+   if (!has_def)
+      return;
+   nir_def *res = nir_if_phi(b, &intr->def, zero);
+   nir_instr *phi_instr = nir_def_instr(res);
+   nir_foreach_use_including_if_safe(src, &intr->def) {
+      if (!nir_src_is_if(src) && nir_src_use_instr(src) == phi_instr)
+         continue;
+      nir_src_rewrite(src, res);
+   }
+}
+
+static void
+gex_wgpu_collect_side_effects(nir_function_impl *impl,
+                              struct util_dynarray *out)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (gex_wgpu_is_storage_side_effect(intr))
+            util_dynarray_append(out, intr);
+      }
+   }
+}
+
+static bool
+gex_wgpu_lower_early_fragment_tests(nir_shader *nir,
+                                    const struct gex_wgpu_early_test_key *key)
+{
+   if (!key || !key->active || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   struct util_dynarray side_effects = UTIL_DYNARRAY_INIT;
+   gex_wgpu_collect_side_effects(impl, &side_effects);
+   if (util_dynarray_num_elements(&side_effects, nir_intrinsic_instr *) == 0) {
+      util_dynarray_fini(&side_effects);
+      return false;
+   }
+
+   nir_variable *frag_coord_var = NULL;
+   nir_foreach_shader_in_variable(var, nir)
+      if (var->data.location == VARYING_SLOT_POS)
+         frag_coord_var = var;
+   nir_variable *sample_id_var = NULL;
+   nir_foreach_variable_with_modes(var, nir, nir_var_system_value)
+      if (var->data.location == SYSTEM_VALUE_SAMPLE_ID)
+         sample_id_var = var;
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *pos = NULL;
+   nir_def *coord = NULL;
+   nir_def *sample = NULL;
+   if (key->needs_depth_tex || key->needs_stencil_tex) {
+      pos = frag_coord_var ? nir_load_var(&b, frag_coord_var)
+                           : nir_load_frag_coord(&b);
+      coord = nir_f2i32(&b, nir_trim_vector(&b, pos, 2));
+      if (key->samples > 1)
+         sample = sample_id_var ? nir_load_var(&b, sample_id_var)
+                                : nir_load_sample_id(&b);
+   }
+
+   nir_def *pass = nir_imm_true(&b);
+   if (key->test_depth) {
+      nir_def *frag_z = pos ? nir_channel(&b, pos, 2) : NULL;
+      nir_def *dp = gex_wgpu_early_eval_depth(&b, key, frag_z, coord, sample);
+      pass = nir_iand(&b, pass, dp);
+   }
+   if (key->test_stencil) {
+      nir_def *sp = gex_wgpu_early_eval_stencil(&b, key, coord, sample);
+      pass = nir_iand(&b, pass, sp);
+   }
+
+   util_dynarray_foreach(&side_effects, nir_intrinsic_instr *, item)
+      gex_wgpu_wrap_side_effect(&b, *item, pass);
+
+   util_dynarray_fini(&side_effects);
+   nir_progress(true, impl, nir_metadata_none);
+   nir_shader_gather_info(nir, impl);
+   return true;
+}
+
 static WGPUShaderModule
 gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                          bool drawing_triangles,
+                         const struct gex_wgpu_early_test_key *early_key,
                          uint32_t *omitted_out, uint32_t *demoted_out,
                          uint32_t *shared_out, uint8_t *share_out)
 {
@@ -17837,6 +18176,10 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * texture does: the shader has no base module when it reads one, so
     * falling through here returns NULL and the draw disappears without a
     * word -- `if (!fragment.module) return;` is a silent early exit. */
+   struct gex_wgpu_early_test_key want_early;
+   memset(&want_early, 0, sizeof(want_early));
+   if (early_key)
+      memcpy(&want_early, early_key, sizeof(want_early));
    if (!fs->fb_fetch_mask && !fs->texture_count && !retype_outputs && !coord_replace && !unproduced &&
        !want_stipple && point_coord_location == ~0u && !want_point_smooth &&
        line_edge_location == ~0u && !fs->buftex_count &&
@@ -17845,7 +18188,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
        !fs->reads_interp_offset && !fs->reads_primitive_id &&
        !want_omit_slots && !want_demote_ms && !want_tiled_ms &&
        !fs->ms_array_slots && !want_frag_tile_x && !want_query_only &&
-       !want_offset_clamp &&
+       !want_offset_clamp && !want_early.active &&
        !fs->unformatted_images)
       {
          if (!fs->module)
@@ -17977,6 +18320,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       want_omit_slots != 0 ||
       want_demote_ms != 0 || want_tiled_ms != 0 || fs->ms_array_slots != 0 ||
       want_frag_tile_x != 0 || want_query_only != 0 || want_offset_clamp ||
+      want_early.active ||
       fs->unformatted_images != 0 || want_shared != 0;
    if (!needs_variant && !fs->buftex_count)
       {
@@ -18033,7 +18377,9 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                      cached->offset_clamp_r == offset_clamp_r)) &&
                    (!want_stipple ||
                     memcmp(cached->stipple, ctx->poly_stipple,
-                           sizeof(cached->stipple)) == 0);
+                           sizeof(cached->stipple)) == 0) &&
+                   memcmp(&cached->early_test, &want_early,
+                          sizeof(want_early)) == 0;
       for (unsigned slot = 0; match && slot < GEX_WGPU_MAX_SAMPLERS; ++slot) {
          if (!(sampler_mask & (UINT64_C(1) << slot)))
             continue;
@@ -18216,6 +18562,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       }
    }
    gex_wgpu_apply_sampler_sharing(variant, want_share, want_shared);
+   if (want_early.active)
+      gex_wgpu_lower_early_fragment_tests(variant, &want_early);
    char *error = NULL;
    WGPUShaderModule module = gex_wgpu_compile_nir(
       &ctx->base, variant, MESA_SHADER_FRAGMENT, false, false, &error);
@@ -18283,6 +18631,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    cached->offset_clamp_value = offset_clamp_value;
    cached->offset_clamp_r = offset_clamp_r;
    memcpy(cached->stipple, ctx->poly_stipple, sizeof(cached->stipple));
+   memcpy(&cached->early_test, &want_early, sizeof(want_early));
    for (unsigned slot = 0; slot < GEX_WGPU_MAX_SAMPLERS; ++slot) {
       if (!(sampler_mask & (UINT64_C(1) << slot)))
          continue;
@@ -22097,7 +22446,8 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
     * buffer copy into the depth aspect of the packed formats -- so it has to
     * be attachable even when the caller only asked to sample it. */
    if (util_format_is_depth_or_stencil(templ->format))
-      desc.usage |= WGPUTextureUsage_RenderAttachment;
+      desc.usage |= WGPUTextureUsage_RenderAttachment |
+                    WGPUTextureUsage_TextureBinding;
    if (samples > 1) {
       desc.usage |= WGPUTextureUsage_RenderAttachment;
       /* Resolving reads the texture, so it must be bindable even though the
@@ -25321,23 +25671,25 @@ gex_wgpu_depth_resolve_pipeline(struct gex_wgpu_screen *screen)
    if (!module)
       return false;
 
-   WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-   entry.binding = 0;
-   entry.visibility = WGPUShaderStage_Fragment;
-   entry.texture.sampleType = WGPUTextureSampleType_Depth;
-   entry.texture.viewDimension = WGPUTextureViewDimension_2D;
-   WGPUBindGroupLayoutDescriptor layout_desc =
-      WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-   layout_desc.entryCount = 1;
-   layout_desc.entries = &entry;
-   layout_desc.label = (WGPUStringView){"depth resolve g0", WGPU_STRLEN};
-   screen->msaa_depth_layout =
-      wgpuDeviceCreateBindGroupLayout(screen->device, &layout_desc);
+   if (!screen->depth_resolve_layout) {
+      WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+      entry.binding = 0;
+      entry.visibility = WGPUShaderStage_Fragment;
+      entry.texture.sampleType = WGPUTextureSampleType_Depth;
+      entry.texture.viewDimension = WGPUTextureViewDimension_2D;
+      WGPUBindGroupLayoutDescriptor layout_desc =
+         WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+      layout_desc.entryCount = 1;
+      layout_desc.entries = &entry;
+      layout_desc.label = (WGPUStringView){"depth resolve g0", WGPU_STRLEN};
+      screen->depth_resolve_layout =
+         wgpuDeviceCreateBindGroupLayout(screen->device, &layout_desc);
+   }
 
    WGPUPipelineLayoutDescriptor pipeline_layout_desc =
       WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
    pipeline_layout_desc.bindGroupLayoutCount = 1;
-   pipeline_layout_desc.bindGroupLayouts = &screen->msaa_depth_layout;
+   pipeline_layout_desc.bindGroupLayouts = &screen->depth_resolve_layout;
    pipeline_layout_desc.label =
       (WGPUStringView){"depth resolve layout", WGPU_STRLEN};
    WGPUPipelineLayout pipeline_layout =
@@ -25429,7 +25781,7 @@ gex_wgpu_read_depth(struct gex_wgpu_context *ctx,
    bind_entry.binding = 0;
    bind_entry.textureView = src_view;
    WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-   bind_desc.layout = screen->msaa_depth_layout;
+   bind_desc.layout = screen->depth_resolve_layout;
    bind_desc.entryCount = 1;
    bind_desc.entries = &bind_entry;
    WGPUBindGroup bind = wgpuDeviceCreateBindGroup(screen->device, &bind_desc);
@@ -31256,6 +31608,618 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
       source->feedback_copy_view = wgpuTextureCreateView(texture, &desc);
    }
    return source->feedback_copy_view;
+}
+
+static WGPURenderPipeline
+gex_wgpu_probe_depth24_raster_pipeline(struct gex_wgpu_screen *screen,
+                                       WGPUTextureFormat tex_format)
+{
+   static const char wgsl[] =
+      "@vertex fn vs(@builtin(vertex_index) i: u32)"
+      " -> @builtin(position) vec4<f32> {\n"
+      "  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0),"
+      " vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
+      "  return vec4<f32>(p[i], 0.5, 1.0);\n"
+      "}\n";
+   WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
+   src.code = (WGPUStringView){wgsl, WGPU_STRLEN};
+   WGPUShaderModuleDescriptor md = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   md.nextInChain = &src.chain;
+   WGPUShaderModule mod = wgpuDeviceCreateShaderModule(screen->device, &md);
+   if (!mod)
+      return NULL;
+
+   WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
+   ds.format = tex_format;
+   ds.depthWriteEnabled = WGPUOptionalBool_True;
+   ds.depthCompare = WGPUCompareFunction_Always;
+
+   WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+   desc.vertex.module = mod;
+   desc.vertex.entryPoint = (WGPUStringView){"vs", WGPU_STRLEN};
+   desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+   desc.multisample.count = 1;
+   desc.multisample.mask = 0xffffffffu;
+   desc.depthStencil = &ds;
+   desc.label = (WGPUStringView){"depth24 quant probe", WGPU_STRLEN};
+   WGPURenderPipeline pipe =
+      wgpuDeviceCreateRenderPipeline(screen->device, &desc);
+   wgpuShaderModuleRelease(mod);
+   return pipe;
+}
+
+static bool
+gex_wgpu_probe_depth24_encode(struct gex_wgpu_screen *screen,
+                              WGPUTextureFormat tex_format,
+                              WGPURenderPipeline probe_pipe,
+                              WGPUTextureView attach_view,
+                              WGPUTextureView col_view,
+                              WGPUTexture col,
+                              WGPUBindGroup bg,
+                              WGPUBuffer buf)
+{
+   WGPUCommandEncoder enc = gex_wgpu_local_encoder(screen);
+   if (!enc)
+      return false;
+   WGPURenderPassDepthStencilAttachment dsa =
+      WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+   dsa.view = attach_view;
+   dsa.depthLoadOp = WGPULoadOp_Clear;
+   dsa.depthStoreOp = WGPUStoreOp_Store;
+   dsa.depthClearValue = 1.0f;
+   if (tex_format == WGPUTextureFormat_Depth24PlusStencil8) {
+      dsa.stencilLoadOp = WGPULoadOp_Clear;
+      dsa.stencilStoreOp = WGPUStoreOp_Store;
+      dsa.stencilClearValue = 0;
+   }
+   WGPURenderPassDescriptor rp1 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+   rp1.depthStencilAttachment = &dsa;
+   WGPURenderPassEncoder p1 = wgpuCommandEncoderBeginRenderPass(enc, &rp1);
+   wgpuRenderPassEncoderSetPipeline(p1, probe_pipe);
+   wgpuRenderPassEncoderDraw(p1, 3, 1, 0, 0);
+   wgpuRenderPassEncoderEnd(p1);
+   wgpuRenderPassEncoderRelease(p1);
+
+   WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+   ca.view = col_view;
+   ca.loadOp = WGPULoadOp_Clear;
+   ca.storeOp = WGPUStoreOp_Store;
+   ca.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+   WGPURenderPassDescriptor rp2 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+   rp2.colorAttachmentCount = 1;
+   rp2.colorAttachments = &ca;
+   WGPURenderPassEncoder p2 = wgpuCommandEncoderBeginRenderPass(enc, &rp2);
+   wgpuRenderPassEncoderSetPipeline(p2, screen->depth_resolve);
+   wgpuRenderPassEncoderSetBindGroup(p2, 0, bg, 0, NULL);
+   wgpuRenderPassEncoderDraw(p2, 3, 1, 0, 0);
+   wgpuRenderPassEncoderEnd(p2);
+   wgpuRenderPassEncoderRelease(p2);
+
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = col;
+   WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   to.buffer = buf;
+   to.layout.bytesPerRow = 256;
+   to.layout.rowsPerImage = 1;
+   const WGPUExtent3D ext = {1, 1, 1};
+   gex_wgpu_copy_texture_to_buffer(screen, enc, &from, &to, &ext);
+
+   WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, NULL);
+   gex_wgpu_local_encoder_release(screen, enc);
+   if (!cmd)
+      return false;
+   gex_wgpu_queue_submit(screen, 1, &cmd);
+   wgpuCommandBufferRelease(cmd);
+   return true;
+}
+
+static uint8_t
+gex_wgpu_probe_depth24_quant(struct gex_wgpu_screen *screen,
+                             WGPUTextureFormat tex_format)
+{
+   const unsigned slot =
+      tex_format == WGPUTextureFormat_Depth24PlusStencil8 ? 1u : 0u;
+   if (screen->depth24_quant_probed[slot])
+      return screen->depth24_quant[slot];
+   if (!gex_wgpu_depth_resolve_pipeline(screen) || !screen->depth_resolve_layout)
+      return GEX_WGPU_DEPTH_QUANT_FLOAT;
+
+   WGPURenderPipeline probe_pipe =
+      gex_wgpu_probe_depth24_raster_pipeline(screen, tex_format);
+
+   WGPUTextureDescriptor dep_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   dep_desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+   dep_desc.dimension = WGPUTextureDimension_2D;
+   dep_desc.size = (WGPUExtent3D){1, 1, 1};
+   dep_desc.format = tex_format;
+   dep_desc.mipLevelCount = 1;
+   dep_desc.sampleCount = 1;
+   WGPUTexture dep = wgpuDeviceCreateTexture(screen->device, &dep_desc);
+
+   WGPUTextureDescriptor col_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   col_desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+   col_desc.dimension = WGPUTextureDimension_2D;
+   col_desc.size = (WGPUExtent3D){1, 1, 1};
+   col_desc.format = WGPUTextureFormat_R32Float;
+   col_desc.mipLevelCount = 1;
+   col_desc.sampleCount = 1;
+   WGPUTexture col = wgpuDeviceCreateTexture(screen->device, &col_desc);
+
+   WGPUBufferDescriptor buf_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   buf_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+   buf_desc.size = 256;
+   WGPUBuffer buf = gex_wgpu_create_buffer(screen, &buf_desc);
+
+   WGPUTextureViewDescriptor av_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   av_desc.format = tex_format;
+   av_desc.dimension = WGPUTextureViewDimension_2D;
+   av_desc.mipLevelCount = 1;
+   av_desc.arrayLayerCount = 1;
+   av_desc.aspect = WGPUTextureAspect_All;
+   WGPUTextureView attach_view = dep ? wgpuTextureCreateView(dep, &av_desc) : NULL;
+
+   WGPUTextureViewDescriptor dv_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   dv_desc.format = WGPUTextureFormat_Depth24Plus;
+   dv_desc.dimension = WGPUTextureViewDimension_2D;
+   dv_desc.mipLevelCount = 1;
+   dv_desc.arrayLayerCount = 1;
+   dv_desc.aspect = WGPUTextureAspect_DepthOnly;
+   WGPUTextureView dep_view = dep ? wgpuTextureCreateView(dep, &dv_desc) : NULL;
+   WGPUTextureView col_view = col ? wgpuTextureCreateView(col, NULL) : NULL;
+
+   WGPUBindGroupEntry bge = WGPU_BIND_GROUP_ENTRY_INIT;
+   bge.binding = 0;
+   bge.textureView = dep_view;
+   WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   bgd.layout = screen->depth_resolve_layout;
+   bgd.entryCount = 1;
+   bgd.entries = &bge;
+   WGPUBindGroup bg = dep_view ? wgpuDeviceCreateBindGroup(screen->device, &bgd) : NULL;
+
+   const bool encoded = probe_pipe && dep && col && buf && attach_view &&
+      dep_view && col_view && bg &&
+      gex_wgpu_probe_depth24_encode(screen, tex_format, probe_pipe,
+                                    attach_view, col_view, col, bg, buf);
+   uint8_t quant = GEX_WGPU_DEPTH_QUANT_FLOAT;
+   if (encoded) {
+      struct gex_wgpu_map_state state = {WGPUMapAsyncStatus_Success, false};
+      gex_wgpu_map_read_blocking(buf, 0, 256, &state);
+      float d = 0.5f;
+      if (state.status == WGPUMapAsyncStatus_Success &&
+          gex_wgpu_read_mapped(buf, 0, &d, sizeof(d))) {
+         if (fabsf(d - 0.5f) < 1e-9f)
+            quant = GEX_WGPU_DEPTH_QUANT_FLOAT;
+         else if (d < 0.5f)
+            quant = GEX_WGPU_DEPTH_QUANT_UNORM24_TRUNC;
+         else
+            quant = GEX_WGPU_DEPTH_QUANT_UNORM24_ROUND;
+         screen->depth24_quant[slot] = quant;
+         screen->depth24_quant_probed[slot] = true;
+      }
+      if (state.status == WGPUMapAsyncStatus_Success)
+         wgpuBufferUnmap(buf);
+   }
+   if (!screen->depth24_quant_probed[slot]) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: depth24 precision probe failed; "
+                 "falling back to float depth comparison until probe succeeds\n");
+      }
+   }
+
+   if (bg) wgpuBindGroupRelease(bg);
+   if (attach_view) wgpuTextureViewRelease(attach_view);
+   if (dep_view) wgpuTextureViewRelease(dep_view);
+   if (col_view) wgpuTextureViewRelease(col_view);
+   if (probe_pipe) wgpuRenderPipelineRelease(probe_pipe);
+   gex_wgpu_free_buffer(buf);
+   gex_wgpu_free_texture(col);
+   gex_wgpu_free_texture(dep);
+   return quant;
+}
+
+static bool
+gex_wgpu_stencil_ops_write(const struct pipe_stencil_state *face)
+{
+   return face->fail_op != PIPE_STENCIL_OP_KEEP ||
+          face->zfail_op != PIPE_STENCIL_OP_KEEP ||
+          face->zpass_op != PIPE_STENCIL_OP_KEEP;
+}
+
+/* Matches WebGPU's stencil-write classification in WGPUDepthStencilState:
+ * WebGPU has a single stencilWriteMask chosen from the active face, and a
+ * pipeline counts as stencil-writable when that mask is non-zero and either
+ * stencilFront or stencilBack has a non-Keep op. Shared between early-test
+ * key building and draw-time snapshot/read-only attachment setup so the two
+ * paths can never disagree on MSAA attachments. */
+static bool
+gex_wgpu_pipeline_writes_stencil(const struct gex_wgpu_context *ctx)
+{
+   if (!ctx->depth || !ctx->dsa || !ctx->dsa->stencil[0].enabled)
+      return false;
+   if (!util_format_has_stencil(util_format_description(ctx->depth->format)))
+      return false;
+   const struct pipe_stencil_state *front = &ctx->dsa->stencil[0];
+   const struct pipe_stencil_state *back =
+      ctx->dsa->stencil[1].enabled ? &ctx->dsa->stencil[1] : front;
+   const struct pipe_stencil_state *masks =
+      gex_wgpu_stencil_back_drawn(ctx) ? back : front;
+   if (masks->writemask == 0)
+      return false;
+   return gex_wgpu_stencil_ops_write(front) ||
+          gex_wgpu_stencil_ops_write(back);
+}
+
+static uint8_t
+gex_wgpu_early_depth_quant(struct gex_wgpu_screen *screen,
+                           enum pipe_format format)
+{
+   const WGPUTextureFormat tex_format = gex_wgpu_texture_format(format);
+   switch (tex_format) {
+   case WGPUTextureFormat_Depth16Unorm:
+      return GEX_WGPU_DEPTH_QUANT_UNORM16;
+   case WGPUTextureFormat_Depth24Plus:
+   case WGPUTextureFormat_Depth24PlusStencil8:
+      return gex_wgpu_probe_depth24_quant(screen, tex_format);
+   default:
+      return GEX_WGPU_DEPTH_QUANT_FLOAT;
+   }
+}
+
+static void
+gex_wgpu_early_key_fill_depth(struct gex_wgpu_context *ctx,
+                              struct gex_wgpu_early_test_key *k,
+                              bool has_depth, bool drawing_triangles,
+                              float min_depth, float max_depth)
+{
+   if (!has_depth || !ctx->dsa->depth_enabled ||
+       ctx->dsa->depth_func == PIPE_FUNC_ALWAYS)
+      return;
+   const bool needs_tex = ctx->dsa->depth_func != PIPE_FUNC_NEVER;
+   k->test_depth = true;
+   k->depth_func = (uint8_t)ctx->dsa->depth_func;
+   k->needs_depth_tex = needs_tex;
+   if (!needs_tex)
+      return;
+   k->depth_quant = gex_wgpu_early_depth_quant(
+      gex_screen(ctx->base.screen), ctx->depth->format);
+   if (gex_wgpu_offset_clamp_in_shader(ctx, drawing_triangles)) {
+      k->offset_clamp = true;
+      k->offset_clamp_factor = ctx->rasterizer->depth_bias_slope;
+      k->offset_clamp_units = ctx->rasterizer->offset_units;
+      k->offset_clamp_value = ctx->rasterizer->depth_bias_clamp;
+      k->offset_clamp_r = gex_wgpu_depth_offset_r(ctx);
+      return;
+   }
+   if (ctx->rasterizer && ctx->rasterizer->unclipped_depth) {
+      k->clamp_depth = true;
+      k->min_depth = min_depth;
+      k->max_depth = max_depth;
+   }
+}
+
+static void
+gex_wgpu_early_key_fill_stencil(struct gex_wgpu_context *ctx,
+                                struct gex_wgpu_early_test_key *k,
+                                bool has_stencil,
+                                bool drawing_triangles)
+{
+   if (!has_stencil || !ctx->dsa->stencil[0].enabled)
+      return;
+   const struct pipe_stencil_state *s0 = &ctx->dsa->stencil[0];
+   const struct pipe_stencil_state *s1 =
+      ctx->dsa->stencil[1].enabled ? &ctx->dsa->stencil[1] : s0;
+   const bool can_cull =
+      drawing_triangles && !ctx->point_expand.active && ctx->rasterizer;
+   const bool front_only =
+      ctx->stencil_face == 1 ||
+      (!ctx->stencil_face && can_cull &&
+       ctx->rasterizer->cull_face == PIPE_FACE_BACK);
+   const bool back_only =
+      ctx->stencil_face == 2 ||
+      (!ctx->stencil_face && can_cull &&
+       ctx->rasterizer->cull_face == PIPE_FACE_FRONT);
+   const struct pipe_stencil_state *f_st = back_only ? s1 : s0;
+   const struct pipe_stencil_state *b_st = front_only ? s0 : s1;
+   const uint8_t f_ref = back_only && ctx->dsa->stencil[1].enabled
+      ? ctx->stencil_ref.ref_value[1] : ctx->stencil_ref.ref_value[0];
+   const uint8_t b_ref = !front_only && ctx->dsa->stencil[1].enabled
+      ? ctx->stencil_ref.ref_value[1] : ctx->stencil_ref.ref_value[0];
+   const bool two_sided =
+      !front_only && !back_only &&
+      (f_st->func != b_st->func || f_st->valuemask != b_st->valuemask ||
+       f_ref != b_ref);
+   if (!two_sided && f_st->func == PIPE_FUNC_ALWAYS)
+      return;
+   const bool f_tex =
+      f_st->func != PIPE_FUNC_ALWAYS && f_st->func != PIPE_FUNC_NEVER;
+   const bool b_tex =
+      two_sided && b_st->func != PIPE_FUNC_ALWAYS &&
+      b_st->func != PIPE_FUNC_NEVER;
+   k->test_stencil = true;
+   k->stencil_two_sided = two_sided;
+   k->needs_stencil_tex = f_tex || b_tex;
+   k->stencil_func[0] = (uint8_t)f_st->func;
+   k->stencil_ref[0] = f_ref;
+   k->stencil_mask[0] = f_st->valuemask;
+   if (two_sided) {
+      k->stencil_func[1] = (uint8_t)b_st->func;
+      k->stencil_ref[1] = b_ref;
+      k->stencil_mask[1] = b_st->valuemask;
+   }
+}
+
+static void
+gex_wgpu_early_test_key_build(struct gex_wgpu_context *ctx,
+                              bool drawing_triangles,
+                              float min_depth, float max_depth,
+                              struct gex_wgpu_early_test_key *k)
+{
+   memset(k, 0, sizeof(*k));
+   if (!ctx->fs || !ctx->fs->early_fragment_tests_writes ||
+       !ctx->depth || !ctx->dsa)
+      return;
+   const struct util_format_description *desc =
+      util_format_description(ctx->depth->format);
+   const bool has_depth = util_format_has_depth(desc);
+   const bool has_stencil = util_format_has_stencil(desc);
+   const uint8_t samples = (uint8_t)MAX2(1u, ctx->depth->nr_samples);
+   gex_wgpu_early_key_fill_depth(ctx, k, has_depth, drawing_triangles,
+                                 min_depth, max_depth);
+   gex_wgpu_early_key_fill_stencil(ctx, k, has_stencil, drawing_triangles);
+   k->active = k->test_depth || k->test_stencil;
+   if (!k->active)
+      return;
+   k->samples = samples;
+
+   const bool writes_depth =
+      has_depth && ctx->dsa->depth_enabled && ctx->dsa->depth_writemask != 0;
+   const bool writes_stencil = gex_wgpu_pipeline_writes_stencil(ctx);
+   /* WebGPU forbids copying multisampled textures (copyTextureToTexture
+    * requires sampleCount == 1), so writable MSAA depth/stencil cannot be
+    * snapshotted. Never silently drop one aspect while emulating the other. */
+   if (samples > 1 && ((k->needs_depth_tex && writes_depth) ||
+                       (k->needs_stencil_tex && writes_stencil))) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: early_fragment_tests with storage writes "
+                 "on a writable multisampled depth/stencil attachment cannot "
+                 "be snapshotted in WebGPU; side effects of rejected "
+                 "fragments may still happen\n");
+      }
+      memset(k, 0, sizeof(*k));
+      return;
+   }
+   if ((writes_depth || writes_stencil) && ctx->fs->original_nir &&
+       ctx->fs->original_nir->info.fs.uses_discard) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: early_fragment_tests with user discard "
+                 "and writable depth/stencil: WebGPU late discard may "
+                 "suppress depth/stencil updates for discarded fragments\n");
+      }
+   }
+}
+
+static WGPUTextureFormat
+gex_wgpu_early_depth_view_format(WGPUTextureFormat tex_format)
+{
+   if (tex_format == WGPUTextureFormat_Depth24PlusStencil8)
+      return WGPUTextureFormat_Depth24Plus;
+   if (tex_format == WGPUTextureFormat_Depth32FloatStencil8)
+      return WGPUTextureFormat_Depth32Float;
+   return tex_format;
+}
+
+static void
+gex_wgpu_release_early_views(WGPUTextureView *depth_view,
+                             WGPUTextureView *stencil_view)
+{
+   if (*depth_view) {
+      wgpuTextureViewRelease(*depth_view);
+      *depth_view = NULL;
+   }
+   if (*stencil_view) {
+      wgpuTextureViewRelease(*stencil_view);
+      *stencil_view = NULL;
+   }
+}
+
+static struct pipe_resource *
+gex_wgpu_early_ds_snapshot(struct gex_wgpu_context *ctx)
+{
+   struct pipe_resource *attachment = ctx->depth;
+   if (!attachment || attachment->nr_samples > 1)
+      return NULL;
+   const unsigned level = ctx->depth_level;
+   const unsigned width = u_minify(attachment->width0, level);
+   const unsigned height = u_minify(attachment->height0, level);
+   struct pipe_resource *copy = ctx->early_ds_copy;
+   if (copy && (copy->width0 != width || copy->height0 != height ||
+                copy->format != attachment->format)) {
+      pipe_resource_reference(&ctx->early_ds_copy, NULL);
+      copy = NULL;
+   }
+   if (!copy) {
+      struct pipe_resource templ = *attachment;
+      templ.target = PIPE_TEXTURE_2D;
+      templ.bind = PIPE_BIND_DEPTH_STENCIL | PIPE_BIND_SAMPLER_VIEW;
+      templ.width0 = width;
+      templ.height0 = height;
+      templ.depth0 = 1;
+      templ.array_size = 1;
+      templ.last_level = 0;
+      templ.nr_samples = 0;
+      templ.nr_storage_samples = 0;
+      copy = ctx->base.screen->resource_create(ctx->base.screen, &templ);
+      if (!copy)
+         return NULL;
+      ctx->early_ds_copy = copy;
+   }
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (!encoder)
+      return NULL;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gex_resource(attachment)->texture;
+   from.mipLevel = level;
+   from.origin = (WGPUOrigin3D){0, 0, ctx->depth_layer};
+   from.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   to.texture = gex_resource(copy)->texture;
+   to.mipLevel = 0;
+   to.origin = (WGPUOrigin3D){0, 0, 0};
+   to.aspect = WGPUTextureAspect_All;
+   const WGPUExtent3D extent = {width, height, 1};
+   wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
+   return copy;
+}
+
+static bool
+gex_wgpu_early_ds_views(struct gex_wgpu_context *ctx,
+                        const struct gex_wgpu_early_test_key *key,
+                        bool pipeline_writes_depth,
+                        bool pipeline_writes_stencil,
+                        WGPUTextureView *depth_view_out,
+                        WGPUTextureView *stencil_view_out,
+                        bool *used_snapshot_out)
+{
+   *depth_view_out = NULL;
+   *stencil_view_out = NULL;
+   *used_snapshot_out = false;
+   if (!key->needs_depth_tex && !key->needs_stencil_tex)
+      return true;
+   if (!ctx->depth)
+      return false;
+
+   const bool need_snapshot =
+      (key->needs_depth_tex && pipeline_writes_depth) ||
+      (key->needs_stencil_tex && pipeline_writes_stencil);
+   struct pipe_resource *src = ctx->depth;
+   unsigned level = ctx->depth_level;
+   unsigned layer = ctx->depth_layer;
+   if (need_snapshot) {
+      src = gex_wgpu_early_ds_snapshot(ctx);
+      if (!src)
+         return false;
+      level = 0;
+      layer = 0;
+      *used_snapshot_out = true;
+   }
+
+   WGPUTexture tex = gex_resource(src)->texture;
+   if (!tex)
+      return false;
+   const WGPUTextureFormat tex_fmt = gex_wgpu_texture_format(src->format);
+   const unsigned view_layer = gex_resource(src)->ms_tile_layers ? 0u : layer;
+
+   if (key->needs_depth_tex) {
+      WGPUTextureViewDescriptor dv = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+      dv.format = gex_wgpu_early_depth_view_format(tex_fmt);
+      dv.dimension = WGPUTextureViewDimension_2D;
+      dv.baseMipLevel = level;
+      dv.mipLevelCount = 1;
+      dv.baseArrayLayer = view_layer;
+      dv.arrayLayerCount = 1;
+      dv.aspect = WGPUTextureAspect_DepthOnly;
+      *depth_view_out = gex_wgpu_attachment_view(ctx, tex, &dv);
+      if (!*depth_view_out)
+         return false;
+      /* Hold an owned ref so later 32-slot cache evictions (including the
+       * stencil view lookup immediately below or attachment views) cannot
+       * release this view before group 0 binds it. */
+      wgpuTextureViewAddRef(*depth_view_out);
+   }
+   if (key->needs_stencil_tex) {
+      WGPUTextureViewDescriptor sv = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+      sv.format = WGPUTextureFormat_Stencil8;
+      sv.dimension = WGPUTextureViewDimension_2D;
+      sv.baseMipLevel = level;
+      sv.mipLevelCount = 1;
+      sv.baseArrayLayer = view_layer;
+      sv.arrayLayerCount = 1;
+      sv.aspect = WGPUTextureAspect_StencilOnly;
+      *stencil_view_out = gex_wgpu_attachment_view(ctx, tex, &sv);
+      if (!*stencil_view_out) {
+         gex_wgpu_release_early_views(depth_view_out, stencil_view_out);
+         return false;
+      }
+      wgpuTextureViewAddRef(*stencil_view_out);
+   }
+   return true;
+}
+
+static void
+gex_wgpu_pass_set_depth_read_only(struct gex_wgpu_context *ctx,
+                                  const struct gex_wgpu_early_test_key *early_key,
+                                  bool early_used_snapshot,
+                                  bool pipeline_writes_depth,
+                                  bool pipeline_writes_stencil,
+                                  struct gex_wgpu_pass_key *wanted_pass)
+{
+   if (!ctx->depth)
+      return;
+   const struct util_format_description *ddesc =
+      util_format_description(ctx->depth->format);
+   const bool has_depth = util_format_has_depth(ddesc);
+   const bool has_stencil = util_format_has_stencil(ddesc);
+   for (unsigned i = 0; i < GEX_WGPU_MAX_SAMPLERS; ++i) {
+      const struct pipe_sampler_view *fs = ctx->sampler_views[i];
+      const struct pipe_sampler_view *vs = ctx->vertex_sampler_views[i];
+      if ((!fs || fs->texture != ctx->depth) &&
+          (!vs || vs->texture != ctx->depth))
+         continue;
+      wanted_pass->depth_read_only = has_depth && !pipeline_writes_depth;
+      wanted_pass->stencil_read_only = has_stencil && !pipeline_writes_stencil;
+      break;
+   }
+   if (early_used_snapshot)
+      return;
+   if (early_key->needs_depth_tex && has_depth)
+      wanted_pass->depth_read_only = true;
+   if (early_key->needs_stencil_tex && has_stencil)
+      wanted_pass->stencil_read_only = true;
+}
+
+static void
+gex_wgpu_fill_depth_attachment(struct gex_wgpu_context *ctx,
+                               WGPUTextureView depth_view,
+                               const struct gex_wgpu_pass_key *wanted_pass,
+                               WGPURenderPassDepthStencilAttachment *att)
+{
+   const struct util_format_description *ddesc =
+      util_format_description(ctx->depth->format);
+   const bool has_depth = util_format_has_depth(ddesc);
+   const bool has_stencil = util_format_has_stencil(ddesc);
+   const bool depth_ro = has_depth && wanted_pass->depth_read_only;
+   const bool stencil_ro = has_stencil && wanted_pass->stencil_read_only;
+   att->view = depth_view;
+   att->depthClearValue = 1.0f;
+   if (has_depth) {
+      att->depthReadOnly = depth_ro;
+      if (!depth_ro) {
+         att->depthLoadOp = WGPULoadOp_Load;
+         att->depthStoreOp = WGPUStoreOp_Store;
+      }
+   }
+   if (has_stencil) {
+      att->stencilReadOnly = stencil_ro;
+      if (!stencil_ro) {
+         att->stencilLoadOp = WGPULoadOp_Load;
+         att->stencilStoreOp = WGPUStoreOp_Store;
+      }
+   }
+   if (!depth_ro && !stencil_ro)
+      return;
+   static bool said;
+   if (!said) {
+      said = true;
+      fprintf(stderr, "gex-wgpu: depth attached read-only (it is also sampled "
+              "by this draw)\n");
+   }
 }
 
 /* Whether a copy leaves the destination's shadow, made here if need be, able
@@ -50077,7 +51041,8 @@ gex_wgpu_pipe_memo_key_build(struct gex_wgpu_context *ctx,
                              const bool *vb_instanced,
                              struct gex_wgpu_pipe_memo_key *k)
 {
-   if (!ctx->vs || !ctx->fs || ctx->fs->fb_fetch || ctx->facing_split)
+   if (!ctx->vs || !ctx->fs || ctx->fs->fb_fetch || ctx->facing_split ||
+       ctx->fs->early_fragment_tests_writes)
       return false;
    memset(k, 0, offsetof(struct gex_wgpu_pipe_memo_key, var));
    k->vs = (uintptr_t)ctx->vs;
@@ -50177,6 +51142,7 @@ gex_wgpu_pipe_memo_mismatch_note(const struct gex_wgpu_context *ctx,
 #define GEX_DRAW_DROP()                                                       \
    do {                                                                       \
       const bool handoff_ = gex_wgpu_draws_recorded != gex_draws_at_entry;    \
+      gex_wgpu_release_early_views(&early_depth_view, &early_stencil_view);   \
       if (!handoff_)                                                          \
          gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,              \
                                        saved_packed_serial);                  \
@@ -50196,6 +51162,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    /* What GEX_DRAW_DROP compares against to tell a handoff from a real drop. */
    const uint64_t gex_draws_at_entry = gex_wgpu_draws_recorded;
+   WGPUTextureView early_depth_view = NULL;
+   WGPUTextureView early_stencil_view = NULL;
    unsigned saved_packed_copies = ctx->packed_copy_count;
    uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    /* The whole call, so that the pipeline and submit figures below can be
@@ -52060,6 +53028,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       (ctx->fs && ctx->fs->reads_primitive_id && !info->index_size)
          ? gex_wgpu_primitive_id_verts(info->mode) : 0u;
    const WGPUPrimitiveTopology fs_topology = gex_wgpu_topology(info->mode);
+   const bool fs_drawing_triangles =
+      fs_topology == WGPUPrimitiveTopology_TriangleList ||
+      fs_topology == WGPUPrimitiveTopology_TriangleStrip;
+   struct gex_wgpu_early_test_key early_key;
+   gex_wgpu_early_test_key_build(ctx, fs_drawing_triangles,
+                                 min_depth, max_depth, &early_key);
    if (memo_skip) {
       fragment.module = memo_val.fs_module;
       omitted_texture_slots = memo_val.omitted_texture_slots;
@@ -52069,8 +53043,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    } else {
       fragment.module = gex_wgpu_fragment_module(
          ctx, fs_topology == WGPUPrimitiveTopology_PointList,
-         fs_topology == WGPUPrimitiveTopology_TriangleList ||
-         fs_topology == WGPUPrimitiveTopology_TriangleStrip,
+         fs_drawing_triangles, &early_key,
          &omitted_texture_slots, &demoted_ms_slots, &shared_samplers,
          sampler_share);
       if (memo_check &&
@@ -52882,8 +53855,39 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             dst_mask |= BITFIELD_BIT(i);
    const unsigned dst_count = util_bitcount(dst_mask);
    const bool wants_dst = dst_count != 0;
+   const unsigned early_tex_count =
+      (early_key.needs_depth_tex ? 1u : 0u) +
+      (early_key.needs_stencil_tex ? 1u : 0u);
    const bool serial_fetch = ctx->fs->fb_fetch && screen->software_framebuffer_fetch;
-   const bool needs_texture = ctx->fs->texture_count != 0 || wants_dst;
+   const bool needs_texture =
+      ctx->fs->texture_count != 0 || wants_dst || early_tex_count != 0;
+   const bool pipeline_writes_depth =
+      ctx->depth && depth_state.depthWriteEnabled == WGPUOptionalBool_True;
+   const bool pipeline_writes_stencil = gex_wgpu_pipeline_writes_stencil(ctx);
+   bool early_used_snapshot = false;
+   if (!gex_wgpu_early_ds_views(ctx, &early_key, pipeline_writes_depth,
+                                pipeline_writes_stencil, &early_depth_view,
+                                &early_stencil_view, &early_used_snapshot)) {
+      fprintf(stderr, "gex-wgpu: early_fragment_tests depth/stencil view failed\n");
+      GEX_DRAW_DROP();
+   }
+   if (screen->max_sampled_textures && early_tex_count) {
+      unsigned fs_ro_images = 0;
+      for (unsigned i = 0; i < ctx->fs->image_count; ++i)
+         fs_ro_images += ctx->fs->image_access[i] == WGPUStorageTextureAccess_ReadOnly;
+      const unsigned total_fs_sampled =
+         ctx->fs->texture_count + fs_ro_images + dst_count + early_tex_count;
+      if (total_fs_sampled > screen->max_sampled_textures) {
+         static bool said;
+         if (!said) {
+            said = true;
+            fprintf(stderr, "gex-wgpu: draw declined (fragment stage wants %u "
+                    "sampled textures, the device takes %u)\n",
+                    total_fs_sampled, screen->max_sampled_textures);
+         }
+         GEX_DRAW_DROP();
+      }
+   }
    /* Taken here rather than where the bind group is filled: the snapshot
     * copies a texture, which needs an encoder of its own, and by the time the
     * entries are built the render pass has begun -- calling it there took
@@ -53299,7 +54303,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * gex_wgpu_trace_buffer_aliasing. */
    gex_wgpu_trace_buffer_aliasing_reset();
    WGPUBindGroupLayoutEntry
-      texture_layout_entries[GEX_WGPU_MAX_SAMPLERS * 2 + 8];
+      texture_layout_entries[GEX_WGPU_MAX_SAMPLERS * 2 + 10];
    /* Sized by the actual maxima, not a literal: raising
     * GEX_WGPU_MAX_CONSTANT_BUFFERS past 8 would otherwise overflow these on a
     * shader that declares enough uniform blocks. */
@@ -53408,6 +54412,24 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
               util_format_is_pure_sint(ctx->color_formats[rt]) ? WGPUTextureSampleType_Sint : WGPUTextureSampleType_UnfilterableFloat);
          entry->texture.viewDimension = WGPUTextureViewDimension_2D;
          entry->texture.multisampled = !logicop && MAX2(ctx->fb_samples, 1) > 1;
+      }
+      if (early_key.needs_depth_tex) {
+         WGPUBindGroupLayoutEntry *entry = &texture_layout_entries[dst_entry++];
+         *entry = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+         entry->binding = GEX_WGPU_EARLY_DEPTH_BINDING;
+         entry->visibility = WGPUShaderStage_Fragment;
+         entry->texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+         entry->texture.viewDimension = WGPUTextureViewDimension_2D;
+         entry->texture.multisampled = early_key.samples > 1;
+      }
+      if (early_key.needs_stencil_tex) {
+         WGPUBindGroupLayoutEntry *entry = &texture_layout_entries[dst_entry++];
+         *entry = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+         entry->binding = GEX_WGPU_EARLY_STENCIL_BINDING;
+         entry->visibility = WGPUShaderStage_Fragment;
+         entry->texture.sampleType = WGPUTextureSampleType_Uint;
+         entry->texture.viewDimension = WGPUTextureViewDimension_2D;
+         entry->texture.multisampled = early_key.samples > 1;
       }
       /* Packed: a slot that borrows another's sampler binding has no entry
        * of its own, because the layout's sampler count is what WebGPU holds
@@ -53793,7 +54815,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
       if (group == 0 && needs_texture) {
          desc.entryCount =
-            ctx->fs->texture_count + fs_sampler_entries + dst_count;
+            ctx->fs->texture_count + fs_sampler_entries + dst_count +
+            early_tex_count;
          desc.entries = texture_layout_entries;
       } else if (group == 1 && needs_vertex_constant) {
          desc.entryCount = vertex_group_count;
@@ -53923,16 +54946,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Depth is read-only when this draw samples the texture it is attached to
     * and does not write it; computed here rather than with the attachment
     * because the answer is part of the key. */
-   if (ctx->depth) {
-      for (unsigned i = 0; i < GEX_WGPU_MAX_SAMPLERS; ++i) {
-         const struct pipe_sampler_view *fs = ctx->sampler_views[i];
-         const struct pipe_sampler_view *vs = ctx->vertex_sampler_views[i];
-         if ((fs && fs->texture == ctx->depth) || (vs && vs->texture == ctx->depth)) {
-            wanted_pass.depth_read_only = !(ctx->dsa && ctx->dsa->depth_writemask);
-            break;
-         }
-      }
-   }
+   gex_wgpu_pass_set_depth_read_only(ctx, &early_key, early_used_snapshot,
+                                     pipeline_writes_depth,
+                                     pipeline_writes_stencil, &wanted_pass);
    /* If the open pass already has exactly these attachments, none of the
     * views, descriptors or checks below are needed: they describe a pass that
     * is not going to be begun. Creating them anyway cost two to three
@@ -54089,7 +55105,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_dynamic_offsets dynamic[4] = {{0}, {0}, {0}, {0}};
    if (pipeline && needs_texture) {
       /* Zeroed whole: the cache hashes the padding with the fields. */
-      WGPUBindGroupEntry entries[GEX_WGPU_MAX_SAMPLERS * 2 + 8] = {0};
+      WGPUBindGroupEntry entries[GEX_WGPU_MAX_SAMPLERS * 2 + 10] = {0};
       for (unsigned i = 0; i < ctx->fs->texture_count; ++i) {
          const unsigned slot = ctx->fs->texture_slots[i];
          entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
@@ -54147,16 +55163,32 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          entry->binding = GEX_WGPU_LOGICOP_BINDING + rt;
          entry->textureView = dst_views[rt];
       }
+      if (early_key.needs_depth_tex) {
+         WGPUBindGroupEntry *entry = &entries[dst_entry++];
+         *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+         entry->binding = GEX_WGPU_EARLY_DEPTH_BINDING;
+         entry->textureView = early_depth_view;
+      }
+      if (early_key.needs_stencil_tex) {
+         WGPUBindGroupEntry *entry = &entries[dst_entry++];
+         *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+         entry->binding = GEX_WGPU_EARLY_STENCIL_BINDING;
+         entry->textureView = early_stencil_view;
+      }
       WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
       bind_desc.layout = group_layouts[0];
       bind_desc.entryCount =
-         ctx->fs->texture_count + fs_sampler_entries + dst_count;
+         ctx->fs->texture_count + fs_sampler_entries + dst_count +
+         early_tex_count;
       bind_desc.entries = entries;
       bind_groups[0] = gex_wgpu_cached_bind_group(
          screen, group_label[0], bind_desc.layout, bind_desc.entries,
          bind_desc.entryCount,
          &ctx->bg_last[0]);
    }
+   /* Group 0 now holds its own WebGPU references to the early views; release
+    * the draw's owned refs before any drop or retry path. */
+   gex_wgpu_release_early_views(&early_depth_view, &early_stencil_view);
    if (pipeline && needs_vertex_constant) {
       /* Uniform blocks plus the transform feedback capture buffers, which
        * are written by the vertex stage and so live in this group. */
@@ -54837,55 +55869,28 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    WGPURenderPassDepthStencilAttachment depth_attachment =
       WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
    if (depth_view) {
-      /* GL lets a depth texture be sampled while it is still attached, as long
-       * as depth writes are off -- a depth pre-pass followed by shading that
-       * reads it is the ordinary way to use one. WebGPU calls that "writable
-       * usage and another usage in the same synchronization scope" and rejects
-       * the whole command buffer unless the attachment is declared read-only.
-       * So when this draw samples the very texture it is attached to, say so:
-       * load, do not store, and no clear. */
-      const bool read_only = wanted_pass.depth_read_only;
-      depth_attachment.view = depth_view;
-      depth_attachment.depthReadOnly = read_only;
-      /* Unconditionally, and outside the branch below. `..._INIT` leaves this
-       * NaN, and the browser reads it off the dictionary and validates it as a
-       * float whatever the load op says -- so a read-only depth attachment,
-       * which sets no load op at all, still threw "The provided float value is
-       * non-finite" out of beginRenderPass and took the entire pass with it.
-       * Every draw in that pass was lost. Same defect, and the same one-line
-       * fix, as the depth upload path above. */
-      depth_attachment.depthClearValue = 1.0f;
-      /* Only where there is a depth aspect to load: a GL_STENCIL_INDEX8
-       * attachment is stencil8, and WebGPU rejects depth ops on it. */
-      if (!read_only &&
-          util_format_has_depth(
-             util_format_description(ctx->depth->format))) {
-         depth_attachment.depthLoadOp = WGPULoadOp_Load;
-         depth_attachment.depthStoreOp = WGPUStoreOp_Store;
-      }
-      if (util_format_has_stencil(
-             util_format_description(ctx->depth->format))) {
-         depth_attachment.stencilReadOnly = read_only;
-         if (!read_only) {
-            depth_attachment.stencilLoadOp = WGPULoadOp_Load;
-            depth_attachment.stencilStoreOp = WGPUStoreOp_Store;
-         }
-      }
-      if (read_only) {
-         static bool said;
-         if (!said) {
-            said = true;
-            fprintf(stderr,
-                    "gex-wgpu: depth attached read-only (it is also sampled "
-                    "by this draw)\n");
-         }
-      }
+      gex_wgpu_fill_depth_attachment(ctx, depth_view, &wanted_pass,
+                                     &depth_attachment);
       pass_desc.depthStencilAttachment = &depth_attachment;
    }
    /* A pass can only write occlusion results if it is told the query set up
     * front, so an active query has to be known before the pass begins. */
-   const uint32_t ordered_vertices = info->index_size ? draws[0].count :
-                                      ctx->point_expand.active ? 6u : draws[0].count;
+   const bool serial_early =
+      early_used_snapshot && !indirect && num_draws == 1 &&
+      !info->primitive_restart;
+   if (early_used_snapshot && !serial_early) {
+      static bool said;
+      if (!said) {
+         said = true;
+         fprintf(stderr, "gex-wgpu: early_fragment_tests with writable "
+                 "depth/stencil on an indirect/restarted draw uses a single "
+                 "pre-draw snapshot; intra-draw overdraw may still execute "
+                 "side effects\n");
+      }
+   }
+   const bool serial_ordered = serial_fetch || serial_early;
+   const uint32_t ordered_vertices =
+      ctx->point_expand.active ? 6u : draws[0].count;
    const uint32_t ordered_instances = ctx->point_expand.active ?
                                       draws[0].count * info->instance_count : info->instance_count;
    const bool ordered_strip = pipeline_desc.primitive.topology == WGPUPrimitiveTopology_TriangleStrip;
@@ -54896,10 +55901,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                     1 : primitive_size;
    const uint32_t ordered_primitives = ordered_vertices >= primitive_size ?
                                        (ordered_vertices - primitive_size) / primitive_step + 1 : 0;
-   const uint64_t ordered_draws = serial_fetch ? (uint64_t)ordered_primitives * ordered_instances : 1;
+   const uint64_t ordered_draws = serial_ordered ? (uint64_t)ordered_primitives * ordered_instances : 1;
    /* Multisample snapshots issue blitter draws between application
     * primitives. Keep these objects alive across blitter cache evictions. */
-   if (serial_fetch) {
+   if (serial_ordered) {
       wgpuRenderPipelineAddRef(pipeline);
       for (unsigned group = 0; group < ARRAY_SIZE(bind_groups); ++group)
          if (bind_groups[group])
@@ -54907,7 +55912,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    WGPURenderPipeline odd_pipeline = NULL;
    bool odd_cached = false;
-   if (serial_fetch && ordered_strip && ordered_primitives > 1) {
+   if (serial_ordered && ordered_strip && ordered_primitives > 1) {
       WGPURenderPipelineDescriptor odd = pipeline_desc;
       odd.primitive.frontFace = odd.primitive.frontFace == WGPUFrontFace_CCW ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
       odd_pipeline = gex_wgpu_cached_pipeline(screen, &odd, &odd_cached);
@@ -54920,7 +55925,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    int64_t index_patch_at = -1;
    if (index_resource && !uploaded_index_resource &&
        (gex_resource(index_resource)->index_patched_by & ctx->batch_bit)) {
-      const bool exact = !indirect && num_draws == 1 && !serial_fetch &&
+      const bool exact = !indirect && num_draws == 1 && !serial_ordered &&
                          !ctx->point_expand.active && !vs_records &&
                          !(ctx->point_gather_mask | ctx->deindex_gather_mask);
       const uint64_t lo = (uint64_t)first_index * info->index_size;
@@ -54943,14 +55948,16 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    WGPURenderPassEncoder pass = NULL;
    for (uint64_t ordered = 0; ordered < ordered_draws; ++ordered) {
-      const uint32_t ordered_primitive = serial_fetch ? ordered % ordered_primitives : 0;
-      const uint32_t ordered_instance = serial_fetch ? ordered / ordered_primitives : 0;
+      const uint32_t ordered_primitive = serial_ordered ? ordered % ordered_primitives : 0;
+      const uint32_t ordered_instance = serial_ordered ? ordered / ordered_primitives : 0;
       if (ordered) {
          GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
          gex_wgpu_end_pass(ctx);
          for (unsigned rt = 0; rt < 8; ++rt)
             if (dst_mask & BITFIELD_BIT(rt))
                gex_wgpu_fetch_snapshot(ctx, rt);
+         if (early_used_snapshot)
+            (void)gex_wgpu_early_ds_snapshot(ctx);
          encoder = gex_wgpu_pending_encoder(ctx);
       }
       WGPURenderPipeline draw_pipeline = ordered_strip && (ordered_primitive & 1) ? odd_pipeline : pipeline;
@@ -54963,8 +55970,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       /* Reuse the open pass when this draw wants exactly the same attachments.
        * A counting draw never reuses one and never leaves one open, because the
        * occlusion query index belongs to the pass. */
-      if (!reuse || serial_fetch) {
-         GEX_WGPU_PASS_END(ctx, serial_fetch ? GEX_WGPU_PASS_END_ORDERED : GEX_WGPU_PASS_END_TARGETS);
+      if (!reuse || serial_ordered) {
+         GEX_WGPU_PASS_END(ctx, serial_ordered ? GEX_WGPU_PASS_END_ORDERED : GEX_WGPU_PASS_END_TARGETS);
          gex_wgpu_end_pass(ctx);
          gex_wgpu_cmd_note("BEGIN-PASS");
          ctx->pending_pass =
@@ -55310,14 +56317,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              * instance-stepped buffers' offsets above, and passing it here as
              * well would both double it and shift gl_InstanceID. */
             wgpuRenderPassEncoderDrawIndexed(
-               pass, serial_fetch ? primitive_size : draws[0].count,
-               serial_fetch ? 1 : info->instance_count,
+               pass, serial_ordered ? primitive_size : draws[0].count,
+               serial_ordered ? 1 : info->instance_count,
                (index_patch_at >= 0 ? 0u : first_index) +
-                  (serial_fetch ? ordered_primitive * primitive_step : 0),
-               draws[0].index_bias, serial_fetch ? ordered_instance : 0u);
-            /* Not per primitive: ordered framebuffer fetch draws one at a
-             * time and has nothing to repeat. */
-            if (!serial_fetch && index_patch_at < 0 &&
+                  (serial_ordered ? ordered_primitive * primitive_step : 0),
+               draws[0].index_bias, serial_ordered ? ordered_instance : 0u);
+            /* Not per primitive: ordered draws one at a time and has nothing
+             * to repeat. */
+            if (!serial_ordered && index_patch_at < 0 &&
                 gex_wgpu_repeat_ok(ctx, info, &draws[0], index_resource,
                                    uploaded_index_resource != NULL, first_index,
                                    draw_params_offset != ~0u, counting,
@@ -55359,10 +56366,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_cmd_note("draw count=%u inst=%u first=%u", vertices,
                               instances, first_vertex);
             gex_wgpu_cmd_end();
-            wgpuRenderPassEncoderDraw(pass, serial_fetch ? primitive_size : vertices,
-                                      serial_fetch ? 1 : instances,
-                                      first_vertex + (serial_fetch ? ordered_primitive * primitive_step : 0),
-                                      first_instance + (serial_fetch ? ordered_instance : 0));
+            wgpuRenderPassEncoderDraw(pass, serial_ordered ? primitive_size : vertices,
+                                      serial_ordered ? 1 : instances,
+                                      first_vertex + (serial_ordered ? ordered_primitive * primitive_step : 0),
+                                      first_instance + (serial_ordered ? ordered_instance : 0));
          }
          if (counting)
             wgpuRenderPassEncoderEndOcclusionQuery(pass);
@@ -55382,9 +56389,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    } /* ordered framebuffer-fetch primitives */
    if (odd_pipeline)
       wgpuRenderPipelineRelease(odd_pipeline);
-   if (serial_fetch || !pipeline_cached)
+   if (serial_ordered || !pipeline_cached)
       ++screen->handle_epoch;
-   if (serial_fetch) {
+   if (serial_ordered) {
       wgpuRenderPipelineRelease(pipeline);
       for (unsigned group = 0; group < ARRAY_SIZE(bind_groups); ++group)
          if (bind_groups[group])
@@ -55395,7 +56402,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!pipeline_cached)
       wgpuRenderPipelineRelease(pipeline);
    /* bind_groups[] and, when cached, the pipeline belong to the screen. */
-   if (!pass) {
+   if (!pass && ordered_draws > 0) {
       /* Declined, not latched -- the 23rd site to be moved across the line
        * gex_wgpu_declined draws, and for the same reason as the other 22.
        *
@@ -55722,6 +56729,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
          wgpuTextureViewRelease(ctx->fetch_views[rt]);
       pipe_resource_reference(&ctx->fetch_copies[rt], NULL);
    }
+   pipe_resource_reference(&ctx->early_ds_copy, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i)
       if (ctx->attachment_views[i].view)
          wgpuTextureViewRelease(ctx->attachment_views[i].view);
@@ -56050,6 +57058,15 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
    }
    util_dynarray_fini(&screen->doomed);
    simple_mtx_destroy(&screen->doom_lock);
+   if (screen->depth_resolve)
+      wgpuRenderPipelineRelease(screen->depth_resolve);
+   if (screen->depth_resolve_layout)
+      wgpuBindGroupLayoutRelease(screen->depth_resolve_layout);
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->msaa_depth); ++i)
+      if (screen->msaa_depth[i])
+         wgpuRenderPipelineRelease(screen->msaa_depth[i]);
+   if (screen->msaa_depth_layout)
+      wgpuBindGroupLayoutRelease(screen->msaa_depth_layout);
    if (screen->gather_module)
       wgpuShaderModuleRelease(screen->gather_module);
    if (screen->line_prefix_module)
@@ -57425,11 +58442,12 @@ gex_wgpu_screen_create(WGPUDevice device)
     * still execute. Reserve sampled textures for read-only images and color
     * copies as well. GEX_WGPU_FS_UNITS can further lower this limit. */
    {
-      const uint32_t reserved = GEX_WGPU_MAX_SHADER_IMAGES + 8;
+      const uint32_t reserved = GEX_WGPU_MAX_SHADER_IMAGES + 10;
       const uint32_t granted =
          got_limits &&
          limits.maxSampledTexturesPerShaderStage != WGPU_LIMIT_U32_UNDEFINED
             ? limits.maxSampledTexturesPerShaderStage : 0;
+      screen->max_sampled_textures = granted;
       uint32_t units = granted > reserved ? granted - reserved : 0;
       const uint32_t sampler_limit = got_limits &&
          limits.maxSamplersPerShaderStage != WGPU_LIMIT_U32_UNDEFINED
@@ -57446,7 +58464,7 @@ gex_wgpu_screen_create(WGPUDevice device)
    }
    screen->software_framebuffer_fetch = !screen->framebuffer_fetch && got_limits &&
       (limits.maxSampledTexturesPerShaderStage >=
-         screen->max_fs_samplers + GEX_WGPU_MAX_SHADER_IMAGES + 8 || force_ordered_fetch);
+         screen->max_fs_samplers + GEX_WGPU_MAX_SHADER_IMAGES + 10 || force_ordered_fetch);
    /* Real GPU timestamps, if the device has them. ARB_timer_query is one of
     * the two things GL 3.3 still wants, and the alternative -- answering from
     * the CPU clock -- measures the gap between commands being recorded rather

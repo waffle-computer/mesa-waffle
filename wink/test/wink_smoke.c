@@ -66,7 +66,17 @@ note(const char *fmt, ...)
    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                           \
    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(void, ClearDepth, (GLdouble))                                               \
+   X(void, ClearStencil, (GLint))                                                \
    X(void, Clear, (GLbitfield))                                                  \
+   X(void, DepthFunc, (GLenum))                                                  \
+   X(void, DepthMask, (GLboolean))                                               \
+   X(void, FrontFace, (GLenum))                                                  \
+   X(void, StencilFunc, (GLenum, GLint, GLuint))                                 \
+   X(void, StencilFuncSeparate, (GLenum, GLenum, GLint, GLuint))                 \
+   X(void, StencilOp, (GLenum, GLenum, GLenum))                                  \
+   X(void, StencilOpSeparate, (GLenum, GLenum, GLenum, GLenum))                  \
+   X(void, StencilMask, (GLuint))                                                \
+   X(void, Uniform1f, (GLint, GLfloat))                                          \
    X(void, ClampColor, (GLenum, GLenum))                                         \
    X(void, ReadPixels, (GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)) \
    X(GLuint, CreateShader, (GLenum))                                             \
@@ -2946,6 +2956,907 @@ signed_deref_atomics(void)
    p_glDeleteBuffers(1, &ssbo);
    p_glDeleteTextures(1, &img_tex);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+static GLuint
+eft_make_fbo(GLenum depth_fmt, GLenum depth_attach, GLuint *color_out, GLuint *depth_out)
+{
+   GLuint fbo = 0, col = 0, dep = 0;
+   p_glGenTextures(1, &col);
+   p_glBindTexture(GL_TEXTURE_2D, col);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   p_glGenTextures(1, &dep);
+   p_glBindTexture(GL_TEXTURE_2D, dep);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, depth_fmt, 16, 16);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, col, 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, depth_attach, GL_TEXTURE_2D, dep, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "early_fragment_tests: fbo incomplete (0x%x)",
+         p_glCheckFramebufferStatus(GL_FRAMEBUFFER));
+   *color_out = col;
+   *depth_out = dep;
+   return fbo;
+}
+
+static void
+eft_read_img_px(GLuint img, int x, int y, uint8_t px[4])
+{
+   uint8_t buf[16 * 16 * 4];
+   memset(buf, 0, sizeof(buf));
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+   memcpy(px, buf + ((y * 16 + x) * 4), 4);
+}
+
+static void
+eft_draw_quad(GLuint vbo, float x0, float x1, float z0, float z1, bool cw)
+{
+   const float verts_ccw[6 * 3] = {
+      x0, -1.0f, z0,  x1, -1.0f, z1,  x1,  1.0f, z1,
+      x0, -1.0f, z0,  x1,  1.0f, z1,  x0,  1.0f, z0,
+   };
+   const float verts_cw[6 * 3] = {
+      x0, -1.0f, z0,  x1,  1.0f, z1,  x1, -1.0f, z1,
+      x0, -1.0f, z0,  x0,  1.0f, z0,  x1,  1.0f, z1,
+   };
+   p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(verts_ccw),
+                  cw ? verts_cw : verts_ccw, GL_STREAM_DRAW);
+   p_glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+static void
+eft_test_depth_equal(GLuint vbo, GLenum depth_fmt, GLenum depth_attach,
+                     const char *tag)
+{
+   GLuint col = 0, dep = 0, img = 0;
+   GLuint fbo = eft_make_fbo(depth_fmt, depth_attach, &col, &dep);
+   p_glGenTextures(1, &img);
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   const uint8_t zero[4] = {0, 0, 0, 255};
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "out vec2 v_uv;\n"
+      "void main() {\n"
+      "  v_uv = (a_pos.xy * 0.5 + 0.5) * 16.0;\n"
+      "  gl_Position = vec4(a_pos, 1.0);\n"
+      "}\n";
+   const char *pre_fs = "#version 430 core\n"
+      "out vec4 o_col;\n"
+      "void main() { o_col = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+   const char *def_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "uniform vec4 u_col;\n"
+      "in vec2 v_uv;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  vec2 grad = vec2(abs(dFdx(v_uv.x)), abs(dFdy(v_uv.y)));\n"
+      "  imageStore(u_img, ivec2(gl_FragCoord.xy), vec4(u_col.rg, clamp(grad.x, 0.0, 1.0), clamp(grad.y, 0.0, 1.0)));\n"
+      "  o_col = u_col;\n"
+      "}\n";
+   GLuint pre_prog = link_program(vs, pre_fs, "eft depth prepass");
+   GLuint def_prog = link_program(vs, def_fs, "eft depth equal");
+   GLint u_col = p_glGetUniformLocation(def_prog, "u_col");
+
+   p_glViewport(0, 0, 16, 16);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glClearDepth(1.0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+   /* Pre-pass: sloped rear fullscreen quad (z: 0.1..0.3) and sloped front left quad (z: -0.5..-0.3). */
+   p_glUseProgram(pre_prog);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.1f, 0.3f, false);
+   eft_draw_quad(vbo, -1.0f, 0.0f, -0.5f, -0.3f, false);
+
+   /* Deferred pass: GL_EQUAL with depth writes off. Front left quad writes green,
+    * then occluded rear fullscreen quad writes red (must NOT overwrite left half,
+    * MUST write right half including accurate dFdx/dFdy at boundary x=8). */
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   p_glBindImageTexture(0, img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(def_prog);
+   p_glUniform4f(u_col, 0.0f, 1.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 0.0f, -0.5f, -0.3f, false);
+   p_glUniform4f(u_col, 1.0f, 0.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.1f, 0.3f, false);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t left_in[4], left_edge[4], right_edge[4], right_in[4];
+   eft_read_img_px(img, 4, 8, left_in);
+   eft_read_img_px(img, 7, 8, left_edge);
+   eft_read_img_px(img, 8, 8, right_edge);
+   eft_read_img_px(img, 12, 8, right_in);
+   CHECK(near(left_in, 0, 255, 255) && abs(left_in[3] - 255) <= 2,
+         "eft %s equal left interior: %u,%u,%u,%u want 0,255,255,255",
+         tag, left_in[0], left_in[1], left_in[2], left_in[3]);
+   CHECK(near(left_edge, 0, 255, 255) && abs(left_edge[3] - 255) <= 2,
+         "eft %s equal left edge: %u,%u,%u,%u want 0,255,255,255",
+         tag, left_edge[0], left_edge[1], left_edge[2], left_edge[3]);
+   CHECK(near(right_edge, 255, 0, 255) && abs(right_edge[3] - 255) <= 2,
+         "eft %s equal right edge+deriv: %u,%u,%u,%u want 255,0,255,255",
+         tag, right_edge[0], right_edge[1], right_edge[2], right_edge[3]);
+   CHECK(near(right_in, 255, 0, 255) && abs(right_in[3] - 255) <= 2,
+         "eft %s equal right interior: %u,%u,%u,%u want 255,0,255,255",
+         tag, right_in[0], right_in[1], right_in[2], right_in[3]);
+
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(pre_prog);
+   p_glDeleteProgram(def_prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &img);
+   p_glDeleteTextures(1, &col);
+   p_glDeleteTextures(1, &dep);
+}
+
+static void
+eft_test_depth_less_and_write(GLuint vbo)
+{
+   GLuint col = 0, dep = 0, img = 0;
+   GLuint fbo = eft_make_fbo(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT, &col, &dep);
+   p_glGenTextures(1, &img);
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   const uint8_t zero[4] = {0, 0, 0, 255};
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "void main() { gl_Position = vec4(a_pos, 1.0); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "uniform vec4 u_col;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  imageStore(u_img, ivec2(gl_FragCoord.xy), u_col);\n"
+      "  o_col = u_col;\n"
+      "}\n";
+   GLuint prog = link_program(vs, fs, "eft depth less+write");
+   GLint u_col = p_glGetUniformLocation(prog, "u_col");
+
+   p_glViewport(0, 0, 16, 16);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDepthMask(GL_TRUE);
+   p_glClearDepth(1.0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glBindImageTexture(0, img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(prog);
+
+   /* 1. Depth-write enabled: left half at z=-0.4 (depth 0.3) writes green + depth. */
+   p_glUniform4f(u_col, 0.0f, 1.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 0.0f, -0.4f, -0.4f, false);
+
+   /* 2. Depth-write STILL enabled (snapshot path): fullscreen at z=+0.4 (depth 0.7)
+    * writes red on right half + updates depth to 0.7, must NOT overwrite left half. */
+   p_glUniform4f(u_col, 1.0f, 0.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.4f, 0.4f, false);
+
+   /* 3. Depth-write STILL enabled: fullscreen at z=+0.6 (depth 0.8) must fail everywhere
+    * (proving draw 2 updated depth and draw 3 snapshot observed it). */
+   p_glUniform4f(u_col, 0.0f, 0.0f, 1.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.6f, 0.6f, false);
+
+   /* 4. Read-only world fullscreen quad (GL_LESS, depthMask=FALSE) at z=1.0 (depth 1.0)
+    * must fail everywhere. */
+   p_glDepthMask(GL_FALSE);
+   p_glUniform4f(u_col, 1.0f, 1.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 1.0f, 1.0f, false);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t left[4], right[4];
+   eft_read_img_px(img, 4, 8, left);
+   eft_read_img_px(img, 12, 8, right);
+   CHECK(near(left, 0, 255, 0),
+         "eft depth-write+less left: %u,%u,%u want 0,255,0", left[0], left[1], left[2]);
+   CHECK(near(right, 255, 0, 0),
+         "eft depth-write+less right: %u,%u,%u want 255,0,0", right[0], right[1], right[2]);
+
+   /* 5. Read-only world quad (render_passes_environment pattern): clear depth=1.0,
+    * geometry on left at z=-0.4 (green), world quad fullscreen at z=0.9 (blue, GL_LESS,
+    * depthMask=FALSE) -> left stays green, sky right becomes blue; then z=1.0 red fails all. */
+   p_glDepthMask(GL_TRUE);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+   p_glUniform4f(u_col, 0.0f, 1.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 0.0f, -0.4f, -0.4f, false);
+   p_glDepthMask(GL_FALSE);
+   p_glUniform4f(u_col, 0.0f, 0.0f, 1.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.9f, 0.9f, false);
+   p_glUniform4f(u_col, 1.0f, 0.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 1.0f, 1.0f, false);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   eft_read_img_px(img, 4, 8, left);
+   eft_read_img_px(img, 12, 8, right);
+   CHECK(near(left, 0, 255, 0) && near(right, 0, 0, 255),
+         "eft world depth less: left=%u,%u,%u want 0,255,0 right=%u,%u,%u want 0,0,255",
+         left[0], left[1], left[2], right[0], right[1], right[2]);
+
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &img);
+   p_glDeleteTextures(1, &col);
+   p_glDeleteTextures(1, &dep);
+}
+
+static void
+eft_test_stencil(GLuint vbo)
+{
+   GLuint col = 0, dep = 0, img = 0, ssbo = 0;
+   GLuint fbo = eft_make_fbo(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT, &col, &dep);
+   p_glGenTextures(1, &img);
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   const uint8_t white[4] = {255, 255, 255, 255};
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+
+   const uint32_t zeros[6] = {0, 0, 0, 0, 0, 0};
+   p_glGenBuffers(1, &ssbo);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, GL_DYNAMIC_COPY);
+
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "void main() { gl_Position = vec4(a_pos, 1.0); }\n";
+   const char *fill_fs = "#version 430 core\n"
+      "out vec4 o_col;\n"
+      "void main() { o_col = vec4(0.0, 0.0, 0.0, 1.0); }\n";
+   const char *st_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "layout(std430, binding=0) buffer Counts { uint c[6]; };\n"
+      "uniform int u_slot;\n"
+      "uniform vec4 u_col;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  if (u_slot == 0) imageStore(u_img, ivec2(gl_FragCoord.xy), u_col);\n"
+      "  atomicAdd(c[u_slot], 1u);\n"
+      "  o_col = u_col;\n"
+      "}\n";
+   GLuint fill_prog = link_program(vs, fill_fs, "eft stencil fill");
+   GLuint st_prog = link_program(vs, st_fs, "eft stencil gate");
+   GLint u_slot = p_glGetUniformLocation(st_prog, "u_slot");
+   GLint u_col = p_glGetUniformLocation(st_prog, "u_col");
+
+   p_glViewport(0, 0, 16, 16);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glFrontFace(GL_CCW);
+   p_glStencilMask(0xff);
+   p_glClearStencil(0x10);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+
+   /* Paint left 6 columns (x in [-1.0, -0.25] => 6*16 = 96 px) stencil = 0x25;
+    * right 10 columns (10*16 = 160 px) stay 0x10. Asymmetric sizes ensure
+    * swapping front/back faces or reversing GL_LESS fails loudly. */
+   p_glStencilFunc(GL_ALWAYS, 0x25, 0xff);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   p_glUseProgram(fill_prog);
+   eft_draw_quad(vbo, -1.0f, -0.25f, 0.0f, 0.0f, false);
+
+   /* Read-only stencil tests guarding imageStore + SSBO atomicAdd. */
+   p_glStencilMask(0x00);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glBindImageTexture(0, img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glUseProgram(st_prog);
+
+   /* (a) GL_EQUAL with mask 0x0f and ref 0x05 -> passes left 96 px (0x25&0xf==5), fails right 160 px. */
+   p_glStencilFunc(GL_EQUAL, 0x05, 0x0f);
+   p_glUniform1i(u_slot, 0);
+   p_glUniform4f(u_col, 0.0f, 1.0f, 0.0f, 1.0f);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+
+   /* (b) GL_LESS direction: (ref & mask) < (buf & mask). ref=0x18: left 0x18<0x25 (96 px) PASS, right FAIL. */
+   p_glStencilFunc(GL_LESS, 0x18, 0xff);
+   p_glUniform1i(u_slot, 1);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+
+   /* (c) Two-sided stencil with same ref/mask and differing funcs (single-pass gl_FrontFacing):
+    * front (CCW) = GL_EQUAL 0x25 -> left (96 px); back (CW) = GL_NOTEQUAL 0x25 -> right (160 px). */
+   p_glStencilFuncSeparate(GL_FRONT, GL_EQUAL, 0x25, 0xff);
+   p_glStencilFuncSeparate(GL_BACK, GL_NOTEQUAL, 0x25, 0xff);
+   p_glUniform1i(u_slot, 2);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+   p_glUniform1i(u_slot, 3);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, true);
+
+   /* (d) Two-sided stencil with differing refs (split_faces path):
+    * front (CCW) = GL_EQUAL 0x25 -> left (96 px); back (CW) = GL_EQUAL 0x10 -> right (160 px). */
+   p_glStencilFuncSeparate(GL_FRONT, GL_EQUAL, 0x25, 0xff);
+   p_glStencilFuncSeparate(GL_BACK, GL_EQUAL, 0x10, 0xff);
+   p_glUniform1i(u_slot, 4);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+   p_glUniform1i(u_slot, 5);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, true);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                     GL_SHADER_STORAGE_BARRIER_BIT |
+                     GL_TEXTURE_UPDATE_BARRIER_BIT |
+                     GL_BUFFER_UPDATE_BARRIER_BIT);
+
+   uint8_t left[4], right[4];
+   eft_read_img_px(img, 2, 8, left);
+   eft_read_img_px(img, 12, 8, right);
+   uint32_t counts[6] = {0, 0, 0, 0, 0, 0};
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(counts), counts);
+   CHECK(near(left, 0, 255, 0) && near(right, 255, 255, 255),
+         "eft stencil equal image: left=%u,%u,%u want 0,255,0 right=%u,%u,%u want 255,255,255",
+         left[0], left[1], left[2], right[0], right[1], right[2]);
+   CHECK(counts[0] == 96 && counts[1] == 96 && counts[2] == 96 &&
+         counts[3] == 160 && counts[4] == 96 && counts[5] == 160,
+         "eft stencil ssbo counts: got %u,%u,%u,%u,%u,%u want 96,96,96,160,96,160",
+         counts[0], counts[1], counts[2], counts[3], counts[4], counts[5]);
+
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(fill_prog);
+   p_glDeleteProgram(st_prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteTextures(1, &img);
+   p_glDeleteTextures(1, &col);
+   p_glDeleteTextures(1, &dep);
+}
+
+static void
+eft_test_same_draw_overdraw_and_nested(GLuint vbo)
+{
+   GLuint col = 0, dep = 0, r8_img = 0, ssbo = 0;
+   GLuint fbo = eft_make_fbo(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT, &col, &dep);
+   p_glGenTextures(1, &r8_img);
+   p_glBindTexture(GL_TEXTURE_2D, r8_img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R8, 16, 16);
+   const uint8_t zero_r = 0;
+   p_glClearTexImage(r8_img, 0, GL_RED, GL_UNSIGNED_BYTE, &zero_r);
+
+   const uint32_t zeros[4] = {0, 0, 0, 0};
+   p_glGenBuffers(1, &ssbo);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, GL_DYNAMIC_COPY);
+
+   /* Consumed atomic return inside nested if/for + packed sub-word r8 imageStore. */
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "flat out int v_inst;\n"
+      "void main() {\n"
+      "  v_inst = gl_InstanceID;\n"
+      "  float z = (gl_InstanceID == 0) ? a_pos.z : 0.4;\n"
+      "  gl_Position = vec4(a_pos.xy, z, 1.0);\n"
+      "}\n";
+   const char *fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r8, binding=0) uniform writeonly image2D u_r8;\n"
+      "layout(std430, binding=0) buffer Data { uint count; uint sum; uint inst_count; uint pad; };\n"
+      "uniform int u_mode;\n"
+      "flat in int v_inst;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  if (u_mode == 0) {\n"
+      "    uint acc = 0u;\n"
+      "    for (int i = 0; i < 2; ++i) {\n"
+      "      if (i == 0) {\n"
+      "        uint prev = atomicAdd(count, 1u);\n"
+      "        acc += prev + 1u;\n"
+      "      }\n"
+      "    }\n"
+      "    if (acc > 0u) atomicAdd(sum, 1u);\n"
+      "    imageStore(u_r8, ivec2(gl_FragCoord.xy), vec4(gl_FragCoord.z < 0.5 ? 0.8 : 0.2, 0.0, 0.0, 1.0));\n"
+      "  } else {\n"
+      "    atomicAdd(inst_count, 1u);\n"
+      "    imageStore(u_r8, ivec2(gl_FragCoord.xy), vec4(v_inst == 0 ? 0.8 : 0.2, 0.0, 0.0, 1.0));\n"
+      "  }\n"
+      "  o_col = vec4(0.0, 1.0, 0.0, 1.0);\n"
+      "}\n";
+   GLuint prog = link_program(vs, fs, "eft same-draw overdraw");
+   GLint u_mode = p_glGetUniformLocation(prog, "u_mode");
+
+   p_glViewport(0, 0, 16, 16);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDepthMask(GL_TRUE);
+   p_glClearDepth(1.0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glBindImageTexture(0, r8_img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R8);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, ssbo);
+   p_glUseProgram(prog);
+
+   /* 1. Single GL_TRIANGLES draw with two overlapping quads on left half (128 px):
+    * near quad (z=-0.4 -> 0.3) followed by far quad (z=+0.4 -> 0.7).
+    * Primitive-ordered snapshot must reject the far quad (count==128, sum==128, r8==204). */
+   const float two_quads[12 * 3] = {
+      -1.0f, -1.0f, -0.4f,  0.0f, -1.0f, -0.4f,  0.0f,  1.0f, -0.4f,
+      -1.0f, -1.0f, -0.4f,  0.0f,  1.0f, -0.4f, -1.0f,  1.0f, -0.4f,
+      -1.0f, -1.0f,  0.4f,  0.0f, -1.0f,  0.4f,  0.0f,  1.0f,  0.4f,
+      -1.0f, -1.0f,  0.4f,  0.0f,  1.0f,  0.4f, -1.0f,  1.0f,  0.4f,
+   };
+   p_glUniform1i(u_mode, 0);
+   p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(two_quads), two_quads, GL_STREAM_DRAW);
+   p_glDrawArrays(GL_TRIANGLES, 0, 12);
+
+   /* 2. Single instanced draw on right half (128 px): instance 0 at z=-0.4, instance 1 at z=+0.4.
+    * Instance 1 must be rejected (inst_count==128, r8==204). */
+   const float right_quad[6 * 3] = {
+       0.0f, -1.0f, -0.4f,  1.0f, -1.0f, -0.4f,  1.0f,  1.0f, -0.4f,
+       0.0f, -1.0f, -0.4f,  1.0f,  1.0f, -0.4f,  0.0f,  1.0f, -0.4f,
+   };
+   p_glUniform1i(u_mode, 1);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(right_quad), right_quad, GL_STREAM_DRAW);
+   p_glDrawArraysInstanced(GL_TRIANGLES, 0, 6, 2);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
+                     GL_SHADER_STORAGE_BARRIER_BIT |
+                     GL_TEXTURE_UPDATE_BARRIER_BIT |
+                     GL_BUFFER_UPDATE_BARRIER_BIT);
+
+   uint32_t data[4] = {0, 0, 0, 0};
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data), data);
+   uint8_t r8_buf[16 * 16];
+   memset(r8_buf, 0, sizeof(r8_buf));
+   p_glBindTexture(GL_TEXTURE_2D, r8_img);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, r8_buf);
+   const uint8_t left_r = r8_buf[8 * 16 + 4];
+   const uint8_t right_r = r8_buf[8 * 16 + 12];
+   CHECK(data[0] == 128 && data[1] == 128 && data[2] == 128,
+         "eft same-draw overdraw+nested atomic: got %u,%u,%u want 128,128,128",
+         data[0], data[1], data[2]);
+   CHECK(abs((int)left_r - 204) <= 2 && abs((int)right_r - 204) <= 2,
+         "eft packed r8 imageStore overdraw: left=%u right=%u want ~204",
+         left_r, right_r);
+
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteBuffers(1, &ssbo);
+   p_glDeleteTextures(1, &r8_img);
+   p_glDeleteTextures(1, &col);
+   p_glDeleteTextures(1, &dep);
+}
+
+static void
+eft_test_fragdepth_and_offset_clamp(GLuint vbo)
+{
+   void (*p_glPolygonOffsetClampEXT_local)(GLfloat, GLfloat, GLfloat) =
+      (void (*)(GLfloat, GLfloat, GLfloat))wink_get_proc_address("glPolygonOffsetClampEXT");
+   GLuint col = 0, dep = 0, img = 0;
+   GLuint fbo = eft_make_fbo(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT, &col, &dep);
+   p_glGenTextures(1, &img);
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   const uint8_t zero[4] = {0, 0, 0, 255};
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "void main() { gl_Position = vec4(a_pos, 1.0); }\n";
+   const char *fd_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  gl_FragDepth = 0.05;\n"
+      "  imageStore(u_img, ivec2(gl_FragCoord.xy), vec4(1.0, 0.0, 0.0, 1.0));\n"
+      "  o_col = vec4(1.0, 0.0, 0.0, 1.0);\n"
+      "}\n";
+   const char *oc_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  imageStore(u_img, ivec2(gl_FragCoord.xy), vec4(0.0, 1.0, 0.0, 1.0));\n"
+      "  o_col = vec4(0.0, 1.0, 0.0, 1.0);\n"
+      "}\n";
+   GLuint fd_prog = link_program(vs, fd_fs, "eft ignore fragdepth");
+   GLuint oc_prog = link_program(vs, oc_fs, "eft offset clamp");
+
+   /* 1. OpenGL 4.6 §15.2.4: gl_FragDepth=0.05 must be ignored when early_fragment_tests is set.
+    * Depth cleared to 0.3 (with glDepthMask(GL_TRUE) so glClear actually writes depth!);
+    * quad at z_ndc=+0.4 (raster depth 0.7 > 0.3) must fail GL_LESS even though gl_FragDepth=0.05 < 0.3. */
+   p_glViewport(0, 0, 16, 16);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDepthMask(GL_TRUE);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClearDepth(0.3);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glDepthMask(GL_FALSE);
+   p_glBindImageTexture(0, img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(fd_prog);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.4f, 0.4f, false);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t px_img[4], px_col[4];
+   eft_read_img_px(img, 8, 8, px_img);
+   p_glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_col);
+   CHECK(near(px_img, 0, 0, 0) && near(px_col, 0, 0, 0),
+         "eft ignore user gl_FragDepth: img=%u,%u,%u col=%u,%u,%u want 0,0,0",
+         px_img[0], px_img[1], px_img[2], px_col[0], px_col[1], px_col[2]);
+
+   /* 2. Finite polygon-offset clamp: units=-1e7 would pull z=0.5 to 0.0 unclamped,
+    * while clamp=-0.05 caps the offset at -0.05 -> biased depth = 0.45.
+    * 2a: stored=0.50 -> 0.45 < 0.50 -> BOTH color and imageStore must PASS.
+    * 2b: stored=0.42 -> 0.45 < 0.42 is false (unclamped 0.0 would pass!) -> BOTH must FAIL. */
+   if (p_glPolygonOffsetClampEXT_local) {
+      p_glDepthMask(GL_TRUE);
+      p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      p_glClearDepth(0.5);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glDepthMask(GL_FALSE);
+      p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+      p_glEnable(GL_POLYGON_OFFSET_FILL);
+      p_glPolygonOffsetClampEXT_local(0.0f, -10000000.0f, -0.05f);
+      p_glUseProgram(oc_prog);
+      eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+      p_glDisable(GL_POLYGON_OFFSET_FILL);
+      p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+      eft_read_img_px(img, 8, 8, px_img);
+      p_glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_col);
+      CHECK(near(px_img, 0, 255, 0) && near(px_col, 0, 255, 0),
+            "eft polygon-offset clamp pass: img=%u,%u,%u col=%u,%u,%u want 0,255,0",
+            px_img[0], px_img[1], px_img[2], px_col[0], px_col[1], px_col[2]);
+
+      p_glDepthMask(GL_TRUE);
+      p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      p_glClearDepth(0.42);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glDepthMask(GL_FALSE);
+      p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+      p_glEnable(GL_POLYGON_OFFSET_FILL);
+      p_glPolygonOffsetClampEXT_local(0.0f, -10000000.0f, -0.05f);
+      p_glUseProgram(oc_prog);
+      eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+      p_glDisable(GL_POLYGON_OFFSET_FILL);
+      p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+      eft_read_img_px(img, 8, 8, px_img);
+      p_glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px_col);
+      CHECK(near(px_img, 0, 0, 0) && near(px_col, 0, 0, 0),
+            "eft polygon-offset clamp cap: img=%u,%u,%u col=%u,%u,%u want 0,0,0",
+            px_img[0], px_img[1], px_img[2], px_col[0], px_col[1], px_col[2]);
+   }
+
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(fd_prog);
+   p_glDeleteProgram(oc_prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &img);
+   p_glDeleteTextures(1, &col);
+   p_glDeleteTextures(1, &dep);
+}
+
+static void
+eft_run_msaa_depth_resolve_check(GLuint ms_fbo, GLuint ss_fbo, GLuint ss_tex,
+                                 GLuint show_prog, double depth_val,
+                                 int want_r, const char *label)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, ms_fbo);
+   p_glViewport(0, 0, 4, 4);
+   p_glDepthMask(GL_TRUE);
+   p_glClearDepth(depth_val);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, ms_fbo);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, ss_fbo);
+   p_glBlitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, ss_tex);
+   p_glUseProgram(show_prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, want_r, 0, 0), "%s: read %u,%u,%u want %d,0,0",
+         label, px[0], px[1], px[2], want_r);
+}
+
+/* Verifies the D24 quantization probe (single-sample depth_resolve_layout) and
+ * 4-sample D32F MSAA depth resolve (msaa_depth_layout) do not stomp each other
+ * in either ordering across multiple resolves. */
+static void
+eft_test_msaa_resolve_ordering(GLuint vbo)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *show = "#version 150 core\n"
+      "uniform sampler2D depth; out vec4 color;\n"
+      "void main() { color=vec4(texelFetch(depth,ivec2(1,1),0).r,0,0,1); }\n";
+   GLuint show_prog = link_program(vs, show, "eft msaa resolve show");
+   GLuint fbos[2] = {0, 0}, texs[2] = {0, 0};
+   const GLenum none = GL_NONE;
+   p_glGenTextures(2, texs);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texs[0]);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4,
+                               GL_DEPTH_COMPONENT32F, 4, 4, GL_TRUE);
+   p_glBindTexture(GL_TEXTURE_2D, texs[1]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, 4, 4);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                            GL_TEXTURE_2D_MULTISAMPLE, texs[0], 0);
+   p_glDrawBuffers(1, &none);
+   p_glReadBuffer(GL_NONE);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                            GL_TEXTURE_2D, texs[1], 0);
+   p_glDrawBuffers(1, &none);
+   p_glReadBuffer(GL_NONE);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+   /* Ordering A: D24 early-test draw -> 4x D32F resolve -> second 4x D32F resolve. */
+   eft_test_depth_equal(vbo, GL_DEPTH_COMPONENT24, GL_DEPTH_ATTACHMENT, "d24-before-msaa");
+   eft_run_msaa_depth_resolve_check(fbos[0], fbos[1], texs[1], show_prog,
+                                    0.25, 64, "eft msaa after d24 (1st)");
+   eft_run_msaa_depth_resolve_check(fbos[0], fbos[1], texs[1], show_prog,
+                                    0.75, 191, "eft msaa after d24 (2nd)");
+
+   /* Ordering B: 4x D32F resolve -> D24S8 early-test draw -> second 4x D32F resolve. */
+   eft_run_msaa_depth_resolve_check(fbos[0], fbos[1], texs[1], show_prog,
+                                    0.25, 64, "eft msaa before d24s8");
+   eft_test_depth_equal(vbo, GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT, "d24s8-between-msaa");
+   eft_run_msaa_depth_resolve_check(fbos[0], fbos[1], texs[1], show_prog,
+                                    0.75, 191, "eft msaa after d24s8");
+
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(show_prog);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(2, texs);
+}
+
+static void
+eft_test_indexed_wide_points(GLuint vbo)
+{
+   void (*p_glPointSize_local)(GLfloat) =
+      (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   CHECK(p_glPointSize_local != NULL, "eft indexed wide points: missing glPointSize");
+   if (!p_glPointSize_local)
+      return;
+   GLuint col = 0, dep = 0, img = 0, ebo = 0;
+   GLuint fbo = eft_make_fbo(GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT, &col, &dep);
+   p_glGenTextures(1, &img);
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   const uint8_t zero[4] = {0, 0, 0, 255};
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "out vec4 v_col;\n"
+      "void main() {\n"
+      "  v_col = a_pos.z < 0.0 ? vec4(0.0, 1.0, 0.0, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);\n"
+      "  gl_Position = vec4(a_pos, 1.0);\n"
+      "}\n";
+   const char *fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "in vec4 v_col;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  imageStore(u_img, ivec2(gl_FragCoord.xy), v_col);\n"
+      "  o_col = v_col;\n"
+      "}\n";
+   GLuint prog = link_program(vs, fs, "eft indexed wide points");
+
+   /* 10 indexed wide points at center: point 0 is near (green), points 1..9 are
+    * far (red). Exercises count >= 9 under serial_early (must not overrun the
+    * 6-vertex point_expand corner buffer) plus count == 2 at (0.5, 0.5) (must
+    * emit both points rather than 0 primitives). */
+   const float verts[4 * 3] = {
+      0.0f, 0.0f, -0.6f,   /* idx 0: near green at center (8,8) */
+      0.0f, 0.0f,  0.2f,   /* idx 1: far red at center (8,8) */
+      0.5f, 0.5f, -0.6f,   /* idx 2: near green at (12,12) */
+      0.5f, 0.5f,  0.2f,   /* idx 3: far red at (12,12) */
+   };
+   const uint16_t indices[12] = {
+      0, 1, 1, 1, 1, 1, 1, 1, 1, 1,  /* 10 indexed points at center */
+      2, 3,                           /* 2 indexed points at (12,12) */
+   };
+   p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
+   p_glGenBuffers(1, &ebo);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STREAM_DRAW);
+
+   p_glViewport(0, 0, 16, 16);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDepthMask(GL_TRUE);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClearDepth(1.0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+   p_glBindImageTexture(0, img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(prog);
+   p_glPointSize_local(6.0f);
+   p_glDrawElements(GL_POINTS, 10, GL_UNSIGNED_SHORT, (const void *)0);
+   p_glDrawElements(GL_POINTS, 2, GL_UNSIGNED_SHORT,
+                    (const void *)(10 * sizeof(uint16_t)));
+   p_glPointSize_local(1.0f);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t img_c[4], col_c[4], img_q[4], col_q[4];
+   eft_read_img_px(img, 8, 8, img_c);
+   p_glReadPixels(8, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, col_c);
+   eft_read_img_px(img, 12, 12, img_q);
+   p_glReadPixels(12, 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, col_q);
+   CHECK(near(img_c, 0, 255, 0) && near(col_c, 0, 255, 0) &&
+         near(img_q, 0, 255, 0) && near(col_q, 0, 255, 0),
+         "eft indexed wide points: c_img=%u,%u,%u c_col=%u,%u,%u q_img=%u,%u,%u q_col=%u,%u,%u want 0,255,0",
+         img_c[0], img_c[1], img_c[2], col_c[0], col_c[1], col_c[2],
+         img_q[0], img_q[1], img_q[2], col_q[0], col_q[1], col_q[2]);
+
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &ebo);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &img);
+   p_glDeleteTextures(1, &col);
+   p_glDeleteTextures(1, &dep);
+}
+
+static void
+eft_test_msaa_cross_face_stencil(GLuint vbo)
+{
+   void (*p_glCullFace_local)(GLenum) =
+      (void (*)(GLenum))wink_get_proc_address("glCullFace");
+   void (*p_glStencilMaskSeparate_local)(GLenum, GLuint) =
+      (void (*)(GLenum, GLuint))wink_get_proc_address("glStencilMaskSeparate");
+   CHECK(p_glCullFace_local != NULL && p_glStencilMaskSeparate_local != NULL,
+         "eft msaa cross-face stencil: missing glCullFace or glStencilMaskSeparate");
+   if (!p_glCullFace_local || !p_glStencilMaskSeparate_local)
+      return;
+   GLuint fbo = 0, ms_col = 0, ms_ds = 0, img = 0;
+   p_glGenTextures(1, &ms_col);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, ms_col);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 16, 16, GL_TRUE);
+   p_glGenTextures(1, &ms_ds);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, ms_ds);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH24_STENCIL8, 16, 16, GL_TRUE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                            GL_TEXTURE_2D_MULTISAMPLE, ms_col, 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                            GL_TEXTURE_2D_MULTISAMPLE, ms_ds, 0);
+   p_glGenTextures(1, &img);
+   p_glBindTexture(GL_TEXTURE_2D, img);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 16, 16);
+   const uint8_t zero[4] = {0, 0, 0, 255};
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+
+   const char *vs = "#version 430 core\n"
+      "layout(location=0) in vec3 a_pos;\n"
+      "void main() { gl_Position = vec4(a_pos, 1.0); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(rgba8, binding=0) uniform writeonly image2D u_img;\n"
+      "out vec4 o_col;\n"
+      "void main() {\n"
+      "  imageStore(u_img, ivec2(gl_FragCoord.xy), vec4(1.0, 0.0, 0.0, 1.0));\n"
+      "  o_col = vec4(1.0, 0.0, 0.0, 1.0);\n"
+      "}\n";
+   GLuint prog = link_program(vs, fs, "eft msaa cross-face stencil");
+
+   p_glViewport(0, 0, 16, 16);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glStencilMask(0xff);
+   p_glClearStencil(0);
+   p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   p_glBindImageTexture(0, img, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA8);
+   p_glUseProgram(prog);
+
+   /* 1. Cross-face mask/op combination on 4x MSAA: front has writemask=0xff
+    * with ops=KEEP, back has writemask=0x00 with zpass=REPLACE, and back faces
+    * are culled. Key builder and draw path must agree (no MSAA snapshot copy
+    * or multisample view mismatch; webgpu_errors == 0). */
+   p_glEnable(GL_CULL_FACE);
+   p_glCullFace_local(GL_BACK);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFuncSeparate(GL_FRONT, GL_EQUAL, 1, 0xff);
+   p_glStencilFuncSeparate(GL_BACK, GL_EQUAL, 1, 0xff);
+   p_glStencilMaskSeparate_local(GL_FRONT, 0xff);
+   p_glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glStencilMaskSeparate_local(GL_BACK, 0x00);
+   p_glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_REPLACE);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+
+   /* 2. Zero-copy read-only 4x MSAA stencil gating still suppresses imageStore
+    * when both faces have KEEP ops and stencil is 0 != 1. */
+   p_glClearTexImage(img, 0, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+   p_glStencilMaskSeparate_local(GL_FRONT, 0x00);
+   p_glStencilOpSeparate(GL_FRONT_AND_BACK, GL_KEEP, GL_KEEP, GL_KEEP);
+   eft_draw_quad(vbo, -1.0f, 1.0f, 0.0f, 0.0f, false);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+
+   uint8_t px[4];
+   eft_read_img_px(img, 8, 8, px);
+   CHECK(near(px, 0, 0, 0),
+         "eft msaa read-only stencil gate: img=%u,%u,%u want 0,0,0",
+         px[0], px[1], px[2]);
+
+   p_glDisable(GL_CULL_FACE);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glStencilMask(0xff);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &img);
+   p_glDeleteTextures(1, &ms_col);
+   p_glDeleteTextures(1, &ms_ds);
+}
+
+static void
+early_fragment_tests(void)
+{
+   GLuint vao = 0, vbo = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &vbo);
+   p_glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   p_glEnableVertexAttribArray(0);
+   p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), NULL);
+
+   eft_test_msaa_resolve_ordering(vbo);
+   eft_test_depth_equal(vbo, GL_DEPTH_COMPONENT32F, GL_DEPTH_ATTACHMENT, "d32f");
+   eft_test_depth_equal(vbo, GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL_ATTACHMENT, "d24s8");
+   eft_test_depth_equal(vbo, GL_DEPTH_COMPONENT16, GL_DEPTH_ATTACHMENT, "d16");
+   eft_test_depth_less_and_write(vbo);
+   eft_test_stencil(vbo);
+   eft_test_same_draw_overdraw_and_nested(vbo);
+   eft_test_fragdepth_and_offset_clamp(vbo);
+   eft_test_indexed_wide_points(vbo);
+   eft_test_msaa_cross_face_stencil(vbo);
+
+   p_glDisable(GL_STENCIL_TEST);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glStencilMask(0xff);
+   p_glStencilFunc(GL_ALWAYS, 0, 0xff);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+   p_glBindVertexArray(0);
+   p_glDeleteBuffers(1, &vbo);
+   p_glDeleteVertexArrays(1, &vao);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "early_fragment_tests: err=0x%x lost=%d",
+         p_glGetError(), wink_device_lost());
 }
 
 extern uint64_t gex_wgpu_view_conversions;
@@ -7078,6 +7989,7 @@ exercise(const char *label, int api, wink_surface *surface)
          gs_chunking_and_oom_guard();
          multimip_image_aliases();
          signed_deref_atomics();
+         early_fragment_tests();
       }
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
