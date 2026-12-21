@@ -3375,6 +3375,23 @@ eft_test_stencil(GLuint vbo)
    p_glDeleteTextures(1, &dep);
 }
 
+/* Every triangle of both quads must reach the texture, including
+ * primitives recorded after a depth snapshot or a batch boundary. */
+static void
+eft_check_packed_quads(GLuint image, int right)
+{
+   uint8_t texels[16 * 16] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, image);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, texels);
+   unsigned mismatches = 0;
+   for (unsigned i = 0; i < sizeof(texels); ++i) {
+      const int expected = i % 16 < 8 ? 204 : right;
+      mismatches += abs((int)texels[i] - expected) > 2;
+   }
+   CHECK(!mismatches, "eft packed quads: %u incorrect texels, want ~204 and ~%d",
+         mismatches, right);
+}
+
 static void
 eft_test_same_draw_overdraw_and_nested(GLuint vbo)
 {
@@ -3490,18 +3507,10 @@ eft_test_same_draw_overdraw_and_nested(GLuint vbo)
    uint32_t data[4] = {0, 0, 0, 0};
    p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, ssbo);
    p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data), data);
-   uint8_t r8_buf[16 * 16];
-   memset(r8_buf, 0, sizeof(r8_buf));
-   p_glBindTexture(GL_TEXTURE_2D, r8_img);
-   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_UNSIGNED_BYTE, r8_buf);
-   const uint8_t left_r = r8_buf[8 * 16 + 4];
-   const uint8_t right_r = r8_buf[8 * 16 + 12];
    CHECK(data[0] == 128 && data[1] == 128 && data[2] == 128,
          "eft same-draw overdraw+nested atomic: got %u,%u,%u want 128,128,128",
          data[0], data[1], data[2]);
-   CHECK(abs((int)left_r - 204) <= 2 && abs((int)right_r - 204) <= 2,
-         "eft packed r8 imageStore overdraw: left=%u right=%u want ~204",
-         left_r, right_r);
+   eft_check_packed_quads(r8_img, 204);
 
    /* Each triangle and instance needs a fresh depth snapshot. No single
     * command encoder can hold this many passes. The first batch must
@@ -3523,10 +3532,11 @@ eft_test_same_draw_overdraw_and_nested(GLuint vbo)
    p_glUniform1i(p_glGetUniformLocation(prog, "u_last"), INSTANCES - 1);
    p_glDrawArraysInstanced(GL_TRIANGLES, 0, 6, INSTANCES);
    p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT |
-                     GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+                     GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
    p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(data), data);
    CHECK(data[2] == 384 && data[3] == 128 * (INSTANCES - 1),
          "eft ordered batches: %u writes, instance sum %u", data[2], data[3]);
+   eft_check_packed_quads(r8_img, 51);
    uint8_t px[4] = {0};
    p_glReadPixels(12, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
    CHECK(near(px, 255, 0, 0), "eft ordered batches: missing last instance");

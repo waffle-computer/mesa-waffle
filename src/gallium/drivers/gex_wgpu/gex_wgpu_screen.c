@@ -2729,6 +2729,20 @@ struct gex_wgpu_image_aliases {
    unsigned count;
 };
 
+struct gex_wgpu_packed_copy {
+   struct pipe_resource *resource;
+   WGPUBuffer buffer;
+   uint32_t level;
+   uint32_t first_layer;
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t row_bytes;
+   /* Where this view's slices start in the resource's packed buffer, which
+    * holds every layer of the level. */
+   uint64_t buffer_offset;
+};
+
 struct gex_wgpu_context {
    struct pipe_context base;   /* first: a pipe_context is cast to this */
    bool failed;
@@ -3108,25 +3122,8 @@ struct gex_wgpu_context {
     * textures when it ends -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. A
     * texture copy cannot be recorded inside a render pass, so the copy is
     * deferred to the one place every pass closes through. */
-   struct {
-      struct pipe_resource *resource;
-      WGPUBuffer buffer;
-      uint32_t level;
-      uint32_t first_layer;
-      uint32_t width;
-      uint32_t height;
-      uint32_t layers;
-      uint32_t row_bytes;
-      /* Where this view's slices start in the resource's packed buffer, which
-       * holds every layer of the level. */
-      uint64_t buffer_offset;
-      /* Not GEX_WGPU_MAX_SHADER_IMAGES: the bound is per *pass*, not per
-       * draw, and the entries are keyed by level and first layer as well as
-       * by buffer -- so one pass that rebinds an image at several levels
-       * needs more than there are image units. Overflowing does not fail, it
-       * leaves an image's bytes uncopied, which is a wrong picture with one
-       * line in the log. */
-   } packed_copies[64];
+   /* One pass can bind several levels and layer ranges per image unit. */
+   struct gex_wgpu_packed_copy packed_copies[64];
    unsigned packed_copy_count;
    /* Monotonic counter bumped every time gex_wgpu_flush_packed_images clears
     * packed_copies[], so a rollback mark saved before a mid-draw flush knows
@@ -45245,15 +45242,14 @@ gex_wgpu_unwind_packed_copies(struct gex_wgpu_context *ctx,
    gex_wgpu_discard_packed_copies(ctx, target);
 }
 
-/* Give a packed shader image somewhere to put its texels, and when writable
- * remember that the pass owes the texture a copy -- see
- * GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. */
+/* The caller owns the copy description until it knows which pass will
+ * write the last texel. Buffer images write directly and need no copy. */
 static WGPUBuffer
-gex_wgpu_packed_image_bind_access(struct gex_wgpu_context *ctx,
-                                  const struct pipe_image_view *iv,
-                                  enum pipe_format format, bool seed,
-                                  bool write, uint64_t *size_out,
-                                  uint64_t *offset_out)
+gex_wgpu_prepare_packed_image(struct gex_wgpu_context *ctx,
+                               const struct pipe_image_view *iv,
+                               enum pipe_format format, bool seed,
+                               struct gex_wgpu_packed_copy *write,
+                               uint64_t *size_out, uint64_t *offset_out)
 {
    if (offset_out)
       *offset_out = 0;
@@ -45329,15 +45325,31 @@ gex_wgpu_packed_image_bind_access(struct gex_wgpu_context *ctx,
 
    if (size_out) *size_out = slice_bytes * layers;
    if (offset_out) *offset_out = buffer_offset;
-   if (!write)
-      return buffer;
+   if (write) {
+      *write = (struct gex_wgpu_packed_copy) {
+         .resource = resource,
+         .buffer = buffer,
+         .level = level,
+         .first_layer = iv->u.tex.first_layer,
+         .width = extent.width,
+         .height = extent.height,
+         .layers = layers,
+         .row_bytes = extent.row_bytes,
+         .buffer_offset = buffer_offset,
+      };
+   }
+   return buffer;
+}
 
+static void
+gex_wgpu_queue_packed_copy(struct gex_wgpu_context *ctx,
+                           const struct gex_wgpu_packed_copy *copy)
+{
    for (unsigned i = 0; i < ctx->packed_copy_count; ++i) {
-      if (ctx->packed_copies[i].buffer == buffer &&
-          ctx->packed_copies[i].level == level &&
-          ctx->packed_copies[i].first_layer == iv->u.tex.first_layer &&
-          ctx->packed_copies[i].layers == layers)
-         return buffer;
+      const struct gex_wgpu_packed_copy *queued = &ctx->packed_copies[i];
+      if (queued->buffer == copy->buffer && queued->level == copy->level &&
+          queued->first_layer == copy->first_layer && queued->layers == copy->layers)
+         return;
    }
    if (ctx->packed_copy_count >= ARRAY_SIZE(ctx->packed_copies)) {
       static bool said;
@@ -45347,24 +45359,27 @@ gex_wgpu_packed_image_bind_access(struct gex_wgpu_context *ctx,
                  "pass; the rest are not copied back\n",
                  (unsigned)ARRAY_SIZE(ctx->packed_copies));
       }
-      return buffer;
+      return;
    }
-   const unsigned at = ctx->packed_copy_count++;
-   /* A *reference*, not a bare pointer. The copy outlives the draw that asked
-    * for it -- a texture copy cannot be recorded inside a render pass, so it
-    * waits for the pass to close -- and the thing that normally keeps the
-    * resource alive until then is the batch, which the draw touches at its
-    * *end*. */
-   ctx->packed_copies[at].resource = NULL;
-   pipe_resource_reference(&ctx->packed_copies[at].resource, resource);
-   ctx->packed_copies[at].buffer = buffer;
-   ctx->packed_copies[at].level = level;
-   ctx->packed_copies[at].first_layer = iv->u.tex.first_layer;
-   ctx->packed_copies[at].width = extent.width;
-   ctx->packed_copies[at].height = extent.height;
-   ctx->packed_copies[at].layers = layers;
-   ctx->packed_copies[at].row_bytes = extent.row_bytes;
-   ctx->packed_copies[at].buffer_offset = buffer_offset;
+   /* The pass can outlive the binding. */
+   struct gex_wgpu_packed_copy *queued = &ctx->packed_copies[ctx->packed_copy_count++];
+   *queued = *copy;
+   queued->resource = NULL;
+   pipe_resource_reference(&queued->resource, copy->resource);
+}
+
+static WGPUBuffer
+gex_wgpu_packed_image_bind_access(struct gex_wgpu_context *ctx,
+                                  const struct pipe_image_view *iv,
+                                  enum pipe_format format, bool seed,
+                                  bool write, uint64_t *size_out,
+                                  uint64_t *offset_out)
+{
+   struct gex_wgpu_packed_copy copy;
+   WGPUBuffer buffer = gex_wgpu_prepare_packed_image(
+      ctx, iv, format, seed, write ? &copy : NULL, size_out, offset_out);
+   if (buffer && write && iv->resource->target != PIPE_BUFFER)
+      gex_wgpu_queue_packed_copy(ctx, &copy);
    return buffer;
 }
 
@@ -46343,8 +46358,10 @@ gex_wgpu_record_image_alias(struct gex_wgpu_image_aliases *writes,
 }
 
 static void
-gex_wgpu_commit_render_aliases(struct gex_wgpu_context *ctx,
-                               const struct gex_wgpu_image_aliases *writes)
+gex_wgpu_commit_fragment_writes(struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_image_aliases *writes,
+                                 const struct gex_wgpu_packed_copy *copies,
+                                 unsigned count)
 {
    for (unsigned i = 0; i < writes->count; ++i) {
       gex_wgpu_record_image_alias(&ctx->render_aliases,
@@ -46354,6 +46371,10 @@ gex_wgpu_commit_render_aliases(struct gex_wgpu_context *ctx,
                                   writes->copies[i].first_layer,
                                   writes->copies[i].layers, true);
    }
+   /* All ordered primitives share the buffers. Only the last pass owes
+    * a copy, even if earlier passes submitted for a snapshot. */
+   for (unsigned i = 0; i < count; ++i)
+      gex_wgpu_queue_packed_copy(ctx, &copies[i]);
 }
 
 static void
@@ -55153,10 +55174,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Both stages put views here now, so it is sized for two. */
    WGPUTextureView image_views[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned image_view_count = 0;
-   /* Writable fragment image aliases stay draw-local until a render pass
-    * actually records the draw, so dropped draws leave ctx->render_aliases
-    * untouched. */
+   /* Borrow the image bindings until a pass actually records the draw. */
    struct gex_wgpu_image_aliases draw_aliases = {0};
+   struct gex_wgpu_packed_copy draw_copies[GEX_WGPU_MAX_SHADER_IMAGES];
+   unsigned draw_copy_count = 0;
 #define GEX_DRAW_DROP_VIEWS()                                                 \
    do {                                                                       \
       gex_wgpu_release_image_views(image_views, &image_view_count);           \
@@ -55772,10 +55793,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             buffer = gex_wgpu_packed_image_scratch(ctx);
             size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
          } else {
-            buffer = gex_wgpu_packed_image_bind_access(
-               ctx, iv, ctx->fs->packed_image_formats[i],
-               ctx->fs->packed_image_read[i],
-               ctx->fs->packed_image_write[i], &size, &data_offset);
+            const bool write = ctx->fs->packed_image_write[i];
+            buffer = gex_wgpu_prepare_packed_image(
+               ctx, iv, ctx->fs->packed_image_formats[i], ctx->fs->packed_image_read[i],
+               write ? &draw_copies[draw_copy_count] : NULL, &size, &data_offset);
+            if (buffer && write && iv->resource->target != PIPE_BUFFER)
+               ++draw_copy_count;
          }
          if (!buffer || !header) {
             static bool said;
@@ -56435,8 +56458,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          GEX_SET_CALL(GEX_SET_DRAW);
          GEX_SET_MARK(GEX_SET_DRAW);
          const int64_t t_end_start = gex_timing ? gex_wgpu_clock() : 0;
-         if (draw_aliases.count)
-            gex_wgpu_commit_render_aliases(ctx, &draw_aliases);
+         const unsigned copies = ordered + 1 == ordered_draws ? draw_copy_count : 0;
+         if (draw_aliases.count || copies)
+            gex_wgpu_commit_fragment_writes(ctx, &draw_aliases, draw_copies, copies);
          /* Left open for the next draw. Whatever stops recording -- a different
           * framebuffer, a clear, a map, the submit -- closes it. */
          if (counting) {
