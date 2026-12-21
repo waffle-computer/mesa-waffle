@@ -7347,6 +7347,105 @@ mip_border_filtering_target(unsigned shape)
    p_glBindVertexArray(0); p_glDeleteVertexArrays(1, &vao);
 }
 
+/* Level one has a vertical step. Turning the footprint changes the
+ * filtered value there even when both directions choose the same mip. */
+static void
+border_mip_chain(GLuint name, bool depth)
+{
+   p_glBindTexture(GL_TEXTURE_2D, name);
+   for (unsigned level = 0; level <= 6; ++level) {
+      const unsigned size = 64 >> level;
+      uint16_t z[64 * 64];
+      uint8_t red[64 * 64];
+      const uint8_t flat = level == 0 ? 64 : 192;
+      for (unsigned i = 0; i < size * size; ++i) {
+         const bool right = i % size >= size / 2;
+         z[i] = right ? UINT16_MAX : 0;
+         const uint8_t step = right ? 255 : 0;
+         red[i] = level == 1 ? step : flat;
+      }
+      if (level == 0) {
+         /* At a single bright texel a new, full-weight center tap would
+          * cause a visible jump as the aspect ratio crosses two. */
+         memset(red, 0, size);
+         red[size / 2] = 255;
+      }
+      if (depth)
+         p_glTexImage2D(GL_TEXTURE_2D, level, GL_DEPTH_COMPONENT16, size, size,
+                       0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, z);
+      else
+         p_glTexImage2D(GL_TEXTURE_2D, level, GL_R8, size, size,
+                       0, GL_RED, GL_UNSIGNED_BYTE, red);
+   }
+}
+
+static void
+border_footprint(void)
+{
+   const char *vs = "#version 320 es\n"
+      "void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1);}";
+   const char *fs = "#version 320 es\nprecision highp float;"
+      "uniform highp sampler2D tex; uniform vec4 footprint; out vec4 color;"
+      "void main(){vec4 t=footprint/64.0;"
+      "color=textureGrad(tex,t.xy,vec2(t.z,0),vec2(0,t.w));}";
+   const GLuint prog = link_program(vs, fs, "border footprint");
+   GLuint vao, sampler, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glUseProgram(prog);
+   p_glUniform1i(p_glGetUniformLocation(prog, "tex"), 0);
+   const GLint footprint = p_glGetUniformLocation(prog, "footprint");
+   p_glGenTextures(2, textures);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   border_mip_chain(textures[0], false);
+   border_mip_chain(textures[1], true);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glGenSamplers(1, &sampler);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+   p_glBindSampler(0, sampler);
+
+   const struct { bool depth; float aniso, x, dx, dy; int red; } cases[] = {
+      {false, 1, 48, 4, 2, 192}, {false, 2, 48, 4, 2, 255},
+      {false, 2, 48, 4, 4, 192}, {false, 2, 31, 4, 2, 64},
+      {false, 2, 31, 2, 4, 0},   {false, 2, 64, 4, 2, 128},
+      {false, 2, 72, 4, 2, 0},   {true, 2, 32, 0.25f, 0.25f, 128},
+      {false, 2, 32, 0.25f, 0.25f, 64}, {true, 2, 32, 0.25f, 0.25f, 128},
+      {false, 1, 48, 4, 2, 192},
+   };
+   for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[cases[i].depth]);
+      p_glSamplerParameterf(sampler, GL_TEXTURE_MAX_ANISOTROPY_EXT, cases[i].aniso);
+      p_glUniform4f(footprint, cases[i].x, 32, cases[i].dx, cases[i].dy);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t pixel[4];
+      read_center(pixel, W, H);
+      CHECK(abs((int)pixel[0] - cases[i].red) <= 2,
+            "border footprint case %u: red %u expected %d", i, pixel[0], cases[i].red);
+   }
+   p_glSamplerParameterf(sampler, GL_TEXTURE_MAX_ANISOTROPY_EXT, 4);
+   const float widths[] = {2.0f - 1.0f/1024, 2.0f, 2.0f + 1.0f/1024};
+   for (unsigned i = 0; i < sizeof(widths)/sizeof(widths[0]); ++i) {
+      p_glUniform4f(footprint, 32.5f, 0.5f, widths[i], 1);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t pixel[4];
+      read_center(pixel, W, H);
+      CHECK(abs((int)pixel[0] - 128) <= 2,
+            "border footprint transition %u: red %u", i, pixel[0]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "border footprint context failed");
+   p_glBindSampler(0, 0);
+   p_glDeleteSamplers(1, &sampler);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 static void
 mip_border_filtering(void)
 {
@@ -8311,6 +8410,7 @@ exercise(const char *label, int api, wink_surface *surface)
       integer_mip_view_changes();
       texture_query_variants();
       mip_border_filtering();
+      border_footprint();
       framebuffer_fetch();
       external_image(ctx, surface);
    }
