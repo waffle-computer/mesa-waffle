@@ -64,6 +64,7 @@ note(const char *fmt, ...)
    X(GLboolean, IsSync, (GLsync))                                                \
    X(void, GetSynciv, (GLsync, GLenum, GLsizei, GLsizei *, GLint *))             \
    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                           \
+   X(void, ViewportArrayv, (GLuint, GLsizei, const GLfloat *))                   \
    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(void, ClearDepth, (GLdouble))                                               \
    X(void, ClearStencil, (GLint))                                                \
@@ -139,6 +140,7 @@ note(const char *fmt, ...)
    X(void, TexSubImage3D, (GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
    X(void, GenFramebuffers, (GLsizei, GLuint *))                                \
    X(void, BindFramebuffer, (GLenum, GLuint))                                   \
+   X(void, FramebufferTexture, (GLenum, GLenum, GLuint, GLint))                \
    X(void, FramebufferTexture2D, (GLenum, GLenum, GLenum, GLuint, GLint))       \
    X(void, FramebufferTextureLayer, (GLenum, GLenum, GLuint, GLint, GLint))    \
    X(GLenum, CheckFramebufferStatus, (GLenum))                                 \
@@ -2543,6 +2545,71 @@ link_tess_program(const char *vs_src, const char *tcs_src,
    p_glDeleteShader(te);
    p_glDeleteShader(f);
    return p;
+}
+
+/* Point 2 leaves the left viewport of layer 1 at its clear color.
+ * Point 4 revisits point 0's destination but covers only its first triangle. */
+static void
+gs_routed_strips(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main() { gl_Position = vec4(0,0,0,1); }\n";
+   const char *gs = "#version 430 core\n"
+      "layout(points) in; layout(triangle_strip, max_vertices=4) out;\n"
+      "out vec4 tint;\n"
+      "void main() {\n"
+      "  int id = gl_PrimitiveIDIn;\n"
+      "  if (id == 2) return;\n"
+      "  for (int i = 0; i < (id == 4 ? 3 : 4); ++i) {\n"
+      "    gl_ViewportIndex = id & 1; gl_Layer = (id >> 1) & 1;\n"
+      "    gl_Position = vec4(2 * (i & 1) - 1, 2 * (i >> 1) - 1, 0, 1);\n"
+      "    tint = vec4(id == 0, id >= 3, id & 1, 1);\n"
+      "    EmitVertex();\n"
+      "  }\n"
+      "  EndPrimitive();\n"
+      "}\n";
+   const char *fs = "#version 430 core\n"
+      "in vec4 tint; out vec4 color; void main() { color = tint; }\n";
+   GLuint prog = link_gs_program(vs, gs, fs, "routed geometry strips");
+   p_glUseProgram(prog);
+   GLuint vao, tex, fb;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &tex);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, tex);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, 16, 8, 2);
+   p_glGenFramebuffers(1, &fb);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "routed geometry framebuffer incomplete");
+   const GLfloat viewports[] = {0, 0, 8, 8, 8, 0, 8, 8};
+   p_glViewportArrayv(0, 2, viewports);
+   p_glClearColor(1, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_POINTS, 0, 5);
+
+   /* Sample opposite sides of each strip's diagonal. */
+   uint8_t pixels[2][8][16][4] = {0};
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+   const int expected[][3] = {
+      {0, 255, 0}, {255, 0, 0}, {0, 0, 255}, {0, 0, 255},
+      {255, 0, 255}, {255, 0, 255}, {0, 255, 255}, {0, 255, 255},
+   };
+   for (int i = 0; i < 8; ++i) {
+      const int layer = i / 4, viewport = (i / 2) % 2, pos = i % 2 ? 6 : 1;
+      const uint8_t *px = pixels[layer][pos][8 * viewport + pos];
+      CHECK(near(px, expected[i][0], expected[i][1], expected[i][2]),
+            "gs layer %d viewport %d triangle %d read %u,%u,%u",
+            layer, viewport, i % 2, px[0], px[1], px[2]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR, "routed geometry GL error");
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &fb);
+   p_glDeleteTextures(1, &tex);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
 }
 
 /* Keep the first and last primitive of every instance visible. The large
@@ -8288,6 +8355,7 @@ exercise(const char *label, int api, wink_surface *surface)
          compute_layer_aliases();
          r11g11b10_image_alias();
          emulated_compute_2d_dispatch();
+         gs_routed_strips();
          gs_chunking_and_oom_guard();
          multimip_image_aliases();
          signed_deref_atomics();

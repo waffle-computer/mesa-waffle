@@ -34967,6 +34967,43 @@ gex_wgpu_gs_stream_base(nir_builder *b, struct gex_wgpu_gs_lowering *state,
                        stream);
 }
 
+/* Only stream zero is rasterized. Keep its routing fields together after
+ * the index spans, so routing needs no readback of the vertex records. */
+static unsigned
+gex_wgpu_gs_route_words(const struct gex_wgpu_gs *gs)
+{
+   if (gs->indices_per_prim != 3)
+      return 0;
+   return (gs->viewport_slot >= 0) + (gs->layer_slot >= 0);
+}
+
+static uint64_t
+gex_wgpu_gs_index_words(const struct gex_wgpu_gs *gs, uint64_t runs)
+{
+   return runs * ((uint64_t)gs->max_output_prims * gs->indices_per_prim *
+                  gs->streams + (uint64_t)gs->max_vertices * gex_wgpu_gs_route_words(gs));
+}
+
+static void
+gex_wgpu_gs_store_route(nir_builder *b, struct gex_wgpu_gs_lowering *state,
+                        nir_def *slot, unsigned output, nir_def *value)
+{
+   const struct gex_wgpu_gs *gs = state->gs;
+   if ((int)output != gs->viewport_slot && (int)output != gs->layer_slot)
+      return;
+   const unsigned words = gex_wgpu_gs_route_words(gs);
+   if (!words)
+      return;
+
+   nir_def *prims = gex_wgpu_gs_stream_base(b, state, gs->streams, true);
+   nir_def *start = nir_imul_imm(b, prims, gs->indices_per_prim);
+   nir_def *at = nir_iadd(b, start, nir_imul_imm(b, slot, words));
+   if ((int)output == gs->layer_slot && gs->viewport_slot >= 0)
+      at = nir_iadd_imm(b, at, 1);
+   nir_deref_instr *data = gex_wgpu_block_words(b, state->indices);
+   nir_store_deref(b, nir_build_deref_array(b, data, at), nir_channel(b, value, 0), 0x1);
+}
+
 /* EmitVertex: write the output variables to the vertex buffer, and close a
  * triangle if the strip now has one. */
 static bool
@@ -35086,6 +35123,8 @@ gex_wgpu_gs_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       }
       gex_wgpu_store_varying(b, state->vertices,
                              nir_iadd_imm(b, vertex_byte, i * 16), value);
+      if (stream == 0)
+         gex_wgpu_gs_store_route(b, state, slot, i, value);
    }
 
    /* Points: every emitted vertex is a primitive of its own, so there is no
@@ -40126,64 +40165,48 @@ gex_wgpu_bind_constants(struct gex_wgpu_context *ctx,
 static bool
 gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
                          struct gex_wgpu_gs *gs, unsigned index_count,
-                         unsigned active_vertex_bytes,
+                         unsigned runs,
                          struct pipe_draw_info *raster,
                          unsigned drawid_offset)
 {
-   const unsigned stride = gex_wgpu_varying_stride(&gs->outputs);
    const unsigned triangles = index_count / 3;
    const unsigned layer_count = ctx->fb_layer_count;
-   if (!triangles || !stride || layer_count < 2 || gs->layer_slot < 0)
+   if (!triangles || layer_count < 2 || gs->layer_slot < 0)
       return false;
 
-   uint32_t *indices = MALLOC(index_count * 4);
+   struct pipe_transfer *transfer = NULL;
    uint16_t *which = MALLOC(triangles * sizeof(uint16_t));
    unsigned *counts = CALLOC(layer_count, sizeof(unsigned));
    unsigned *starts = MALLOC(layer_count * sizeof(unsigned));
    unsigned *fill = MALLOC(layer_count * sizeof(unsigned));
-   if (!indices || !which || !counts || !starts || !fill)
+   if (!which || !counts || !starts || !fill)
       goto give_up;
 
-   {
-      struct pipe_transfer *transfer = NULL;
-      const uint32_t *mapped = pipe_buffer_map_range(
-         &ctx->base, ctx->gs_indices, 0, index_count * 4, PIPE_MAP_READ,
-         &transfer);
-      if (!mapped)
-         goto give_up;
-      memcpy(indices, mapped, index_count * 4);
-      pipe_buffer_unmap(&ctx->base, transfer);
-   }
-
-   const unsigned vertex_bytes =
-      (unsigned)MIN2((uint64_t)active_vertex_bytes,
-                     gex_resource(ctx->gs_vertices)->allocation_size);
-   struct pipe_transfer *vtransfer = NULL;
-   const uint8_t *vertices = pipe_buffer_map_range(
-      &ctx->base, ctx->gs_vertices, 0, vertex_bytes, PIPE_MAP_READ,
-      &vtransfer);
-   if (!vertices)
+   const uint32_t *indices = pipe_buffer_map_range(
+      &ctx->base, ctx->gs_indices, 0,
+      gex_wgpu_gs_index_words(gs, runs) * sizeof(uint32_t), PIPE_MAP_READ,
+      &transfer);
+   if (!indices)
       goto give_up;
-   const unsigned slot_byte = (unsigned)gs->layer_slot * 16;
+   const unsigned vertex_count = runs * gs->max_vertices;
+   const uint32_t *layers = indices + index_count * gs->streams;
+   const unsigned words = gex_wgpu_gs_route_words(gs);
    /* 0xffff marks a triangle to drop -- three equal indices, which is how the
     * emit path fills a slot no primitive reached. */
    for (unsigned t = 0; t < triangles; ++t) {
       const uint32_t first = indices[t * 3];
-      const uint64_t at = (uint64_t)first * stride + slot_byte;
       if ((first == indices[t * 3 + 1] && first == indices[t * 3 + 2]) ||
-          at + 4 > vertex_bytes) {
+          first >= vertex_count) {
          which[t] = 0xffffu;
          continue;
       }
-      uint32_t layer;
-      memcpy(&layer, vertices + at, sizeof(layer));
+      const uint32_t layer = layers[first * words + words - 1];
       /* GL leaves an out-of-range gl_Layer undefined; clamping keeps it
        * inside the attachment rather than dropping the primitive, which is
        * what the viewport routing does with its own index. */
       which[t] = (uint16_t)MIN2(layer, (uint32_t)layer_count - 1);
       ++counts[which[t]];
    }
-   pipe_buffer_unmap(&ctx->base, vtransfer);
 
    unsigned at = 0;
    for (unsigned l = 0; l < layer_count; ++l) {
@@ -40192,7 +40215,8 @@ gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
    }
    const unsigned kept = at;
    if (!kept) {
-      FREE(indices); FREE(which); FREE(counts); FREE(starts); FREE(fill);
+      pipe_buffer_unmap(&ctx->base, transfer);
+      FREE(which); FREE(counts); FREE(starts); FREE(fill);
       return true;                      /* every triangle was degenerate */
    }
 
@@ -40207,6 +40231,7 @@ gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
       memcpy(sorted + *slot, indices + t * 3, 3 * sizeof(uint32_t));
       *slot += 3;
    }
+   pipe_buffer_unmap(&ctx->base, transfer);
    gex_wgpu_buffer_subdata(&ctx->base, ctx->gs_indices, PIPE_MAP_WRITE, 0,
                            kept * 4, sorted);
    FREE(sorted);
@@ -40240,11 +40265,13 @@ gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
    if (getenv("GEX_WGPU_GS_LOG"))
       fprintf(stderr, "gex-wgpu: gs routed %u triangles through %u layer(s) "
               "of %u\n", kept / 3, passes, layer_count);
-   FREE(indices); FREE(which); FREE(counts); FREE(starts); FREE(fill);
+   FREE(which); FREE(counts); FREE(starts); FREE(fill);
    return true;
 
 give_up:
-   FREE(indices); FREE(which); FREE(counts); FREE(starts); FREE(fill);
+   if (transfer)
+      pipe_buffer_unmap(&ctx->base, transfer);
+   FREE(which); FREE(counts); FREE(starts); FREE(fill);
    return false;
 }
 
@@ -40285,50 +40312,24 @@ gex_wgpu_route_key_cmp(const void *a, const void *b)
 static bool
 gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
                             struct gex_wgpu_gs *gs, unsigned index_count,
-                            unsigned active_vertex_bytes,
+                            unsigned runs,
                             struct pipe_draw_info *raster,
                             unsigned drawid_offset)
 {
-   const unsigned stride = gex_wgpu_varying_stride(&gs->outputs);
    const unsigned triangles = index_count / 3;
-   if (!triangles || !stride)
+   if (!triangles)
       return false;
 
-   uint32_t *indices = MALLOC(index_count * 4);
-   uint8_t *which = MALLOC(triangles);
-   if (!indices || !which) {
-      FREE(indices);
-      FREE(which);
-      return false;
-   }
-
-   /* The index list and the viewport each triangle asked for, both off the
-    * GPU. One map each: the viewport slot is interleaved with the varyings,
-    * so the vertex buffer is read where the triangle's first index lands. */
    struct pipe_transfer *transfer = NULL;
-   const uint32_t *mapped = pipe_buffer_map_range(
-      &ctx->base, ctx->gs_indices, 0, index_count * 4, PIPE_MAP_READ,
+   const uint32_t *indices = pipe_buffer_map_range(
+      &ctx->base, ctx->gs_indices, 0,
+      gex_wgpu_gs_index_words(gs, runs) * sizeof(uint32_t), PIPE_MAP_READ,
       &transfer);
-   if (!mapped) {
-      FREE(indices);
-      FREE(which);
+   if (!indices)
       return false;
-   }
-   memcpy(indices, mapped, index_count * 4);
-   pipe_buffer_unmap(&ctx->base, transfer);
-
-   const unsigned vertex_bytes =
-      (unsigned)MIN2((uint64_t)active_vertex_bytes,
-                     gex_resource(ctx->gs_vertices)->allocation_size);
-   transfer = NULL;
-   const uint8_t *vertices = pipe_buffer_map_range(
-      &ctx->base, ctx->gs_vertices, 0, vertex_bytes, PIPE_MAP_READ, &transfer);
-   if (!vertices) {
-      FREE(indices);
-      FREE(which);
-      return false;
-   }
-   const unsigned slot_byte = (unsigned)gs->viewport_slot * 16;
+   const unsigned vertex_count = runs * gs->max_vertices;
+   const uint32_t *routes = indices + index_count * gs->streams;
+   const unsigned words = gex_wgpu_gs_route_words(gs);
    /* And gl_Layer, when the shader writes it and the framebuffer has layers
     * to route into. Routing by the *pair* is what this is for: a shader may
     * write both, and until it did, the viewport sort ran and gl_Layer was
@@ -40340,56 +40341,44 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
     * With no layer to route the key's layer half is zero throughout and the
     * sort degenerates to the viewport sort this has always done. */
    const bool route_layers = gs->layer_slot >= 0 && ctx->fb_layer_count > 1;
-   const unsigned layer_byte = route_layers
-      ? (unsigned)gs->layer_slot * 16 : 0u;
    struct gex_wgpu_route_key *keys = MALLOC(triangles * sizeof(*keys));
    if (!keys) {
       pipe_buffer_unmap(&ctx->base, transfer);
-      FREE(indices);
-      FREE(which);
       return false;
    }
    unsigned key_count = 0;
    unsigned counts[GEX_WGPU_MAX_VIEWPORTS] = {0};
-   /* 0xff marks a triangle to drop: three equal indices, which is how the
+   /* Skip triangles with three equal indices, which is how the
     * emit path fills a slot no primitive reached, or a first index that would
     * read past the buffer. Neither draws anything through any viewport. */
    for (unsigned t = 0; t < triangles; ++t) {
       const uint32_t first = indices[t * 3];
-      const uint64_t at = (uint64_t)first * stride + slot_byte;
       if ((first == indices[t * 3 + 1] && first == indices[t * 3 + 2]) ||
-          at + 4 > vertex_bytes) {
-         which[t] = 0xff;
+          first >= vertex_count)
          continue;
-      }
-      uint32_t index;
-      memcpy(&index, vertices + at, sizeof(index));
+      const uint32_t index = routes[first * words];
       /* GL clamps an out-of-range gl_ViewportIndex to the implementation's
        * count rather than making it undefined behaviour. */
-      which[t] = (uint8_t)MIN2(index, (uint32_t)GEX_WGPU_MAX_VIEWPORTS - 1);
-      ++counts[which[t]];
+      const uint8_t viewport = (uint8_t)MIN2(index, (uint32_t)GEX_WGPU_MAX_VIEWPORTS - 1);
+      ++counts[viewport];
       uint32_t layer = 0;
       if (route_layers) {
-         const uint64_t layer_at = (uint64_t)first * stride + layer_byte;
-         if (layer_at + 4 <= vertex_bytes)
-            memcpy(&layer, vertices + layer_at, sizeof(layer));
+         layer = routes[first * words + 1];
          /* Same clamp GL applies to an out-of-range gl_Layer. */
          if (layer >= ctx->fb_layer_count)
             layer = ctx->fb_layer_count - 1u;
       }
       keys[key_count].triangle = t;
-      keys[key_count].viewport = which[t];
+      keys[key_count].viewport = viewport;
       keys[key_count].layer = (uint16_t)layer;
       ++key_count;
    }
-   pipe_buffer_unmap(&ctx->base, transfer);
    qsort(keys, key_count, sizeof(*keys), gex_wgpu_route_key_cmp);
 
    const unsigned kept = key_count * 3;
    if (!kept) {
+      pipe_buffer_unmap(&ctx->base, transfer);
       FREE(keys);
-      FREE(indices);
-      FREE(which);
       /* Every triangle was degenerate, which is a legitimate outcome and
        * already drawn -- by drawing nothing. */
       return true;
@@ -40397,19 +40386,17 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
 
    uint32_t *sorted = MALLOC(kept * 4);
    if (!sorted) {
+      pipe_buffer_unmap(&ctx->base, transfer);
       FREE(keys);
-      FREE(indices);
-      FREE(which);
       return false;
    }
    for (unsigned k = 0; k < key_count; ++k)
       memcpy(sorted + k * 3, indices + keys[k].triangle * 3,
              3 * sizeof(uint32_t));
+   pipe_buffer_unmap(&ctx->base, transfer);
    gex_wgpu_buffer_subdata(&ctx->base, ctx->gs_indices, PIPE_MAP_WRITE, 0,
                            kept * 4, sorted);
    FREE(sorted);
-   FREE(indices);
-   FREE(which);
 
    /* One draw per viewport that got any triangles, with that viewport
     * installed for the length of it. */
@@ -42017,8 +42004,7 @@ gex_wgpu_gs_chunk_prims(const struct gex_wgpu_screen *screen,
       const uint64_t verts_per_prim =
          (uint64_t)gs->invocations * gs->max_vertices * gs_stride * gs->streams;
       const uint64_t idx_per_prim =
-         (uint64_t)gs->invocations * gs->max_output_prims *
-         gs->indices_per_prim * 4ull * gs->streams;
+         gex_wgpu_gs_index_words(gs, gs->invocations) * sizeof(uint32_t);
       const uint64_t cnt_per_prim =
          (uint64_t)gs->invocations * 4ull * gs->streams;
       max_per_prim = MAX2(max_per_prim, verts_per_prim);
@@ -42136,7 +42122,7 @@ gex_wgpu_gs_build_slot_table(struct gex_wgpu_context *ctx,
 static bool
 gex_wgpu_gs_ensure_buffers(struct gex_wgpu_context *ctx,
                            const struct gex_wgpu_gs *gs, uint64_t captured,
-                           uint64_t runs, uint64_t index_count,
+                           uint64_t runs,
                            unsigned vs_stride, unsigned gs_stride)
 {
    if (!gex_wgpu_ensure_buffer(ctx, &ctx->gs_vs_out, captured * vs_stride,
@@ -42148,7 +42134,7 @@ gex_wgpu_gs_ensure_buffers(struct gex_wgpu_context *ctx,
       gs->output_prim == MESA_PRIM_POINTS ? 1ull : 0ull;
    const uint64_t verts_bytes =
       (runs * gs->max_vertices * gs->streams + sentinel) * gs_stride;
-   const uint64_t indices_bytes = index_count * 4ull * gs->streams;
+   const uint64_t indices_bytes = gex_wgpu_gs_index_words(gs, runs) * sizeof(uint32_t);
    const uint64_t counts_bytes = runs * 4ull * gs->streams;
    const uint64_t offsets_bytes = (runs + 1ull) * 4ull * gs->streams;
    return gex_wgpu_ensure_buffer(ctx, &ctx->gs_vertices, verts_bytes,
@@ -42271,7 +42257,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
          GEX_GS_SLICE_DECLINE(why);
    }
 
-   if (!gex_wgpu_gs_ensure_buffers(ctx, gs, captured, runs, index_count,
+   if (!gex_wgpu_gs_ensure_buffers(ctx, gs, captured, runs,
                                    vs_stride, gs_stride))
       GEX_GS_SLICE_DECLINE("could not build the variant or its buffers");
 
@@ -42475,12 +42461,12 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    if (gs->viewport_slot >= 0 && raster.mode == MESA_PRIM_TRIANGLES &&
        index_count % 3 == 0)
       routed = gex_wgpu_gs_route_viewports(ctx, gs, index_count,
-                                           active_vertex_bytes,
+                                           runs,
                                            &raster, drawid_offset);
    if (!routed && gs->layer_slot >= 0 && ctx->fb_layer_count > 1 &&
        raster.mode == MESA_PRIM_TRIANGLES && index_count % 3 == 0)
       routed = gex_wgpu_gs_route_layers(ctx, gs, index_count,
-                                        active_vertex_bytes,
+                                        runs,
                                         &raster, drawid_offset);
    if (!routed)
       gex_wgpu_draw_vbo(&ctx->base, &raster, drawid_offset, NULL, &raster_draw,
