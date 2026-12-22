@@ -2873,6 +2873,9 @@ struct gex_wgpu_context {
    /* Whether this draw is already the de-indexed rewrite, so the rewrite
     * cannot take itself. */
    bool primitive_id_rewritten;
+   /* GEX_WGPU_NO_COPY_INBATCH=1 as the context was made: every buffer copy
+    * submits the batch first. */
+   bool no_copy_in_batch;
    /* Which vertex buffers the de-indexing gather resolved, held apart from
     * point_gather_mask on purpose.
     *
@@ -23786,7 +23789,8 @@ gex_wgpu_batch_let_go(struct gex_wgpu_resource *gex, uint32_t bit)
  * only the write. */
 static uint64_t gex_wgpu_renamed_upload_bytes;
 static unsigned long gex_wgpu_renamed, gex_wgpu_renamed_bytes,
-   gex_wgpu_renamed_carried, gex_wgpu_staged_in_batch;
+   gex_wgpu_renamed_carried;
+uint64_t gex_wgpu_staged_in_batch;
 /* Buffer versions made by renames and let go of with their resource, for
  * the timing report: what the renaming holds on to. The first version of a
  * resource is its own buffer, counted as neither. */
@@ -27023,6 +27027,20 @@ gex_wgpu_other_writer(struct gex_wgpu_context *ctx,
    return writer;
 }
 
+/* A submit closes its encoder and may also submit an idle context. Find the
+ * next writer afresh, never holding doom_lock across a submit. */
+static void
+gex_wgpu_submit_other_writers(struct gex_wgpu_context *ctx,
+                              struct pipe_resource *resource)
+{
+   if (ctx->failed || !gex_resource(resource)->pending_writes ||
+       gex_screen(ctx->base.screen)->live_contexts <= 1)
+      return;
+   struct gex_wgpu_context *writer;
+   while ((writer = gex_wgpu_other_writer(ctx, resource)))
+      gex_wgpu_submit_pending(writer);
+}
+
 /* CPU-authored buffers can read their shadow. Shader storage, feedback,
  * copies and compute-emulated stages mark gpu_written, so their read maps
  * fetch the device's current contents instead. Aligned write-only maps can
@@ -27081,14 +27099,8 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
    transfer->base.stride = 0;
    transfer->base.layer_stride = 0;
 
-   /* A submit closes its encoder and may also submit an idle context. Find
-    * the next writer afresh, never holding doom_lock across a submit. */
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) && !ctx->failed &&
-       gex->pending_writes && gex_screen(pipe->screen)->live_contexts > 1) {
-      struct gex_wgpu_context *writer;
-      while ((writer = gex_wgpu_other_writer(ctx, resource)))
-         gex_wgpu_submit_pending(writer);
-   }
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      gex_wgpu_submit_other_writers(ctx, resource);
 
    /* A buffer the GPU can write is no longer mirrored by the shadow: compute
     * shaders and transform feedback write the WebGPU buffer directly, so a
@@ -32978,10 +32990,7 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
                               struct pipe_resource *src,
                               const struct pipe_box *box)
 {
-   static int off = -1;   /* benign race: every thread reads the same */
-   if (off < 0)
-      off = GEX_GETENV_ONCE("GEX_WGPU_NO_COPY_INBATCH") != NULL;
-   if (off || ctx->failed || box->width <= 0)
+   if (ctx->no_copy_in_batch || ctx->failed || box->width <= 0)
       return false;
    struct gex_wgpu_resource *gex_dst = gex_resource(dst);
    struct gex_wgpu_resource *gex_src = gex_resource(src);
@@ -34157,7 +34166,9 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
 }
 
 /* Whether a colour target of the bound framebuffer is drawn through a scratch
- * texture. */
+ * texture. Every submit then copies the scratch over the target, which loses
+ * what was uploaded to the target since: a draw that needs no submit must not
+ * cause one. */
 static bool
 gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx)
 {
@@ -40654,10 +40665,9 @@ gex_wgpu_try_dispatch(struct gex_wgpu_context *ctx, const char *what,
    return ran;
 }
 
-/* A small storage buffer holding the parameter words, valid for one dispatch. */
+/* A storage buffer of `count` words, valid for one dispatch. */
 static struct pipe_resource *
-gex_wgpu_params_buffer(struct gex_wgpu_context *ctx, const uint32_t *words,
-                       unsigned count)
+gex_wgpu_words_buffer(struct gex_wgpu_context *ctx, unsigned count)
 {
    struct pipe_resource templ;
    memset(&templ, 0, sizeof(templ));
@@ -40668,8 +40678,15 @@ gex_wgpu_params_buffer(struct gex_wgpu_context *ctx, const uint32_t *words,
    templ.depth0 = 1;
    templ.array_size = 1;
    templ.bind = PIPE_BIND_SHADER_BUFFER;
-   struct pipe_resource *resource =
-      ctx->base.screen->resource_create(ctx->base.screen, &templ);
+   return ctx->base.screen->resource_create(ctx->base.screen, &templ);
+}
+
+/* A small storage buffer holding the parameter words, valid for one dispatch. */
+static struct pipe_resource *
+gex_wgpu_params_buffer(struct gex_wgpu_context *ctx, const uint32_t *words,
+                       unsigned count)
+{
+   struct pipe_resource *resource = gex_wgpu_words_buffer(ctx, count);
    if (resource)
       wgpuQueueWriteBuffer(gex_screen(ctx->base.screen)->queue,
                            gex_resource(resource)->buffer, 0, words, count * 4);
@@ -42685,6 +42702,73 @@ gex_wgpu_gs_read_index(const void *raw, unsigned index_size, unsigned at,
    return (uint32_t)((int64_t)vertex + index_bias);
 }
 
+/* Where a geometry draw's slot table comes from: the vertex index of every
+ * vertex of every input primitive, which the vertex pass reads. */
+enum gex_wgpu_gs_table {
+   GEX_WGPU_GS_TABLE_NONE,   /* not needed: the draw's own vertices in order */
+   GEX_WGPU_GS_TABLE_BUILT,  /* the CPU reads the indices and assembles them */
+   GEX_WGPU_GS_TABLE_COPIED, /* the GPU copies the indices as they are */
+};
+
+/* Slot tables of either kind, for the smoke test: nothing else shows which. */
+uint64_t gex_wgpu_gs_tables_built, gex_wgpu_gs_tables_copied;
+
+/* An indexed list of the shader's own kind, with 32-bit indices and no bias,
+ * has the table's words in its index buffer already. `resolved` is false for
+ * a draw that has not been through the multi-draw, indirect and restart
+ * splits, which may still replace its indices. */
+static enum gex_wgpu_gs_table
+gex_wgpu_gs_table_source(const struct gex_wgpu_context *ctx,
+                         const struct gex_wgpu_gs *gs,
+                         const struct pipe_draw_info *info,
+                         const struct pipe_draw_start_count_bias *draw,
+                         bool resolved)
+{
+   const bool list = info->mode == gs->input_list_prim;
+   if (!info->index_size && list)
+      return GEX_WGPU_GS_TABLE_NONE;
+   if (!resolved || !list || info->index_size != sizeof(uint32_t) ||
+       info->has_user_indices || draw->index_bias ||
+       gex_wgpu_draws_through_scratch(ctx))
+      return GEX_WGPU_GS_TABLE_BUILT;
+   /* This prints the words, so it needs them here. */
+   return getenv("GEX_WGPU_GS_ASSEMBLY") ? GEX_WGPU_GS_TABLE_BUILT
+                                         : GEX_WGPU_GS_TABLE_COPIED;
+}
+
+/* One slice's table, copied on the GPU. Reading the indices on the CPU waits
+ * for whatever wrote them, and EEVEE's meshes get theirs from a compute
+ * shader. NULL if the copy could not be recorded: the table is then built. */
+static struct pipe_resource *
+gex_wgpu_gs_copy_slot_table(struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_gs *gs,
+                            const struct pipe_draw_info *info,
+                            const struct pipe_draw_start_count_bias *draw,
+                            unsigned prim_start, unsigned assembled)
+{
+   struct pipe_resource *indices = info->index.resource;
+   const uint64_t first =
+      (uint64_t)draw->start + (uint64_t)prim_start * gs->verts_per_input_prim;
+   const uint64_t offset = first * sizeof(uint32_t);
+   const uint64_t size = (uint64_t)assembled * sizeof(uint32_t);
+   if (offset + size > indices->width0 || offset + size > INT32_MAX)
+      return NULL;
+   struct pipe_resource *slot_table = gex_wgpu_words_buffer(ctx, assembled);
+   if (!slot_table)
+      return NULL;
+   /* Only the dispatch reads the table, so the copy needs no CPU shadow. */
+   gex_wgpu_set_gpu_written(gex_resource(slot_table));
+   gex_wgpu_submit_other_writers(ctx, indices);
+   struct pipe_box box;
+   u_box_1d((int)offset, (int)size, &box);
+   if (!gex_wgpu_copy_buffer_in_batch(ctx, slot_table, 0, indices, &box)) {
+      pipe_resource_reference(&slot_table, NULL);
+      return NULL;
+   }
+   ++gex_wgpu_gs_tables_copied;
+   return slot_table;
+}
+
 static struct pipe_resource *
 gex_wgpu_gs_build_slot_table(struct gex_wgpu_context *ctx,
                              const struct gex_wgpu_gs *gs,
@@ -42761,8 +42845,11 @@ gex_wgpu_gs_build_slot_table(struct gex_wgpu_context *ctx,
    struct pipe_resource *slot_table =
       gex_wgpu_params_buffer(ctx, table, assembled);
    FREE(table);
-   if (!slot_table)
+   if (!slot_table) {
       *out_why = "the slot table could not be uploaded";
+      return NULL;
+   }
+   ++gex_wgpu_gs_tables_built;
    return slot_table;
 }
 
@@ -42861,7 +42948,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        unsigned prim_start, unsigned chunk_prims,
                        unsigned instance_start, unsigned instances,
                        unsigned vs_stride,
-                       unsigned gs_stride, bool needs_table)
+                       unsigned gs_stride, enum gex_wgpu_gs_table table)
 {
    struct pipe_resource *slot_table = NULL;
 #define GEX_GS_SLICE_DECLINE(why)                                             \
@@ -42896,7 +42983,10 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       index_count = (unsigned)index_count_64;
    }
 
-   if (needs_table) {
+   if (table == GEX_WGPU_GS_TABLE_COPIED)
+      slot_table = gex_wgpu_gs_copy_slot_table(ctx, gs, info, draw, prim_start,
+                                               assembled);
+   if (table != GEX_WGPU_GS_TABLE_NONE && !slot_table) {
       const char *why = "the slot table could not be built";
       slot_table = gex_wgpu_gs_build_slot_table(ctx, gs, info, draw, prim_start,
                                                 chunk_prims, &why);
@@ -42912,7 +43002,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    u_upload_unmap(ctx->base.stream_uploader);
    uint32_t params[GEX_WGPU_PARAM_WORDS] = {0};
    params[GEX_WGPU_PARAM_FIRST_VERTEX] =
-      needs_table ? 0u : draw->start + prim_start * gs->verts_per_input_prim;
+      slot_table ? 0u : draw->start + prim_start * gs->verts_per_input_prim;
    params[GEX_WGPU_PARAM_COUNT] = captured;
    params[GEX_WGPU_PARAM_INSTANCE_OFFSET] = instance_start;
    params[GEX_WGPU_PARAM_VERTS_PER_INSTANCE] = instances > 1 ? assembled : 0;
@@ -43132,7 +43222,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
 static bool
 gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
                  const struct pipe_draw_info *info, unsigned drawid_offset,
-                 const struct pipe_draw_start_count_bias *draw)
+                 const struct pipe_draw_start_count_bias *draw, bool resolved)
 {
    struct gex_wgpu_gs *gs = ctx->gs;
    const enum mesa_prim wanted_mode = gs->input_list_prim;
@@ -43156,8 +43246,8 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       u_decomposed_prims_for_vertices(info->mode, (int)draw->count);
    if (!prims_per_instance)
       return true;   /* fewer vertices than one primitive needs */
-   const bool needs_table =
-      info->index_size || info->mode != gs->input_list_prim;
+   const enum gex_wgpu_gs_table table =
+      gex_wgpu_gs_table_source(ctx, gs, info, draw, resolved);
    const unsigned vs_stride =
       MAX2(gex_wgpu_varying_stride(&gs->inputs), 16u);
    const unsigned gs_stride =
@@ -43165,7 +43255,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
 
    struct gex_wgpu_capture_layout layout;
    memset(&layout, 0, sizeof(layout));
-   layout.index_table = needs_table ? 1 : 0;
+   layout.index_table = table != GEX_WGPU_GS_TABLE_NONE;
    if (ctx->vertex_elements) {
       layout.count = ctx->vertex_elements->count;
       for (unsigned i = 0; i < layout.count; ++i) {
@@ -43189,7 +43279,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
 
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const unsigned max_chunk = gex_wgpu_gs_chunk_prims(
-      screen, gs, vs_stride, gs_stride, needs_table);
+      screen, gs, vs_stride, gs_stride, table != GEX_WGPU_GS_TABLE_NONE);
    if (!max_chunk)
       GEX_GS_DECLINE("single geometry primitive exceeds buffer limits");
    /* Batch whole instances when they fit. If a single instance is too
@@ -43201,7 +43291,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       const unsigned chunk = MIN2(max_chunk, prims_per_instance - prim_start);
       if (!gex_wgpu_gs_draw_slice(ctx, gs, variant, info, drawid_offset, draw,
                                   prim_start, chunk, first, count, vs_stride,
-                                  gs_stride, needs_table)) {
+                                  gs_stride, table)) {
          if (ctx->gs_primitive_base_active)
             ctx->gs_primitive_base += prim_start;
          return false;
@@ -52641,7 +52731,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * geometry shader and overflowed the 16 MiB host stack, which aborts
        * the wasm module and loses every case after it. */
       if (ctx->gs) {
-         gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0]);
+         gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0], false);
          GEX_DRAW_DROP();
       }
       /* With no geometry shader the adjacent vertices are dropped and the
@@ -53210,7 +53300,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * shader bound it is the geometry stage's output that is recorded and
        * not the vertex stage's -- which is why this returns before the
        * capture block below, and why gex_wgpu_gs_draw does its own. */
-      gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0]);
+      gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0], true);
       GEX_DRAW_DROP();
    }
 
@@ -57788,6 +57878,7 @@ gex_wgpu_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
       return NULL;
    ctx->base.screen = screen;
    ctx->base.priv = priv;
+   ctx->no_copy_in_batch = getenv("GEX_WGPU_NO_COPY_INBATCH") != NULL;
    /* GL's defaults, which apply until glPatchParameterfv says otherwise --
     * and a context that never calls it still draws patches. */
    for (unsigned i = 0; i < 4; ++i)

@@ -8173,6 +8173,641 @@ buffer_read_sources(void)
    p_glDeleteBuffers(3, buffers);
 }
 
+/* The indices of a geometry shader's draw, written in every way an application
+ * can write them. Pixel p shows the vertices that primitive p was given, so a
+ * single wrong index shows. The driver assembles a table of them: it copies a
+ * plain list of 32-bit indices on the GPU, and reads any other on the CPU,
+ * which makes the frame wait for a buffer the GPU wrote. The picture cannot
+ * tell the two apart, so its counters have to. */
+extern uint64_t gex_wgpu_gs_tables_built, gex_wgpu_gs_tables_copied;
+extern uint64_t gex_wgpu_staged_in_batch;
+
+enum {
+   GS_INDICES_W = 128,
+   GS_INDICES_H = 256,
+   GS_INDICES_PRIMS = GS_INDICES_W * GS_INDICES_H,
+   GS_INDICES_COUNT = GS_INDICES_PRIMS * 3,
+   /* The shader's outputs fill the driver's buffers at 13,107 primitives: two
+    * full slices, and a short one. Each has its table. */
+   GS_INDICES_SLICES = 3,
+   GS_INDICES_FEW = 500,
+   GS_INDICES_FEW_COUNT = GS_INDICES_FEW * 3,
+   GS_INDICES_FEW_BYTES = GS_INDICES_FEW_COUNT * 4,
+   GS_INDICES_BYTES = GS_INDICES_COUNT * 4,
+};
+/* Index i of round r: another order of all the vertices each round. */
+#define GS_INDICES_WORD "(uint(i) * 7919u + uint(r) * 1000u) % 98304u"
+
+struct gs_indices {
+   GLuint prog, vao, vertices, indices, fbo, color;
+   GLint first_pixel;
+   bool refused;                      /* the context copies nothing */
+   uint32_t words[GS_INDICES_COUNT];
+   uint32_t want[GS_INDICES_COUNT];   /* by primitive, for the next check */
+   uint32_t pixels[GS_INDICES_PRIMS][4];
+   uint64_t copied, built, readbacks; /* the driver's, as the case began */
+};
+
+static const uint32_t *
+gs_indices_words(struct gs_indices *t, uint32_t round)
+{
+   for (uint32_t i = 0; i < GS_INDICES_COUNT; ++i)
+      t->words[i] = (i * 7919u + round * 1000u) % GS_INDICES_COUNT;
+   memcpy(t->want, t->words, sizeof(t->want));
+   return t->words;
+}
+
+/* The driver may run on another thread, which has counted once it is idle. */
+static void
+gs_indices_begin(struct gs_indices *t)
+{
+   static const GLuint none[4] = {0};
+   p_glClearBufferuiv(GL_COLOR, 0, none);
+   p_glFinish();
+   t->copied = gex_wgpu_gs_tables_copied;
+   t->built = gex_wgpu_gs_tables_built;
+   t->readbacks = gex_wgpu_readbacks;
+}
+
+static void
+gs_indices_draw(const struct gs_indices *t, unsigned first_pixel, unsigned prims,
+                GLintptr first_index)
+{
+   p_glUniform1i(t->first_pixel, (GLint)first_pixel);
+   p_glDrawElements(GL_TRIANGLES, (GLsizei)prims * 3, GL_UNSIGNED_INT,
+                    (const void *)(first_index * (GLintptr)sizeof(uint32_t)));
+}
+
+static void
+gs_indices_check_tables(struct gs_indices *t, const char *label, unsigned copied, unsigned built)
+{
+   p_glFinish();
+   const unsigned were_copied = (unsigned)(gex_wgpu_gs_tables_copied - t->copied);
+   const unsigned were_built = (unsigned)(gex_wgpu_gs_tables_built - t->built);
+   const int read = (int)(gex_wgpu_readbacks - t->readbacks);
+   CHECK(were_copied == copied && were_built == built,
+         "gs indices, %s: %u tables copied and %u built, wanted %u and %u", label, were_copied,
+         were_built, copied, built);
+   /* A table is built from what the CPU has, or reads back. */
+   CHECK(built || !read, "gs indices, %s: %d more buffers read back than expected", label, read);
+}
+
+static void
+gs_indices_check_pixels(struct gs_indices *t, const char *label, unsigned prims)
+{
+   p_glReadPixels(0, 0, GS_INDICES_W, GS_INDICES_H, GL_RGBA_INTEGER, GL_UNSIGNED_INT, t->pixels);
+   unsigned wrong = 0, at = 0;
+   for (unsigned p = 0; p < prims; ++p) {
+      const uint32_t *want = t->want + p * 3, *got = t->pixels[p];
+      const bool same = got[3] && got[0] == want[0] && got[1] == want[1] && got[2] == want[2];
+      if (!same && !wrong++)
+         at = p;
+   }
+   CHECK(!wrong, "gs indices, %s: %u of %u primitives wrong, the first %u: %u,%u,%u, wanted %u,%u,%u",
+         label, wrong, prims, at, t->pixels[at][0], t->pixels[at][1], t->pixels[at][2],
+         t->want[at * 3], t->want[at * 3 + 1], t->want[at * 3 + 2]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs indices, %s: context failed", label);
+}
+
+/* `tables` were copied, unless the context refuses to. */
+static void
+gs_indices_copied(struct gs_indices *t, const char *label, unsigned prims, unsigned tables)
+{
+   gs_indices_check_tables(t, label, t->refused ? 0 : tables, t->refused ? tables : 0);
+   gs_indices_check_pixels(t, label, prims);
+}
+
+static void
+gs_indices_built(struct gs_indices *t, const char *label, unsigned prims)
+{
+   gs_indices_check_tables(t, label, 0, 1);
+   gs_indices_check_pixels(t, label, prims);
+}
+
+/* `head` is the version and what a stage declares besides, `input` the
+ * primitive, and the stores what the stages also do. */
+static GLuint
+gs_indices_program(const char *head, const char *input, const char *vs_store, const char *gs_store)
+{
+   char vs[1024], gs[2048];
+   snprintf(vs, sizeof(vs), "%s"
+            "in uint number; flat out uint id;\n"
+            "void main() { id = number; gl_Position = vec4(0, 0, 0, 1); %s }\n", head, vs_store);
+   snprintf(gs, sizeof(gs), "%s"
+            "layout(%s) in; layout(points, max_vertices=16) out;\n"
+            "flat in uint id[]; flat out uvec4 ids; flat out uvec4 pad[8]; uniform int first_pixel;\n"
+            "void main() {\n"
+            "  int pixel = first_pixel + gl_PrimitiveIDIn;\n"
+            "  ids = uvec4(id[0], id[1], id[2], 1);\n"
+            "  for (int i = 0; i < 8; ++i) pad[i] = ids * uint(i + 2);\n"
+            "  vec2 at = vec2(pixel %% 128, pixel / 128) + 0.5;\n"
+            "  gl_Position = vec4(at / vec2(64, 128) - 1.0, 0, 1); gl_PointSize = 1.0; %s\n"
+            "  EmitVertex(); EndPrimitive();\n"
+            "}\n", head, input, gs_store);
+   return link_gs_program(vs, gs,
+      "#version 150\nflat in uvec4 ids; flat in uvec4 pad[8]; out uvec4 color;\n"
+      "void main() {\n"
+      "  bool whole = true;\n"
+      "  for (int i = 0; i < 8; ++i) whole = whole && pad[i] == ids * uint(i + 2);\n"
+      "  color = whole ? ids : uvec4(0);\n"
+      "}\n", "gs indices");
+}
+
+static void
+gs_indices_use(struct gs_indices *t, GLuint prog)
+{
+   p_glUseProgram(prog);
+   t->first_pixel = p_glGetUniformLocation(prog, "first_pixel");
+   const GLint number = p_glGetAttribLocation(prog, "number");
+   CHECK(number >= 0, "gs indices: no vertex number");
+   p_glBindBuffer(GL_ARRAY_BUFFER, t->vertices);
+   p_glEnableVertexAttribArray((GLuint)number);
+   p_glVertexAttribIPointer((GLuint)number, 1, GL_UNSIGNED_INT, 0, NULL);
+}
+
+static struct gs_indices *
+gs_indices_new(void)
+{
+   struct gs_indices *t = calloc(1, sizeof(*t));
+   CHECK(t, "gs indices: allocation");
+   if (!t)
+      return NULL;
+   p_glGenVertexArrays(1, &t->vao);
+   p_glBindVertexArray(t->vao);
+   p_glGenBuffers(1, &t->vertices);
+   p_glBindBuffer(GL_ARRAY_BUFFER, t->vertices);
+   for (uint32_t i = 0; i < GS_INDICES_COUNT; ++i)
+      t->words[i] = i;
+   p_glBufferData(GL_ARRAY_BUFFER, GS_INDICES_BYTES, t->words, GL_STATIC_DRAW);
+   p_glGenBuffers(1, &t->indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   p_glGenTextures(1, &t->color);
+   p_glBindTexture(GL_TEXTURE_2D, t->color);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, GS_INDICES_W, GS_INDICES_H, 0,
+                  GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &t->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->color, 0);
+   p_glViewport(0, 0, GS_INDICES_W, GS_INDICES_H);
+   t->prog = gs_indices_program("#version 150\n", "triangles", "", "");
+   gs_indices_use(t, t->prog);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+         p_glGetError() == GL_NO_ERROR, "gs indices: setup");
+   return t;
+}
+
+static void
+gs_indices_free(struct gs_indices *t)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &t->fbo);
+   p_glDeleteTextures(1, &t->color);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &t->vao);
+   p_glDeleteBuffers(1, &t->vertices);
+   p_glDeleteBuffers(1, &t->indices);
+   p_glUseProgram(0);
+   p_glDeleteProgram(t->prog);
+   p_glViewport(0, 0, W, H);
+   free(t);
+}
+
+/* Every slice, of indices from the CPU, from transform feedback and from a
+ * compute shader. */
+static void
+gs_indices_by_writer(struct gs_indices *t)
+{
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES, gs_indices_words(t, 0), GL_DYNAMIC_DRAW);
+   gs_indices_begin(t);
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   gs_indices_copied(t, "from the CPU", GS_INDICES_PRIMS, GS_INDICES_SLICES);
+
+   const char *varying = "word";
+   const GLuint feedback = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER,
+      "#version 150\nflat out uint word;\n"
+      "void main() { int i = gl_VertexID, r = 1; word = " GS_INDICES_WORD "; gl_Position = vec4(0); }\n");
+   p_glAttachShader(feedback, shader);
+   p_glTransformFeedbackVaryings(feedback, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(feedback);
+   p_glDeleteShader(shader);
+   gs_indices_words(t, 1);
+   gs_indices_begin(t);
+   p_glUseProgram(feedback);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, t->indices);
+   p_glBeginTransformFeedback(GL_POINTS);
+   p_glDrawArrays(GL_POINTS, 0, GS_INDICES_COUNT);
+   p_glEndTransformFeedback();
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glUseProgram(t->prog);
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   gs_indices_copied(t, "from transform feedback", GS_INDICES_PRIMS, GS_INDICES_SLICES);
+   p_glDeleteProgram(feedback);
+
+   if (!offers_shader_images())
+      return;
+   const GLuint compute = p_glCreateProgram(), kernel = compile(GL_COMPUTE_SHADER,
+      "#version 430 core\nlayout(local_size_x=64) in;\n"
+      "layout(std430, binding=0) buffer Data { uint words[]; };\n"
+      "void main() { uint i = gl_GlobalInvocationID.x, r = 2; words[i] = " GS_INDICES_WORD "; }\n");
+   p_glAttachShader(compute, kernel);
+   p_glLinkProgram(compute);
+   p_glDeleteShader(kernel);
+   gs_indices_words(t, 2);
+   gs_indices_begin(t);
+   p_glUseProgram(compute);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->indices);
+   p_glDispatchCompute(GS_INDICES_COUNT / 64, 1, 1);
+   p_glMemoryBarrier(GL_ELEMENT_ARRAY_BARRIER_BIT);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glUseProgram(t->prog);
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   gs_indices_copied(t, "from a compute shader", GS_INDICES_PRIMS, GS_INDICES_SLICES);
+   p_glDeleteProgram(compute);
+}
+
+/* Two draws with a write between them, each of what the buffer held then. */
+static void
+gs_indices_between_draws(struct gs_indices *t)
+{
+   uint32_t after[GS_INDICES_FEW_COUNT];
+   memcpy(after, gs_indices_words(t, 4), sizeof(after));
+   GLuint source;
+   p_glGenBuffers(1, &source);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, source);
+   p_glBufferData(GL_COPY_READ_BUFFER, sizeof(after), after, GL_STATIC_DRAW);
+   for (unsigned copy = 0; copy < 2; ++copy) {
+      p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(after), gs_indices_words(t, 3));
+      memcpy(t->want + GS_INDICES_FEW_COUNT, after, sizeof(after));
+      gs_indices_begin(t);
+      gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+      if (copy)
+         p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_ELEMENT_ARRAY_BUFFER, 0, 0, sizeof(after));
+      else
+         p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(after), after);
+      gs_indices_draw(t, GS_INDICES_FEW, GS_INDICES_FEW, 0);
+      gs_indices_copied(t, copy ? "copied over between draws" : "updated between draws",
+                        GS_INDICES_FEW * 2, 2);
+   }
+   p_glDeleteBuffers(1, &source);
+}
+
+/* A draw still recorded reads the old indices, so the update is recorded
+ * behind it (gex_wgpu_subdata_in_batch), and the table's copy behind that. */
+static void
+gs_indices_staged(struct gs_indices *t)
+{
+   const GLuint plain = link_program(
+      "#version 150\nvoid main() { gl_Position = vec4(2, 2, 2, 1); }\n",
+      "#version 150\nout uvec4 color; void main() { color = uvec4(0); }\n", "gs indices, staged");
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_FEW_BYTES, gs_indices_words(t, 5));
+   gs_indices_begin(t);
+   const uint64_t staged = gex_wgpu_staged_in_batch;
+   p_glUseProgram(plain);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_INT, NULL);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_FEW_BYTES, gs_indices_words(t, 6));
+   p_glUseProgram(t->prog);
+   gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+   gs_indices_copied(t, "staged into the batch", GS_INDICES_FEW, 1);
+   CHECK(gex_wgpu_staged_in_batch > staged, "gs indices: the update was not staged");
+   p_glDeleteProgram(plain);
+}
+
+/* Written through a coherent mapping that stays, and through one that says
+ * what it wrote. */
+static void
+gs_indices_mapped(struct gs_indices *t, bool coherent)
+{
+   const char *label = coherent ? "through a coherent mapping" : "through a flushed mapping";
+   const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
+                            (coherent ? GL_MAP_COHERENT_BIT : 0);
+   GLuint buffer = map_storage(GS_INDICES_FEW_BYTES, flags);
+   uint32_t *mapped = p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, GS_INDICES_FEW_BYTES,
+                                         flags | (coherent ? 0 : GL_MAP_FLUSH_EXPLICIT_BIT));
+   CHECK(mapped, "gs indices, %s: map", label);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+   for (uint32_t round = 7; mapped && round < 9; ++round) {
+      gs_indices_begin(t);
+      memcpy(mapped, gs_indices_words(t, round), GS_INDICES_FEW_BYTES);
+      if (!coherent)
+         p_glFlushMappedBufferRange(GL_COPY_READ_BUFFER, 0, GS_INDICES_FEW_BYTES);
+      gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+      gs_indices_copied(t, label, GS_INDICES_FEW, 1);
+   }
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* Vertices, then indices, in one buffer. The first index drawn is not the
+ * buffer's first word, nor the first of its indices. */
+static void
+gs_indices_with_vertices(struct gs_indices *t)
+{
+   enum { SKIPPED = 30 };
+   GLuint both;
+   p_glGenBuffers(1, &both);
+   p_glBindBuffer(GL_ARRAY_BUFFER, both);
+   p_glBufferData(GL_ARRAY_BUFFER, GS_INDICES_BYTES * 2, NULL, GL_STATIC_DRAW);
+   p_glBufferSubData(GL_ARRAY_BUFFER, GS_INDICES_BYTES, GS_INDICES_BYTES, gs_indices_words(t, 9));
+   p_glBindBuffer(GL_COPY_READ_BUFFER, t->vertices);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_ARRAY_BUFFER, 0, 0, GS_INDICES_BYTES);
+   const GLuint number = (GLuint)p_glGetAttribLocation(t->prog, "number");
+   p_glVertexAttribIPointer(number, 1, GL_UNSIGNED_INT, 0, NULL);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, both);
+   memmove(t->want, t->want + SKIPPED, GS_INDICES_FEW_BYTES);
+   gs_indices_begin(t);
+   gs_indices_draw(t, 0, GS_INDICES_FEW, GS_INDICES_COUNT + SKIPPED);
+   gs_indices_copied(t, "in one buffer with the vertices", GS_INDICES_FEW, 1);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   gs_indices_use(t, t->prog);
+   p_glDeleteBuffers(1, &both);
+}
+
+/* Two indices more than whole triangles take, which end the buffer. */
+static void
+gs_indices_with_tail(struct gs_indices *t)
+{
+   enum { TAIL = 2 };
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_FEW_BYTES + TAIL * 4,
+                  gs_indices_words(t, 16), GL_STATIC_DRAW);
+   p_glUniform1i(t->first_pixel, 0);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT + TAIL, GL_UNSIGNED_INT, NULL);
+   gs_indices_copied(t, "with an unfinished triangle", GS_INDICES_FEW, 1);
+   CHECK(!t->pixels[GS_INDICES_FEW][3], "gs indices: an unfinished triangle was drawn");
+}
+
+/* Another context's copy into the indices: recorded and not flushed, into a
+ * buffer the GPU wrote and into one whose bytes the CPU knows; and published
+ * with a fence. */
+enum gs_indices_other { GS_OTHER_PENDING, GS_OTHER_PENDING_KNOWN, GS_OTHER_FENCED, GS_OTHERS };
+
+static void
+gs_indices_by_other_context(struct gs_indices *t, wink_context *original, wink_surface *surface)
+{
+   static const char *const labels[GS_OTHERS] = {
+      "from another context", "from another context, known", "from another context, fenced"};
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "gs indices");
+   if (!other)
+      return;
+   GLuint source, known;
+   p_glGenBuffers(1, &source);
+   p_glGenBuffers(1, &known);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, known);
+   p_glBufferData(GL_COPY_WRITE_BUFFER, GS_INDICES_FEW_BYTES, gs_indices_words(t, 10), GL_STATIC_DRAW);
+   for (unsigned i = 0; i < GS_OTHERS; ++i) {
+      const GLuint indices = i == GS_OTHER_PENDING_KNOWN ? known : t->indices;
+      GLsync fence = NULL;
+      p_glBindBuffer(GL_COPY_READ_BUFFER, source);
+      p_glBufferData(GL_COPY_READ_BUFFER, GS_INDICES_FEW_BYTES, gs_indices_words(t, 11 + i), GL_STATIC_DRAW);
+      gs_indices_begin(t);
+      wink_make_current(other, surface, surface);
+      p_glBindBuffer(GL_COPY_READ_BUFFER, source);
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, indices);
+      p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, GS_INDICES_FEW_BYTES);
+      if (i == GS_OTHER_FENCED) {
+         fence = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         p_glFlush();
+      }
+      wink_make_current(original, surface, surface);
+      if (fence) {
+         p_glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+         p_glDeleteSync(fence);
+      }
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+      gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+      gs_indices_copied(t, labels[i], GS_INDICES_FEW, 1);
+   }
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   p_glDeleteBuffers(1, &source);
+   p_glDeleteBuffers(1, &known);
+   wink_context_destroy(other);
+}
+
+/* Draws whose table is not a copy of the index buffer. */
+static void
+gs_indices_assembled(struct gs_indices *t)
+{
+   enum { BIAS = 40 };
+   /* Twice what the draw takes, so that as many whole words are there too. */
+   uint16_t halves[GS_INDICES_FEW_COUNT * 2];
+   for (unsigned i = 0; i < GS_INDICES_FEW_COUNT * 2; ++i)
+      t->want[i] = halves[i] = (uint16_t)(i * 7919u);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(halves), halves, GL_STATIC_DRAW);
+   p_glUniform1i(t->first_pixel, 0);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_SHORT, NULL);
+   gs_indices_built(t, "16 bits wide", GS_INDICES_FEW);
+
+   for (unsigned i = 0; i < GS_INDICES_FEW_COUNT; ++i) {
+      t->words[i] = (i * 7919u) % (GS_INDICES_COUNT - BIAS);
+      t->want[i] = t->words[i] + BIAS;
+   }
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_FEW_BYTES, t->words, GL_STATIC_DRAW);
+   gs_indices_begin(t);
+   p_glDrawElementsBaseVertex(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_INT, NULL, BIAS);
+   gs_indices_built(t, "with a base vertex", GS_INDICES_FEW);
+
+   for (unsigned p = 0; p < GS_INDICES_FEW; ++p) {
+      const unsigned odd = p & 1;   /* swaps the first two, and keeps the winding */
+      t->want[p * 3] = t->words[p + odd];
+      t->want[p * 3 + 1] = t->words[p + 1 - odd];
+      t->want[p * 3 + 2] = t->words[p + 2];
+   }
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLE_STRIP, GS_INDICES_FEW + 2, GL_UNSIGNED_INT, NULL);
+   gs_indices_built(t, "of a strip", GS_INDICES_FEW);
+
+   /* A list, but the driver takes this mode before it splits a draw. */
+   enum { LINES = GS_INDICES_FEW_COUNT / 4 };
+   const GLuint adjacency = gs_indices_program("#version 150\n", "lines_adjacency", "", "");
+   gs_indices_use(t, adjacency);
+   for (unsigned p = 0; p < LINES; ++p)
+      memcpy(t->want + p * 3, t->words + p * 4, 3 * sizeof(uint32_t));
+   p_glUniform1i(t->first_pixel, 0);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_LINES_ADJACENCY, LINES * 4, GL_UNSIGNED_INT, NULL);
+   gs_indices_built(t, "of lines with adjacency", LINES);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(adjacency);
+}
+
+/* A shader of the draw stores in the buffer the draw takes its indices from,
+ * behind them. The geometry shader does in every slice. A vertex shader's
+ * stores run ahead of the draw, in a pass that reads the indices back. */
+static void
+gs_indices_beside_stores(struct gs_indices *t, GLenum stage)
+{
+   const bool by_vertex = stage == GL_VERTEX_SHADER;
+   const char *label = by_vertex ? "beside a vertex shader's stores" : "beside a geometry shader's stores";
+   GLint blocks = 0;
+   p_glGetIntegerv(by_vertex ? GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS : GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS,
+                   &blocks);
+   if (!blocks) {
+      note("gs indices, %s: no storage blocks", label);
+      return;
+   }
+   const GLuint prog = gs_indices_program(
+      "#version 430\nlayout(std430, binding=0) buffer Data { uint words[]; };\n", "triangles",
+      by_vertex ? "words[98304u + number] = number * 3u + 1u;" : "",
+      by_vertex ? "" : "words[98304u + uint(gl_PrimitiveIDIn)] = id[0] * 3u + 1u;");
+   gs_indices_words(t, 14);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES * 2, NULL, GL_DYNAMIC_DRAW);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_BYTES, t->words);
+   gs_indices_use(t, prog);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->indices);
+   gs_indices_begin(t);
+   t->readbacks += by_vertex;
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   gs_indices_copied(t, label, GS_INDICES_PRIMS, GS_INDICES_SLICES);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_BYTES, t->words);
+   CHECK(!memcmp(t->words, t->want, sizeof(t->want)), "gs indices, %s: the indices changed", label);
+   p_glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES, GS_INDICES_BYTES, t->words);
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < (by_vertex ? GS_INDICES_COUNT : GS_INDICES_PRIMS); ++i)
+      wrong += t->words[i] != (by_vertex ? i : t->want[i * 3]) * 3u + 1u;
+   CHECK(!wrong, "gs indices, %s: %u stores wrong", label, wrong);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A target whose view reads its bytes as another format is drawn through a
+ * scratch texture, which every submit copies over it. A draw that emits
+ * nothing submits nothing, so an upload before it has to survive it. With an
+ * ordinary target the same draw copies its table. */
+static void
+gs_indices_scratch_target(void)
+{
+   enum { SIDE = 4, TEXELS = SIDE * SIDE };
+   static const uint32_t indices[2] = {0, 1};
+   uint32_t white[TEXELS], got[TEXELS];
+   memset(white, 0xff, sizeof(white));
+   const GLuint prog = link_gs_program(
+      "#version 150\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 410\nlayout(points) in; layout(triangle_strip, max_vertices=3) out; flat in int id[];\n"
+      "void main() {\n"
+      "  if (id[0] == 0) return;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_ViewportIndex = 0;\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1); EmitVertex();\n"
+      "  }\n"
+      "  EndPrimitive();\n"
+      "}\n",
+      "#version 150\nout vec4 color; void main() { color = vec4(0); }\n", "gs indices, scratch");
+   GLuint vao, ebo, textures[2], fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &ebo);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(prog);
+   for (unsigned scratch = 0; scratch < 2; ++scratch) {
+      const char *label = scratch ? "scratch target" : "ordinary target";
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, scratch ? GL_R32UI : GL_RGBA8, SIDE, SIDE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8, 0, 1, 0, 1);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      p_glDrawArrays(GL_POINTS, 1, 1);
+      p_glFinish();
+      const GLenum format = scratch ? GL_RED_INTEGER : GL_RGBA;
+      const GLenum type = scratch ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, white);
+      const uint64_t copied = gex_wgpu_gs_tables_copied, built = gex_wgpu_gs_tables_built;
+      p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, NULL);
+      p_glFinish();
+      const unsigned were_copied = (unsigned)(gex_wgpu_gs_tables_copied - copied);
+      const unsigned were_built = (unsigned)(gex_wgpu_gs_tables_built - built);
+      CHECK(were_copied == !scratch && were_built == scratch,
+            "gs indices, %s: %u tables copied and %u built", label, were_copied, were_built);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!memcmp(got, white, sizeof(got)), "gs indices, %s: an empty draw left 0x%08x", label, got[0]);
+      p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, (const void *)sizeof(uint32_t));
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!got[0] && !got[TEXELS - 1], "gs indices, %s: a draw left 0x%08x", label, got[0]);
+      CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs indices, %s: context failed", label);
+      p_glDeleteTextures(2, textures);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &ebo);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glViewport(0, 0, W, H);
+}
+
+/* A context that never copies inside a batch: the driver builds the tables. */
+static void
+gs_indices_refused(wink_context *original, wink_surface *surface)
+{
+   wink_setenv("GEX_WGPU_NO_COPY_INBATCH", "1");
+   wink_context *other = shared_context_flags(original, 0, "gs indices, refused");
+   wink_setenv("GEX_WGPU_NO_COPY_INBATCH", NULL);
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   struct gs_indices *t = gs_indices_new();
+   if (t) {
+      t->refused = true;
+      gs_indices_by_writer(t);
+      gs_indices_with_vertices(t);
+   gs_indices_with_tail(t);
+      gs_indices_free(t);
+   }
+   wink_make_current(original, surface, surface);
+   wink_context_destroy(other);
+}
+
+static void
+gs_indices(wink_context *ctx, wink_surface *surface)
+{
+   struct gs_indices *t = gs_indices_new();
+   if (!t)
+      return;
+   gs_indices_by_writer(t);
+   gs_indices_between_draws(t);
+   gs_indices_staged(t);
+   gs_indices_mapped(t, true);
+   gs_indices_mapped(t, false);
+   gs_indices_with_vertices(t);
+   gs_indices_with_tail(t);
+   gs_indices_by_other_context(t, ctx, surface);
+   gs_indices_assembled(t);
+   if (offers_shader_images()) {
+      gs_indices_beside_stores(t, GL_VERTEX_SHADER);
+      gs_indices_beside_stores(t, GL_GEOMETRY_SHADER);
+   }
+   gs_indices_free(t);
+   if (offers_shader_images())
+      gs_indices_scratch_target();
+   gs_indices_refused(ctx, surface);
+}
+
+/* Indices in client memory, which only a compatibility context draws from. */
+static void
+gs_client_indices(void)
+{
+   struct gs_indices *t = gs_indices_new();
+   if (!t)
+      return;
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   gs_indices_words(t, 15);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_INT, t->words);
+   gs_indices_built(t, "in client memory", GS_INDICES_FEW);
+   gs_indices_free(t);
+}
+
 /* GL's provoking vertex is the last of a triangle and WGSL's the first: the
  * driver turns the indices of each draw. Every vertex but the provoking ones
  * is white. Drawn again from the same indices, from an offset that is no
@@ -12420,6 +13055,7 @@ exercise(const char *label, int api, wink_surface *surface)
 
    if (api == WINK_API_OPENGL_COMPAT) {
       rewritten_flat_indices(true);
+      gs_client_indices();
       run_from_gl(43, broadcast_color_targets, "broadcast color");
    }
 
@@ -12485,6 +13121,7 @@ exercise(const char *label, int api, wink_surface *surface)
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
       rewritten_flat_indices(false);
+      gs_indices(ctx, surface);
       run_from_gl(43, shader_barriers, "shader barriers");
 #ifndef __wasi__
       unlimited_frames(surface);
