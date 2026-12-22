@@ -1212,6 +1212,8 @@ shader_barriers(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* Not for a Waffle window, which has its own pacing (wink_swap_interval). */
+#ifndef __wasi__
 /* An unlimited frame rate is that of the frames drawn, not of the frames
  * asked for: a swap that waits for no animation frame still has to wait for
  * the GPU, or the picture falls further behind with each one. Draw frames
@@ -1294,6 +1296,7 @@ unlimited_frames(wink_surface *surface)
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
 }
+#endif
 
 /* A comparison-enabled depth texture is still read as raw depth by
  * texelFetch: this operation has no sampler. */
@@ -1386,12 +1389,28 @@ layout_shapes(void)
 }
 
 static bool
-offers_shader_images(void)
+offers_gl(int version)
 {
    GLint major = 0, minor = 0;
    p_glGetIntegerv(GL_MAJOR_VERSION, &major);
    p_glGetIntegerv(GL_MINOR_VERSION, &minor);
-   return major * 10 + minor >= 43;
+   return major * 10 + minor >= version;
+}
+
+static bool
+offers_shader_images(void)
+{
+   return offers_gl(43);
+}
+
+/* A check of what needs more than the context has says so and is left out. */
+static void
+run_from_gl(int version, void (*check)(void), const char *label)
+{
+   if (offers_gl(version))
+      check();
+   else
+      note("%s skipped (GL %d.%d needed)", label, version / 10, version % 10);
 }
 
 /* With discard there is no render pass to copy a shader image back. Store
@@ -9939,7 +9958,7 @@ exercise(const char *label, int api, wink_surface *surface)
       norm16_filtering();
       first_texture_readback();
       vertex_depth();
-      norm16_attachments();
+      run_from_gl(43, norm16_attachments, "norm16 attachments");
       raw_shadow_depth();
       layout_shapes();
       view_follows_msaa_resolve();
@@ -9982,11 +10001,13 @@ exercise(const char *label, int api, wink_surface *surface)
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
       large_buffers();
-      flat_varyings();
+      run_from_gl(33, flat_varyings, "flat varyings");
       object_names();
       batched_copies();
-      shader_barriers();
+      run_from_gl(43, shader_barriers, "shader barriers");
+#ifndef __wasi__
       unlimited_frames(surface);
+#endif
    }
 
    if (api == WINK_API_OPENGL_COMPAT) {
