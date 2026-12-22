@@ -17282,10 +17282,10 @@ gex_wgpu_lower_norm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
    nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
    if (!var || var->data.mode != nir_var_shader_out ||
-       (var->data.location != FRAG_RESULT_COLOR && var->data.location < FRAG_RESULT_DATA0) ||
+       var->data.location < FRAG_RESULT_DATA0 ||
        glsl_get_base_type(glsl_without_array(var->type)) != GLSL_TYPE_FLOAT)
       return false;
-   const unsigned first = var->data.location == FRAG_RESULT_COLOR ? 0 : var->data.location - FRAG_RESULT_DATA0;
+   const unsigned first = var->data.location - FRAG_RESULT_DATA0;
    const unsigned last = MIN2(first + glsl_count_attribute_slots(var->type, false), 8);
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *value = intr->src[1].ssa, *out = value;
@@ -18994,6 +18994,10 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    /* After whatever else changes the colour, and before the fetch splits the
     * outputs. */
    if (want_norm) {
+      /* gl_FragColor becomes an output for each target, to clamp by its own
+       * format. */
+      nir_lower_fragcolor(variant, variant->info.fs.color_is_dual_source
+                                      ? 1 : GEX_WGPU_MAX_COLOR_TARGETS);
       uint16_t kinds = want_norm;
       nir_shader_intrinsics_pass(variant, gex_wgpu_lower_norm_output, nir_metadata_control_flow, &kinds);
    }

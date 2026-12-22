@@ -2109,6 +2109,93 @@ norm16_view_open_stores(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* gl_FragColor goes to every target, and each target clamps it by its own
+ * format: a 16-bit normalized one to its range, a float one not at all. */
+static void
+broadcast_color_targets(void)
+{
+   static const char *vs =
+      "#version 130\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *fs =
+      "#version 120\n"
+      "uniform vec4 value;\n"
+      "void main() { gl_FragColor = value; }\n";
+   static const char *show =
+      "#version 130\n"
+      "uniform sampler2D first, second; uniform vec4 expected; out vec4 color;\n"
+      "void main() {\n"
+      "  vec2 t = vec2(texelFetch(first, ivec2(0), 0).r, texelFetch(second, ivec2(0), 0).r);\n"
+      "  color = vec4(lessThan(abs(t - expected.xy), vec2(1e-3)), 1.0, 1.0);\n"
+      "}\n";
+   static const struct {
+      const char *name;
+      GLenum formats[2];
+      float high[4], low[4];   /* what 2 and -2 become */
+   } cases[] = {
+      {"unorm16 and float", {GL_R16, GL_R32F}, {1, 2}, {0, -2}},
+      {"float and unorm16", {GL_R32F, GL_R16}, {2, 1}, {-2, 0}},
+      {"unorm16 and snorm16", {GL_R16, GL_R16_SNORM}, {1, 1}, {0, -1}},
+      {"snorm16 and unorm16", {GL_R16_SNORM, GL_R16}, {1, 1}, {-1, 0}},
+   };
+   GLuint write = link_program(vs, fs, "broadcast color write");
+   GLuint read = link_program(vs, show, "broadcast color read");
+   GLuint vao, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   p_glClampColor(GL_CLAMP_FRAGMENT_COLOR, GL_FALSE);
+   p_glUseProgram(read);
+   p_glUniform1i(p_glGetUniformLocation(read, "second"), 1);
+   for (unsigned n = 0; n < 2 * sizeof(cases) / sizeof(cases[0]); ++n) {
+      const unsigned c = n / 2;
+      const float value = n % 2 ? -2.0f : 2.0f;
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      for (int i = 0; i < 2; ++i) {
+         p_glActiveTexture(GL_TEXTURE0 + i);
+         p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+         p_glTexImage2D(GL_TEXTURE_2D, 0, cases[c].formats[i], 1, 1, 0, GL_RED, GL_FLOAT, NULL);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D,
+                                  textures[i], 0);
+      }
+      static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+      p_glDrawBuffers(2, both);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "broadcast color: %s incomplete", cases[c].name);
+      p_glViewport(0, 0, 1, 1);
+      p_glUseProgram(write);
+      p_glUniform4f(p_glGetUniformLocation(write, "value"), value, value, value, value);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glViewport(0, 0, W, H);
+      p_glUseProgram(read);
+      p_glUniform4fv(p_glGetUniformLocation(read, "expected"), 1,
+                     n % 2 ? cases[c].low : cases[c].high);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      uint8_t px[4];
+      read_center(px, W, H);
+      CHECK(near(px, 255, 255, 255), "broadcast color: %g to %s: first %s, second %s", value,
+            cases[c].name, px[0] ? "right" : "wrong", px[1] ? "right" : "wrong");
+      for (int i = 1; i >= 0; --i) {
+         p_glActiveTexture(GL_TEXTURE0 + i);
+         p_glBindTexture(GL_TEXTURE_2D, 0);
+      }
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "broadcast color: context failed");
+   p_glClampColor(GL_CLAMP_FRAGMENT_COLOR, GL_FIXED_ONLY);
+   p_glUseProgram(0);
+   p_glDeleteProgram(write);
+   p_glDeleteProgram(read);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A texture sampled through a view of the same bytes in another format, where
  * either side is a 16-bit normalized one. The view is of one layer of one
  * level, of an odd width, and the texels around the sampled one differ. */
@@ -9937,6 +10024,9 @@ exercise(const char *label, int api, wink_surface *surface)
       framebuffer_fetch();
       external_image(ctx, surface);
    }
+
+   if (api == WINK_API_OPENGL_COMPAT)
+      run_from_gl(43, broadcast_color_targets, "broadcast color");
 
    if (api == WINK_API_OPENGL_CORE) {
       shared_map_coherence(ctx, surface);
