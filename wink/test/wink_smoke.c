@@ -10763,7 +10763,7 @@ newest_core_context(const char *label, wink_surface *surface)
 extern uint64_t wink_test_compute_pipelines_made(void);
 extern uint64_t wink_test_layouts_and_compute_pipelines(void);
 extern unsigned wink_test_kept_compute_limit(const char *asked);
-extern bool wink_test_groups_share_a_layout(void *device, unsigned places, unsigned *kept, unsigned *left,
+extern bool wink_test_groups_share_a_layout(void *device, bool *made, unsigned *kept, unsigned *taken,
                                             unsigned *stale);
 
 /* What a program adds: four times a texel of 1 or 0.5, a uniform and a constant
@@ -11437,19 +11437,22 @@ dispatches_after_a_refusal(struct pipeline_scene *s)
 static void
 shared_layout_after_a_refusal(struct pipeline_scene *s)
 {
-   enum { PLACES = 4 };
-   static GLuint taken[MOST_HANDLES];
+   static GLuint buffers[MOST_HANDLES];
    (void)s;
-   const unsigned count = leave_handles(taken, 1);
+   const unsigned count = leave_handles(buffers, 1);
    if (!count)
       return;
-   unsigned kept = 0, left = 0, stale = 0;
+   bool made = false;
+   unsigned kept = 0, taken = 0, stale = 0;
    const uint64_t alive = wink_test_layouts_and_compute_pipelines();
-   const bool made = wink_test_groups_share_a_layout(wink_webgpu_device(), PLACES, &kept, &left, &stale);
+   const bool asked = wink_test_groups_share_a_layout(wink_webgpu_device(), &made, &kept, &taken, &stale);
    const uint64_t after = wink_test_layouts_and_compute_pipelines();
-   p_glDeleteBuffers(count, taken);
-   CHECK(!made && kept == 0 && left == PLACES, "a refused set with a shared layout: made %d, kept %u, %u places",
-         made, kept, left);
+   p_glDeleteBuffers(count, buffers);
+   CHECK(asked, "a refused set with a shared layout: no memory for the test's caches, so it wasn't asked for");
+   if (!asked)
+      return;
+   CHECK(!made && kept == 0 && taken == 0, "a refused set with a shared layout: made %d, kept %u, %u places taken",
+         made, kept, taken);
    CHECK(after == alive, "a refused set with a shared layout: %u objects became %u", (unsigned)alive,
          (unsigned)after);
    CHECK(stale == 0, "a refused set with a shared layout: looked up %u times after its release", stale);

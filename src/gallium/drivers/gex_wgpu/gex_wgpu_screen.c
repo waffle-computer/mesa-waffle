@@ -104,10 +104,14 @@ static struct gex_wgpu_made {
 uint64_t wink_test_compute_pipelines_made(void);
 uint64_t wink_test_layouts_and_compute_pipelines(void);
 static unsigned gex_wgpu_test_pipelines_made, gex_wgpu_test_alive;
-/* The last one that was released, as a number, because the pointer means
- * nothing from then on, and how often one was looked up after its release. */
-static uintptr_t gex_wgpu_test_last_released;
-static unsigned gex_wgpu_test_stale_lookups;
+/* For wink_test_groups_share_a_layout, which has one on its own thread while
+ * it asks for its set: the last object that was released, as a number, because
+ * the pointer means nothing from then on, and how often it was looked up. */
+struct gex_wgpu_test_watch {
+   uintptr_t last_released;
+   unsigned stale_lookups;
+};
+static _Thread_local struct gex_wgpu_test_watch *gex_wgpu_test_watching;
 
 PUBLIC uint64_t
 wink_test_compute_pipelines_made(void)
@@ -124,11 +128,8 @@ wink_test_layouts_and_compute_pipelines(void)
 static inline void *
 gex_wgpu_test_acquired(void *object)
 {
-   if (!object)
-      return NULL;
-   p_atomic_inc(&gex_wgpu_test_alive);
-   /* A new one can have the address of the last. */
-   p_atomic_cmpxchg(&gex_wgpu_test_last_released, (uintptr_t)object, 0);
+   if (object)
+      p_atomic_inc(&gex_wgpu_test_alive);
    return object;
 }
 
@@ -147,14 +148,16 @@ gex_wgpu_test_released(const void *object)
    if (!object)
       return;
    p_atomic_dec(&gex_wgpu_test_alive);
-   p_atomic_set(&gex_wgpu_test_last_released, (uintptr_t)object);
+   if (gex_wgpu_test_watching)
+      gex_wgpu_test_watching->last_released = (uintptr_t)object;
 }
 
 static inline void
 gex_wgpu_test_looked_up(const void *object)
 {
-   if (object && (uintptr_t)object == p_atomic_read(&gex_wgpu_test_last_released))
-      p_atomic_inc(&gex_wgpu_test_stale_lookups);
+   struct gex_wgpu_test_watch *watch = gex_wgpu_test_watching;
+   if (watch && object && (uintptr_t)object == watch->last_released)
+      ++watch->stale_lookups;
 }
 #define wgpuRenderPipelineGetBindGroupLayout(...) gex_wgpu_test_acquired(wgpuRenderPipelineGetBindGroupLayout(__VA_ARGS__))
 #define wgpuComputePipelineRelease(object) (gex_wgpu_test_released(object), wgpuComputePipelineRelease(object))
@@ -59336,41 +59339,81 @@ wink_test_kept_compute_limit(const char *asked)
    return gex_wgpu_kept_compute_limit(asked);
 }
 
-/* For the smoke test: a dispatch whose two groups have one new layout between
- * them, on a cache of its own with this many places. No GL program is known to
- * make one. Returns whether it got its pipeline, how many layouts the cache
- * has then, the places left, and the lookups of a layout after its release. */
-bool wink_test_groups_share_a_layout(void *device, unsigned places, unsigned *kept,
-                                     unsigned *left, unsigned *stale);
-
-PUBLIC bool
-wink_test_groups_share_a_layout(void *device, unsigned places, unsigned *kept,
-                                unsigned *left, unsigned *stale)
+/* A screen with nothing but the caches that a dispatch set comes from. */
+static struct gex_wgpu_screen *
+gex_wgpu_test_screen_create(WGPUDevice device, unsigned places)
 {
    struct gex_wgpu_screen *screen = CALLOC_STRUCT(gex_wgpu_screen);
    if (!screen)
-      return false;
+      return NULL;
    screen->device = device;
    screen->compute_room = places;
-   simple_mtx_init(&screen->cache_lock, mtx_plain);
    screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
    screen->pl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
-   struct gex_wgpu_dispatch_module module = {.screen = screen};
+   if (!screen->bgl_cache || !screen->pl_cache) {
+      _mesa_hash_table_destroy(screen->bgl_cache, NULL);
+      _mesa_hash_table_destroy(screen->pl_cache, NULL);
+      FREE(screen);
+      return NULL;
+   }
+   simple_mtx_init(&screen->cache_lock, mtx_plain);
+   return screen;
+}
+
+static void
+gex_wgpu_test_screen_destroy(struct gex_wgpu_screen *screen)
+{
+   hash_table_foreach(screen->pl_cache, entry)
+      wgpuPipelineLayoutRelease(entry->data);
+   _mesa_hash_table_destroy(screen->pl_cache, NULL);
+   hash_table_foreach(screen->bgl_cache, entry)
+      wgpuBindGroupLayoutRelease(entry->data);
+   _mesa_hash_table_destroy(screen->bgl_cache, NULL);
+   simple_mtx_destroy(&screen->cache_lock);
+   FREE(screen);
+}
+
+/* For the smoke test: a dispatch whose two groups have one new layout between
+ * them, on caches of its own that have room for it. No GL program is known to
+ * make one. Tells whether it got its pipeline, how many layouts are kept then,
+ * the places they take, and the lookups of a layout after its release. Returns
+ * false if there was no memory for the caches, and then tells nothing. */
+bool wink_test_groups_share_a_layout(void *device, bool *made, unsigned *kept,
+                                     unsigned *taken, unsigned *stale);
+
+PUBLIC bool
+wink_test_groups_share_a_layout(void *device, bool *made, unsigned *kept,
+                                unsigned *taken, unsigned *stale)
+{
+   /* A new layout counts for each group that has it. */
+   enum { GROUPS = 2, PLACES = GROUPS + 2 };
+   struct gex_wgpu_screen *screen = gex_wgpu_test_screen_create(device, PLACES);
+   if (!screen)
+      return false;
+   struct gex_wgpu_dispatch_module *module = CALLOC_STRUCT(gex_wgpu_dispatch_module);
+   if (!module) {
+      gex_wgpu_test_screen_destroy(screen);
+      return false;
+   }
+   module->screen = screen;
    WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
    entry.visibility = WGPUShaderStage_Compute;
    entry.buffer.type = WGPUBufferBindingType_Storage;
-   const struct gex_wgpu_dispatch_group groups[] = {{"one", &entry, 1}, {"other", &entry, 1}};
-   const unsigned before = p_atomic_read(&gex_wgpu_test_stale_lookups);
-   const struct gex_wgpu_dispatch_setup setup =
-      gex_wgpu_dispatch_setup_get(&module, "groups with one layout", groups, ARRAY_SIZE(groups));
+   const struct gex_wgpu_dispatch_group groups[GROUPS] = {{"one", &entry, 1}, {"other", &entry, 1}};
+   struct gex_wgpu_test_watch watch = {0};
+   gex_wgpu_test_watching = &watch;
+   struct gex_wgpu_dispatch_setup setup =
+      gex_wgpu_dispatch_setup_get(module, "groups with one layout", groups, GROUPS);
+   gex_wgpu_test_watching = NULL;
+   *made = setup.pipeline != NULL;
    *kept = screen->bgl_cache->entries + screen->pl_cache->entries;
-   *left = screen->compute_room;
-   *stale = p_atomic_read(&gex_wgpu_test_stale_lookups) - before;
-   _mesa_hash_table_destroy(screen->bgl_cache, NULL);
-   _mesa_hash_table_destroy(screen->pl_cache, NULL);
-   simple_mtx_destroy(&screen->cache_lock);
-   FREE(screen);
-   return setup.pipeline != NULL;
+   *taken = PLACES - screen->compute_room;
+   *stale = watch.stale_lookups;
+   /* A refused set leaves nothing behind, but this one may have been made. */
+   gex_wgpu_dispatch_setup_release(&setup);
+   gex_wgpu_dispatch_module_release(module);
+   gex_wgpu_test_screen_destroy(screen);
+   return true;
 }
 
 struct pipe_screen *
