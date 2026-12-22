@@ -8330,7 +8330,7 @@ static WGPUBuffer gex_wgpu_dispatch_packed_image(
    struct gex_wgpu_context *ctx, const struct pipe_image_view *iv,
    enum pipe_format format, bool write, uint64_t *size_out,
    uint64_t *offset_out);
-static void gex_wgpu_load_packed_images(struct gex_wgpu_context *ctx,
+static bool gex_wgpu_load_packed_images(struct gex_wgpu_context *ctx,
                                         WGPUCommandEncoder encoder);
 static void gex_wgpu_discard_packed_copies(struct gex_wgpu_context *ctx,
                                            unsigned from);
@@ -30951,11 +30951,11 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
        * the work that reads it without a separate submit. */
       for (unsigned i = 0; i < snapshot_count; ++i)
          gex_wgpu_alias_snapshot_copy(snapshot_of[i], encoder);
-      gex_wgpu_load_packed_images(ctx, encoder);
+      const bool loaded = gex_wgpu_load_packed_images(ctx, encoder);
       const struct gex_wgpu_stage_images *written_images = NULL;
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass =
-         wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+      WGPUComputePassEncoder pass = loaded
+         ? wgpuCommandEncoderBeginComputePass(encoder, &pass_desc) : NULL;
       if (pass) {
          wgpuComputePassEncoderSetPipeline(pass, pipeline);
          if (group)
@@ -39003,6 +39003,9 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    /* Submits its own command buffer, so anything already recorded has to
     * reach the queue first or it would run after this. */
    gex_wgpu_submit_pending(ctx);
+   const unsigned saved_packed_copies = ctx->packed_copy_count;
+   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
+   bool packed_flushed = false;
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
 
    /* Instanced captures work. The shader side always modelled them --
@@ -39739,9 +39742,9 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
 
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
-   ok = pipeline && group && ubo_group && encoder;
+   ok = pipeline && group && ubo_group && encoder &&
+        gex_wgpu_load_packed_images(ctx, encoder);
    if (ok) {
-      gex_wgpu_load_packed_images(ctx, encoder);
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
       WGPUComputePassEncoder pass =
          wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
@@ -39759,6 +39762,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       /* The copies this dispatch's packed images owe their textures, after
        * the pass so a texture copy is legal to record. */
       gex_wgpu_flush_packed_images(ctx, encoder);
+      packed_flushed = true;
       if (ok)
          gex_wgpu_flush_image_aliases(ctx, encoder, &aliases);
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
@@ -39792,6 +39796,11 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    if (!ok)
       gex_fail(ctx);
 cleanup:
+   /* A refused capture never filled its buffers, and the next pass would copy
+    * them out. */
+   if (!packed_flushed)
+      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
+                                    saved_packed_serial);
    gex_wgpu_release_image_views(capture_image_views,
                                 &capture_image_view_count);
    gex_wgpu_free_buffer(params_buffer);
@@ -40565,10 +40574,12 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       if (zero)
          wgpuCommandEncoderClearBuffer(encoder, gex_resource(zero)->buffer, 0,
                                        gex_resource(zero)->allocation_size);
-      gex_wgpu_load_packed_images(ctx, encoder);
+      const bool loaded = gex_wgpu_load_packed_images(ctx, encoder);
+      if (!loaded)
+         ctx->dispatch_declined = true;
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass =
-         wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+      WGPUComputePassEncoder pass = loaded
+         ? wgpuCommandEncoderBeginComputePass(encoder, &pass_desc) : NULL;
       if (pass) {
          wgpuComputePassEncoderSetPipeline(pass, pipeline);
          wgpuComputePassEncoderSetBindGroup(pass, 0, group0, 0, NULL);
@@ -46105,6 +46116,11 @@ gex_wgpu_packed_image_scratch(struct gex_wgpu_context *ctx)
    return screen->packed_image_scratch;
 }
 
+static bool
+gex_wgpu_transfer_packed_image(struct gex_wgpu_context *ctx,
+                               const struct gex_wgpu_packed_copy *copy,
+                               WGPUCommandEncoder encoder, bool copy_back);
+
 /* Copy the texture *into* a packed image's buffer, for a draw.
  *
  * It needs its own encoder and submit, because it happens while a bind group
@@ -46113,11 +46129,6 @@ gex_wgpu_packed_image_scratch(struct gex_wgpu_context *ctx)
  * that draw's render pass is opened -- so the submit ends whatever pass came
  * before, which is what any state change does, rather than the one being
  * recorded. */
-static bool
-gex_wgpu_transfer_packed_image(struct gex_wgpu_context *ctx,
-                               const struct gex_wgpu_packed_copy *copy,
-                               WGPUCommandEncoder encoder, bool copy_back);
-
 static bool
 gex_wgpu_packed_image_seed(struct gex_wgpu_context *ctx,
                            const struct gex_wgpu_packed_copy *copy)
@@ -46137,17 +46148,34 @@ gex_wgpu_packed_image_seed(struct gex_wgpu_context *ctx,
    return true;
 }
 
-/* The caller owns the copy description until it knows which pass will write
- * the last texel. */
+/* The buffer behind the i-th packed image of one of a draw's shaders. The
+ * caller owns the copy description until it knows which pass will write the
+ * last texel.
+ *
+ * An image unit bound to an incomplete texture discards its stores and reads
+ * zero, and the draw still happens -- the same rule the storage texture path
+ * serves with a stand-in view. A scratch buffer nothing is copied out of is
+ * the equivalent here, and the zeroed header sends every store to the same
+ * word. */
 static WGPUBuffer
 gex_wgpu_draw_packed_image(struct gex_wgpu_context *ctx,
-                           const struct pipe_image_view *iv,
-                           enum pipe_format format, bool read, bool write,
+                           const struct gex_wgpu_shader *shader, unsigned i,
                            struct gex_wgpu_packed_copy *copy,
                            uint64_t *size_out, uint64_t *offset_out)
 {
+   const struct pipe_image_view *iv =
+      &ctx->shader_images[shader->stage][shader->packed_image_slots[i]];
+   const bool read = shader->packed_image_read[i];
+   const bool write = shader->packed_image_write[i];
+   if (!gex_wgpu_image_is_bound(iv)) {
+      *copy = (struct gex_wgpu_packed_copy){0};
+      *size_out = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
+      *offset_out = 0;
+      return gex_wgpu_packed_image_scratch(ctx);
+   }
    WGPUBuffer buffer = gex_wgpu_prepare_packed_image(
-      ctx, iv, format, write, copy, size_out, offset_out);
+      ctx, iv, shader->packed_image_formats[i], write, copy, size_out,
+      offset_out);
    if (!buffer || !copy->resource ||
        !gex_wgpu_draw_loads_packed_range(ctx, read, write, buffer,
                                          copy->first_layer, copy->layers))
@@ -47334,8 +47362,9 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
    }
 }
 
-/* The texels a dispatch's packed images start from, ahead of its pass. */
-static void
+/* The texels a dispatch's packed images start from, ahead of its pass. If
+ * one can't be loaded the pass must not run, and its copies must not either. */
+static bool
 gex_wgpu_load_packed_images(struct gex_wgpu_context *ctx,
                             WGPUCommandEncoder encoder)
 {
@@ -47344,11 +47373,17 @@ gex_wgpu_load_packed_images(struct gex_wgpu_context *ctx,
       if (!copy->load)
          continue;
       copy->load = false;
-      if (!gex_wgpu_transfer_packed_image(ctx, copy, encoder, false)) {
-         gex_fail(ctx);
-         return;
+      if (gex_wgpu_transfer_packed_image(ctx, copy, encoder, false))
+         continue;
+      static bool said;
+      if (!said) {
+         said = true;
+         log_wrn("dispatch declined (a packed image could "
+                 "not be loaded)\n");
       }
+      return false;
    }
+   return true;
 }
 
 /* The copies a closing pass or a finished dispatch owes its packed images'
@@ -56196,24 +56231,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned base = ctx->vs->ubo_count + ctx->vs->ssbo_count +
                                ctx->vs->buftex_count;
          const unsigned slot = ctx->vs->packed_image_slots[i];
-         const struct pipe_image_view *iv =
-            &ctx->shader_images[MESA_SHADER_VERTEX][slot];
-         WGPUBuffer buffer = NULL;
          uint64_t size = 0, data_offset = 0;
-         if (!gex_wgpu_image_is_bound(iv)) {
-            /* Nothing bound: a scratch, as the fragment stage does, so the
-               draw happens and the reads answer zero. */
-            buffer = gex_wgpu_packed_image_scratch(ctx);
-            size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
-         } else {
-            struct gex_wgpu_packed_copy copy;
-            buffer = gex_wgpu_draw_packed_image(
-               ctx, iv, ctx->vs->packed_image_formats[i],
-               ctx->vs->packed_image_read[i],
-               ctx->vs->packed_image_write[i], &copy, &size, &data_offset);
-            if (buffer && copy.store)
-               gex_wgpu_queue_packed_copy(ctx, &copy);
-         }
+         struct gex_wgpu_packed_copy copy;
+         WGPUBuffer buffer = gex_wgpu_draw_packed_image(
+            ctx, ctx->vs, i, &copy, &size, &data_offset);
+         if (buffer && copy.store)
+            gex_wgpu_queue_packed_copy(ctx, &copy);
          if (!buffer || !header) {
             static bool said;
             if (!said) {
@@ -56571,27 +56594,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned base = ctx->fs->ubo_count + ctx->fs->ssbo_count +
                                ctx->fs->image_count + ctx->fs->buftex_count;
          const unsigned slot = ctx->fs->packed_image_slots[i];
-         const struct pipe_image_view *iv =
-            &ctx->shader_images[MESA_SHADER_FRAGMENT][slot];
-         WGPUBuffer buffer = NULL;
          uint64_t size = 0, data_offset = 0;
-         if (!gex_wgpu_image_is_bound(iv)) {
-            /* An image unit bound to an incomplete texture discards its
-             * stores and the draw still happens -- the same rule the storage
-             * texture path serves with a stand-in view. Scratch buffers
-             * nothing is copied out of are the equivalent here, and the
-             * zeroed header sends every store to the same word. */
-            buffer = gex_wgpu_packed_image_scratch(ctx);
-            size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
-         } else {
-            struct gex_wgpu_packed_copy *copy = &draw_copies[draw_copy_count];
-            buffer = gex_wgpu_draw_packed_image(
-               ctx, iv, ctx->fs->packed_image_formats[i],
-               ctx->fs->packed_image_read[i], ctx->fs->packed_image_write[i],
-               copy, &size, &data_offset);
-            if (buffer && copy->store)
-               ++draw_copy_count;
-         }
+         struct gex_wgpu_packed_copy *copy = &draw_copies[draw_copy_count];
+         WGPUBuffer buffer = gex_wgpu_draw_packed_image(
+            ctx, ctx->fs, i, copy, &size, &data_offset);
+         if (buffer && copy->store)
+            ++draw_copy_count;
          if (!buffer || !header) {
             static bool said;
             if (!said) {
