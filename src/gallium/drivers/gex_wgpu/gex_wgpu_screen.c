@@ -45538,7 +45538,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             const double f = gex_wgpu_presents > was_presents
                                 ? (double)(gex_wgpu_presents - was_presents) : 1.0;
 #define GEX_PER(field) ((m->field - was.field) / f)
-            static uint64_t was_ver[2], was_rb[2], was_co[3];
+            static uint64_t was_ver[2], was_rb[2], was_co[3], was_staged;
             static unsigned long was_rn[5], was_not[GEX_WGPU_NORENAME_COUNT];
 #define GEX_NOT(why) ((gex_wgpu_norename[why] - was_not[why]) / f)
             log_dbg("per frame (%.0f frames) -- made: render pipelines %.1f, "
@@ -45573,7 +45573,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                     (gex_wgpu_renamed_carried - was_rn[1]) / f,
                     (gex_wgpu_renamed_bytes - was_rb[0]) / f / 1024,
                     (gex_wgpu_renamed_upload_bytes - was_rb[1]) / f / 1024,
-                    (gex_wgpu_staged_in_batch - was_rn[2]) / f,
+                    (gex_wgpu_staged_in_batch - was_staged) / f,
                     GEX_NOT(GEX_WGPU_NORENAME_BIND), GEX_NOT(GEX_WGPU_NORENAME_GPU),
                     GEX_NOT(GEX_WGPU_NORENAME_BIG), GEX_NOT(GEX_WGPU_NORENAME_STAGED),
                     GEX_NOT(GEX_WGPU_NORENAME_UNALIGNED),
@@ -45737,7 +45737,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             }
             was_rn[0] = gex_wgpu_renamed;
             was_rn[1] = gex_wgpu_renamed_carried;
-            was_rn[2] = gex_wgpu_staged_in_batch;
+            was_staged = gex_wgpu_staged_in_batch;
             was_rn[3] = gex_wgpu_range_direct;
             was_rn[4] = gex_wgpu_range_overlap;
             memcpy(was_not, gex_wgpu_norename, sizeof(was_not));

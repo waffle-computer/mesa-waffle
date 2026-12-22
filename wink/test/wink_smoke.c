@@ -126,6 +126,7 @@ note(const char *fmt, ...)
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
    X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLint)) \
+   X(void, PrimitiveRestartIndex, (GLuint))                                  \
    X(void, BindVertexBuffer, (GLuint, GLuint, GLintptr, GLsizei))                \
    X(void, VertexAttribFormat, (GLuint, GLint, GLenum, GLboolean, GLuint))       \
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
@@ -3861,12 +3862,8 @@ r11g11b10_image_alias(void)
 }
 
 static GLuint
-link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
-                const char *label)
+link_gs_shaders(GLuint v, GLuint g, GLuint f, const char *label)
 {
-   GLuint v = compile(GL_VERTEX_SHADER, vs_src);
-   GLuint g = compile(GL_GEOMETRY_SHADER, gs_src);
-   GLuint f = compile(GL_FRAGMENT_SHADER, fs_src);
    GLuint p = p_glCreateProgram();
    p_glAttachShader(p, v);
    p_glAttachShader(p, g);
@@ -3884,6 +3881,15 @@ link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
    p_glDeleteShader(g);
    p_glDeleteShader(f);
    return p;
+}
+
+static GLuint
+link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
+                const char *label)
+{
+   return link_gs_shaders(compile(GL_VERTEX_SHADER, vs_src),
+                          compile(GL_GEOMETRY_SHADER, gs_src),
+                          compile(GL_FRAGMENT_SHADER, fs_src), label);
 }
 
 static GLuint
@@ -8196,7 +8202,7 @@ enum {
    GS_INDICES_BYTES = GS_INDICES_COUNT * 4,
 };
 /* Index i of round r: another order of all the vertices each round. */
-#define GS_INDICES_WORD "(uint(i) * 7919u + uint(r) * 1000u) % 98304u"
+#define GS_INDICES_WORD "(uint(i) * 7919u + uint(r) * 1000u) % COUNT"
 
 struct gs_indices {
    GLuint prog, vao, vertices, indices, fbo, color;
@@ -8284,33 +8290,44 @@ gs_indices_built(struct gs_indices *t, const char *label, unsigned prims)
    gs_indices_check_pixels(t, label, prims);
 }
 
-/* `head` is the version and what a stage declares besides, `input` the
- * primitive, and the stores what the stages also do. */
+/* `head` is the version and what else has to come first. */
+static GLuint
+gs_indices_compile(GLenum type, const char *head, const char *body)
+{
+   char source[2048];
+   snprintf(source, sizeof(source), "%s"
+            "const uint COUNT = %uu; const int WIDTH = %d, HEIGHT = %d;\n%s",
+            head, GS_INDICES_COUNT, GS_INDICES_W, GS_INDICES_H, body);
+   return compile(type, source);
+}
+
+/* `input` is the primitive, and the stores are what the stages also do. */
 static GLuint
 gs_indices_program(const char *head, const char *input, const char *vs_store, const char *gs_store)
 {
    char vs[1024], gs[2048];
-   snprintf(vs, sizeof(vs), "%s"
+   snprintf(vs, sizeof(vs),
             "in uint number; flat out uint id;\n"
-            "void main() { id = number; gl_Position = vec4(0, 0, 0, 1); %s }\n", head, vs_store);
-   snprintf(gs, sizeof(gs), "%s"
+            "void main() { id = number; gl_Position = vec4(0, 0, 0, 1); %s }\n", vs_store);
+   snprintf(gs, sizeof(gs),
             "layout(%s) in; layout(points, max_vertices=16) out;\n"
             "flat in uint id[]; flat out uvec4 ids; flat out uvec4 pad[8]; uniform int first_pixel;\n"
             "void main() {\n"
             "  int pixel = first_pixel + gl_PrimitiveIDIn;\n"
             "  ids = uvec4(id[0], id[1], id[2], 1);\n"
             "  for (int i = 0; i < 8; ++i) pad[i] = ids * uint(i + 2);\n"
-            "  vec2 at = vec2(pixel %% 128, pixel / 128) + 0.5;\n"
-            "  gl_Position = vec4(at / vec2(64, 128) - 1.0, 0, 1); gl_PointSize = 1.0; %s\n"
+            "  vec2 at = vec2(pixel %% WIDTH, pixel / WIDTH) + 0.5;\n"
+            "  gl_Position = vec4(at * 2.0 / vec2(WIDTH, HEIGHT) - 1.0, 0, 1); gl_PointSize = 1.0; %s\n"
             "  EmitVertex(); EndPrimitive();\n"
-            "}\n", head, input, gs_store);
-   return link_gs_program(vs, gs,
+            "}\n", input, gs_store);
+   return link_gs_shaders(gs_indices_compile(GL_VERTEX_SHADER, head, vs),
+      gs_indices_compile(GL_GEOMETRY_SHADER, head, gs), compile(GL_FRAGMENT_SHADER,
       "#version 150\nflat in uvec4 ids; flat in uvec4 pad[8]; out uvec4 color;\n"
       "void main() {\n"
       "  bool whole = true;\n"
       "  for (int i = 0; i < 8; ++i) whole = whole && pad[i] == ids * uint(i + 2);\n"
       "  color = whole ? ids : uvec4(0);\n"
-      "}\n", "gs indices");
+      "}\n"), "gs indices");
 }
 
 static void
@@ -8385,8 +8402,8 @@ gs_indices_by_writer(struct gs_indices *t)
    gs_indices_copied(t, "from the CPU", GS_INDICES_PRIMS, GS_INDICES_SLICES);
 
    const char *varying = "word";
-   const GLuint feedback = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER,
-      "#version 150\nflat out uint word;\n"
+   const GLuint feedback = p_glCreateProgram(), shader = gs_indices_compile(GL_VERTEX_SHADER, "#version 150\n",
+      "flat out uint word;\n"
       "void main() { int i = gl_VertexID, r = 1; word = " GS_INDICES_WORD "; gl_Position = vec4(0); }\n");
    p_glAttachShader(feedback, shader);
    p_glTransformFeedbackVaryings(feedback, 1, &varying, GL_INTERLEAVED_ATTRIBS);
@@ -8409,8 +8426,8 @@ gs_indices_by_writer(struct gs_indices *t)
 
    if (!offers_shader_images())
       return;
-   const GLuint compute = p_glCreateProgram(), kernel = compile(GL_COMPUTE_SHADER,
-      "#version 430 core\nlayout(local_size_x=64) in;\n"
+   const GLuint compute = p_glCreateProgram(), kernel = gs_indices_compile(GL_COMPUTE_SHADER, "#version 430 core\n",
+      "layout(local_size_x=64) in;\n"
       "layout(std430, binding=0) buffer Data { uint words[]; };\n"
       "void main() { uint i = gl_GlobalInvocationID.x, r = 2; words[i] = " GS_INDICES_WORD "; }\n");
    p_glAttachShader(compute, kernel);
@@ -8635,9 +8652,10 @@ gs_indices_assembled(struct gs_indices *t)
    p_glDeleteProgram(adjacency);
 }
 
-/* A shader of the draw stores in the buffer the draw takes its indices from,
- * behind them. The geometry shader does in every slice. A vertex shader's
- * stores run ahead of the draw, in a pass that reads the indices back. */
+/* A shader of the draw adds to the buffer the draw takes its indices from,
+ * behind them, so a pass that runs twice shows. The geometry shader does in
+ * every slice. A vertex shader's stores run ahead of the draw, in a pass that
+ * reads the indices back. */
 static void
 gs_indices_beside_stores(struct gs_indices *t, GLenum stage)
 {
@@ -8652,11 +8670,12 @@ gs_indices_beside_stores(struct gs_indices *t, GLenum stage)
    }
    const GLuint prog = gs_indices_program(
       "#version 430\nlayout(std430, binding=0) buffer Data { uint words[]; };\n", "triangles",
-      by_vertex ? "words[98304u + number] = number * 3u + 1u;" : "",
-      by_vertex ? "" : "words[98304u + uint(gl_PrimitiveIDIn)] = id[0] * 3u + 1u;");
-   gs_indices_words(t, 14);
+      by_vertex ? "words[COUNT + number] += number * 3u + 1u;" : "",
+      by_vertex ? "" : "words[COUNT + uint(gl_PrimitiveIDIn)] += id[0] * 3u + 1u;");
+   memset(t->words, 0, sizeof(t->words));
    p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES * 2, NULL, GL_DYNAMIC_DRAW);
-   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_BYTES, t->words);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES, GS_INDICES_BYTES, t->words);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_BYTES, gs_indices_words(t, 14));
    gs_indices_use(t, prog);
    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->indices);
    gs_indices_begin(t);
@@ -8672,6 +8691,93 @@ gs_indices_beside_stores(struct gs_indices *t, GLenum stage)
    for (unsigned i = 0; i < (by_vertex ? GS_INDICES_COUNT : GS_INDICES_PRIMS); ++i)
       wrong += t->words[i] != (by_vertex ? i : t->want[i * 3]) * 3u + 1u;
    CHECK(!wrong, "gs indices, %s: %u stores wrong", label, wrong);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* What the geometry shader emits goes to transform feedback as well, once. */
+static void
+gs_indices_with_feedback(struct gs_indices *t)
+{
+   enum { ROOM = GS_INDICES_FEW * 2, UNTOUCHED = 0x55555555 };
+   const char *varying = "ids";
+   uint32_t records[ROOM][4];
+   GLuint buffer, queries[2], counts[2] = {0};
+   static const GLenum counted[2] = {GL_PRIMITIVES_GENERATED, GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN};
+   const GLuint prog = gs_indices_program("#version 150\n", "triangles", "", "");
+   p_glTransformFeedbackVaryings(prog, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(prog);
+   gs_indices_use(t, prog);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_FEW_BYTES, gs_indices_words(t, 17), GL_STATIC_DRAW);
+   memset(records, UNTOUCHED & 0xff, sizeof(records));
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(records), records, GL_STATIC_DRAW);
+   p_glGenQueries(2, queries);
+   gs_indices_begin(t);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glBeginQuery(counted[i], queries[i]);
+   p_glBeginTransformFeedback(GL_POINTS);
+   gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+   p_glEndTransformFeedback();
+   for (unsigned i = 0; i < 2; ++i)
+      p_glEndQuery(counted[i]);
+   /* The driver reads the count of what was emitted. */
+   t->readbacks = gex_wgpu_readbacks;
+   gs_indices_copied(t, "with feedback", GS_INDICES_FEW, 1);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &counts[i]);
+   CHECK(counts[0] == GS_INDICES_FEW && counts[1] == GS_INDICES_FEW,
+         "gs indices, with feedback: %u primitives and %u recorded, wanted %u", counts[0], counts[1],
+         GS_INDICES_FEW);
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(records), records);
+   unsigned wrong = 0;
+   for (unsigned p = 0; p < ROOM; ++p) {
+      const uint32_t *ids = t->want + p * 3;
+      const uint32_t recorded[4] = {ids[0], ids[1], ids[2], 1};
+      const uint32_t untouched[4] = {UNTOUCHED, UNTOUCHED, UNTOUCHED, UNTOUCHED};
+      wrong += memcmp(records[p], p < GS_INDICES_FEW ? recorded : untouched, sizeof(untouched)) != 0;
+   }
+   CHECK(!wrong, "gs indices, with feedback: %u records wrong", wrong);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteQueries(2, queries);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* Two instances of two lines with a restart between them, past the first
+ * index: a table for what comes before the restart, and one for the rest. */
+static void
+gs_indices_instanced(struct gs_indices *t)
+{
+   static const uint32_t indices[] = {9, 2, 3, UINT32_MAX, 4, 5};
+   static const uint32_t want[] = {2, 3, 0, 4, 5, 0, 2, 3, 1, 4, 5, 1};
+   const GLuint prog = link_gs_shaders(
+      gs_indices_compile(GL_VERTEX_SHADER, "#version 150\n",
+         "in uint number; flat out uvec2 id;\n"
+         "void main() { id = uvec2(number, gl_InstanceID); gl_Position = vec4(0, 0, 0, 1); }\n"),
+      gs_indices_compile(GL_GEOMETRY_SHADER, "#version 150\n",
+         "layout(lines) in; layout(points, max_vertices=1) out;\n"
+         "flat in uvec2 id[]; flat out uvec4 ids;\n"
+         "void main() {\n"
+         "  ids = uvec4(id[0].x, id[1].x, id[0].y, id[0].y == id[1].y);\n"
+         "  vec2 at = vec2(int(id[0].y) * 2 + gl_PrimitiveIDIn, 0) + 0.5;\n"
+         "  gl_Position = vec4(at * 2.0 / vec2(WIDTH, HEIGHT) - 1.0, 0, 1); gl_PointSize = 1.0;\n"
+         "  EmitVertex(); EndPrimitive();\n"
+         "}\n"),
+      compile(GL_FRAGMENT_SHADER,
+         "#version 150\nflat in uvec4 ids; out uvec4 color; void main() { color = ids; }\n"),
+      "gs indices, instanced");
+   gs_indices_use(t, prog);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   memcpy(t->want, want, sizeof(want));
+   p_glEnable(GL_PRIMITIVE_RESTART);
+   p_glPrimitiveRestartIndex(UINT32_MAX);
+   gs_indices_begin(t);
+   p_glDrawElementsInstanced(GL_LINES, 5, GL_UNSIGNED_INT, (const void *)sizeof(uint32_t), 2);
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   gs_indices_copied(t, "of two instances with a restart", 4, 2);
    gs_indices_use(t, t->prog);
    p_glDeleteProgram(prog);
 }
@@ -8761,7 +8867,11 @@ gs_indices_refused(wink_context *original, wink_surface *surface)
       t->refused = true;
       gs_indices_by_writer(t);
       gs_indices_with_vertices(t);
-   gs_indices_with_tail(t);
+      gs_indices_with_tail(t);
+      gs_indices_instanced(t);
+      gs_indices_with_feedback(t);
+      if (offers_shader_images())
+         gs_indices_beside_stores(t, GL_GEOMETRY_SHADER);
       gs_indices_free(t);
    }
    wink_make_current(original, surface, surface);
@@ -8780,8 +8890,11 @@ gs_indices(wink_context *ctx, wink_surface *surface)
    gs_indices_mapped(t, true);
    gs_indices_mapped(t, false);
    gs_indices_with_vertices(t);
-   gs_indices_with_tail(t);
+   /* While the GPU wrote the indices last. */
    gs_indices_by_other_context(t, ctx, surface);
+   gs_indices_with_tail(t);
+   gs_indices_instanced(t);
+   gs_indices_with_feedback(t);
    gs_indices_assembled(t);
    if (offers_shader_images()) {
       gs_indices_beside_stores(t, GL_VERTEX_SHADER);
