@@ -30863,10 +30863,11 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
     * is copied as it ends. Iris asks for this before most of its programs, and
     * each submit compares the persistent mappings again: nine of the ten a
     * frame, and most of 40 MiB compared. A colour target drawn through a
-    * scratch texture gets its texels at the submit, so that one stays. */
+    * scratch texture gets its texels at the submit, so that one stays. So does
+    * a barrier for framebuffers: the target bound next may be such a one, and
+    * its scratch is filled in a submit of its own that would miss the stores. */
    const unsigned between_shaders =
-      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
-      PIPE_BARRIER_FRAMEBUFFER;
+      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER;
    bool scratch = false;
    for (unsigned i = 0; i < ctx->color_count; ++i)
       scratch |= ctx->colors[i] &&
