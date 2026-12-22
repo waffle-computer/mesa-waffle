@@ -203,6 +203,8 @@ note(const char *fmt, ...)
    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))               \
    X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                        \
    X(void, BindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))      \
+   X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar *))                     \
+   X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))                        \
    X(void, InvalidateBufferData, (GLuint))                                       \
    X(void, BeginTransformFeedback, (GLenum))                                     \
    X(void, EndTransformFeedback, (void))                                         \
@@ -9927,19 +9929,11 @@ static const struct fetch_stage {
 };
 
 static GLuint
-fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
+fetch_link(const GLenum *stages, const char *const *sources, unsigned count, const char *name)
 {
    GLuint prog = p_glCreateProgram();
-   for (unsigned i = 0; i < 4 && stage->shaders[i].stage; ++i) {
-      const char *body = stage->shaders[i].body;
-      char fetched[512] = "", source[1536];
-      if (strstr(body, "fetched()"))
-         snprintf(fetched, sizeof(fetched), "#extension GL_ARB_gpu_shader5 : enable\n"
-                  "#extension GL_ARB_texture_gather : enable\n"
-                  "#extension GL_ARB_texture_query_lod : enable\nuniform %s tex; uniform ivec4 p;"
-                  "vec4 fetched(){return vec4(%s);}", c->sampler, c->fetch);
-      snprintf(source, sizeof(source), "%s%s%s", stage->shaders[i].version, fetched, body);
-      GLuint shader = compile(stage->shaders[i].stage, source);
+   for (unsigned i = 0; i < count; ++i) {
+      GLuint shader = compile(stages[i], sources[i]);
       p_glAttachShader(prog, shader);
       p_glDeleteShader(shader);
    }
@@ -9949,8 +9943,29 @@ fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
    char log[512] = "";
    if (!linked)
       p_glGetProgramInfoLog(prog, sizeof(log), NULL, log);
-   CHECK(linked, "texel fetch %s, %s: link: %s", c->name, stage->name, log);
+   CHECK(linked, "%s: link: %s", name, log);
    return prog;
+}
+
+static GLuint
+fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
+{
+   GLenum stages[4];
+   char sources[4][1536], name[128];
+   unsigned count = 0;
+   for (; count < 4 && stage->shaders[count].stage; ++count) {
+      const char *body = stage->shaders[count].body;
+      char fetched[512] = "";
+      if (strstr(body, "fetched()"))
+         snprintf(fetched, sizeof(fetched), "#extension GL_ARB_gpu_shader5 : enable\n"
+                  "#extension GL_ARB_texture_gather : enable\n"
+                  "#extension GL_ARB_texture_query_lod : enable\nuniform %s tex; uniform ivec4 p;"
+                  "vec4 fetched(){return vec4(%s);}", c->sampler, c->fetch);
+      stages[count] = stage->shaders[count].stage;
+      snprintf(sources[count], sizeof(sources[count]), "%s%s%s", stage->shaders[count].version, fetched, body);
+   }
+   snprintf(name, sizeof(name), "texel fetch %s, %s", c->name, stage->name);
+   return fetch_link(stages, (const char *[]){sources[0], sources[1], sources[2], sources[3]}, count, name);
 }
 
 /* Reads the points of c from the bound texture. */
@@ -10737,6 +10752,475 @@ newest_core_context(const char *label, wink_surface *surface)
    wink_context_destroy(ctx);
 }
 
+/* A program runs with the compute pipelines it already has.
+ *
+ * The driver makes them for a dispatch, for a stage it runs as a compute pass
+ * (geometry here, with the vertex stage before it) and for the capture behind
+ * transform feedback. A program that makes one each time it runs is compiled
+ * again whenever the browser collects the last, so on each path a repeated run
+ * must make none. Every run also checks what the program computed: nothing may
+ * run with a pipeline of another program, or of another kind of texture. */
+extern uint64_t wink_test_compute_pipelines_made(void);
+extern uint64_t wink_test_layouts_and_compute_pipelines(void);
+
+/* What a program adds: four times a texel of 1 or 0.5, a uniform and a constant
+ * of its own. A depth texture behind a sampler2D needs a bind group layout
+ * other than a colour texture does, and not another shader. */
+#define PIPELINE_SUM                                                             \
+   "uniform sampler2D tex; uniform float add;\n"                                 \
+   "float sum() { return texelFetch(tex,ivec2(0),0).r*4.0+add+%d.0; }\n"
+enum pipeline_texel { PIPELINE_COLOR, PIPELINE_DEPTH, PIPELINE_TEXELS };
+static const int pipeline_texel_sum[PIPELINE_TEXELS] = {4, 2};
+
+static GLuint
+pipeline_link_dispatch(const char *sum)
+{
+   char source[512];
+   snprintf(source, sizeof(source), "#version 430 core\nlayout(local_size_x=1) in;\n%s"
+            "layout(std430,binding=0) buffer Result { float value; };\nvoid main() { value=sum(); }\n", sum);
+   return fetch_link((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "pipelines of a dispatch");
+}
+
+static float
+pipeline_run_dispatch(GLuint buffer)
+{
+   float value = -1;
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(value), &value);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   return value;
+}
+
+static GLuint
+pipeline_link_geometry(const char *sum)
+{
+   char source[768];
+   snprintf(source, sizeof(source), "#version 150 core\nlayout(points) in;\n"
+            "layout(triangle_strip,max_vertices=3) out;\nflat out float value;\n%s"
+            "void main() { for (int i=0;i<3;++i) { value=sum();\n"
+            "gl_Position=vec4(vec2((i<<1)&2,i&2)*2.0-1.0,0,1); EmitVertex(); } EndPrimitive(); }\n", sum);
+   return link_gs_program("#version 150 core\nvoid main() { gl_Position=vec4(0,0,0,1); }\n", source,
+                          "#version 150 core\nflat in float value; out vec4 color;\n"
+                          "void main() { color=vec4(value/255.0,0,0,1); }\n", "pipelines of a geometry stage");
+}
+
+static float
+pipeline_run_geometry(GLuint buffer)
+{
+   (void)buffer;
+   uint8_t px[4];
+   p_glViewport(0, 0, W, H);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   read_center(px, W, H);
+   return px[0];
+}
+
+static GLuint
+pipeline_link_feedback(const char *sum)
+{
+   char source[512];
+   snprintf(source, sizeof(source), "#version 150 core\nout float value;\n%s"
+            "void main() { value=sum(); gl_Position=vec4(0,0,0,1); }\n", sum);
+   const GLuint prog = fetch_link((GLenum[]){GL_VERTEX_SHADER}, (const char *[]){source}, 1,
+                                  "pipelines of transform feedback");
+   p_glTransformFeedbackVaryings(prog, 1, (const char *[]){"value"}, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(prog);
+   return prog;
+}
+
+static float
+pipeline_run_feedback(GLuint buffer)
+{
+   float value = -1;
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glBeginTransformFeedback(GL_POINTS);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glEndTransformFeedback();
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(value), &value);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   return value;
+}
+
+static const struct pipeline_path {
+   const char *name;
+   int version;
+   GLuint (*link)(const char *sum);
+   float (*run)(GLuint buffer);
+   /* The limit that keeps two programs with the same layouts: a pipeline for
+    * each, the pipeline layout and its group layouts. */
+   const char *keeps_two;
+} pipeline_paths[] = {
+   {"dispatch", 43, pipeline_link_dispatch, pipeline_run_dispatch, "4"},
+   {"geometry", 32, pipeline_link_geometry, pipeline_run_geometry, NULL},
+   {"transform feedback", 32, pipeline_link_feedback, pipeline_run_feedback, "5"},
+};
+
+struct pipeline_scene {
+   const struct pipeline_path *path;
+   GLuint textures[PIPELINE_TEXELS];
+};
+
+static GLuint
+pipeline_program(const struct pipeline_scene *s, int constant)
+{
+   char sum[256];
+   snprintf(sum, sizeof(sum), PIPELINE_SUM, constant);
+   return s->path->link(sum);
+}
+
+/* Runs a program of pipeline_program(s, constant). `makes` is whether this run
+ * is the first with its shader and layout. */
+static void
+pipeline_run(const struct pipeline_scene *s, const char *when, GLuint program, int constant,
+             enum pipeline_texel texel, bool makes)
+{
+   static int turn;
+   const int add = 1 + turn++ % 16; /* no run can pass with the last one's result */
+   const float start = -1;
+   GLuint vao, buffer;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffer);
+   p_glBufferData(GL_COPY_WRITE_BUFFER, sizeof(start), &start, GL_DYNAMIC_COPY);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(GL_TEXTURE_2D, s->textures[texel]);
+   p_glUseProgram(program);
+   p_glUniform1f(p_glGetUniformLocation(program, "add"), add);
+   const uint64_t before = wink_test_compute_pipelines_made();
+   const float value = s->path->run(buffer);
+   const unsigned made = (unsigned)(wink_test_compute_pipelines_made() - before);
+   const float want = pipeline_texel_sum[texel] + add + constant;
+   CHECK(value == want, "pipelines, %s, %s: computed %g, wanted %g", s->path->name, when, value, want);
+   CHECK(makes == (made > 0), "pipelines, %s, %s: made %u, wanted %s", s->path->name, when, made,
+         makes ? "some" : "none");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+pipelines_of_one_program(const struct pipeline_scene *s)
+{
+   const GLuint program = pipeline_program(s, 1);
+   pipeline_run(s, "a first run", program, 1, PIPELINE_COLOR, true);
+   for (int i = 0; i < 3; ++i)
+      pipeline_run(s, "a repeated run", program, 1, PIPELINE_COLOR, false);
+   pipeline_run(s, "a first run with a depth texture", program, 1, PIPELINE_DEPTH, true);
+   for (int i = 0; i < 3; ++i) {
+      pipeline_run(s, "a colour texture again", program, 1, PIPELINE_COLOR, false);
+      pipeline_run(s, "a depth texture again", program, 1, PIPELINE_DEPTH, false);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* Each program is gone before the next is made, which can take its place in
+ * memory. */
+static void
+pipelines_of_rebuilt_programs(const struct pipeline_scene *s)
+{
+   for (int constant = 1; constant <= 8; ++constant) {
+      const GLuint program = pipeline_program(s, constant);
+      pipeline_run(s, "a program made after another was deleted", program, constant, PIPELINE_COLOR, true);
+      pipeline_run(s, "that program again", program, constant, PIPELINE_COLOR, false);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+}
+
+/* Contexts that share objects run the same program, and either can delete it. */
+static void
+pipelines_of_sharing_contexts(const struct pipeline_scene *s, wink_context *original, wink_surface *surface)
+{
+   wink_context *other = shared_context(original, "pipelines of sharing contexts");
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   GLuint program = pipeline_program(s, 1);
+   pipeline_run(s, "one context's first run", program, 1, PIPELINE_COLOR, true);
+   p_glFinish();
+   wink_make_current(other, surface, surface);
+   pipeline_run(s, "a sharing context's run", program, 1, PIPELINE_COLOR, false);
+   pipeline_run(s, "a sharing context's run with a depth texture", program, 1, PIPELINE_DEPTH, true);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glFinish();
+   wink_make_current(original, surface, surface);
+   pipeline_run(s, "a program the other context deleted", program, 1, PIPELINE_DEPTH, false);
+   p_glUseProgram(0);
+   p_glFinish();
+   wink_make_current(other, surface, surface);
+   program = pipeline_program(s, 2);
+   pipeline_run(s, "a program made in its place", program, 2, PIPELINE_COLOR, true);
+   p_glUseProgram(0);
+   p_glFinish();
+   wink_make_current(original, surface, surface);
+   wink_context_destroy(other);
+   pipeline_run(s, "a program of a context that is gone", program, 2, PIPELINE_COLOR, false);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* A depth texture reads as red, 0, 0, 1. The colour one is swizzled to match,
+ * or a swizzle would tell their shaders apart where a layout has to. */
+static void
+pipeline_textures(GLuint textures[PIPELINE_TEXELS])
+{
+   static const float half = 0.5f;
+   static const uint8_t white[4] = {255, 255, 255, 255};
+   p_glGenTextures(PIPELINE_TEXELS, textures);
+   for (enum pipeline_texel texel = 0; texel < PIPELINE_TEXELS; ++texel) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[texel]);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_G, GL_ZERO);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_B, GL_ZERO);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_ONE);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, textures[PIPELINE_COLOR]);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white);
+   p_glBindTexture(GL_TEXTURE_2D, textures[PIPELINE_DEPTH]);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, 1, 1, 0, GL_DEPTH_COMPONENT, GL_FLOAT, &half);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+/* Two contexts that share nothing but the device, taking turns. */
+static void
+pipelines_of_separate_contexts(const struct pipeline_scene *s, wink_context *original, wink_surface *surface)
+{
+   wink_context *other = shared_context(NULL, "pipelines of separate contexts");
+   if (!other)
+      return;
+   struct pipeline_scene own = {.path = s->path};
+   GLuint programs[2] = {0};
+   wink_make_current(other, surface, surface);
+   pipeline_textures(own.textures);
+   for (int turn = 0; turn < 4; ++turn) {
+      const bool first = turn == 0;
+      wink_make_current(original, surface, surface);
+      if (first)
+         programs[0] = pipeline_program(s, 1);
+      pipeline_run(s, "a context beside another", programs[0], 1, PIPELINE_COLOR, first);
+      wink_make_current(other, surface, surface);
+      if (first)
+         programs[1] = pipeline_program(&own, 2);
+      pipeline_run(&own, "the other context", programs[1], 2, PIPELINE_COLOR, first);
+   }
+   wink_make_current(original, surface, surface);
+   p_glUseProgram(0);
+   p_glDeleteProgram(programs[0]);
+   p_glFinish();
+   wink_make_current(other, surface, surface);
+   pipeline_run(&own, "the context that is left", programs[1], 2, PIPELINE_COLOR, false);
+   wink_make_current(original, surface, surface);
+   wink_context_destroy(other);
+}
+
+/* A capture's uniform blocks can be bound with ranges of any size the blocks
+ * fit in, and the size is no reason for another pipeline. */
+static void
+pipelines_of_uniform_ranges(void)
+{
+   static const GLsizeiptr sizes[] = {16, 32, 256, 4096};
+   enum { SIZES = sizeof(sizes) / sizeof(sizes[0]) };
+   const GLuint program = fetch_link(
+      (GLenum[]){GL_VERTEX_SHADER}, (const char *[]){
+         "#version 150 core\n"
+         "layout(std140) uniform A { vec4 a; };\nlayout(std140) uniform B { vec4 b; };\n"
+         "out float value;\nvoid main() { value=a.x*16.0+b.x; gl_Position=vec4(0,0,0,1); }\n"},
+      1, "pipelines of uniform ranges");
+   p_glTransformFeedbackVaryings(program, 1, (const char *[]){"value"}, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   p_glUniformBlockBinding(program, p_glGetUniformBlockIndex(program, "A"), 0);
+   p_glUniformBlockBinding(program, p_glGetUniformBlockIndex(program, "B"), 1);
+   p_glUseProgram(program);
+   GLuint vao, blocks[2], result;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, blocks);
+   p_glGenBuffers(1, &result);
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, result);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(float), NULL, GL_DYNAMIC_COPY);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_UNIFORM_BUFFER, blocks[i]);
+      p_glBufferData(GL_UNIFORM_BUFFER, sizes[SIZES - 1], NULL, GL_DYNAMIC_DRAW);
+   }
+   for (unsigned run = 0; run < SIZES * SIZES; ++run) {
+      const GLsizeiptr range[2] = {sizes[run % SIZES], sizes[run / SIZES]};
+      const float value[2] = {run + 1, run % 7 + 1};
+      for (unsigned i = 0; i < 2; ++i) {
+         p_glBindBuffer(GL_UNIFORM_BUFFER, blocks[i]);
+         p_glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(value[i]), &value[i]);
+         p_glBindBufferRange(GL_UNIFORM_BUFFER, i, blocks[i], 0, range[i]);
+      }
+      const uint64_t before = wink_test_compute_pipelines_made();
+      const float got = pipeline_run_feedback(result);
+      const unsigned made = (unsigned)(wink_test_compute_pipelines_made() - before);
+      const float want = value[0] * 16 + value[1];
+      CHECK(got == want, "pipelines, uniform ranges of %u and %u: computed %g, wanted %g",
+            (unsigned)range[0], (unsigned)range[1], got, want);
+      CHECK((made > 0) == (run == 0), "pipelines, uniform ranges of %u and %u: made %u in run %u",
+            (unsigned)range[0], (unsigned)range[1], made, run);
+   }
+   p_glBindBuffer(GL_UNIFORM_BUFFER, 0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(2, blocks);
+   p_glDeleteBuffers(1, &result);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+static bool
+pipeline_path_runs(const struct pipeline_path *path)
+{
+   GLint major = 0, minor = 0;
+   p_glGetIntegerv(GL_MAJOR_VERSION, &major);
+   p_glGetIntegerv(GL_MINOR_VERSION, &minor);
+   return 10 * major + minor >= path->version;
+}
+
+/* With nothing kept, every run makes its own and lets go of all of it. */
+static void
+pipelines_kept_by_none(struct pipeline_scene *s)
+{
+   for (unsigned i = 0; i < sizeof(pipeline_paths) / sizeof(pipeline_paths[0]); ++i) {
+      s->path = &pipeline_paths[i];
+      if (!pipeline_path_runs(s->path))
+         continue;
+      const GLuint program = pipeline_program(s, 1);
+      pipeline_run(s, "a first run with nothing kept", program, 1, PIPELINE_COLOR, true);
+      const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+      pipeline_run(s, "a second run with nothing kept", program, 1, PIPELINE_COLOR, true);
+      pipeline_run(s, "a depth texture with nothing kept", program, 1, PIPELINE_DEPTH, true);
+      const uint64_t after = wink_test_layouts_and_compute_pipelines();
+      CHECK(after == alive, "pipelines, %s, nothing kept: %u objects became %u", s->path->name,
+            (unsigned)alive, (unsigned)after);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+}
+
+static void
+pipelines_kept_by_two(struct pipeline_scene *s)
+{
+   if (!pipeline_path_runs(s->path)) {
+      note("pipelines past the limit: %s skipped, it needs GL %d", s->path->name, s->path->version);
+      return;
+   }
+   GLuint programs[3];
+   for (int i = 0; i < 3; ++i) {
+      programs[i] = pipeline_program(s, i + 1);
+      pipeline_run(s, "a first run with few kept", programs[i], i + 1, PIPELINE_COLOR, true);
+   }
+   const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+   for (int i = 0; i < 3; ++i) {
+      pipeline_run(s, "a program that was kept", programs[0], 1, PIPELINE_COLOR, false);
+      pipeline_run(s, "a layout past the limit", programs[0], 1, PIPELINE_DEPTH, true);
+      pipeline_run(s, "another program that was kept", programs[1], 2, PIPELINE_COLOR, false);
+      pipeline_run(s, "a program past the limit", programs[2], 3, PIPELINE_COLOR, true);
+   }
+   uint64_t after = wink_test_layouts_and_compute_pipelines();
+   CHECK(after == alive, "pipelines past the limit, %s: %u objects became %u", s->path->name,
+         (unsigned)alive, (unsigned)after);
+   p_glUseProgram(0);
+   p_glDeleteProgram(programs[1]);
+   pipeline_run(s, "a program in a deleted one's place", programs[2], 3, PIPELINE_COLOR, true);
+   pipeline_run(s, "that program, now kept", programs[2], 3, PIPELINE_COLOR, false);
+   pipeline_run(s, "a layout still past the limit", programs[0], 1, PIPELINE_DEPTH, true);
+   pipeline_run(s, "the first program that was kept", programs[0], 1, PIPELINE_COLOR, false);
+   after = wink_test_layouts_and_compute_pipelines();
+   CHECK(after == alive, "pipelines after a program was deleted, %s: %u objects became %u", s->path->name,
+         (unsigned)alive, (unsigned)after);
+   p_glUseProgram(0);
+   p_glDeleteProgram(programs[0]);
+   p_glDeleteProgram(programs[2]);
+}
+
+static wink_surface *
+canvas_surface(void)
+{
+   wink_surface_attribs sa;
+   wink_surface_attribs_default(&sa);
+   sa.canvas = "#canvas";
+   sa.width = W;
+   sa.height = H;
+   sa.manage_canvas_size = 1;
+#ifndef __EMSCRIPTEN__
+   sa.offscreen = 1;
+#endif
+   int status = 0;
+   wink_surface *surface = wink_surface_create(&sa, &status);
+   CHECK(surface, "surface: %s", wink_status_string(status));
+   return surface;
+}
+
+/* On a device of its own, because the limit is for all that its contexts do.
+ * Without a path, nothing is kept. */
+static void
+pipelines_past_the_limit(const struct pipeline_path *path)
+{
+   const char *kept = path ? path->keeps_two : "0";
+   wink_setenv("GEX_WGPU_KEPT_COMPUTE", kept);
+   wink_init_attribs ia;
+   wink_init_attribs_default(&ia);
+   ia.flags = init_flags;
+   int status = wink_init(&ia);
+   wink_setenv("GEX_WGPU_KEPT_COMPUTE", NULL);
+   CHECK(status == WINK_OK, "%s pipelines kept: init: %s", kept, wink_status_string(status));
+   if (status != WINK_OK)
+      return;
+   CHECK(load_gl() == 0, "%s pipelines kept: GL lookup", kept);
+   wink_surface *surface = canvas_surface();
+   wink_context *ctx = shared_context(NULL, "pipelines past the limit");
+   if (surface && ctx) {
+      wink_make_current(ctx, surface, surface);
+      struct pipeline_scene s = {.path = path};
+      pipeline_textures(s.textures);
+      p_glClearColor(0, 0, 0, 1);
+      if (path)
+         pipelines_kept_by_two(&s);
+      else
+         pipelines_kept_by_none(&s);
+      p_glDeleteTextures(PIPELINE_TEXELS, s.textures);
+      CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s pipelines kept: context failed", kept);
+      wink_make_current(NULL, NULL, NULL);
+   }
+   if (ctx)
+      wink_context_destroy(ctx);
+   if (surface)
+      wink_surface_destroy(surface);
+   wink_shutdown();
+}
+
+static void
+compute_pipelines(wink_context *ctx, wink_surface *surface)
+{
+   struct pipeline_scene s;
+   pipeline_textures(s.textures);
+   p_glClearColor(0, 0, 0, 1);
+   p_glFinish();
+   pipelines_of_uniform_ranges();
+   for (unsigned i = 0; i < sizeof(pipeline_paths) / sizeof(pipeline_paths[0]); ++i) {
+      s.path = &pipeline_paths[i];
+      if (!pipeline_path_runs(s.path))
+         continue;
+      pipelines_of_one_program(&s);
+      pipelines_of_rebuilt_programs(&s);
+      pipelines_of_sharing_contexts(&s, ctx, surface);
+      pipelines_of_separate_contexts(&s, ctx, surface);
+   }
+   p_glDeleteTextures(PIPELINE_TEXELS, s.textures);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "pipelines: context failed");
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -10915,6 +11399,7 @@ exercise(const char *label, int api, wink_surface *surface)
          signed_deref_atomics();
          early_fragment_tests();
       }
+      compute_pipelines(ctx, surface);
       shared_persistent_map(ctx, surface);
       buffer_read_sources();
       large_buffers();
@@ -10975,17 +11460,7 @@ run_pass(const char *label)
    note("versions: core %d, compat %d, es %d", core, compat, es);
    CHECK(core >= 33 && es >= 32, "versions too low");
 
-   wink_surface_attribs sa;
-   wink_surface_attribs_default(&sa);
-   sa.canvas = "#canvas";
-   sa.width = W;
-   sa.height = H;
-   sa.manage_canvas_size = 1;
-#ifndef __EMSCRIPTEN__
-   sa.offscreen = 1;
-#endif
-   wink_surface *surface = wink_surface_create(&sa, &status);
-   CHECK(surface, "surface: %s", wink_status_string(status));
+   wink_surface *surface = canvas_surface();
    if (!surface)
       return 1;
 
@@ -11037,6 +11512,10 @@ run_all(void)
    run_pass("cpu-decoded compression");
    wink_setenv("GEX_WGPU_NO_ASTC", NULL);
    wink_setenv("GEX_WGPU_NO_ETC2", NULL);
+   pipelines_past_the_limit(NULL);
+   for (unsigned i = 0; i < sizeof(pipeline_paths) / sizeof(pipeline_paths[0]); ++i)
+      if (pipeline_paths[i].keeps_two)
+         pipelines_past_the_limit(&pipeline_paths[i]);
    note(failures ? "FAILED %d" : "PASS", failures);
    return failures;
 }
