@@ -11285,6 +11285,220 @@ dispatches_with_few_handles(struct pipeline_scene *s)
    }
 }
 
+/* Leaves `left` handles. Returns how many buffers are in `taken`, or 0 when
+ * they can't take all handles. */
+static unsigned
+leave_handles(GLuint taken[MOST_HANDLES], unsigned left)
+{
+   const unsigned count = take_all_handles(taken);
+   if (count == MOST_HANDLES || count < DISPATCH_HANDLES) {
+      note("few handles: skipped, %u buffers don't take them all", count);
+      p_glDeleteBuffers(MOST_HANDLES, taken);
+      return 0;
+   }
+   p_glDeleteBuffers(left, taken + count - left);
+   return count - left;
+}
+
+/* A context with a dispatch that ran once, so that what it makes only once is
+ * there. `buffer` is bound for the next one, which writes 7 to it. */
+struct ready_dispatch {
+   wink_context *ctx;
+   GLuint buffer;
+};
+
+static bool
+dispatch_get_ready(struct ready_dispatch *d, wink_surface *surface, const char *source)
+{
+   const float zero = 0;
+   GLuint other;
+   d->ctx = shared_context(NULL, "a dispatch that gets ready");
+   if (!d->ctx)
+      return false;
+   wink_make_current(d->ctx, surface, surface);
+   p_glUseProgram(fetch_link((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1,
+                             "a dispatch that gets ready"));
+   p_glGenBuffers(1, &other);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, other);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_COPY);
+   const GLuint first = dispatch_target(-1);
+   p_glDispatchCompute(1, 1, 1);
+   const float value = dispatch_result(first);
+   CHECK(value == 7, "a dispatch that gets ready: got %g, wanted 7", value);
+   d->buffer = dispatch_target(-1);
+   p_glFinish();
+   return true;
+}
+
+/* Dispatches with `left` handles, too few for what the set still misses.
+ * Returns how many buffers hold the others. */
+static unsigned
+dispatch_refused(const struct ready_dispatch *d, wink_surface *surface, const char *set, unsigned left,
+                 GLuint taken[MOST_HANDLES])
+{
+   wink_make_current(d->ctx, surface, surface);
+   const unsigned count = leave_handles(taken, left);
+   if (!count)
+      return 0;
+   const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+   p_glDispatchCompute(1, 1, 1);
+   const uint64_t after = wink_test_layouts_and_compute_pipelines();
+   CHECK(after == alive, "%s, refused with %u handles left: %u objects became %u", set, left, (unsigned)alive,
+         (unsigned)after);
+   return count;
+}
+
+/* A set can fit and WebGPU still refuse one of its objects, because it has no
+ * handle for it. What was made of the set then goes, and gives its places and
+ * handles back. What was kept before stays.
+ *
+ * Three programs keep two layouts and a pipeline each, which leaves two places
+ * of seven while the others get ready. Deleting them leaves four or five: GL
+ * may hold on to the last one until this context dispatches again. */
+static void
+dispatches_after_a_refusal(struct pipeline_scene *s)
+{
+   static const char *const one_buffer =
+      "#version 430 core\nlayout(local_size_x=1) in;\n"
+      "layout(std430,binding=0) buffer Result { float value; };\nvoid main() { value=7.0; }\n";
+   /* These two have the same layouts, which are not those of the first. */
+   static const char *const two_buffers[2] = {
+      "#version 430 core\nlayout(local_size_x=1) in;\n"
+      "layout(std430,binding=0) buffer Result { float value; };\n"
+      "layout(std430,binding=1) buffer Other { float other; };\nvoid main() { value=other+7.0; }\n",
+      "#version 430 core\nlayout(local_size_x=1) in;\n"
+      "layout(std430,binding=0) buffer Result { float value; };\n"
+      "layout(std430,binding=1) buffer Other { float other; };\nvoid main() { value=7.0-other; }\n",
+   };
+   enum { KEPT = 3, SET = 3, NEXT = SET, SIBLING, READY };
+   static GLuint taken[MOST_HANDLES];
+   struct ready_dispatch ready[READY] = {0};
+   GLuint kept[KEPT];
+   if (!pipeline_path_runs(s->path)) {
+      note("a refused set: skipped, it needs GL %d", s->path->version);
+      return;
+   }
+   for (int i = 0; i < KEPT; ++i) {
+      kept[i] = pipeline_program(s, i);
+      pipeline_run(s, "a program that is kept", kept[i], i, PIPELINE_COLOR, true);
+   }
+   bool ok = true;
+   for (int i = 0; ok && i < READY; ++i)
+      ok = dispatch_get_ready(&ready[i], s->surface, i < SET ? one_buffer : two_buffers[i - NEXT]);
+   wink_make_current(s->ctx, s->surface, s->surface);
+   p_glUseProgram(0);
+   for (int i = 0; i < KEPT; ++i)
+      p_glDeleteProgram(kept[i]);
+   p_glFinish();
+
+   /* Without a handle for the group layout, for the pipeline layout and for
+    * the pipeline. */
+   unsigned count = 0;
+   for (unsigned left = 0; ok && left < SET; ++left) {
+      count = dispatch_refused(&ready[left], s->surface, "a new set", left, taken);
+      ok = count != 0;
+      if (left + 1 < SET)
+         p_glDeleteBuffers(count, taken);
+   }
+   if (ok) {
+      const struct ready_dispatch *last = &ready[SET - 1], *next = &ready[NEXT];
+      const unsigned more = DISPATCH_HANDLES - (SET - 1);
+      p_glDeleteBuffers(more, taken + count - more);
+      wink_make_current(next->ctx, s->surface, s->surface);
+      p_glDispatchCompute(1, 1, 1);
+      wink_make_current(last->ctx, s->surface, s->surface);
+      p_glDeleteBuffers(count - more, taken);
+      wink_make_current(next->ctx, s->surface, s->surface);
+      const float value = dispatch_result(next->buffer);
+      CHECK(value == 7, "another context's dispatch after a refused set: got %g, wanted 7", value);
+
+      const GLuint again = dispatch_target(-1);
+      const uint64_t before = wink_test_compute_pipelines_made();
+      p_glDispatchCompute(1, 1, 1);
+      const float second = dispatch_result(again);
+      const unsigned made = (unsigned)(wink_test_compute_pipelines_made() - before);
+      CHECK(second == 7 && made == 0, "the set after a refused one: got %g and %u new pipelines, wanted 7 and none",
+            second, made);
+      p_glFinish();
+      count = dispatch_refused(&ready[SIBLING], s->surface, "a pipeline with kept layouts", 0, taken);
+      p_glDeleteBuffers(count, taken);
+   }
+   wink_make_current(s->ctx, s->surface, s->surface);
+   for (int i = 0; i < READY; ++i)
+      if (ready[i].ctx)
+         wink_context_destroy(ready[i].ctx);
+}
+
+/* Samples a view that needs the first conversion of 16-bit texels, with `left`
+ * handles. Returns by how many the layouts and compute pipelines grew. */
+static int
+first_conversion_grows(GLuint program, unsigned left)
+{
+   static GLuint taken[MOST_HANDLES];
+   GLuint textures[3];
+   p_glGenTextures(3, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RG16, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   /* The same draw without a conversion makes all that isn't part of one. */
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG16, 4, 4);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFinish();
+   const unsigned count = leave_handles(taken, left);
+   if (!count)
+      return 1; /* skipped */
+   const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFlush();
+   const uint64_t after = wink_test_layouts_and_compute_pipelines();
+   p_glDeleteBuffers(count, taken);
+   p_glDeleteTextures(3, textures);
+   return (int)(int64_t)(after - alive);
+}
+
+/* The count of layouts and pipelines is for the tests, which rely on it where
+ * WebGPU makes nothing. The first conversion of 16-bit texels makes a group
+ * layout, a pipeline layout, which it releases, and two pipelines. One more
+ * handle at a time, until the first of them is made. */
+static void
+conversions_without_handles(struct pipeline_scene *s)
+{
+   enum { MOST = 32 };
+   if (!pipeline_path_runs(s->path)) {
+      note("a conversion without handles: skipped, it needs GL %d", s->path->version);
+      return;
+   }
+   int grows = 0;
+   unsigned left = 0;
+   for (; !grows && left < MOST; ++left) {
+      wink_context *own = shared_context(NULL, "a conversion without handles");
+      if (!own)
+         return;
+      wink_make_current(own, s->surface, s->surface);
+      GLuint vao;
+      p_glGenVertexArrays(1, &vao);
+      p_glBindVertexArray(vao);
+      grows = first_conversion_grows(
+         link_program("#version 150 core\n"
+                      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+                      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+                      "#version 330 core\n"
+                      "uniform sampler2D tex; out vec4 color;\n"
+                      "void main() { color=vec4(texelFetch(tex,ivec2(1,1),0).rg,0,1); }\n",
+                      "a conversion without handles"),
+         left);
+      wink_make_current(s->ctx, s->surface, s->surface);
+      wink_context_destroy(own);
+   }
+   CHECK(grows == 1, "a conversion with %u handles left: the count grew by %d, wanted 1", left - 1, grows);
+}
+
 static void
 kept_compute_limits(void)
 {
@@ -11675,6 +11889,8 @@ run_all(void)
    pipelines_past_the_limit("0", NULL, pipelines_kept_by_none);
    pipelines_past_the_limit("1", NULL, pipelines_with_one_place);
    pipelines_past_the_limit("3", &pipeline_paths[0], dispatches_with_few_handles);
+   pipelines_past_the_limit("7", &pipeline_paths[0], dispatches_after_a_refusal);
+   pipelines_past_the_limit("0", &pipeline_paths[0], conversions_without_handles);
    for (unsigned i = 0; i < PIPELINE_PATHS; ++i)
       if (pipeline_paths[i].keeps_two)
          pipelines_past_the_limit(pipeline_paths[i].keeps_two, &pipeline_paths[i], pipelines_kept_by_two);

@@ -132,11 +132,18 @@ gex_wgpu_test_acquired_pipeline(void *pipeline)
       p_atomic_inc(&gex_wgpu_test_pipelines_made);
    return gex_wgpu_test_acquired(pipeline);
 }
-#define GEX_WGPU_TEST_RELEASED(call) (p_atomic_dec(&gex_wgpu_test_alive), (call))
+
+/* WebGPU ignores the release of nothing, and so does the count. */
+static inline void
+gex_wgpu_test_released(const void *object)
+{
+   if (object)
+      p_atomic_dec(&gex_wgpu_test_alive);
+}
 #define wgpuRenderPipelineGetBindGroupLayout(...) gex_wgpu_test_acquired(wgpuRenderPipelineGetBindGroupLayout(__VA_ARGS__))
-#define wgpuComputePipelineRelease(...) GEX_WGPU_TEST_RELEASED(wgpuComputePipelineRelease(__VA_ARGS__))
-#define wgpuPipelineLayoutRelease(...) GEX_WGPU_TEST_RELEASED(wgpuPipelineLayoutRelease(__VA_ARGS__))
-#define wgpuBindGroupLayoutRelease(...) GEX_WGPU_TEST_RELEASED(wgpuBindGroupLayoutRelease(__VA_ARGS__))
+#define wgpuComputePipelineRelease(object) (gex_wgpu_test_released(object), wgpuComputePipelineRelease(object))
+#define wgpuPipelineLayoutRelease(object) (gex_wgpu_test_released(object), wgpuPipelineLayoutRelease(object))
+#define wgpuBindGroupLayoutRelease(object) (gex_wgpu_test_released(object), wgpuBindGroupLayoutRelease(object))
 
 #define wgpuDeviceCreateRenderPipeline(...) GEX_WGPU_MADE(render_pipelines, wgpuDeviceCreateRenderPipeline(__VA_ARGS__))
 #define wgpuDeviceCreateComputePipeline(...) GEX_WGPU_MADE(compute_pipelines, gex_wgpu_test_acquired_pipeline(wgpuDeviceCreateComputePipeline(__VA_ARGS__)))
@@ -45297,6 +45304,21 @@ gex_wgpu_layout_cache_add(struct hash_table *cache, uint32_t hash,
    return false;
 }
 
+/* Takes a layout out again. False if it isn't in there. */
+static bool
+gex_wgpu_layout_cache_drop(struct hash_table *cache, const void *layout)
+{
+   hash_table_foreach(cache, entry) {
+      if (entry->data != layout)
+         continue;
+      void *stored = (void *)entry->key;
+      _mesa_hash_table_remove(cache, entry);
+      ralloc_free(stored);
+      return true;
+   }
+   return false;
+}
+
 /* A layout entry as words, every field named and none of the padding, whose
  * bytes the language leaves undefined: a key that differed only there would
  * add a layout that is kept for good. The enums are WebGPU's own, which all
@@ -45498,8 +45520,31 @@ gex_wgpu_dispatch_setup_find(struct gex_wgpu_dispatch_module *module,
    return setup->pipeline ? 0 : pipeline;
 }
 
-/* Fills `setup` with kept objects and makes the missing ones, which have to
- * fit. Its pipeline stays NULL if WebGPU refuses one. */
+/* Lets go of what a set added to the kept objects, and of the places for it.
+ * cache_lock was held since, so nothing else uses them yet. */
+static void
+gex_wgpu_dispatch_setup_undo(struct gex_wgpu_screen *screen,
+                             const struct gex_wgpu_dispatch_setup *before,
+                             struct gex_wgpu_dispatch_setup *setup)
+{
+   if (setup->layout != before->layout &&
+       gex_wgpu_layout_cache_drop(screen->pl_cache, setup->layout)) {
+      wgpuPipelineLayoutRelease(setup->layout);
+      p_atomic_inc(&screen->compute_room);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(setup->groups); ++i) {
+      /* Groups of the same shape share a layout, which is in there once. */
+      if (setup->groups[i] == before->groups[i] ||
+          !gex_wgpu_layout_cache_drop(screen->bgl_cache, setup->groups[i]))
+         continue;
+      wgpuBindGroupLayoutRelease(setup->groups[i]);
+      p_atomic_inc(&screen->compute_room);
+   }
+   *setup = (struct gex_wgpu_dispatch_setup){0};
+}
+
+/* Makes what is missing in `setup` and keeps it, which has to fit. If WebGPU
+ * refuses one of the objects, none of them stays and `setup` is empty. */
 static void
 gex_wgpu_dispatch_setup_keep(struct gex_wgpu_dispatch_module *module,
                              const char *label,
@@ -45509,17 +45554,21 @@ gex_wgpu_dispatch_setup_keep(struct gex_wgpu_dispatch_module *module,
 {
    struct gex_wgpu_screen *screen = module->screen;
    unsigned *room = &screen->compute_room;
-   for (unsigned i = 0; i < count; ++i) {
+   const struct gex_wgpu_dispatch_setup before = *setup;
+   bool ok = true;
+   for (unsigned i = 0; ok && i < count; ++i) {
       setup->groups[i] = gex_wgpu_kept_bind_group_layout(
          screen, groups[i].label, groups[i].entries, groups[i].count, room);
-      if (!setup->groups[i])
-         return;
+      ok = setup->groups[i] != NULL;
    }
-   setup->layout =
-      gex_wgpu_kept_pipeline_layout(screen, label, setup->groups, count, room);
+   if (ok)
+      setup->layout =
+         gex_wgpu_kept_pipeline_layout(screen, label, setup->groups, count, room);
    if (setup->layout)
       setup->pipeline =
          gex_wgpu_kept_dispatch_pipeline(module, label, setup->layout, room);
+   if (!setup->pipeline)
+      gex_wgpu_dispatch_setup_undo(screen, &before, setup);
 }
 
 /* Makes all of it, whatever is kept already: a layout that goes with this
