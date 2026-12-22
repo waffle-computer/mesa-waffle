@@ -2033,7 +2033,8 @@ norm16_view_targets(void)
 
 /* Image stores that name no format, through a 16-bit normalized view of an
  * integer texture, from a dispatch and from a draw: the integers are the words
- * of the stored numbers, in range and zero for NaN. */
+ * of the stored numbers, in range and zero for NaN. Nothing stores to a second
+ * texel, whose words stay as they were. */
 static void
 norm16_view_open_stores(void)
 {
@@ -2056,9 +2057,12 @@ norm16_view_open_stores(void)
       const char *name;
       GLenum stored, view, type;
       int expected[4];
+      uint16_t untouched[4];
    } cases[] = {
-      {"unorm16", GL_RGBA16UI, GL_RGBA16, GL_UNSIGNED_SHORT, {0, 65535, 0, 16384}},
-      {"snorm16", GL_RGBA16I, GL_RGBA16_SNORM, GL_SHORT, {0, 32767, -32767, 8192}},
+      {"unorm16", GL_RGBA16UI, GL_RGBA16, GL_UNSIGNED_SHORT, {0, 65535, 0, 16384},
+       {1, 32767, 32768, 65535}},
+      {"snorm16", GL_RGBA16I, GL_RGBA16_SNORM, GL_SHORT, {0, 32767, -32767, 8192},
+       {0x8000, 0x8001, 0x7fff, 0x8000}},
    };
    GLuint vao, programs[2];
    p_glGenVertexArrays(1, &vao);
@@ -2072,12 +2076,14 @@ norm16_view_open_stores(void)
    for (unsigned n = 0; n < 2 * sizeof(cases) / sizeof(cases[0]); ++n) {
       const unsigned c = n / 2;
       const bool dispatched = n % 2;
-      const uint16_t zeros[4] = {0};
+      const uint16_t *untouched = cases[c].untouched;
+      uint16_t words[8] = {0};
+      memcpy(words + 4, untouched, sizeof(cases[c].untouched));
       GLuint textures[2];
       p_glGenTextures(2, textures);
       p_glBindTexture(GL_TEXTURE_2D, textures[0]);
-      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[c].stored, 1, 1);
-      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA_INTEGER, cases[c].type, zeros);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[c].stored, 2, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA_INTEGER, cases[c].type, words);
       p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], cases[c].view, 0, 1, 0, 1);
       p_glBindImageTexture(0, textures[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, cases[c].view);
       p_glUseProgram(programs[dispatched]);
@@ -2087,7 +2093,7 @@ norm16_view_open_stores(void)
       else
          p_glDrawArrays(GL_TRIANGLES, 0, 3);
       p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-      uint16_t words[4] = {0};
+      memset(words, 0, sizeof(words));
       p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, cases[c].type, words);
       int got[4], wrong = 0;
       for (int i = 0; i < 4; ++i) {
@@ -2096,6 +2102,9 @@ norm16_view_open_stores(void)
       }
       CHECK(!wrong, "norm16 view open stores: %s from a %s is %d,%d,%d,%d", cases[c].name,
             dispatched ? "dispatch" : "draw", got[0], got[1], got[2], got[3]);
+      CHECK(!memcmp(words + 4, untouched, sizeof(cases[c].untouched)),
+            "norm16 view open stores: %s from a %s left %04x,%04x,%04x,%04x beside it",
+            cases[c].name, dispatched ? "dispatch" : "draw", words[4], words[5], words[6], words[7]);
       p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, cases[c].view);
       p_glBindTexture(GL_TEXTURE_2D, 0);
       p_glDeleteTextures(2, textures);
@@ -2192,6 +2201,53 @@ broadcast_color_targets(void)
    p_glDeleteProgram(write);
    p_glDeleteProgram(read);
    p_glDeleteFramebuffers(1, &fbo);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A draw that loads one texel of an image and stores the other: -32768 loads as
+ * exactly -1, and is still -32768 in the integer texture behind the view. */
+static void
+snorm16_view_loads(void)
+{
+   static const char *vs =
+      "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *fs =
+      "#version 430 core\n"
+      "layout(r16_snorm, binding=0) uniform image2D image; out vec4 color;\n"
+      "void main() { float held=imageLoad(image,ivec2(1,0)).r;\n"
+      "color=held==-1.0?vec4(0,1,0,1):vec4(1,0,0,1);\n"
+      "imageStore(image,ivec2(0),vec4(1)); }\n";
+   static const GLshort words[2] = {0, -32768};
+   GLuint vao, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   const GLuint program = link_program(vs, fs, "snorm16 view loads");
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16I, 2, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_SHORT, words);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R16_SNORM, 0, 1, 0, 1);
+   p_glBindImageTexture(0, textures[1], 0, GL_FALSE, 0, GL_READ_WRITE, GL_R16_SNORM);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4];
+   read_center(px, W, H);
+   CHECK(near(px, 0, 255, 0), "snorm16 view loads: -32768 is not -1 (%u,%u,%u)",
+         px[0], px[1], px[2]);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   GLshort got[2] = {0};
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_SHORT, got);
+   CHECK(got[0] == 32767 && got[1] == -32768, "snorm16 view loads: left %d,%d", got[0], got[1]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "snorm16 view loads: context failed");
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R16_SNORM);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
 }
@@ -10562,6 +10618,7 @@ exercise(const char *label, int api, wink_surface *surface)
          repeated_image_draws();
          norm16_view_targets();
          norm16_view_open_stores();
+         snorm16_view_loads();
          norm16_open_store_backings();
          scratch_target_writes();
          scratch_target_layers();

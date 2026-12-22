@@ -2448,6 +2448,8 @@ enum gex_wgpu_norm16_mode {
    GEX_WGPU_NORM16_NONE,
    GEX_WGPU_NORM16_UNORM,
    GEX_WGPU_NORM16_SNORM,
+   /* snorm whose two words for -1 stay apart, for texels that go back. */
+   GEX_WGPU_NORM16_SNORM_WORDS,
 };
 
 struct gex_wgpu_norm16 {
@@ -2458,6 +2460,8 @@ struct gex_wgpu_norm16 {
    WGPUBuffer params;
    uint32_t narrow_row_bytes;
    bool stage_wide;
+   /* The unpacked texels are packed again, even those nothing wrote. */
+   bool keep_words;
    /* Pairs of channels in a row, and rows over every layer. */
    uint32_t width, rows;
 };
@@ -5926,17 +5930,25 @@ gex_wgpu_norm_kind(enum pipe_format format)
    return util_format_is_snorm(format) ? 2 : 0;
 }
 
-/* imageStore, whose variable names the format. */
+/* imageStore, whose variable names the format. A load of an snorm one is at
+ * least -1, where gex_wgpu_norm16_wgsl can have left the float just below. */
 static bool
-gex_wgpu_lower_norm_image_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+gex_wgpu_lower_norm_image_access(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    (void)data;
-   if (intr->intrinsic != nir_intrinsic_image_deref_store)
+   const bool load = intr->intrinsic == nir_intrinsic_image_deref_load;
+   if (!load && intr->intrinsic != nir_intrinsic_image_deref_store)
       return false;
    nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
    const unsigned kind = var ? gex_wgpu_norm_kind(var->data.image.format) : 0;
-   if (!kind)
+   if (!kind || (load && kind == 1))
       return false;
+   if (load) {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *held = nir_fmax(b, &intr->def, nir_imm_floatN_t(b, -1.0f, intr->def.bit_size));
+      nir_def_rewrite_uses_after(&intr->def, held);
+      return true;
+   }
    b->cursor = nir_before_instr(&intr->instr);
    nir_src_rewrite(&intr->src[3], gex_wgpu_norm_value(b, intr->src[3].ssa, kind));
    return true;
@@ -7356,7 +7368,7 @@ gex_wgpu_lower_gallium_ubos(nir_shader *nir,
    gex_wgpu_lower_image_shape(nir);
    gex_wgpu_infer_image_access(nir);
    /* While the variables still have the format they are bound with. */
-   nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_store, nir_metadata_control_flow, NULL);
+   nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_access, nir_metadata_control_flow, NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_image) {
       const unsigned slot = gex_wgpu_image_slot(var);
       if (slot >= GEX_WGPU_MAX_SHADER_IMAGES) {
@@ -11136,7 +11148,7 @@ gex_wgpu_set_image_formats(nir_shader *nir, unsigned count, uint16_t unformatted
       stored[i] = gex_wgpu_stored_format(formats[i]);
    nir_foreach_variable_with_modes(var, nir, nir_var_image)
       gex_wgpu_set_image_format(var, count, unformatted, slots, formats);
-   nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_store, nir_metadata_control_flow, NULL);
+   nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_access, nir_metadata_control_flow, NULL);
    nir_foreach_variable_with_modes(var, nir, nir_var_image)
       gex_wgpu_set_image_format(var, count, unformatted, slots, stored);
 }
@@ -46476,8 +46488,12 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
  *
  * Two channels at a time whatever the format has, since a row is only a run of
  * channels: one texel of RG16, half of RGBA16, two of R16. An odd last R16 is
- * paired with the row's padding, which no copy reads. */
+ * paired with the row's padding, which no copy reads.
+ *
+ * -32768 and -32767 are both -1. In mode 3 the first unpacks to the float just
+ * below, which no store leaves (gex_wgpu_norm_value), and packs back from it. */
 static const char gex_wgpu_norm16_wgsl[] =
+   "const LOWEST = 0xbf800001u;\n"
    "struct P { width: u32, rows: u32, wide_row: u32, narrow_row: u32, mode: u32 };\n"
    "@group(0) @binding(0) var<storage, read_write> wide: array<u32>;\n"
    "@group(0) @binding(1) var<storage, read_write> narrow: array<u32>;\n"
@@ -46487,16 +46503,20 @@ static const char gex_wgpu_norm16_wgsl[] =
    "  if (g.x >= p.width || row >= p.rows) { return; }\n"
    "  let w = row * p.wide_row + g.x * 2u;\n"
    "  let v = vec2f(bitcast<f32>(wide[w]), bitcast<f32>(wide[w + 1u]));\n"
-   "  narrow[row * p.narrow_row + g.x] = select(pack2x16unorm(v), pack2x16snorm(v), p.mode == 2u);\n"
+   "  var b = select(pack2x16unorm(v), pack2x16snorm(v), p.mode >= 2u);\n"
+   "  if (p.mode == 3u && wide[w] == LOWEST) { b = (b & 0xffff0000u) | 0x8000u; }\n"
+   "  if (p.mode == 3u && wide[w + 1u] == LOWEST) { b = (b & 0xffffu) | 0x80000000u; }\n"
+   "  narrow[row * p.narrow_row + g.x] = b;\n"
    "}\n"
    "@compute @workgroup_size(8, 8) fn unpack(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {\n"
    "  let row = g.y + g.z * nw.y * 8u;\n"
    "  if (g.x >= p.width || row >= p.rows) { return; }\n"
    "  let b = narrow[row * p.narrow_row + g.x];\n"
-   "  let v = select(unpack2x16unorm(b), unpack2x16snorm(b), p.mode == 2u);\n"
+   "  let v = select(unpack2x16unorm(b), unpack2x16snorm(b), p.mode >= 2u);\n"
    "  let w = row * p.wide_row + g.x * 2u;\n"
-   "  wide[w] = bitcast<u32>(v.x);\n"
-   "  wide[w + 1u] = bitcast<u32>(v.y);\n"
+   "  let lowest = (vec2(b & 0xffffu, b >> 16u) == vec2(0x8000u)) & vec2(p.mode == 3u);\n"
+   "  wide[w] = select(bitcast<u32>(v.x), LOWEST, lowest.x);\n"
+   "  wide[w + 1u] = select(bitcast<u32>(v.y), LOWEST, lowest.y);\n"
    "}\n";
 
 static bool
@@ -46575,6 +46595,8 @@ gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
 {
    const uint32_t row_bytes = width * util_format_get_blocksize(format);
    norm16->mode = gex_wgpu_norm16_mode(format);
+   if (norm16->keep_words && norm16->mode == GEX_WGPU_NORM16_SNORM)
+      norm16->mode = GEX_WGPU_NORM16_SNORM_WORDS;
    norm16->width = DIV_ROUND_UP(row_bytes, 4);
    norm16->rows = rows;
    norm16->narrow_row_bytes = align(row_bytes, 256);
@@ -46854,6 +46876,7 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
       alias->texture = NULL;
       return false;
    }
+   alias->norm16.keep_words = writable;
    if (convert &&
        !gex_wgpu_norm16_init(screen, &alias->norm16, format, width,
                              height * layers, row_bytes)) {
