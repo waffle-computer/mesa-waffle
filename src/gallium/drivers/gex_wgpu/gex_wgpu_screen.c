@@ -32951,7 +32951,8 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
    wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
    gex_wgpu_batch_touch(ctx, src);
    gex_wgpu_batch_touch(ctx, dst);
-   gex_wgpu_batch_texture_write(ctx, dst);
+   gdst->texture_written = true;
+   gdst->write_serial++;
    ++gex_wgpu_copies_in_batch;
    if (ctx->batch_touched_overflowed)
       gex_wgpu_submit_pending(ctx);
