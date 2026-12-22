@@ -6268,6 +6268,30 @@ gex_wgpu_packed_image_offset(nir_builder *b, nir_variable *block,
    return nir_iadd(b, at, base);
 }
 
+/* Whether a coordinate names a texel of the image. The buffer goes on past a
+ * row and past the last layer that is bound, so an address made from any other
+ * coordinate can be that of a texel somewhere else. */
+static nir_def *
+gex_wgpu_packed_image_inside(nir_builder *b, nir_variable *block,
+                             unsigned base_word, nir_def *coord,
+                             enum glsl_sampler_dim dim, bool is_array)
+{
+   unsigned sizes[3] = {GEX_WGPU_PACKED_IMAGE_WIDTH};
+   unsigned count = 1;
+   if (dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_1D)
+      sizes[count++] = GEX_WGPU_PACKED_IMAGE_HEIGHT;
+   if (is_array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE)
+      sizes[count++] = GEX_WGPU_PACKED_IMAGE_LAYERS;
+   nir_def *inside = nir_imm_true(b);
+   /* Unsigned, so that a negative coordinate is too large. */
+   for (unsigned i = 0; i < count; ++i)
+      inside = nir_iand(
+         b, inside,
+         nir_ult(b, nir_channel(b, coord, i),
+                 gex_wgpu_packed_image_header(b, block, base_word + sizes[i])));
+   return inside;
+}
+
 /* A small float's bits, right-aligned in a 32-bit word, as an f32 -- in
  * 32-bit integer arithmetic and nothing else.
  *
@@ -6378,6 +6402,133 @@ gex_wgpu_unpack_image_texel(nir_builder *b, nir_def *packed,
    return nir_vec(b, component, 4);
 }
 
+/* One load, store or atomic of a texel inside the image, on the buffer. Returns
+ * what a load or an atomic gives. */
+static nir_def *
+gex_wgpu_packed_image_access(nir_builder *b,
+                             const struct gex_wgpu_packed_image_lowering *state,
+                             unsigned slot, nir_intrinsic_instr *intr)
+{
+   const enum pipe_format format = state->format[slot];
+   const unsigned bytes = util_format_get_blocksize(format);
+   const bool is_atomic =
+      intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+      intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+   nir_def *offset = gex_wgpu_packed_image_offset(
+      b, state->block[slot], state->base_word[slot], intr->src[1].ssa,
+      state->dim[slot], state->is_array[slot]);
+   nir_deref_instr *texels =
+      nir_build_deref_struct(b, nir_build_deref_var(b, state->data[slot]), 0);
+
+   if (is_atomic) {
+      /* One word per texel, which the classifier guaranteed, so the image
+       * atomic *is* a buffer atomic -- and the deref is built here per
+       * instruction for the reason gex_wgpu_split_atomic_derefs exists. */
+      nir_deref_instr *element =
+         nir_build_deref_array(b, texels, nir_ushr_imm(b, offset, 2));
+      const bool swap =
+         intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+      nir_intrinsic_instr *lowered = nir_intrinsic_instr_create(
+         b->shader,
+         swap ? nir_intrinsic_deref_atomic_swap : nir_intrinsic_deref_atomic);
+      lowered->src[0] = nir_src_for_ssa(&element->def);
+      /* (deref, coord, sample, value) and (deref, coord, sample, compare,
+       * value): the operands follow the sample index either way. */
+      lowered->src[1] = nir_src_for_ssa(intr->src[3].ssa);
+      if (swap)
+         lowered->src[2] = nir_src_for_ssa(intr->src[4].ssa);
+      lowered->num_components = 1;
+      nir_intrinsic_set_atomic_op(lowered, nir_intrinsic_atomic_op(intr));
+      nir_def_init(&lowered->instr, &lowered->def, 1, 32);
+      nir_builder_instr_insert(b, &lowered->instr);
+      return &lowered->def;
+   }
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+      /* The mirror of the store: gather the format's words and let
+       * nir_format_unpack_rgba undo whatever the packer did. */
+      nir_def *word = nir_ushr_imm(b, offset, 2);
+      nir_def *raw[4];
+      const unsigned words = bytes >= 4 ? bytes / 4 : 1;
+      for (unsigned k = 0; k < words; ++k)
+         raw[k] = nir_load_deref(
+            b, nir_build_deref_array(b, texels, nir_iadd_imm(b, word, k)));
+      nir_def *packed = nir_vec(b, raw, words);
+      if (bytes < 4) {
+         /* Its field is somewhere inside the word it shares. */
+         const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
+         nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
+         packed = nir_iand_imm(b, nir_ushr(b, packed, shift), field);
+      }
+      nir_def *value = gex_wgpu_unpack_image_texel(b, packed, format);
+      if (intr->def.num_components < 4)
+         value = nir_trim_vector(b, value, intr->def.num_components);
+      /* GL's imageLoad on an integer image yields integers; the unpacker
+       * already returns the format's own base type. */
+      return value;
+   }
+   nir_def *value = intr->src[3].ssa;
+   /* GL hands imageStore a four-component value whatever the format carries;
+    * nir_format_pack_rgba drops what the format has no channel for and
+    * converts the rest -- unorm, snorm, half float, integer -- from the
+    * format's own description. That one helper is what makes every plain
+    * format servable rather than a list of them. */
+   if (value->num_components < 4) {
+      nir_def *padded[4];
+      for (unsigned i = 0; i < 4; ++i)
+         padded[i] = i < value->num_components ? nir_channel(b, value, i)
+            : (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) ==
+               nir_type_float ? nir_imm_float(b, i == 3 ? 1.0f : 0.0f)
+                              : nir_imm_int(b, i == 3 ? 1 : 0));
+      value = nir_vec(b, padded, 4);
+   }
+   nir_def *packed = nir_format_pack_rgba(b, format, value);
+   nir_deref_instr *words = texels;
+
+   if (bytes >= 4) {
+      nir_def *first = nir_ushr_imm(b, offset, 2);
+      for (unsigned k = 0; k < bytes / 4; ++k) {
+         nir_def *word = k < packed->num_components
+            ? nir_channel(b, packed, k) : nir_imm_int(b, 0);
+         nir_store_deref(
+            b, nir_build_deref_array(b, words, nir_iadd_imm(b, first, k)),
+            word, 0x1);
+      }
+   } else {
+      /* Sub-word: several texels share a 32-bit word, and two invocations may
+       * be writing different parts of the same one. A read-modify-write would
+       * lose one of them, so the bits go in with two atomics -- clear this
+       * texel's field, then set it -- which touch no other texel's bits and
+       * so need no ordering between them. */
+      const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
+      nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
+      nir_def *keep =
+         nir_inot(b, nir_ishl(b, nir_imm_int(b, (int)field), shift));
+      nir_def *bits = nir_ishl(
+         b, nir_iand_imm(b, nir_channel(b, packed, 0), field), shift);
+      static const nir_atomic_op ops[2] = {nir_atomic_op_iand,
+                                           nir_atomic_op_ior};
+      nir_def *operand[2] = {keep, bits};
+      for (unsigned k = 0; k < 2; ++k) {
+         /* A deref each rather than one shared between them: ntv emits a
+          * shared one as a single OpAccessChain feeding two atomics, and
+          * Tint's SPIR-V reader will not take the address of a pointer it has
+          * already retyped as atomic. */
+         nir_deref_instr *at =
+            nir_build_deref_array(b, words, nir_ushr_imm(b, offset, 2));
+         nir_intrinsic_instr *atomic =
+            nir_intrinsic_instr_create(b->shader, nir_intrinsic_deref_atomic);
+         atomic->src[0] = nir_src_for_ssa(&at->def);
+         atomic->src[1] = nir_src_for_ssa(operand[k]);
+         atomic->num_components = 1;
+         nir_intrinsic_set_atomic_op(atomic, ops[k]);
+         nir_def_init(&atomic->instr, &atomic->def, 1, 32);
+         nir_builder_instr_insert(b, &atomic->instr);
+      }
+   }
+   return NULL;
+}
+
 static bool
 gex_wgpu_lower_packed_image(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -6408,7 +6559,6 @@ gex_wgpu_lower_packed_image(nir_builder *b, nir_instr *instr, void *data)
    const enum pipe_format format = state->format[slot];
    const enum glsl_sampler_dim dim = state->dim[slot];
    const bool is_array = state->is_array[slot];
-   const unsigned bytes = util_format_get_blocksize(format);
    b->cursor = nir_before_instr(instr);
 
    if (intr->intrinsic == nir_intrinsic_image_deref_size) {
@@ -6481,121 +6631,16 @@ gex_wgpu_lower_packed_image(nir_builder *b, nir_instr *instr, void *data)
       }
    }
 
-   nir_def *offset = gex_wgpu_packed_image_offset(
-      b, block, state->base_word[slot], intr->src[1].ssa, dim, is_array);
-   nir_deref_instr *texels =
-      nir_build_deref_struct(b, nir_build_deref_var(b, state->data[slot]), 0);
-
-   if (is_atomic) {
-      /* One word per texel, which the classifier guaranteed, so the image
-       * atomic *is* a buffer atomic -- and the deref is built here per
-       * instruction for the reason gex_wgpu_split_atomic_derefs exists. */
-      nir_deref_instr *element =
-         nir_build_deref_array(b, texels, nir_ushr_imm(b, offset, 2));
-      const bool swap =
-         intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
-      nir_intrinsic_instr *lowered = nir_intrinsic_instr_create(
-         b->shader,
-         swap ? nir_intrinsic_deref_atomic_swap : nir_intrinsic_deref_atomic);
-      lowered->src[0] = nir_src_for_ssa(&element->def);
-      /* (deref, coord, sample, value) and (deref, coord, sample, compare,
-       * value): the operands follow the sample index either way. */
-      lowered->src[1] = nir_src_for_ssa(intr->src[3].ssa);
-      if (swap)
-         lowered->src[2] = nir_src_for_ssa(intr->src[4].ssa);
-      lowered->num_components = 1;
-      nir_intrinsic_set_atomic_op(lowered, nir_intrinsic_atomic_op(intr));
-      nir_def_init(&lowered->instr, &lowered->def, 1, 32);
-      nir_builder_instr_insert(b, &lowered->instr);
-      nir_def_rewrite_uses(&intr->def, &lowered->def);
-      nir_instr_remove(instr);
-      return true;
-   }
-
-   if (intr->intrinsic == nir_intrinsic_image_deref_load) {
-      /* The mirror of the store: gather the format's words and let
-       * nir_format_unpack_rgba undo whatever the packer did. */
-      nir_def *word = nir_ushr_imm(b, offset, 2);
-      nir_def *raw[4];
-      const unsigned words = bytes >= 4 ? bytes / 4 : 1;
-      for (unsigned k = 0; k < words; ++k)
-         raw[k] = nir_load_deref(
-            b, nir_build_deref_array(b, texels, nir_iadd_imm(b, word, k)));
-      nir_def *packed = nir_vec(b, raw, words);
-      if (bytes < 4) {
-         /* Its field is somewhere inside the word it shares. */
-         const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
-         nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
-         packed = nir_iand_imm(b, nir_ushr(b, packed, shift), field);
-      }
-      nir_def *value = gex_wgpu_unpack_image_texel(b, packed, format);
-      if (intr->def.num_components < 4)
-         value = nir_trim_vector(b, value, intr->def.num_components);
-      /* GL's imageLoad on an integer image yields integers; the unpacker
-       * already returns the format's own base type. */
-      nir_def_rewrite_uses(&intr->def, value);
-      nir_instr_remove(instr);
-      return true;
-   }
-   nir_def *value = intr->src[3].ssa;
-   /* GL hands imageStore a four-component value whatever the format carries;
-    * nir_format_pack_rgba drops what the format has no channel for and
-    * converts the rest -- unorm, snorm, half float, integer -- from the
-    * format's own description. That one helper is what makes every plain
-    * format servable rather than a list of them. */
-   if (value->num_components < 4) {
-      nir_def *padded[4];
-      for (unsigned i = 0; i < 4; ++i)
-         padded[i] = i < value->num_components ? nir_channel(b, value, i)
-            : (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) ==
-               nir_type_float ? nir_imm_float(b, i == 3 ? 1.0f : 0.0f)
-                              : nir_imm_int(b, i == 3 ? 1 : 0));
-      value = nir_vec(b, padded, 4);
-   }
-   nir_def *packed = nir_format_pack_rgba(b, format, value);
-   nir_deref_instr *words = texels;
-
-   if (bytes >= 4) {
-      nir_def *first = nir_ushr_imm(b, offset, 2);
-      for (unsigned k = 0; k < bytes / 4; ++k) {
-         nir_def *word = k < packed->num_components
-            ? nir_channel(b, packed, k) : nir_imm_int(b, 0);
-         nir_store_deref(
-            b, nir_build_deref_array(b, words, nir_iadd_imm(b, first, k)),
-            word, 0x1);
-      }
-   } else {
-      /* Sub-word: several texels share a 32-bit word, and two invocations may
-       * be writing different parts of the same one. A read-modify-write would
-       * lose one of them, so the bits go in with two atomics -- clear this
-       * texel's field, then set it -- which touch no other texel's bits and
-       * so need no ordering between them. */
-      const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
-      nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
-      nir_def *keep =
-         nir_inot(b, nir_ishl(b, nir_imm_int(b, (int)field), shift));
-      nir_def *bits = nir_ishl(
-         b, nir_iand_imm(b, nir_channel(b, packed, 0), field), shift);
-      static const nir_atomic_op ops[2] = {nir_atomic_op_iand,
-                                           nir_atomic_op_ior};
-      nir_def *operand[2] = {keep, bits};
-      for (unsigned k = 0; k < 2; ++k) {
-         /* A deref each rather than one shared between them: ntv emits a
-          * shared one as a single OpAccessChain feeding two atomics, and
-          * Tint's SPIR-V reader will not take the address of a pointer it has
-          * already retyped as atomic. */
-         nir_deref_instr *at =
-            nir_build_deref_array(b, words, nir_ushr_imm(b, offset, 2));
-         nir_intrinsic_instr *atomic =
-            nir_intrinsic_instr_create(b->shader, nir_intrinsic_deref_atomic);
-         atomic->src[0] = nir_src_for_ssa(&at->def);
-         atomic->src[1] = nir_src_for_ssa(operand[k]);
-         atomic->num_components = 1;
-         nir_intrinsic_set_atomic_op(atomic, ops[k]);
-         nir_def_init(&atomic->instr, &atomic->def, 1, 32);
-         nir_builder_instr_insert(b, &atomic->instr);
-      }
-   }
+   /* GL drops a store or an atomic outside the image, and gives zero for a load
+    * or an atomic there. */
+   nir_def *outside = nir_intrinsic_infos[intr->intrinsic].has_dest
+      ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+   nir_push_if(b, gex_wgpu_packed_image_inside(b, block, state->base_word[slot],
+                                               intr->src[1].ssa, dim, is_array));
+   nir_def *value = gex_wgpu_packed_image_access(b, state, slot, intr);
+   nir_pop_if(b, NULL);
+   if (outside)
+      nir_def_rewrite_uses(&intr->def, nir_if_phi(b, value, outside));
    nir_instr_remove(instr);
    return true;
 }
@@ -6677,7 +6722,7 @@ gex_wgpu_apply_packed_images(nir_shader *nir, unsigned count,
       }
    }
    nir_shader_instructions_pass(nir, gex_wgpu_lower_packed_image,
-                                nir_metadata_control_flow, &state);
+                                nir_metadata_none, &state);
    if (state.failed) {
       if (why) snprintf(why, why_len, "%s", state.why);
       return false;
@@ -47590,8 +47635,8 @@ gex_wgpu_packed_image_describe(const struct pipe_image_view *iv,
  * read changes; a run of draws over the same images writes nothing and stays
  * in one pass. A slot this shader does not use keeps the header it has, so
  * programs that use different slots can take turns in that pass too. A slot
- * with nothing bound gets a zeroed header, which sends every store to the
- * first word of the scratch buffer. */
+ * with nothing bound gets a zeroed header, which leaves it without a texel to
+ * load or store. */
 uint64_t gex_wgpu_packed_header_writes;
 
 static WGPUBuffer

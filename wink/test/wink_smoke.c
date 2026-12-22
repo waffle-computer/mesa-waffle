@@ -19642,6 +19642,82 @@ packed_binding_at_the_limit(wink_context *original, wink_surface *surface)
 }
 #endif
 
+/* A coordinate outside a packed image names no texel. In the buffer it can be
+ * the address of another one: a row is padded to 64 words, and the next layer
+ * comes right after the last row. */
+enum { BOUNDS_WIDTH = 5, BOUNDS_HEIGHT = 2, BOUNDS_LAYERS = 3, BOUNDS_RESULTS = 4 };
+#define BOUNDS_BLOCK "layout(std430, binding = 0) buffer Results { uint got[4]; };\nuniform ivec3 at;\n"
+
+static void
+bounds_probe(GLuint program, GLuint results, const int at[3], const char *label)
+{
+   static const uint32_t marks[BOUNDS_RESULTS] = {77, 77, 77, 77};
+   uint32_t got[BOUNDS_RESULTS] = {0};
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, results);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(marks), marks, GL_DYNAMIC_DRAW);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, results);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+   p_glUseProgram(program);
+   p_glUniform3i(p_glGetUniformLocation(program, "at"), at[0], at[1], at[2]);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+   CHECK(!got[0] && !got[1] && !got[2] && !got[3], "packed bounds: %s at %d,%d,%d gives %u, %u, %u and %u, not zeros",
+         label, at[0], at[1], at[2], got[0], got[1], got[2], got[3]);
+}
+
+static void
+packed_image_bounds(void)
+{
+   static const char words_cs[] = HALF_COMPUTE BOUNDS_BLOCK HALF_IMAGE "uniform uimage2DArray image;\n"
+      "void main() { got[0] = imageAtomicAdd(image, at, 100u); got[1] = imageLoad(image, at).r;\n"
+      "imageStore(image, at, uvec4(200u)); got[2] = imageAtomicCompSwap(image, at, 200u, 300u);\n"
+      "got[3] = imageLoad(image, at).r; }\n";
+   static const char bytes_cs[] = HALF_COMPUTE BOUNDS_BLOCK "layout(r8ui, binding = 0) uniform uimage2DArray image;\n"
+      "void main() { got[0] = imageLoad(image, at).r; imageStore(image, at, uvec4(200u));\n"
+      "got[1] = got[2] = got[3] = imageLoad(image, at).r; }\n";
+   static const struct {
+      const char *label, *source;
+      GLenum format;
+   } images[] = {{"r32ui", words_cs, GL_R32UI}, {"r8ui", bytes_cs, GL_R8UI}};
+   static const int outside[][3] = {
+      {BOUNDS_WIDTH, 0, 0}, {64, 0, 0}, {256, 0, 0}, {0, BOUNDS_HEIGHT, 0}, {0, 0, BOUNDS_LAYERS},
+      {-1, 1, 1}, {0, -1, 1}, {0, 0, -1}, {1 << 30, 0, 0},
+   };
+   uint32_t want[BOUNDS_WIDTH * BOUNDS_HEIGHT * BOUNDS_LAYERS];
+   for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); ++i)
+      want[i] = i + 1;
+   GLuint results;
+   p_glGenBuffers(1, &results);
+   for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+      p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, images[i].format, BOUNDS_WIDTH, BOUNDS_HEIGHT, BOUNDS_LAYERS);
+      p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, BOUNDS_WIDTH, BOUNDS_HEIGHT, BOUNDS_LAYERS,
+                        GL_RED_INTEGER, GL_UNSIGNED_INT, want);
+      const GLuint program = view_compute_program(images[i].source);
+      p_glBindImageTexture(0, texture, 0, GL_TRUE, 0, GL_READ_WRITE, images[i].format);
+      for (unsigned at = 0; at < sizeof(outside) / sizeof(outside[0]); ++at)
+         bounds_probe(program, results, outside[at], images[i].label);
+      uint32_t got[sizeof(want) / sizeof(want[0])] = {0};
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      for (unsigned at = 0; at < sizeof(want) / sizeof(want[0]); ++at)
+         CHECK(got[at] == want[at], "packed bounds: texel %u of the %s image is %u, not %u", at,
+               images[i].label, got[at], want[at]);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_WRITE, images[i].format);
+      bounds_probe(program, results, (const int[3]){0, 0, 0}, "no image");
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &results);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "packed bounds: context failed");
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -19820,6 +19896,7 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_mips_and_blits_in_the_batch(STORE_RG16F);
          packed_half_shapes();
          packed_image_turns();
+         packed_image_bounds();
          packed_halves_shared(ctx, surface);
          norm16_view_samples();
 #ifdef __wasi__
