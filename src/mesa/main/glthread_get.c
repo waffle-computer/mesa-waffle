@@ -21,6 +21,7 @@
  * IN THE SOFTWARE.
  */
 
+#include "util/log.h"
 #include "main/glthread_marshal.h"
 #include "dispatch.h"
 
@@ -225,7 +226,7 @@ _mesa_marshal_GetBooleanv(GLenum pname, GLboolean *p)
       CALL_GetBooleanv(ctx->Dispatch.Current, (pname, p));
    }
    if (have_local && (local ? GL_TRUE : GL_FALSE) != *p)
-      fprintf(stderr, "glthread: GetBooleanv 0x%x answered %d, driver %d\n",
+      mesa_log(MESA_LOG_WARN, "wink", "GetBooleanv 0x%x answered %d, driver %d\n",
               pname, local, *p);
 }
 
@@ -344,6 +345,11 @@ _mesa_marshal_GetIntegerv(GLenum pname, GLint *p)
    case GL_VERTEX_ARRAY_BINDING:
       *p = ctx->GLThread.CurrentVAO->Name;
       return;
+   case GL_MAX_DRAW_BUFFERS:
+      if (!_mesa_is_desktop_gl(ctx))
+         break;
+      *p = ctx->Const.MaxDrawBuffers;
+      return;
    case GL_FOG:
    case GL_FOG_MODE:
       if (glthread_fog_ready(ctx)) {
@@ -368,7 +374,7 @@ sync:
       CALL_GetIntegerv(ctx->Dispatch.Current, (pname, p));
    }
    if (have_local && local != *p)
-      fprintf(stderr, "glthread: GetIntegerv 0x%x answered %d, driver %d\n",
+      mesa_log(MESA_LOG_WARN, "wink", "GetIntegerv 0x%x answered %d, driver %d\n",
               pname, local, *p);
 }
 

@@ -109,6 +109,14 @@ struct wvk_replay {
 
    /* What is bound, as of the command buffer being replayed. */
    struct wvk_bound_state *state;
+   /* What the current pass has been given, so that a draw gives it only
+    * what is new (wvk_cmd_draw.c). */
+   struct wvk_emitted *emitted;
+   /* Whether the last draw needed nothing done for it alone (flush_draw);
+    * and whether it was the application's, as one WebGPU draw, too, so
+    * that another of the same state is only its draw call
+    * (vkCmdDrawMulti*EXT). */
+   bool plain_draw, repeatable;
 
    /* A render pass of several layers or views is replayed once for each
     * (wvk_cmd_buffer.c): which one this is, and whether they are views. */
@@ -277,6 +285,42 @@ struct wvk_push_buffer {
 };
 
 struct wvk_bound_state;
+
+/* What the replays did since WINK_VK_CENSUS last asked (wink.c), of which
+ * it has a line made. */
+enum wvk_census_count {
+   WVK_CENSUS_SUBMITS,
+   WVK_CENSUS_REPLAY_US,
+   WVK_CENSUS_PASSES,
+   /* Of the passes, those a draw began again, and for what. */
+   WVK_CENSUS_AGAIN_QUERY,
+   WVK_CENSUS_AGAIN_IMAGE,
+   WVK_CENSUS_AGAIN_ATTACHMENT,
+   WVK_CENSUS_AGAIN_COPY,
+   WVK_CENSUS_AGAIN_BUFFER,
+   WVK_CENSUS_DRAWS,
+   WVK_CENSUS_REPEATED_DRAWS,
+   WVK_CENSUS_SET_PIPELINE,
+   WVK_CENSUS_SET_BIND_GROUP,
+   WVK_CENSUS_SET_VERTEX_BUFFER,
+   WVK_CENSUS_SET_INDEX_BUFFER,
+   WVK_CENSUS_SET_OTHER,
+   WVK_CENSUS_KEPT,
+   WVK_CENSUS_BIND_GROUPS_MADE,
+   WVK_CENSUS_PIPELINES_MADE,
+   WVK_CENSUS_UPLOADS,
+   WVK_CENSUS_UPLOAD_BYTES,
+   WVK_CENSUS_PUSH_BYTES,
+   WVK_CENSUS_READBACKS,
+   WVK_CENSUS_COUNT,
+};
+extern uint64_t wvk_census[WVK_CENSUS_COUNT];
+
+static inline void
+wvk_count(enum wvk_census_count what, uint64_t n)
+{
+   __atomic_add_fetch(&wvk_census[what], n, __ATOMIC_RELAXED);
+}
 
 /* A fresh state for the next command buffer of a submit: nothing is bound
  * across command buffers. */
