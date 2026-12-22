@@ -7443,12 +7443,12 @@ batched_copies(void)
 }
 
 /* GL's provoking vertex is the last of a triangle and WGSL's the first: the
- * driver turns the indices, of each draw and then of the whole buffer. Every
- * vertex but the provoking ones is white. Drawn often enough to get to the
- * second, from an offset that is no multiple of three, and after a write that
- * makes other vertices provoking. Then a varying that is the same at every
- * vertex, which must cost no reordering. */
-extern uint64_t gex_wgpu_provoking_draws, gex_wgpu_provoking_whole;
+ * driver turns the indices of each draw. Every vertex but the provoking ones
+ * is white. Drawn again from the same indices, from an offset that is no
+ * multiple of three, and after a write that makes other vertices provoking.
+ * Then a varying that is the same at every vertex, which must cost no
+ * reordering. */
+extern uint64_t gex_wgpu_provoking_draws;
 
 static void
 flat_varyings(void)
@@ -7534,11 +7534,8 @@ flat_varyings(void)
          check_thirds(name, i < 5 ? rgb : white);
       }
    }
-   CHECK(gex_wgpu_provoking_draws > gex_wgpu_provoking_whole &&
-            gex_wgpu_provoking_whole,
-         "flat varyings: %d draws reordered, %d from a whole buffer",
-         (int)gex_wgpu_provoking_draws, (int)gex_wgpu_provoking_whole);
    const uint64_t before = gex_wgpu_provoking_draws;
+   CHECK(before, "flat varyings: no draw reordered");
    static const float identity[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
    p_glUseProgram(same);
    p_glUniformMatrix3fv(p_glGetUniformLocation(same, "turn"), 1, GL_FALSE, identity);
