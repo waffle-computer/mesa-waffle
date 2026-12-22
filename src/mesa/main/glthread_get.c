@@ -346,7 +346,7 @@ _mesa_marshal_GetIntegerv(GLenum pname, GLint *p)
       *p = ctx->GLThread.CurrentVAO->Name;
       return;
    case GL_MAX_DRAW_BUFFERS:
-      if (!_mesa_is_desktop_gl(ctx))
+      if (ctx->API != API_OPENGL_CORE)
          break;
       *p = ctx->Const.MaxDrawBuffers;
       return;
