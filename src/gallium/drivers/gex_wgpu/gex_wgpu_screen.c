@@ -11111,21 +11111,31 @@ gex_wgpu_stage_image_format(const struct gex_wgpu_context *ctx,
    return gex_wgpu_stored_format(gex_wgpu_stage_image_unit_format(ctx, shader, stage, i));
 }
 
-/* Images the shader left the format out of, now that `formats` has it from
+/* An image the shader left the format out of, now that `formats` has it from
  * what is bound. */
+static void
+gex_wgpu_set_image_format(nir_variable *var, unsigned count, uint16_t unformatted,
+                          const uint8_t *slots, const enum pipe_format *formats)
+{
+   for (unsigned i = 0; i < count; ++i)
+      if ((unformatted & ((uint16_t)1u << i)) && slots[i] == var->data.driver_location)
+         var->data.image.format = formats[i];
+}
+
+/* Every one of them: what is stored clamps by the format of the unit, and goes
+ * where the format of the texture behind it says. */
 static void
 gex_wgpu_set_image_formats(nir_shader *nir, unsigned count, uint16_t unformatted,
                            const uint8_t *slots, const enum pipe_format *formats)
 {
-   for (unsigned stored = 0; stored < 2; ++stored) {
-      nir_foreach_variable_with_modes(var, nir, nir_var_image) {
-         for (unsigned i = 0; i < count; ++i)
-            if ((unformatted & ((uint16_t)1u << i)) && slots[i] == var->data.driver_location)
-               var->data.image.format = stored ? gex_wgpu_stored_format(formats[i]) : formats[i];
-      }
-      if (!stored)
-         nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_store, nir_metadata_control_flow, NULL);
-   }
+   enum pipe_format stored[GEX_WGPU_MAX_SHADER_IMAGES];
+   for (unsigned i = 0; i < count; ++i)
+      stored[i] = gex_wgpu_stored_format(formats[i]);
+   nir_foreach_variable_with_modes(var, nir, nir_var_image)
+      gex_wgpu_set_image_format(var, count, unformatted, slots, formats);
+   nir_shader_intrinsics_pass(nir, gex_wgpu_lower_norm_image_store, nir_metadata_control_flow, NULL);
+   nir_foreach_variable_with_modes(var, nir, nir_var_image)
+      gex_wgpu_set_image_format(var, count, unformatted, slots, stored);
 }
 
 /* Whether this draw's polygon offset has to be done in the shader.
@@ -29549,6 +29559,19 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* Whether stores in `format`, an image unit's, can go to a storage texture. A
+ * normalized format kept as floats needs a texture of that format behind it:
+ * any other holds the bytes of the texels, which only packing makes. */
+static bool
+gex_wgpu_unit_is_storable(const struct pipe_image_view *iv, enum pipe_format format)
+{
+   if (gex_wgpu_storage_texture_format(gex_wgpu_stored_format(format)) ==
+       WGPUTextureFormat_Undefined)
+      return false;
+   return !iv->resource || iv->resource->format == format ||
+          gex_wgpu_format_backing(format) == PIPE_FORMAT_NONE;
+}
+
 static bool
 gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
                                     struct gex_wgpu_compute_state *compute)
@@ -29572,9 +29595,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
        * format and binds r16f and r8 textures to them, so its ambient
        * occlusion was never written and every lit surface in Muck rendered
        * black from GL 4.3 up. */
-      if (gex_wgpu_storage_texture_format(gex_wgpu_stored_format(format)) ==
-             WGPUTextureFormat_Undefined &&
-          iv->resource && gex_resource(iv->resource)->texture &&
+      if (!gex_wgpu_unit_is_storable(iv, format) && iv->resource && gex_resource(iv->resource)->texture &&
           compute->images.dimensions[i] != WGPUTextureViewDimension_Undefined &&
           gex_wgpu_image_is_packed(
              format, true, false,
@@ -29585,8 +29606,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
          compute->images.formats[i] = format;
          continue;
       }
-      if (gex_wgpu_storage_texture_format(gex_wgpu_stored_format(format)) ==
-          WGPUTextureFormat_Undefined) {
+      if (!gex_wgpu_unit_is_storable(iv, format)) {
          static bool said;
          if (!said) {
             said = true;
@@ -47030,11 +47050,11 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
       util_format_get_blocksize(gex_wgpu_stored_format(iv->format));
    const uint32_t texture_bytes =
       util_format_get_blocksize(gex_wgpu_stored_format(resource->format));
-   /* Unless the difference is the norm16 widening over a four-byte texel,
-    * which gex_wgpu_norm16_convert undoes on the way through. */
+   /* Unless the difference is the norm16 widening, which
+    * gex_wgpu_norm16_convert undoes on the way through. */
    const bool convert =
-      bytes == 8 && texture_bytes == 4 &&
-      util_format_get_blocksize(iv->format) == 4 &&
+      bytes == 2 * texture_bytes &&
+      util_format_get_blocksize(iv->format) == texture_bytes &&
       gex_wgpu_norm16_mode(iv->format) != GEX_WGPU_NORM16_NONE;
    if (bytes != texture_bytes && !convert) {
       static bool said;

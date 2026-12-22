@@ -2031,6 +2031,84 @@ norm16_view_targets(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* Image stores that name no format, through a 16-bit normalized view of an
+ * integer texture, from a dispatch and from a draw: the integers are the words
+ * of the stored numbers, in range and zero for NaN. */
+static void
+norm16_view_open_stores(void)
+{
+   static const char *vs =
+      "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *fs =
+      "#version 430 core\n"
+      "uniform writeonly image2D image; uniform int nan_bits; out vec4 color;\n"
+      "void main() { color=vec4(1); if (ivec2(gl_FragCoord.xy)!=ivec2(0)) return;\n"
+      "imageStore(image,ivec2(0),vec4(intBitsToFloat(nan_bits),2.0,-2.0,0.25)); }\n";
+   static const char *cs =
+      "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "uniform writeonly image2D image; uniform int nan_bits;\n"
+      "void main() { imageStore(image,ivec2(0),"
+      "vec4(intBitsToFloat(nan_bits),2.0,-2.0,0.25)); }\n";
+   static const struct {
+      const char *name;
+      GLenum stored, view, type;
+      int expected[4];
+   } cases[] = {
+      {"unorm16", GL_RGBA16UI, GL_RGBA16, GL_UNSIGNED_SHORT, {0, 65535, 0, 16384}},
+      {"snorm16", GL_RGBA16I, GL_RGBA16_SNORM, GL_SHORT, {0, 32767, -32767, 8192}},
+   };
+   GLuint vao, programs[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   programs[0] = link_program(vs, fs, "norm16 view open stores");
+   GLuint shader = compile(GL_COMPUTE_SHADER, cs);
+   programs[1] = p_glCreateProgram();
+   p_glAttachShader(programs[1], shader);
+   p_glLinkProgram(programs[1]);
+   p_glDeleteShader(shader);
+   for (unsigned n = 0; n < 2 * sizeof(cases) / sizeof(cases[0]); ++n) {
+      const unsigned c = n / 2;
+      const bool dispatched = n % 2;
+      const uint16_t zeros[4] = {0};
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[c].stored, 1, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA_INTEGER, cases[c].type, zeros);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], cases[c].view, 0, 1, 0, 1);
+      p_glBindImageTexture(0, textures[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, cases[c].view);
+      p_glUseProgram(programs[dispatched]);
+      p_glUniform1i(p_glGetUniformLocation(programs[dispatched], "nan_bits"), 0x7fc00000);
+      if (dispatched)
+         p_glDispatchCompute(1, 1, 1);
+      else
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      uint16_t words[4] = {0};
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, cases[c].type, words);
+      int got[4], wrong = 0;
+      for (int i = 0; i < 4; ++i) {
+         got[i] = cases[c].type == GL_SHORT ? (int16_t)words[i] : words[i];
+         wrong += abs(got[i] - cases[c].expected[i]) > 1;
+      }
+      CHECK(!wrong, "norm16 view open stores: %s from a %s is %d,%d,%d,%d", cases[c].name,
+            dispatched ? "dispatch" : "draw", got[0], got[1], got[2], got[3]);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, cases[c].view);
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "norm16 view open stores: context failed");
+   p_glUseProgram(0);
+   p_glDeleteProgram(programs[0]);
+   p_glDeleteProgram(programs[1]);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A texture sampled through a view of the same bytes in another format, where
  * either side is a 16-bit normalized one. The view is of one layer of one
  * level, of an odd width, and the texels around the sampled one differ. */
@@ -9881,6 +9959,7 @@ exercise(const char *label, int api, wink_surface *surface)
          fragment_image_access();
          repeated_image_draws();
          norm16_view_targets();
+         norm16_view_open_stores();
          norm16_view_samples();
          large_view_samples();
          /* Both patterns and their doubles are normal floats. The low
