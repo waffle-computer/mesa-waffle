@@ -704,7 +704,8 @@ extern void gex_wgpu_jspi_signal(void);
 #define GEX_WGPU_PACKED_IMAGE_SLICE_BYTES 4
 #define GEX_WGPU_PACKED_IMAGE_TEXEL_BYTES 5
 /* Byte offset of texel zero within the binding. Zero for a texture image,
- * whose data binding starts at its own texels; a *buffer* image carries the
+ * whose data binding starts at its own texels, unless it shares the binding
+ * with an image that names earlier layers; a *buffer* image carries the
  * view's offset here instead of in the binding, because WebGPU wants a
  * storage binding offset 256-aligned and glBindImageTexture's is not. */
 #define GEX_WGPU_PACKED_IMAGE_BASE_BYTES 6
@@ -3612,6 +3613,7 @@ struct gex_wgpu_shader {
     * Copied rather than pointed at, because the NIR is freed long before any
     * draw uses this. */
    char name[24];
+   bool said_stores_lost;
    unsigned ubo_count;
    /* Bit per entry of ubo_slots: set where that constant buffer is backed by
     * a storage buffer rather than a uniform one. */
@@ -8640,12 +8642,14 @@ static uint64_t gex_wgpu_staged_by_size[4], gex_wgpu_staged_by_bind[4],
  * these are defined, beside the draw path they belong to. */
 /* Describe the packed images a stage is about to use, and hand back the block
  * to bind at gex_wgpu_packed_image_headers_offset(). Called once for a draw's
- * or dispatch's stage, before any of its images is bound. */
+ * or dispatch's stage, before any of its images is bound. `bound` is what the
+ * binding of each covers, or NULL where every image has one for itself. */
 static WGPUBuffer
 gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
                               mesa_shader_stage stage, unsigned count,
                               const uint8_t *slots,
-                              const enum pipe_format *formats);
+                              const enum pipe_format *formats,
+                              const struct pipe_image_view *bound);
 static void gex_wgpu_prepare_draw_images(struct gex_wgpu_context *ctx);
 static uint64_t
 gex_wgpu_packed_image_headers_offset(mesa_shader_stage stage)
@@ -29788,11 +29792,13 @@ struct gex_wgpu_compute_state {
    /* The images this dispatch serves through a packed buffer although the
     * shader alone doesn't ask for one, by position in `images`: the unit of an
     * unformatted one resolved to a format WebGPU has no storage texture for
-    * (r16f, r8, rg16f, ...), or the newest texels are in the buffer
+    * (r16f, r8, rg16f, ...), another image unit puts the same texels in the
+    * buffer, or the buffer has the newest ones
     * (gex_wgpu_choose_packed_uses). Set per dispatch and part of the module
     * variant's key -- so the variant, the layout and the bindings all read the
     * same answer. */
    uint16_t dyn_packed;
+   bool said_stores_lost;
    /* See gex_wgpu_fetched_slots, and those of them that this dispatch fetches
     * from a packed image's buffer. */
    uint32_t fetched_slots;
@@ -30519,6 +30525,150 @@ gex_wgpu_compute_image_shared(const struct gex_wgpu_context *ctx,
    return users > 1;
 }
 
+static bool gex_wgpu_packed_views_share(const struct pipe_image_view *a,
+                                        enum pipe_format fmt_a,
+                                        const struct pipe_image_view *b,
+                                        enum pipe_format fmt_b);
+
+static bool gex_wgpu_packed_binding_fits(const struct gex_wgpu_screen *screen,
+                                         const struct pipe_image_view *iv,
+                                         enum pipe_format format);
+
+/* Whether two units name the same layer of a texture, whatever their formats. */
+static bool
+gex_wgpu_views_overlap(const struct pipe_image_view *a,
+                       const struct pipe_image_view *b)
+{
+   return a->resource == b->resource && a->u.tex.level == b->u.tex.level &&
+          a->u.tex.first_layer <= b->u.tex.last_layer &&
+          b->u.tex.first_layer <= a->u.tex.last_layer;
+}
+
+/* Makes `both` cover the layers of `other` too. False if it did already. */
+static bool
+gex_wgpu_cover_layers(struct pipe_image_view *both,
+                      const struct pipe_image_view *other)
+{
+   const unsigned first = both->u.tex.first_layer, last = both->u.tex.last_layer;
+   both->u.tex.first_layer = MIN2(first, other->u.tex.first_layer);
+   both->u.tex.last_layer = MAX2(last, other->u.tex.last_layer);
+   return both->u.tex.first_layer < first || both->u.tex.last_layer > last;
+}
+
+/* One of the images that this dispatch may write through a buffer, or NULL if it
+ * does not: the packed ones come first, and then those of dyn_packed. */
+static const struct pipe_image_view *
+gex_wgpu_buffer_write(const struct gex_wgpu_context *ctx,
+                      const struct gex_wgpu_compute_state *compute,
+                      unsigned i, enum pipe_format *format)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_COMPUTE];
+   if (i < images->packed_count) {
+      *format = images->packed_formats[i];
+      return images->packed_write[i] ? &views[images->packed_slots[i]] : NULL;
+   }
+   i -= images->packed_count;
+   *format = images->formats[i];
+   return compute->dyn_packed & BITFIELD_BIT(i) ? &views[images->slots[i]] : NULL;
+}
+
+/* Whether an image that this shader writes as a texture shares a layer with one
+ * that it writes through a buffer. Each of the two would lack what went to the
+ * other, so both go to the buffer, and through one binding. If the device can't
+ * bind that many layers at once, the stores stay in the texture. */
+static bool
+gex_wgpu_store_joins_packed_image(const struct gex_wgpu_context *ctx,
+                                  const struct gex_wgpu_compute_state *compute,
+                                  unsigned i)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_COMPUTE];
+   const struct pipe_image_view *iv = &views[images->slots[i]];
+   if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
+       (compute->dyn_packed & BITFIELD_BIT(i)) || !gex_wgpu_image_has_halves(iv))
+      return false;
+   struct pipe_image_view both = *iv;
+   bool joins = false;
+   unsigned j = 0;
+   while (j < images->packed_count + images->count) {
+      enum pipe_format format;
+      const struct pipe_image_view *other =
+         gex_wgpu_buffer_write(ctx, compute, j++, &format);
+      if (!other || !gex_wgpu_packed_views_share(&both, images->formats[i],
+                                                 other, format))
+         continue;
+      joins = true;
+      /* With more layers it can reach one that was passed over. */
+      if (gex_wgpu_cover_layers(&both, other))
+         j = 0;
+   }
+   return joins && gex_wgpu_packed_binding_fits(gex_screen(ctx->base.screen),
+                                                &both, images->formats[i]);
+}
+
+/* A texture and the buffer of its layer are copied as a whole, so of the stores
+ * to both only those to the buffer stay. */
+static void
+gex_wgpu_say_stores_lost(const char *stage, unsigned slot)
+{
+   log_wrn("a %s shader's stores through image unit %u are lost where atomics "
+           "through another unit use the same layer\n", stage, slot);
+}
+
+/* Whether this image is one of those: the dispatch writes it as a texture, beside
+ * one that it writes through a buffer. */
+static bool
+gex_wgpu_dispatch_loses_stores(const struct gex_wgpu_context *ctx,
+                               const struct gex_wgpu_compute_state *compute,
+                               unsigned i)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   const struct pipe_image_view *iv =
+      &ctx->shader_images[MESA_SHADER_COMPUTE][images->slots[i]];
+   if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
+       (compute->dyn_packed & BITFIELD_BIT(i)) || !gex_wgpu_image_has_halves(iv))
+      return false;
+   for (unsigned j = 0; j < images->packed_count + images->count; ++j) {
+      enum pipe_format format;
+      const struct pipe_image_view *other =
+         gex_wgpu_buffer_write(ctx, compute, j, &format);
+      if (other && gex_wgpu_views_overlap(iv, other))
+         return true;
+   }
+   return false;
+}
+
+/* Said once for each shader. */
+static void
+gex_wgpu_say_dispatch_loses_stores(const struct gex_wgpu_context *ctx,
+                                   struct gex_wgpu_compute_state *compute)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   if (!images->packed_count && !compute->dyn_packed)
+      return;
+   for (unsigned i = 0; !compute->said_stores_lost && i < images->count; ++i) {
+      if (!gex_wgpu_dispatch_loses_stores(ctx, compute, i))
+         continue;
+      compute->said_stores_lost = true;
+      gex_wgpu_say_stores_lost("compute", images->slots[i]);
+   }
+}
+
+/* One that joins can be what the next one shares a layer with. */
+static void
+gex_wgpu_join_packed_images(const struct gex_wgpu_context *ctx,
+                            struct gex_wgpu_compute_state *compute)
+{
+   unsigned i = 0;
+   while (i < compute->images.count) {
+      const bool joins = gex_wgpu_store_joins_packed_image(ctx, compute, i);
+      compute->dyn_packed |= joins ? BITFIELD_BIT(i) : 0;
+      i = joins ? 0 : i + 1;
+   }
+   gex_wgpu_say_dispatch_loses_stores(ctx, compute);
+}
+
 /* Whether the newest texels of an image that this shader only stores to are in
  * its packed buffer. A store to the texture would need them copied there, and
  * the next atomic would need them copied back. With both halves up to date the
@@ -30673,6 +30823,8 @@ gex_wgpu_choose_packed_uses(const struct gex_wgpu_context *ctx,
 {
    const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    compute->buffer_fetches = 0;
+   /* A binding that is there already takes no room. */
+   gex_wgpu_join_packed_images(ctx, compute);
    if (!screen->has_packed_levels)
       return;
    for (unsigned i = 0; i < compute->images.count; ++i) {
@@ -30752,8 +30904,10 @@ gex_wgpu_share_compute_images(nir_shader *nir, const struct gex_wgpu_stage_image
    nir_remove_dead_variables(nir, nir_var_image, NULL);
 }
 
+/* Whether two packed images can write the same texels. WebGPU allows no
+ * writable range of a buffer in two bindings. */
 static bool
-gex_wgpu_packed_views_match(const struct pipe_image_view *a,
+gex_wgpu_packed_views_share(const struct pipe_image_view *a,
                             enum pipe_format fmt_a,
                             const struct pipe_image_view *b,
                             enum pipe_format fmt_b)
@@ -30771,49 +30925,59 @@ gex_wgpu_packed_views_match(const struct pipe_image_view *a,
    if (util_format_get_blocksize(fmt_a) != util_format_get_blocksize(fmt_b))
       return false;
    return a->u.tex.level == b->u.tex.level &&
-          a->u.tex.first_layer == b->u.tex.first_layer &&
-          a->u.tex.last_layer == b->u.tex.last_layer;
+          a->u.tex.first_layer <= b->u.tex.last_layer &&
+          b->u.tex.first_layer <= a->u.tex.last_layer;
 }
 
-static int
-gex_wgpu_find_matching_packed_slot(const struct pipe_image_view *views,
-                                   unsigned index, const uint8_t *orig_slots,
-                                   const enum pipe_format *formats,
-                                   const bool *writes)
-{
-   const struct pipe_image_view *a = &views[orig_slots[index]];
-   for (unsigned j = 0; j < index; ++j) {
-      if (!writes[j])
-         continue;
-      const struct pipe_image_view *b = &views[orig_slots[j]];
-      if (gex_wgpu_packed_views_match(a, formats[index], b, formats[j]))
-         return (int)j;
-   }
-   return -1;
-}
+/* The packed images of one dispatch, and which of them share a binding. */
+struct gex_wgpu_packed_bindings {
+   unsigned count;
+   uint8_t slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   enum pipe_format formats[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   bool writes[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   /* The slot whose binding each uses, its own or that of an earlier one. */
+   uint8_t bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   /* What that binding covers: every layer that one of its images names. */
+   struct pipe_image_view bound[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+};
 
-/* Two writable packed compute image units bound to the exact same subresource
- * (for example an even-mip-count texture's odd mip tail binding the last level
- * twice) or both unbound share one storage buffer binding so WebGPU does not
- * reject the pair. */
 static void
-gex_wgpu_compute_packed_slots(const struct gex_wgpu_context *ctx,
-                              unsigned count, const uint8_t *orig_slots,
-                              const enum pipe_format *formats,
-                              const bool *writes, uint8_t *bind_slots)
+gex_wgpu_merge_packed_bindings(struct gex_wgpu_packed_bindings *packed,
+                               unsigned into, unsigned from)
 {
-   const struct pipe_image_view *views =
-      ctx->shader_images[MESA_SHADER_COMPUTE];
-   memset(bind_slots, 0, 2 * GEX_WGPU_MAX_SHADER_IMAGES);
-   for (unsigned i = 0; i < count; ++i)
-      bind_slots[i] = orig_slots[i];
-   for (unsigned i = 1; i < count; ++i) {
-      if (!writes[i])
+   struct pipe_image_view both = packed->bound[into];
+   if (gex_wgpu_image_has_halves(&both))
+      gex_wgpu_cover_layers(&both, &packed->bound[from]);
+   const uint8_t slot = packed->slots[into], gone = packed->slots[from];
+   for (unsigned i = 0; i < packed->count; ++i) {
+      if (packed->bind_slots[i] != slot && packed->bind_slots[i] != gone)
          continue;
-      const int match = gex_wgpu_find_matching_packed_slot(
-         views, i, orig_slots, formats, writes);
-      if (match >= 0)
-         bind_slots[i] = bind_slots[match];
+      packed->bind_slots[i] = slot;
+      packed->bound[i] = both;
+   }
+}
+
+/* Writable packed images that have a layer in common share one storage buffer
+ * binding, and so do two units with nothing bound. The first of them keeps its
+ * slot, which is also where the header block is bound. */
+static void
+gex_wgpu_share_packed_bindings(const struct gex_wgpu_context *ctx,
+                               struct gex_wgpu_packed_bindings *packed)
+{
+   for (unsigned i = 0; i < packed->count; ++i) {
+      packed->bind_slots[i] = packed->slots[i];
+      packed->bound[i] = ctx->shader_images[MESA_SHADER_COMPUTE][packed->slots[i]];
+   }
+   for (unsigned i = 1; i < packed->count; ++i) {
+      unsigned first = i;
+      for (unsigned j = 0; packed->writes[i] && j < i; ++j) {
+         if (!packed->writes[j] || packed->bind_slots[j] != packed->slots[j] ||
+             !gex_wgpu_packed_views_share(&packed->bound[i], packed->formats[i],
+                                          &packed->bound[j], packed->formats[j]))
+            continue;
+         gex_wgpu_merge_packed_bindings(packed, MIN2(first, j), MAX2(first, j));
+         first = MIN2(first, j);
+      }
    }
 }
 
@@ -31495,36 +31659,31 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
    /* The shader's own packed images, then this dispatch's unformatted ones
     * (dyn_packed), as one list: they share the header block, whose entry is
     * emitted once. */
-   unsigned packed_total = compute->images.packed_count;
-   uint8_t packed_slot_of[2 * GEX_WGPU_MAX_SHADER_IMAGES] = {0};
-   uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES] = {0};
-   enum pipe_format packed_format_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
-   bool packed_write_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   struct gex_wgpu_packed_bindings packed = {
+      .count = compute->images.packed_count,
+   };
    for (unsigned i = 0; i < compute->images.packed_count; ++i) {
-      packed_slot_of[i] = compute->images.packed_slots[i];
-      packed_format_of[i] = compute->images.packed_formats[i];
-      packed_write_of[i] = compute->images.packed_write[i];
+      packed.slots[i] = compute->images.packed_slots[i];
+      packed.formats[i] = compute->images.packed_formats[i];
+      packed.writes[i] = compute->images.packed_write[i];
    }
    for (unsigned i = 0; i < compute->images.count; ++i) {
       if (!(compute->dyn_packed & ((uint16_t)1u << i)))
          continue;
-      packed_slot_of[packed_total] = compute->images.slots[i];
-      packed_format_of[packed_total] = compute->images.formats[i];
-      packed_write_of[packed_total] = true;
-      ++packed_total;
+      packed.slots[packed.count] = compute->images.slots[i];
+      packed.formats[packed.count] = compute->images.formats[i];
+      packed.writes[packed.count] = true;
+      ++packed.count;
    }
-   gex_wgpu_compute_packed_slots(ctx, packed_total, packed_slot_of,
-                                 packed_format_of, packed_write_of,
-                                 packed_bind_slots);
+   gex_wgpu_share_packed_bindings(ctx, &packed);
    WGPUBuffer header = gex_wgpu_packed_image_headers(
-      ctx, MESA_SHADER_COMPUTE, packed_total, packed_slot_of,
-      packed_format_of);
-   for (unsigned i = 0; i < packed_total; ++i) {
-      if (packed_bind_slots[i] != packed_slot_of[i])
+      ctx, MESA_SHADER_COMPUTE, packed.count, packed.slots, packed.formats,
+      packed.bound);
+   for (unsigned i = 0; i < packed.count; ++i) {
+      if (packed.bind_slots[i] != packed.slots[i])
          continue;
-      const unsigned slot = packed_slot_of[i];
-      const struct pipe_image_view *iv =
-         &ctx->shader_images[MESA_SHADER_COMPUTE][slot];
+      const unsigned slot = packed.slots[i];
+      const struct pipe_image_view *iv = &packed.bound[i];
       WGPUBuffer buffer = NULL;
       uint64_t size = 0, data_offset = 0;
       if (!gex_wgpu_image_is_bound(iv)) {
@@ -31532,7 +31691,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
       } else {
          buffer = gex_wgpu_bind_packed_image(
-            ctx, iv, packed_format_of[i], packed_write_of[i], &size,
+            ctx, iv, packed.formats[i], packed.writes[i], &size,
             &data_offset);
       }
       if (!buffer || !header) {
@@ -31557,7 +31716,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          entries[count].visibility = WGPUShaderStage_Compute;
          entries[count].buffer.type =
             !half ? WGPUBufferBindingType_Uniform
-            : packed_write_of[i]
+            : packed.writes[i]
                ? WGPUBufferBindingType_Storage
                : WGPUBufferBindingType_ReadOnlyStorage;
          entries[count].buffer.hasDynamicOffset = false;
@@ -31832,8 +31991,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
    pipeline_desc.label = (WGPUStringView){"launch_grid", WGPU_STRLEN};
    pipeline_desc.layout = pipeline_layout;
    WGPUShaderModule compute_module = gex_wgpu_compute_module(
-      ctx, compute, image_slots, packed_total, packed_slot_of,
-      packed_bind_slots);
+      ctx, compute, image_slots, packed.count, packed.slots,
+      packed.bind_slots);
    if (!compute_module) {
       /* Declined, not latched: a sampler configuration this shader's
        * lowering cannot serve is this dispatch's problem. */
@@ -40933,7 +41092,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
     * into. */
    WGPUBuffer header = gex_wgpu_packed_image_headers(
       ctx, MESA_SHADER_VERTEX, ctx->vs->capture_images.packed_count,
-      ctx->vs->capture_images.packed_slots, variant->packed_resolved);
+      ctx->vs->capture_images.packed_slots, variant->packed_resolved, NULL);
    for (unsigned i = 0; i < ctx->vs->capture_images.packed_count; ++i) {
       const unsigned slot = ctx->vs->capture_images.packed_slots[i];
       const struct pipe_image_view *iv =
@@ -41499,7 +41658,7 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
    group->images = images;
    WGPUBuffer header = gex_wgpu_packed_image_headers(
       ctx, stage, images->packed_count, images->packed_slots,
-      images->packed_formats);
+      images->packed_formats, NULL);
    for (unsigned i = 0; i < images->packed_count; ++i) {
       const unsigned slot = images->packed_slots[i];
       const struct pipe_image_view *iv = &ctx->shader_images[stage][slot];
@@ -48026,7 +48185,8 @@ static WGPUBuffer
 gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
                               mesa_shader_stage stage, unsigned count,
                               const uint8_t *slots,
-                              const enum pipe_format *formats)
+                              const enum pipe_format *formats,
+                              const struct pipe_image_view *bound)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    if (!count)
@@ -48051,6 +48211,10 @@ gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
       if (!gex_wgpu_image_is_bound(iv))
          continue;
       gex_wgpu_packed_image_describe(iv, formats[i], slot_words);
+      if (bound && gex_wgpu_image_has_halves(iv))
+         slot_words[GEX_WGPU_PACKED_IMAGE_BASE_BYTES] =
+            (iv->u.tex.first_layer - bound[i].u.tex.first_layer) *
+            slot_words[GEX_WGPU_PACKED_IMAGE_SLICE_BYTES];
    }
    if (memcmp(held, words, sizeof(words)) == 0)
       return ctx->packed_image_headers;
@@ -48076,6 +48240,17 @@ gex_wgpu_packed_size_fits(const struct gex_wgpu_screen *screen,
       return true;
    _mesa_error_no_memory("a shader image");
    return false;
+}
+
+/* Whether one binding can hold the layers that an image unit names. */
+static bool
+gex_wgpu_packed_binding_fits(const struct gex_wgpu_screen *screen,
+                             const struct pipe_image_view *iv,
+                             enum pipe_format format)
+{
+   const struct gex_wgpu_packed_extent extent =
+      gex_wgpu_packed_image_extent(iv, format);
+   return extent.slice_bytes * extent.layers <= screen->max_storage_binding_size;
 }
 
 /* The level that an image unit names, with a buffer for its texels as a packed
@@ -48244,7 +48419,7 @@ gex_wgpu_prepare_draw_images(struct gex_wgpu_context *ctx)
          gex_wgpu_packed_image_headers(ctx, stages[s]->stage,
                                        stages[s]->packed_image_count,
                                        stages[s]->packed_image_slots,
-                                       stages[s]->packed_image_formats);
+                                       stages[s]->packed_image_formats, NULL);
    if (gex_screen(ctx->base.screen)->has_packed_levels)
       gex_wgpu_prepare_draw_textures(ctx);
    gex_wgpu_prepare_draw_packed(ctx);
@@ -48466,6 +48641,25 @@ gex_wgpu_writable_image_alias(const struct gex_wgpu_context *ctx,
          return true;
       }
    }
+   return false;
+}
+
+/* Whether a draw stores to a texture that its shader also writes through a
+ * buffer, on the same layer (gex_wgpu_say_stores_lost). A dispatch sends both to
+ * the buffer if it can (gex_wgpu_store_joins_packed_image). */
+static bool
+gex_wgpu_draw_loses_stores(const struct gex_wgpu_context *ctx, unsigned i)
+{
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_FRAGMENT];
+   if (fs->image_access[i] == WGPUStorageTextureAccess_ReadOnly ||
+       !gex_wgpu_image_has_halves(&views[fs->image_slots[i]]))
+      return false;
+   for (unsigned j = 0; j < fs->packed_image_count; ++j)
+      if (fs->packed_image_write[j] &&
+          gex_wgpu_views_overlap(&views[fs->image_slots[i]],
+                                 &views[fs->packed_image_slots[j]]))
+         return true;
    return false;
 }
 
@@ -58760,6 +58954,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned slot = ctx->fs->image_slots[i];
          const struct pipe_image_view *iv =
             &ctx->shader_images[MESA_SHADER_FRAGMENT][slot];
+         if (!ctx->fs->said_stores_lost && gex_wgpu_draw_loses_stores(ctx, i)) {
+            ctx->fs->said_stores_lost = true;
+            gex_wgpu_say_stores_lost("fragment", slot);
+         }
          if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
             /* The stand-in, because GL says an image unit bound to an
              * incomplete texture reads zero and discards its stores -- the
