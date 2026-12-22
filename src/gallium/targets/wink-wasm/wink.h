@@ -202,7 +202,7 @@ WINK_EXPORT int wink_swap_buffers(wink_surface *surface);
  * 0 or UNPACED it does not wait for the window, and the newest frame wins.
  *
  * In a browser, a swap that waits at all also waits until the GPU has finished
- * the frame before it, so that frames never pile up. */
+ * the frame before it, for at most a second, so that frames do not pile up. */
 #define WINK_SWAP_UNPACED (-1)
 WINK_EXPORT int wink_swap_interval(wink_surface *surface, int interval);
 

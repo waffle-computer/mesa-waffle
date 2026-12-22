@@ -108,7 +108,8 @@ var LibraryWink = {
     // it. One turn prefers scheduler.yield, which a worker's nested
     // setTimeouts would otherwise clamp to 4 ms each. The one-second fallback
     // is for hidden tabs, where requestAnimationFrame never fires and a stack
-    // waiting on it would be parked for good. `also` is waited for as well.
+    // waiting on it would be parked for good. `also` is waited for as well,
+    // within the same second.
     turn: function (frames, also) {
       return new Promise(function (resolve) {
         var left = frames;
@@ -413,7 +414,7 @@ var LibraryWink = {
     "if (typeof WebAssembly.Suspending == 'function') _wink_js_yield_frame = new WebAssembly.Suspending(_wink_js_yield_frame);",
 
   // The same after a swap, whose frame has just gone to the queue: and until
-  // the GPU has finished the frame before it. WebGPU queues whatever it is
+  // the GPU has finished the frame before it, or for a second. WebGPU queues whatever it is
   // given, so without this a swap that waits for no animation frame let
   // frames pile up, each shown later than the last, while an application
   // counted them as drawn.
