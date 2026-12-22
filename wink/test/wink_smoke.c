@@ -11831,6 +11831,8 @@ legacy_framebuffer_fetch(void)
    p_glDeleteProgram(prog);
 }
 
+static void buffer_fetch_beside_framebuffer_fetch(void);
+
 static void
 framebuffer_fetch(void)
 {
@@ -11845,6 +11847,8 @@ framebuffer_fetch(void)
       return;
    }
    legacy_framebuffer_fetch();
+   if (offers_gl(32))
+      buffer_fetch_beside_framebuffer_fetch();
    const char *vs = "#version 300 es\n"
       "void main(){ int i=gl_VertexID%3; vec2 p=vec2(i==1?3.0:-1.0,i==2?3.0:-1.0);"
       "gl_Position=vec4(p,0,1); }\n";
@@ -18544,6 +18548,8 @@ struct half_texel {
 
 /* What the contexts of a share group share. */
 struct half_image {
+   /* One or two. The texels of a level that isn't there read as zero. */
+   int levels, texels;
    GLuint texture, view, copy, source, results;
    GLuint writers[HALF_WRITERS], readers[HALF_READERS], refused;
    uint32_t want[HALF_TEXELS];
@@ -18676,12 +18682,12 @@ half_programs(struct half_image *image)
 }
 
 static GLuint
-half_texture(void)
+half_texture(int levels)
 {
    GLuint texture;
    p_glGenTextures(1, &texture);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
-   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, HALF_LEVELS, GL_R32UI, HALF_WIDTH, HALF_HEIGHT, HALF_LAYERS);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, levels, GL_R32UI, HALF_WIDTH, HALF_HEIGHT, HALF_LAYERS);
    /* With a linear filter an integer texture is incomplete, even for texelFetch. */
    p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
    p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -18689,11 +18695,11 @@ half_texture(void)
 }
 
 static GLuint
-half_view(GLuint texture)
+half_view(GLuint texture, int levels)
 {
    GLuint view;
    p_glGenTextures(1, &view);
-   p_glTextureView(view, GL_TEXTURE_2D_ARRAY, texture, GL_R32F, 0, HALF_LEVELS, 0, HALF_LAYERS);
+   p_glTextureView(view, GL_TEXTURE_2D_ARRAY, texture, GL_R32F, 0, levels, 0, HALF_LAYERS);
    return view;
 }
 
@@ -18703,22 +18709,26 @@ half_upload_all(const struct half_image *image)
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, image->texture);
    p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, HALF_WIDTH, HALF_HEIGHT, HALF_LAYERS,
                      GL_RED_INTEGER, GL_UNSIGNED_INT, image->want);
+   if (image->levels == 1)
+      return;
    p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, HALF_WIDTH / 2, 1, HALF_LAYERS,
                      GL_RED_INTEGER, GL_UNSIGNED_INT, image->want + HALF_BASE);
 }
 
 static void
-half_image_create(struct half_image *image)
+half_image_create(struct half_image *image, int levels)
 {
    memset(image, 0, sizeof(*image));
+   image->levels = levels;
+   image->texels = levels == 1 ? HALF_BASE : HALF_TEXELS;
    /* Ordinary floats, whichever format reads them. */
    image->value = 0x3f800000u;
-   for (int i = 0; i < HALF_TEXELS; ++i)
+   for (int i = 0; i < image->texels; ++i)
       image->want[i] = ++image->value;
-   image->texture = half_texture();
-   image->copy = half_texture();
+   image->texture = half_texture(levels);
+   image->copy = half_texture(levels);
    half_upload_all(image);
-   image->view = half_view(image->texture);
+   image->view = half_view(image->texture, levels);
    p_glGenTextures(1, &image->source);
    p_glBindTexture(GL_TEXTURE_2D, image->source);
    p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 1, 1);
@@ -18859,18 +18869,19 @@ half_write(struct half_image *image, const struct half_context *context,
 }
 
 static void
-half_get(GLuint texture, uint32_t got[HALF_TEXELS])
+half_get(GLuint texture, int levels, uint32_t got[HALF_TEXELS])
 {
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
    p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
-   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, got + HALF_BASE);
+   if (levels > 1)
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, got + HALF_BASE);
 }
 
 static void
 half_read_pixels(const struct half_image *image, const struct half_context *context,
                  uint32_t got[HALF_TEXELS])
 {
-   for (int index = 0; index < HALF_TEXELS;) {
+   for (int index = 0; index < image->texels;) {
       const struct half_texel at = half_texel_at(index);
       const int width = HALF_WIDTH >> at.level, height = HALF_HEIGHT >> at.level;
       half_attach_texel(context, image->texture, at);
@@ -18907,14 +18918,15 @@ half_read_by_dispatch(const struct half_image *image, enum half_reader reader,
                       uint32_t got[HALF_TEXELS])
 {
    const bool viewed = reader == HALF_FETCH_VIEW || reader == HALF_FETCH_NEW_VIEW;
-   const GLuint fresh = reader == HALF_FETCH_NEW_VIEW ? half_view(image->texture) : 0;
+   const GLuint fresh = reader == HALF_FETCH_NEW_VIEW ? half_view(image->texture, image->levels) : 0;
    GLuint sampled = image->texture;
    if (viewed)
       sampled = fresh ? fresh : image->view;
    p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, sampled);
    for (int level = 0; level < HALF_LEVELS; ++level)
-      p_glBindImageTexture(level, image->texture, level, GL_TRUE, 0, GL_READ_WRITE, GL_R32UI);
+      p_glBindImageTexture(level, level < image->levels ? image->texture : 0, level, GL_TRUE, 0,
+                           GL_READ_WRITE, GL_R32UI);
    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, image->results);
    p_glUseProgram(image->readers[viewed ? HALF_FETCH_VIEW : reader]);
    p_glDispatchCompute(1, 1, 1);
@@ -18932,7 +18944,7 @@ half_read(const struct half_image *image, const struct half_context *context,
    switch (reader) {
    case HALF_GET:
       p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-      half_get(image->texture, got);
+      half_get(image->texture, image->levels, got);
       return;
    case HALF_READ_PIXELS:
       p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
@@ -18940,11 +18952,11 @@ half_read(const struct half_image *image, const struct half_context *context,
       return;
    case HALF_COPY_OUT:
       p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-      for (int level = 0; level < HALF_LEVELS; ++level)
+      for (int level = 0; level < image->levels; ++level)
          p_glCopyImageSubData(image->texture, GL_TEXTURE_2D_ARRAY, level, 0, 0, 0,
                               image->copy, GL_TEXTURE_2D_ARRAY, level, 0, 0, 0,
                               HALF_WIDTH >> level, HALF_HEIGHT >> level, HALF_LAYERS);
-      half_get(image->copy, got);
+      half_get(image->copy, image->levels, got);
       return;
    case HALF_FETCH_FRAGMENT:
       half_draw_fetch(image, context);
@@ -18978,11 +18990,12 @@ half_holds(const struct half_image *image, const struct half_context *context,
 
 /* Two writes to one layer, and then a look at the whole image. */
 static void
-packed_halves(void)
+packed_halves(int levels)
 {
+   const char *label = levels == 1 ? " of one level" : "";
    struct half_image image;
    struct half_context context;
-   half_image_create(&image);
+   half_image_create(&image, levels);
    half_context_create(&context);
    int index = 0;
    for (int round = 0; round < HALF_WRITERS * HALF_WRITERS * HALF_READERS; ++round) {
@@ -18992,22 +19005,23 @@ packed_halves(void)
       snprintf(writes, sizeof(writes), "%s and %s", half_writer_names[first], half_writer_names[second]);
       half_write(&image, &context, first, index);
       half_write(&image, &context, second, half_neighbour(index));
-      half_holds(&image, &context, round % HALF_READERS, "", writes);
-      index = (index + 7) % HALF_TEXELS;
+      half_holds(&image, &context, round % HALF_READERS, label, writes);
+      index = (index + 7) % image.texels;
    }
 
    /* Shaders that keep using the buffer need no copy between them. The last
     * reader above used it for every layer. */
-   half_holds(&image, &context, HALF_FETCH, "", "all of them");
+   half_holds(&image, &context, HALF_FETCH, label, "all of them");
    half_write(&image, &context, HALF_SWAP, 0);
    const uint64_t before = wink_test_packed_copies();
    for (int turn = 0; turn < 20; ++turn)
       half_write(&image, &context, turn & 1 ? HALF_SWAP : HALF_SWAP_FRAGMENT, turn % 8);
    const unsigned copies = (unsigned)(wink_test_packed_copies() - before);
-   CHECK(copies == 0, "packed halves: 20 atomics in a row made %u copies", copies);
-   half_holds(&image, &context, HALF_FETCH, "", "20 atomics");
+   CHECK(copies == 0, "packed halves%s: 20 atomics in a row made %u copies", label, copies);
+   half_holds(&image, &context, HALF_FETCH, label, "20 atomics");
    const unsigned after = (unsigned)(wink_test_packed_copies() - before);
-   CHECK(after == 1, "packed halves: one layer took %u copies", after);
+   /* A fetch from an image with one level can use the buffer as well. */
+   CHECK(after == (levels > 1), "packed halves%s: one layer took %u copies", label, after);
 
    half_context_destroy(&context);
    half_image_destroy(&image);
@@ -19016,11 +19030,11 @@ packed_halves(void)
 /* Two draws of one pass write different texels of one level, one through the
  * buffer and one through the texture. No barrier is needed between them. */
 static void
-packed_halves_in_one_pass(void)
+packed_halves_in_one_pass(int levels)
 {
    struct half_image image;
    struct half_context context;
-   half_image_create(&image);
+   half_image_create(&image, levels);
    half_context_create(&context);
    for (int turn = 0; turn < 2 * HALF_READERS; ++turn) {
       const int index = turn % HALF_BASE;
@@ -19054,7 +19068,7 @@ packed_halves_in_the_batch(void)
    enum { TURNS = 7, LAYER = HALF_WIDTH * HALF_HEIGHT };
    struct half_image image;
    struct half_context context;
-   half_image_create(&image);
+   half_image_create(&image, 2);
    half_context_create(&context);
    uint64_t submits = 0;
    for (int turn = 0; turn < TURNS; ++turn) {
@@ -19149,14 +19163,14 @@ packed_mips_and_blits_in_the_batch(const struct store_format *f)
  * in its open batch, or only what a refused dispatch needed. A second context
  * has to see the write all the same. */
 static void
-packed_halves_between(wink_context *contexts[2], wink_surface *surface, const char *label)
+packed_halves_between(wink_context *contexts[2], wink_surface *surface, int levels, const char *label)
 {
    struct half_image image;
    struct half_context own[2];
    for (int i = 0; i < 2; ++i) {
       wink_make_current(contexts[i], surface, surface);
       if (i == 0)
-         half_image_create(&image);
+         half_image_create(&image, levels);
       half_context_create(&own[i]);
       p_glFlush();
    }
@@ -19174,7 +19188,7 @@ packed_halves_between(wink_context *contexts[2], wink_surface *surface, const ch
       wink_make_current(contexts[!from], surface, surface);
       if (!half_holds(&image, &own[!from], round % HALF_READERS, label, half_writer_names[writer]))
          p_glFlush();
-      index = (index + 7) % HALF_TEXELS;
+      index = (index + 7) % image.texels;
    }
    for (int i = 1; i >= 0; --i) {
       wink_make_current(contexts[i], surface, surface);
@@ -19196,8 +19210,8 @@ packed_halves_shared(wink_context *original, wink_surface *surface)
          shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "packed halves"),
          shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "packed halves"),
       };
-      if (pair[0] && pair[1])
-         packed_halves_between(pair, surface, crowded ? " of 34 contexts" : " of two contexts");
+      for (int levels = 1; pair[0] && pair[1] && levels <= HALF_LEVELS; ++levels)
+         packed_halves_between(pair, surface, levels, crowded ? " of 34 contexts" : " of two contexts");
       wink_make_current(original, surface, surface);
       for (int i = 0; i < 2; ++i)
          if (pair[i])
@@ -19991,6 +20005,641 @@ packed_stores(void)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "packed stores: context failed");
 }
 
+/* What texelFetch and textureSize give for an image whose newest texels are in
+ * its buffer has to be what GL says of the texture. */
+enum { FETCHES = 12 };
+
+struct buffer_fetch_case {
+   const char *label, *body;
+   /* The texels that each fetch names, or -1 for one that gives zero. */
+   int texels[FETCHES];
+   unsigned copies;
+};
+
+static const struct buffer_fetch_case buffer_fetch_cases[] = {
+   {"every column", "got[i] = texelFetch(source, ivec3(i % 4, i / 4 % 2, i / 8), 0).r;",
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, 0},
+   {"an offset", "got[i] = texelFetchOffset(source, ivec3(i % 4, 0, i / 4), 0, ivec2(-1, 1)).r;",
+    {-1, 4, 5, 6, -1, 12, 13, 14, -1, 20, 21, 22}, 0},
+   {"a column outside", "got[i] = texelFetch(source, ivec3(i < 6 ? i * 32 + 4 : -i, 0, 0), 0).r;",
+    {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}, 0},
+   {"a row or a layer outside", "got[i] = texelFetch(source, i < 6 ? ivec3(0, i - 3, 1) : ivec3(1, 1, i - 7), 0).r;",
+    {-1, -1, -1, 8, 12, -1, -1, 5, 13, 21, -1, -1}, 0},
+   {"a level outside", "got[i] = texelFetch(source, ivec3(i % 4, 0, 0), i / 4).r;",
+    {0, 1, 2, 3, -1, -1, -1, -1, -1, -1, -1, -1}, 0},
+   {"a sample beside a fetch", "got[i] = i < 6 ? texelFetch(source, ivec3(i % 4, i / 4, 2), 0).r"
+    " : textureLod(source, vec3((float(i - 6) + 0.5) / 4.0, 0.25, 1.0), 0.0).r;",
+    {16, 17, 18, 19, 20, 21, 8, 9, 10, 11, 11, 11}, 1},
+};
+
+static GLuint
+buffer_fetch_program(const char *body, bool fragment)
+{
+   char source[1024];
+   if (!fragment) {
+      snprintf(source, sizeof(source), HALF_COMPUTE
+               "layout(std430, binding = 0) buffer Results { uint got[12]; };\nuniform usampler2DArray source;\n"
+               "void main() { for (int i = 0; i < 12; ++i) { %s } }\n", body);
+      return view_compute_program(source);
+   }
+   snprintf(source, sizeof(source), "#version 430 core\nuniform usampler2DArray source;\nout uvec4 color;\n"
+            "void main() { uint got[12]; int i = int(gl_FragCoord.x); %s color = uvec4(got[i]); }\n", body);
+   return link_program(half_vs, source, "packed fetch");
+}
+
+/* The words that a program gives for the texture that is bound. */
+static void
+buffer_fetch_run(const struct half_context *context, GLuint program, GLuint results, bool fragment,
+          uint32_t got[FETCHES])
+{
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   p_glUseProgram(program);
+   if (fragment) {
+      half_attach_target(context, FETCHES);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(0, 0, FETCHES, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      return;
+   }
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, results);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, FETCHES * sizeof(got[0]), got);
+}
+
+static void
+buffer_fetch_check(const struct half_context *context, const struct packed_store_programs *programs, GLuint results,
+            const struct buffer_fetch_case *test, bool fragment)
+{
+   const char *stage = fragment ? "draw" : "dispatch";
+   const GLuint program = buffer_fetch_program(test->body, fragment);
+   struct packed_store_image image;
+   packed_store_image_create(&image, 700);
+   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   /* From the texture, from the buffer, and from the texture again. */
+   for (int turn = 0; turn < 3; ++turn) {
+      if (turn == 1)
+         for (int texel = 0; texel < PACKED_TEXELS; texel += 5)
+            packed_store_run(&image, programs->swap, texel, 800 + texel, texel == 0, "an atomic before a fetch");
+      if (turn == 2) {
+         image.want[0] = 900;
+         p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
+                           GL_RED_INTEGER, GL_UNSIGNED_INT, image.want);
+      }
+      uint32_t got[FETCHES] = {0};
+      const uint64_t before = wink_test_packed_copies();
+      buffer_fetch_run(context, program, results, fragment, got);
+      const unsigned copies = (unsigned)(wink_test_packed_copies() - before);
+      if (turn == 1)
+         CHECK(copies == test->copies, "packed fetch: a %s with %s made %u copies, not %u", stage,
+               test->label, copies, test->copies);
+      for (int i = 0; i < FETCHES; ++i) {
+         const uint32_t want = test->texels[i] < 0 ? 0 : image.want[test->texels[i]];
+         CHECK(got[i] == want, "packed fetch: turn %d, fetch %d of %s in a %s is %u, not %u", turn, i,
+               test->label, stage, got[i], want);
+      }
+   }
+   p_glDeleteTextures(1, &image.texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* A view of one layer with its channels moved around. An unsigned texture of
+ * one channel has 0, 0 and 1 for the others, also outside its edges. */
+static void
+buffer_fetch_swizzled(const struct half_context *context, const struct packed_store_programs *programs, GLuint results,
+               bool fragment)
+{
+   static const char body[] =
+      "ivec2 at = ivec2(i < 4 ? 2 : 4, 1); uvec4 t = texelFetch(source, at, 0);"
+      " got[i] = i < 8 ? t[i % 4] : uint(textureSize(source, 0)[i % 2]);";
+   static const GLint swizzle[4] = {GL_ALPHA, GL_ONE, GL_RED, GL_GREEN};
+   enum { TEXEL = 2 * PACKED_WIDTH * PACKED_HEIGHT + PACKED_WIDTH + 2 };
+   char source[1024];
+   snprintf(source, sizeof(source), fragment
+            ? "#version 430 core\nuniform usampler2D source;\nout uvec4 color;\n"
+              "void main() { uint got[12]; int i = int(gl_FragCoord.x); %s color = uvec4(got[i]); }\n"
+            : HALF_COMPUTE "layout(std430, binding = 0) buffer Results { uint got[12]; };\nuniform usampler2D source;\n"
+              "void main() { for (int i = 0; i < 12; ++i) { %s } }\n", body);
+   const GLuint program = fragment ? link_program(half_vs, source, "packed fetch swizzle")
+                                   : view_compute_program(source);
+   struct packed_store_image image;
+   packed_store_image_create(&image, 700);
+   GLuint view;
+   p_glGenTextures(1, &view);
+   p_glTextureView(view, GL_TEXTURE_2D, image.texture, GL_R32UI, 0, 1, 2, 1);
+   p_glBindTexture(GL_TEXTURE_2D, view);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   for (int i = 0; i < 4; ++i)
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R + i, swizzle[i]);
+   uint32_t from_texture[FETCHES] = {0}, got[FETCHES] = {0};
+   /* The same texel, first where the texture has it and then where the buffer does. */
+   image.want[TEXEL] = 999;
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, image.texture);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
+                     GL_RED_INTEGER, GL_UNSIGNED_INT, image.want);
+   buffer_fetch_run(context, program, results, fragment, from_texture);
+   packed_store_run(&image, programs->swap, TEXEL, 1, 1, "an atomic before a swizzled fetch");
+   packed_store_run(&image, programs->swap, TEXEL, 999, 0, "a second atomic before a swizzled fetch");
+   const uint64_t before = wink_test_packed_copies();
+   buffer_fetch_run(context, program, results, fragment, got);
+   const unsigned copies = (unsigned)(wink_test_packed_copies() - before);
+   const char *stage = fragment ? "draw" : "dispatch";
+   static const uint32_t want[FETCHES] = {1, 1, 999, 0, 1, 1, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_WIDTH, PACKED_HEIGHT};
+   CHECK(copies == 0, "packed fetch: a swizzled %s made %u copies", stage, copies);
+   for (int i = 0; i < FETCHES; ++i)
+      CHECK((got[i] == want[i] || i == 4) && got[i] == from_texture[i],
+            "packed fetch: swizzled word %d in a %s is %u from the buffer and %u from the texture, not %u", i,
+            stage, got[i], from_texture[i], want[i]);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &view);
+   p_glDeleteTextures(1, &image.texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* One layer is newer in the texture and the others in the buffer. */
+static void
+buffer_fetch_mixed(const struct half_context *context, const struct packed_store_programs *programs, GLuint results,
+                   bool fragment)
+{
+   enum { LAYER = PACKED_WIDTH * PACKED_HEIGHT };
+   const GLuint program = buffer_fetch_program(
+      "got[i] = texelFetch(source, ivec3(i % 4, 1, i / 4), 0).r;", fragment);
+   struct packed_store_image image;
+   packed_store_image_create(&image, 700);
+   packed_store_run(&image, programs->swap, LAYER - 1, 41, 1, "an atomic before an upload to one layer");
+   packed_store_run(&image, programs->swap, 3 * LAYER - 1, 43, 0, "an atomic on another layer");
+   for (int i = 0; i < LAYER; ++i)
+      image.want[LAYER + i] = 60 + i;
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, PACKED_WIDTH, PACKED_HEIGHT, 1, GL_RED_INTEGER,
+                     GL_UNSIGNED_INT, &image.want[LAYER]);
+   uint32_t got[FETCHES] = {0};
+   buffer_fetch_run(context, program, results, fragment, got);
+   for (int i = 0; i < FETCHES; ++i) {
+      const uint32_t want = image.want[i / 4 * LAYER + PACKED_WIDTH + i % 4];
+      CHECK(got[i] == want, "packed fetch: texel %d of mixed layers in a %s is %u, not %u", i,
+            fragment ? "draw" : "dispatch", got[i], want);
+   }
+   packed_store_holds(&image, "a fetch of mixed layers");
+   p_glDeleteTextures(1, &image.texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* Draws to one layer that fetch from another, through a view of that one alone.
+ * A view of both would be sampled from a copy, which has a single layer. */
+static void
+buffer_fetch_attached(const struct half_context *context, const struct packed_store_programs *programs)
+{
+   static const char source[] = "#version 430 core\nuniform usampler2D source;\nout uvec4 color;\n"
+      "void main() { color = texelFetch(source, ivec2(gl_FragCoord.xy), 0) + 1u; }\n";
+   enum { LAYER = PACKED_WIDTH * PACKED_HEIGHT };
+   const GLuint program = link_program(half_vs, source, "packed fetch between layers");
+   struct packed_store_image image;
+   GLuint view;
+   packed_store_image_create(&image, 700);
+   p_glGenTextures(1, &view);
+   p_glTextureView(view, GL_TEXTURE_2D, image.texture, GL_R32UI, 0, 1, 1, 1);
+   p_glBindTexture(GL_TEXTURE_2D, view);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   for (int turn = 0; turn < 2; ++turn) {
+      packed_store_run(&image, programs->swap, LAYER + 5, 50 + turn, 1, "an atomic before a draw to another layer");
+      p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT);
+      half_attach_texel(context, image.texture, packed_store_at(0, 0, 2 * turn));
+      p_glViewport(0, 0, PACKED_WIDTH, PACKED_HEIGHT);
+      p_glUseProgram(program);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      for (int i = 0; i < LAYER; ++i)
+         image.want[2 * turn * LAYER + i] = image.want[LAYER + i] + 1;
+      packed_store_holds(&image, "a draw from one layer to another");
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &view);
+   p_glDeleteTextures(1, &image.texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* A draw that fetches from the buffer, then one that writes to it, with no
+ * barrier, because they use different texels. One pass can't have both. And a
+ * draw that does both itself. */
+static void
+buffer_fetch_beside_atomics(const struct half_context *context, const struct packed_store_programs *programs)
+{
+   static const char fetch_fs[] = "#version 430 core\nuniform usampler2DArray source;\nout uvec4 color;\n"
+      "void main() { color = texelFetch(source, ivec3(1, 0, 0), 0); }\n";
+   static const char add_fs[] = "#version 430 core\n" HALF_IMAGE "uniform uimage2DArray image;\nout uvec4 color;\n"
+      "void main() { color = uvec4(imageAtomicAdd(image, ivec3(2, 1, 0), 1u) * 0u + 5u); }\n";
+   static const char both_fs[] = "#version 430 core\n" HALF_IMAGE "uniform uimage2DArray image;\n"
+      "uniform usampler2DArray source;\nout uvec4 color;\n"
+      "void main() { color = texelFetch(source, ivec3(1, 0, 0), 0);"
+      " imageAtomicAdd(image, ivec3(3, 1, 1), 1u); }\n";
+   enum { DRAWS = 6, ADDED = PACKED_WIDTH + 2, BOTH = PACKED_WIDTH * PACKED_HEIGHT + PACKED_WIDTH + 3 };
+   const GLuint fetch = link_program(half_vs, fetch_fs, "packed fetch draw");
+   const GLuint add = link_program(half_vs, add_fs, "packed fetch atomic");
+   const GLuint both = link_program(half_vs, both_fs, "packed fetch and atomic");
+   struct packed_store_image image;
+   packed_store_image_create(&image, 700);
+   packed_store_run(&image, programs->swap, 1, 1234, 1, "an atomic before draws that take turns");
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+   half_attach_target(context, DRAWS);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (int i = 0; i < DRAWS; ++i) {
+      p_glScissor(i, 0, 1, 1);
+      p_glUseProgram(i & 1 ? add : fetch);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   image.want[ADDED] += DRAWS / 2;
+   uint32_t got[DRAWS] = {0};
+   p_glReadPixels(0, 0, DRAWS, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+   for (int i = 0; i < DRAWS; ++i)
+      CHECK(got[i] == (i & 1 ? 5u : 1234u), "packed fetch: draw %d of a pass shows %u", i, got[i]);
+   packed_store_run(&image, programs->swap, 1, 4321, 0, "an atomic before a draw with both");
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+   p_glScissor(0, 0, 1, 1);
+   p_glUseProgram(both);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   ++image.want[BOTH];
+   p_glReadPixels(0, 0, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+   CHECK(got[0] == 4321, "packed fetch: a draw with an atomic beside its fetch shows %u", got[0]);
+   p_glDisable(GL_SCISSOR_TEST);
+   packed_store_holds(&image, "fetches beside atomics");
+   p_glDeleteTextures(1, &image.texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(fetch);
+   p_glDeleteProgram(add);
+   p_glDeleteProgram(both);
+}
+
+/* The same for fetches. */
+static GLuint
+crowded_fetch_program(int blocks, bool fragment)
+{
+   char source[4096];
+   int used = snprintf(source, sizeof(source), "%s", fragment
+                       ? "#version 430 core\nout uvec4 color;\n"
+                       : HALF_COMPUTE "layout(std430, binding = 0) buffer Results { uint got[12]; };\n");
+   for (int i = 0; i < CROWD_IMAGES; ++i)
+      used += snprintf(source + used, sizeof(source) - used,
+                       "layout(binding = %d) uniform usampler2DArray source%d;\n", i, i);
+   for (int i = 1; i < blocks; ++i)
+      used += snprintf(source + used, sizeof(source) - used,
+                       "layout(std430, binding = %d) readonly buffer Block%d { uint word%d; };\n", i, i, i);
+   used += snprintf(source + used, sizeof(source) - used, "void main() { uint sum = 0u");
+   for (int i = 1; i < blocks; ++i)
+      used += snprintf(source + used, sizeof(source) - used, " + word%d", i);
+   for (int i = 0; i < CROWD_IMAGES; ++i)
+      used += snprintf(source + used, sizeof(source) - used, " + texelFetch(source%d, ivec3(3, 1, 2), 0).r", i);
+   snprintf(source + used, sizeof(source) - used, "; %s }\n",
+            fragment ? "color = uvec4(sum);" : "for (int i = 0; i < 12; ++i) got[i] = sum;");
+   return fragment ? link_program(half_vs, source, "packed fetch beside blocks") : view_compute_program(source);
+}
+
+static void
+buffer_fetch_without_room(const struct half_context *context, const struct packed_store_programs *programs,
+                          GLuint results, bool fragment)
+{
+   int most;
+   const GLuint buffer = crowd_blocks(
+      fragment ? GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS : GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &most);
+   for (int blocks = CROWD_FEWEST; blocks <= most; ++blocks) {
+      const GLuint program = crowded_fetch_program(blocks, fragment);
+      uint32_t got[2][FETCHES] = {{0}};
+      for (int atomics = 0; atomics < 2; ++atomics) {
+         struct packed_store_image images[CROWD_IMAGES];
+         crowd_images_create(images, programs, atomics);
+         for (int i = 1; i < blocks; ++i)
+            p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffer);
+         for (int i = 0; i < CROWD_IMAGES; ++i) {
+            p_glActiveTexture(GL_TEXTURE0 + i);
+            p_glBindTexture(GL_TEXTURE_2D_ARRAY, images[i].texture);
+         }
+         p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, results);
+         buffer_fetch_run(context, program, results, fragment, got[atomics]);
+         for (int i = 0; i < CROWD_IMAGES; ++i)
+            p_glDeleteTextures(1, &images[i].texture);
+         p_glActiveTexture(GL_TEXTURE0);
+      }
+      CHECK(!memcmp(got[0], got[1], sizeof(got[0])),
+            "packed fetch: beside %d blocks a %s gives %u after atomics and %u without them", blocks,
+            fragment ? "draw" : "dispatch", got[1][0], got[0][0]);
+      /* The blocks after the first give one each, and image i gives 100 i + 23. */
+      CHECK(blocks != CROWD_FEWEST || got[1][0] == CROWD_FEWEST - 1 + 1500 + 6 * 23,
+            "packed fetch: beside %d blocks a %s gives %u", blocks, fragment ? "draw" : "dispatch", got[1][0]);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   for (int i = 1; i < most; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, results);
+}
+
+/* A texture of ones, after an atomic on its first texel or without one. After an
+ * atomic its buffer has the newest texels, and a fetch reads them there. */
+static GLuint
+counted_words(GLuint add)
+{
+   static const uint32_t ones[4] = {1, 1, 1, 1};
+   GLuint texture = 0;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 2, 2);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RED_INTEGER, GL_UNSIGNED_INT, ones);
+   if (!add)
+      return texture;
+   p_glUseProgram(add);
+   p_glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   return texture;
+}
+
+/* A logic operation makes the driver fetch the target too, from a copy that is no
+ * texture of the application. */
+static void
+buffer_fetch_beside_logic_op(void)
+{
+   const GLuint add = view_compute_program(HALF_COMPUTE HALF_IMAGE "uniform uimage2D image;\n"
+      "void main() { imageAtomicAdd(image, ivec2(0), 1u); }\n");
+   const GLuint program = link_program(half_vs, "#version 430 core\nlayout(binding = 0) uniform usampler2D source;\n"
+      "out vec4 color;\nvoid main() { color = vec4(float(texelFetch(source, ivec2(0), 0).r) * 16.0 / 255.0, 0, 0, 0); }\n",
+      "packed fetch beside a logic operation");
+   GLuint target, fbo;
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glGenFramebuffers(1, &fbo);
+   for (int counted = 0; counted < 2; ++counted) {
+      const GLuint source = counted_words(counted ? add : 0);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+      p_glViewport(0, 0, 1, 1);
+      p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){3 / 255.0f, 128 / 255.0f, 0, 1});
+      p_glUseProgram(program);
+      p_glEnable(GL_COLOR_LOGIC_OP);
+      p_glLogicOp(GL_XOR);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glDisable(GL_COLOR_LOGIC_OP);
+      p_glLogicOp(GL_COPY);
+      uint8_t px[4] = {0};
+      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      const int want = (counted ? 32 : 16) ^ 3;
+      CHECK(px[0] == want && px[1] == 128, "packed fetch: %s atomic, xor gives %u,%u, not %d,128",
+            counted ? "after an" : "without an", px[0], px[1], want);
+      p_glDeleteTextures(1, &source);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteProgram(add);
+}
+
+#ifdef __wasi__
+/* One dispatch with as many uniform and storage blocks as fill the device's
+ * storage buffers. Where a shader has more uniform blocks than the device takes,
+ * the driver binds the others as storage buffers. Then a fetch has no room left. */
+static void
+buffer_fetch_beside_blocks(GLuint add, GLuint ones, GLuint result, int uniform, int storage)
+{
+   char source[6144];
+   int at = snprintf(source, sizeof(source), HALF_COMPUTE "layout(binding = 0) uniform usampler2D source;\n"
+                     "layout(std430, binding = 0) buffer Result { uint result; };\n");
+   for (int i = 0; i < uniform; ++i)
+      at += snprintf(source + at, sizeof(source) - at, "layout(std140, binding = %d) uniform U%d { uint u%d; };\n", i, i, i);
+   for (int i = 1; i < storage; ++i)
+      at += snprintf(source + at, sizeof(source) - at,
+                     "layout(std430, binding = %d) readonly buffer S%d { uint s%d; };\n", i, i, i);
+   at += snprintf(source + at, sizeof(source) - at, "void main() { result = 100u * texelFetch(source, ivec2(0), 0).r");
+   for (int i = 0; i < uniform; ++i)
+      at += snprintf(source + at, sizeof(source) - at, " + u%d", i);
+   for (int i = 1; i < storage; ++i)
+      at += snprintf(source + at, sizeof(source) - at, " + s%d", i);
+   snprintf(source + at, sizeof(source) - at, "; }\n");
+   const GLuint program = view_compute_program(source);
+   for (int counted = 0; counted < 2; ++counted) {
+      const uint32_t zero = 0;
+      uint32_t got = 0;
+      const GLuint texture = counted_words(counted ? add : 0);
+      for (int i = 0; i < uniform; ++i)
+         p_glBindBufferBase(GL_UNIFORM_BUFFER, i, ones);
+      for (int i = 1; i < storage; ++i)
+         p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, ones);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, result);
+      p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_DRAW);
+      p_glUseProgram(program);
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), &got);
+      const uint32_t want = (counted ? 200 : 100) + uniform + storage - 1;
+      CHECK(got == want, "packed fetch: beside %d uniform and %d storage blocks %s atomic: %u, not %u", uniform, storage,
+            counted ? "after an" : "without an", got, want);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+static void
+buffer_fetch_beside_spilled_blocks(void)
+{
+   enum { PROGRAMS = 2 };
+   WGPULimits limits = WGPU_LIMITS_INIT;
+   GLint uniform_most = 0, storage_most = 0;
+   p_glGetIntegerv(GL_MAX_COMPUTE_UNIFORM_BLOCKS, &uniform_most);
+   p_glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &storage_most);
+   CHECK(wgpuDeviceGetLimits(wink_webgpu_device(), &limits) == WGPUStatus_Success, "packed fetch: no device limits");
+   const int buffers = (int)limits.maxStorageBuffersPerShaderStage;
+   /* The default block takes a uniform buffer as well. */
+   const int kept = (int)limits.maxUniformBuffersPerShaderStage - 1;
+   const int fewest = buffers - storage_most > 1 ? buffers - storage_most : 1;
+   const GLuint add = view_compute_program(HALF_COMPUTE HALF_IMAGE "uniform uimage2D image;\n"
+      "void main() { imageAtomicAdd(image, ivec2(0), 1u); }\n");
+   uint32_t words[64];
+   for (int i = 0; i < 64; ++i)
+      words[i] = 1;
+   GLuint made[2];
+   p_glGenBuffers(2, made);
+   p_glBindBuffer(GL_UNIFORM_BUFFER, made[0]);
+   p_glBufferData(GL_UNIFORM_BUFFER, sizeof(words), words, GL_STATIC_DRAW);
+   int ran = 0;
+   for (int spilled = fewest; ran < PROGRAMS && spilled < buffers && kept + spilled <= uniform_most; ++spilled, ++ran)
+      buffer_fetch_beside_blocks(add, made[0], made[1], kept + spilled, buffers - spilled);
+   if (!ran)
+      note("packed fetch beside spilled uniform blocks: skipped, a shader has %d of them", uniform_most);
+   for (int i = 0; i < uniform_most; ++i)
+      p_glBindBufferBase(GL_UNIFORM_BUFFER, i, 0);
+   for (int i = 0; i < storage_most; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+   p_glDeleteBuffers(2, made);
+   p_glDeleteProgram(add);
+}
+#endif
+
+/* Framebuffer fetch in software reads a copy of the target. For a multisampled one
+ * the driver draws that copy, while the draw that needs it is being set up. */
+static void
+buffer_fetch_beside_framebuffer_fetch(void)
+{
+   const GLuint add = view_compute_program("#version 320 es\nlayout(local_size_x = 1) in;\n"
+      "layout(r32ui, binding = 0) uniform highp uimage2D image;\n"
+      "void main() { imageAtomicAdd(image, ivec2(0), 1u); }\n");
+   const GLuint program = link_program("#version 300 es\n"
+      "void main() { vec2 p = vec2(gl_VertexID % 3 == 1 ? 3 : -1, gl_VertexID % 3 == 2 ? 3 : -1);\n"
+      "gl_Position = vec4(p, 0, 1); }\n",
+      "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\nprecision highp float;\n"
+      "uniform highp usampler2D source; layout(location = 0) inout vec4 color;\n"
+      "void main() { color.r += 0.0625 * float(texelFetch(source, ivec2(0), 0).r); }\n",
+      "packed fetch beside framebuffer fetch");
+   GLuint vao, fbos[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(2, fbos);
+   p_glViewport(0, 0, W, H);
+   for (int variant = 0; variant < 8; ++variant) {
+      const bool counted = variant & 1, multisampled = variant & 4;
+      const int triangles = variant & 2 ? 3 : 1;
+      const GLenum target = multisampled ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
+      GLuint targets[2];
+      p_glGenTextures(2, targets);
+      p_glBindTexture(GL_TEXTURE_2D, targets[1]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, targets[1], 0);
+      p_glBindTexture(target, targets[0]);
+      if (multisampled)
+         p_glTexStorage2DMultisample(target, 4, GL_RGBA8, W, H, GL_TRUE);
+      else
+         p_glTexStorage2D(target, 1, GL_RGBA8, W, H);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, targets[0], 0);
+      p_glBindTexture(target, 0);
+      const GLuint source = counted_words(counted ? add : 0);
+      p_glClearColor(0.25f, 0.5f, 0, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glUseProgram(program);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3 * triangles);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+      p_glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      uint8_t px[4] = {0};
+      read_center(px, W, H);
+      const int want = 64 + 16 * triangles * (counted ? 2 : 1);
+      CHECK(near(px, want, 128, 0), "packed fetch: %d samples, %d triangles, %s atomic: %u,%u,%u, not %d,128,0",
+            multisampled ? 4 : 1, triangles, counted ? "after an" : "without an", px[0], px[1], px[2], want);
+      p_glDeleteTextures(1, &source);
+      p_glDeleteTextures(2, targets);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "packed fetch beside framebuffer fetch: context failed");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteProgram(add);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A level with more layers than one binding holds. An atomic on one layer gives
+ * it a buffer, but a fetch or a store that names all layers needs the texture. */
+static void
+buffer_fetch_past_the_binding(const struct packed_store_programs *programs, GLuint results)
+{
+   static const char layer_cs[] = HALF_COMPUTE HALF_IMAGE "uniform uimage2D image;\n"
+      "void main() { imageAtomicAdd(image, ivec2(0), 5u); }\n";
+   static const char fetch_cs[] = HALF_COMPUTE HALF_WHERE "uniform usampler2DArray source;\n"
+      "layout(std430, binding = 0) buffer Results { uint got[2]; };\n"
+      "void main() { got[0] = texelFetch(source, ivec3(0), 0).r; got[1] = texelFetch(source, at, 0).r; }\n";
+   enum { ROW = 256, HEIGHT = 16384 };
+   GLint binding = 0, layers_max = 0;
+   p_glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &binding);
+   p_glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &layers_max);
+   const int layers = binding / (ROW * HEIGHT) + 1;
+   if (layers > layers_max)
+      return;
+   const GLuint texture = word_array(HEIGHT, layers, 7, 9);
+   const GLuint add = view_compute_program(layer_cs), fetch = view_compute_program(fetch_cs);
+   p_glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+   p_glUseProgram(add);
+   p_glDispatchCompute(1, 1, 1);
+   const GLenum made = p_glGetError();
+   CHECK(made == GL_NO_ERROR || made == GL_OUT_OF_MEMORY, "packed binding: an atomic gives error %x", made);
+   if (made == GL_NO_ERROR) {
+      uint32_t got[2] = {0};
+      p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+      p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, results);
+      half_use_program(fetch, packed_store_at(0, HEIGHT - 1, layers - 1), 0);
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(got), got);
+      CHECK(got[0] == 12 && got[1] == 9, "packed binding: a fetch over %d layers gives %u and %u", layers,
+            got[0], got[1]);
+
+      p_glUseProgram(add);
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+      p_glBindImageTexture(0, texture, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R32UI);
+      half_use_program(programs->store, packed_store_at(0, 1, layers - 1), 77);
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+      const uint32_t words[] = {word_at(texture, 0, 0), word_at(texture, 1, layers - 1),
+                                word_at(texture, HEIGHT - 1, layers - 1), word_at(texture, 0, 1)};
+      CHECK(words[0] == 17 && words[1] == 77 && words[2] == 9 && !words[3],
+            "packed binding: after a store over all layers the texels are %u, %u, %u and %u", words[0],
+            words[1], words[2], words[3]);
+   }
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteTextures(1, &texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(add);
+   p_glDeleteProgram(fetch);
+}
+
+static void
+packed_fetches(void)
+{
+   struct packed_store_programs programs;
+   struct half_context context;
+   GLuint results;
+   packed_store_programs_create(&programs);
+   half_context_create(&context);
+   p_glGenBuffers(1, &results);
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, results);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, FETCHES * sizeof(uint32_t), NULL, GL_DYNAMIC_DRAW);
+   for (int fragment = 0; fragment < 2; ++fragment) {
+      for (unsigned i = 0; i < sizeof(buffer_fetch_cases) / sizeof(buffer_fetch_cases[0]); ++i)
+         buffer_fetch_check(&context, &programs, results, &buffer_fetch_cases[i], fragment);
+      buffer_fetch_swizzled(&context, &programs, results, fragment);
+      buffer_fetch_mixed(&context, &programs, results, fragment);
+      buffer_fetch_without_room(&context, &programs, results, fragment);
+   }
+   buffer_fetch_attached(&context, &programs);
+   buffer_fetch_beside_atomics(&context, &programs);
+   buffer_fetch_past_the_binding(&programs, results);
+   buffer_fetch_beside_logic_op();
+#ifdef __wasi__
+   buffer_fetch_beside_spilled_blocks();
+#endif
+   p_glDeleteBuffers(1, &results);
+   const GLuint all[] = {programs.swap, programs.store, programs.any, programs.layer, programs.across, programs.pair};
+   for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
+      p_glDeleteProgram(all[i]);
+   half_context_destroy(&context);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "packed fetch: context failed");
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -20162,8 +20811,10 @@ exercise(const char *label, int api, wink_surface *surface)
          scratch_target_replaced(ctx, surface);
          scratch_target_batches();
          finish_keeps_upload();
-         packed_halves();
-         packed_halves_in_one_pass();
+         packed_halves(2);
+         packed_halves(1);
+         packed_halves_in_one_pass(2);
+         packed_halves_in_one_pass(1);
          packed_halves_in_the_batch();
          packed_mips_and_blits_in_the_batch(STORE_R11F);
          packed_mips_and_blits_in_the_batch(STORE_RG16F);
@@ -20171,6 +20822,7 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_image_turns();
          packed_image_bounds();
          packed_stores();
+         packed_fetches();
          packed_halves_shared(ctx, surface);
          norm16_view_samples();
 #ifdef __wasi__
