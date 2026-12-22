@@ -32663,7 +32663,7 @@ gex_wgpu_copy_is_known(struct gex_wgpu_resource *dst,
 {
    return src->shadow && gex_wgpu_shadow_known(src) &&
           gex_wgpu_shadow_known(dst) &&
-          (dst->shadow || !dst->bytes_written) && gex_wgpu_shadow_ensure(dst);
+          (dst->shadow || !dst->bytes_written) && gex_wgpu_shadow_for_copy(dst);
 }
 
 
