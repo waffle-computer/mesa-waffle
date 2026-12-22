@@ -10215,6 +10215,7 @@ scratch_target_writes(void)
       }
       p_glDeleteProgram(programs.view_draw);
    }
+   p_glViewport(0, 0, W, H);
    p_glDisable(GL_SCISSOR_TEST);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target: context failed");
    p_glUseProgram(0);
@@ -10263,6 +10264,7 @@ scratch_target_layers(void)
    for (int layer = 0; layer < SCRATCH_LAYERS; ++layer)
       CHECK(got[layer][1] == 100.0f * (layer + 1), "scratch target layers: layer %d reads %g, wanted %g",
             layer, got[layer][1], 100.0f * (layer + 1));
+   p_glViewport(0, 0, W, H);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target layers: context failed");
    p_glUseProgram(0);
    p_glBindVertexArray(0);
@@ -10340,6 +10342,7 @@ scratch_target_mips(wink_context *original, wink_context *other, wink_surface *s
    for (int level = 0; level < 2; ++level) {
       wink_make_current(drawers[level], surface, surface);
       p_glDisable(GL_SCISSOR_TEST);
+      p_glViewport(0, 0, W, H);
       p_glUseProgram(0);
       p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
       p_glBindVertexArray(0);
