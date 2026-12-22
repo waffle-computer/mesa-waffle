@@ -2964,7 +2964,6 @@ struct gex_wgpu_context {
     * recovered none of the cost. */
    struct gex_wgpu_provoking_cache {
       struct pipe_resource *source;
-      const void *user;
       uint64_t source_writes;
       unsigned start, count, index_size, mode, restart_index;
       bool primitive_restart;
@@ -48881,6 +48880,15 @@ gex_wgpu_shader_has_flat_varying(const struct gex_wgpu_shader *shader)
    return false;
 }
 
+/* Whether bytes_written moves with everything that writes the buffer. It does
+ * not for what a shader, a copy of bytes only the GPU has, or a live mapping
+ * writes. */
+static bool
+gex_wgpu_writes_counted(const struct gex_wgpu_resource *gex)
+{
+   return !gex->gpu_written && !gex->persistent_usage;
+}
+
 /* `info`'s index buffer with its triangles turned for the provoking vertex, or
  * NULL to have this draw's indices reordered alone.
  *
@@ -48908,9 +48916,7 @@ gex_wgpu_provoking_ib(struct pipe_context *pipe,
       return NULL;
    struct pipe_resource *source = info->index.resource;
    struct gex_wgpu_resource *gex = gex_resource(source);
-   /* bytes_written does not follow what a shader or a live mapping writes. */
-   if (gex->gpu_written || gex->persistent_usage ||
-       source->width0 > GEX_WGPU_PROVOKING_IB_MAX)
+   if (!gex_wgpu_writes_counted(gex) || source->width0 > GEX_WGPU_PROVOKING_IB_MAX)
       return NULL;
    struct gex_wgpu_provoking_ib *ib = gex->provoking_ib;
    if (!ib) {
@@ -49064,14 +49070,16 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    /* A cache hit skips the whole rewrite, and with it the index-buffer map
     * that is most of its cost. Keyed on everything the output depends on,
     * including how many bytes have ever been written to the source buffer --
-    * a rewritten list is only valid for the bytes it was built from. */
-   const void *key_user = info->has_user_indices ? info->index.user : NULL;
+    * a rewritten list is only valid for the bytes it was built from. Where
+    * that count does not tell, as for a buffer the GPU writes or for the
+    * application's own memory, each draw is rewritten. */
    struct pipe_resource *key_source =
       info->index_size && !info->has_user_indices ? info->index.resource : NULL;
    const uint64_t key_writes =
       key_source ? gex_resource(key_source)->bytes_written : 0;
+   const bool reusable = !info->has_user_indices &&
+      (!key_source || gex_wgpu_writes_counted(gex_resource(key_source)));
    uint32_t key_hash = _mesa_hash_pointer(key_source);
-   key_hash = _mesa_hash_data_with_seed(&key_user, sizeof(key_user), key_hash);
    const uint32_t key_scalars[6] = {
       draw->start, count, info->index_size, info->mode,
       info->restart_index, (uint32_t)draw->index_bias,
@@ -49080,11 +49088,11 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
                                         key_hash);
    key_hash = _mesa_hash_data_with_seed(&key_writes, sizeof(key_writes),
                                         key_hash);
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->provoking_cache); ++i) {
+   for (unsigned i = 0; reusable && i < ARRAY_SIZE(ctx->provoking_cache); ++i) {
       const struct gex_wgpu_provoking_cache *hit = &ctx->provoking_cache[i];
       if (hit->hash != key_hash)
          continue;
-      if (!hit->indices || hit->source != key_source || hit->user != key_user ||
+      if (!hit->indices || hit->source != key_source ||
           hit->source_writes != key_writes || hit->start != draw->start ||
           hit->count != count || hit->index_size != info->index_size ||
           hit->mode != info->mode ||
@@ -49219,6 +49227,10 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw, 1);
    ctx->provoking_rewritten = false;
 
+   if (!reusable) {
+      FREE(out);
+      return true;
+   }
    /* Kept for the next draw of the same list rather than freed. */
    struct gex_wgpu_provoking_cache *slot =
       &ctx->provoking_cache[ctx->provoking_next];
@@ -49226,7 +49238,6 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
       (ctx->provoking_next + 1) % ARRAY_SIZE(ctx->provoking_cache);
    FREE(slot->indices);
    pipe_resource_reference(&slot->source, key_source);
-   slot->user = key_user;
    slot->source_writes = key_writes;
    slot->start = draw->start;
    slot->count = count;

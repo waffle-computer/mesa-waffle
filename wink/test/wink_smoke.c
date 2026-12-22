@@ -7557,6 +7557,131 @@ flat_varyings(void)
    p_glDeleteProgram(same);
 }
 
+/* The same draw twice, with other indices written in between by something the
+ * CPU has no part in: a copy into a buffer too large to keep in its memory, a
+ * shader, a store to a live mapping or, in a compatibility context, one to the
+ * application's own memory. Two flat triangles, red and green, cover the same
+ * pixels. */
+enum index_writer { INDEX_COPY, INDEX_SHADER, INDEX_MAPPING, INDEX_CLIENT };
+
+static void
+write_indices(enum index_writer writer, const GLuint buffers[2], GLuint *memory,
+              GLuint first)
+{
+   const GLuint indices[3] = {first, first + 1, first + 2};
+   if (writer == INDEX_MAPPING || writer == INDEX_CLIENT) {
+      memcpy(memory, indices, sizeof(indices));
+      return;
+   }
+   if (writer == INDEX_SHADER) {
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[0]);
+      p_glUniform1ui(0, first);
+      p_glDispatchCompute(1, 1, 1);
+      p_glMemoryBarrier(GL_ELEMENT_ARRAY_BARRIER_BIT);
+      return;
+   }
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
+                         first * sizeof(GLuint), 0, sizeof(indices));
+}
+
+static void
+rewritten_flat_indices(bool compatibility)
+{
+   static const char *vs =
+      "#version 150\n"
+      "flat out vec3 tint;\n"
+      "void main() {\n"
+      "  int corner = gl_VertexID % 3;\n"
+      "  tint = corner < 2 ? vec3(1.0) : gl_VertexID < 3 ? vec3(1, 0, 0) : vec3(0, 1, 0);\n"
+      "  gl_Position = vec4(vec2(corner == 1 ? 3 : -1, corner == 2 ? 3 : -1), 0.0, 1.0);\n"
+      "}\n";
+   static const char *fs =
+      "#version 150\n"
+      "flat in vec3 tint; out vec4 color;\n"
+      "void main() { color = vec4(tint, 1.0); }\n";
+   static const char *cs =
+      "#version 430 core\n"
+      "layout(local_size_x = 1) in;\n"
+      "layout(location = 0) uniform uint first;\n"
+      "layout(std430, binding = 0) buffer Indices { uint indices[]; };\n"
+      "void main() { for (uint i = 0u; i < 3u; ++i) indices[i] = first + i; }\n";
+   static const struct {
+      const char *name;
+      enum index_writer writer;
+      GLsizeiptr size;
+   } cases[] = {
+      {"copied into 4 KiB", INDEX_COPY, 4096},
+      {"copied into 255 MiB", INDEX_COPY, 255 << 20},
+      {"copied into 257 MiB", INDEX_COPY, 257 << 20},
+      {"stored by a shader", INDEX_SHADER, 4096},
+      {"written to a mapping", INDEX_MAPPING, 4096},
+      {"in client memory", INDEX_CLIENT, 4096},
+   };
+   const GLbitfield map_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+   const GLuint draw = link_program(vs, fs, "rewritten flat indices");
+   GLuint store = 0;
+   if (offers_gl(43)) {
+      GLuint shader = compile(GL_COMPUTE_SHADER, cs);
+      store = p_glCreateProgram();
+      p_glAttachShader(store, shader);
+      p_glLinkProgram(store);
+      p_glDeleteShader(shader);
+   }
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glViewport(0, 0, W, H);
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      if ((cases[c].writer == INDEX_CLIENT) != compatibility)
+         continue;
+      if (cases[c].writer == INDEX_SHADER && !store) {
+         note("flat indices %s: skipped (GL 4.3 needed)", cases[c].name);
+         continue;
+      }
+      static const GLuint all[6] = {0, 1, 2, 3, 4, 5};
+      GLuint buffers[2];
+      p_glGenBuffers(2, buffers);
+      p_glBindBuffer(GL_COPY_READ_BUFFER, buffers[1]);
+      p_glBufferData(GL_COPY_READ_BUFFER, sizeof(all), all, GL_STATIC_DRAW);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[0]);
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[0]);
+      p_glBufferStorage(GL_COPY_WRITE_BUFFER, cases[c].size, NULL,
+                        cases[c].writer == INDEX_MAPPING ? map_flags : 0);
+      if (p_glGetError() == GL_OUT_OF_MEMORY) {
+         note("flat indices %s: skipped (no such buffer)", cases[c].name);
+         p_glDeleteBuffers(2, buffers);
+         continue;
+      }
+      GLuint client[3], *memory = NULL;
+      if (cases[c].writer == INDEX_MAPPING)
+         memory = p_glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, cases[c].size, map_flags);
+      if (cases[c].writer == INDEX_CLIENT) {
+         p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+         memory = client;
+      }
+      for (int green = 0; green < 2; ++green) {
+         p_glUseProgram(store);
+         write_indices(cases[c].writer, buffers, memory, green ? 3 : 0);
+         p_glUseProgram(draw);
+         p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, compatibility ? client : NULL);
+         uint8_t px[4];
+         read_center(px, W, H);
+         CHECK(near(px, green ? 0 : 255, green ? 255 : 0, 0),
+               "flat indices %s: draw %d is %u,%u,%u", cases[c].name, green, px[0], px[1], px[2]);
+      }
+      if (cases[c].writer == INDEX_MAPPING)
+         p_glUnmapBuffer(GL_COPY_WRITE_BUFFER);
+      p_glDeleteBuffers(2, buffers);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "rewritten flat indices: context failed");
+   p_glUseProgram(0);
+   p_glDeleteProgram(draw);
+   p_glDeleteProgram(store);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A buffer past WebGPU's default maxBufferSize of 256 MiB, which Sodium's
  * vertex arenas are with a shader pack, takes copies at its far end; and one
  * no device takes is GL_OUT_OF_MEMORY, with the context as it was. The big
@@ -10025,8 +10150,10 @@ exercise(const char *label, int api, wink_surface *surface)
       external_image(ctx, surface);
    }
 
-   if (api == WINK_API_OPENGL_COMPAT)
+   if (api == WINK_API_OPENGL_COMPAT) {
+      rewritten_flat_indices(true);
       run_from_gl(43, broadcast_color_targets, "broadcast color");
+   }
 
    if (api == WINK_API_OPENGL_CORE) {
       shared_map_coherence(ctx, surface);
@@ -10081,6 +10208,7 @@ exercise(const char *label, int api, wink_surface *surface)
       buffer_read_sources();
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
+      rewritten_flat_indices(false);
       batched_copies();
       run_from_gl(43, shader_barriers, "shader barriers");
 #ifndef __wasi__
