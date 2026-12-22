@@ -10330,6 +10330,59 @@ scratch_target_writes(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* Copies into such a target and past it, while it is bound and nothing draws:
+ * neither may bring back what was drawn to it before. */
+static void
+scratch_target_copies(void)
+{
+   enum { SOURCE, TARGET, BYSTANDER, VIEW, COUNT };
+   static const char *const names[COUNT] = {"source", "target", "bystander"};
+   const float one = 1.0f, zero = 0.0f;
+   GLuint vao, fbo, textures[COUNT];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(COUNT, textures);
+   for (int i = SOURCE; i < VIEW; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 1, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_FLOAT, i == SOURCE ? &one : &zero);
+   }
+   p_glTextureView(textures[VIEW], GL_TEXTURE_2D, textures[TARGET], GL_RG16, 0, 1, 0, 1);
+   const GLuint program = link_program(
+      "#version 150 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0); }\n", "scratch target copies");
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[VIEW], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "scratch target copies: incomplete");
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFinish();
+   for (int i = TARGET; i <= BYSTANDER; ++i)
+      p_glCopyImageSubData(textures[SOURCE], GL_TEXTURE_2D, 0, 0, 0, 0, textures[i],
+                           GL_TEXTURE_2D, 0, 0, 0, 0, 1, 1, 1);
+   p_glFinish();
+   for (int i = TARGET; i <= BYSTANDER; ++i) {
+      float got = -1.0f;
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, &got);
+      CHECK(got == one, "scratch target copies: the %s holds %g, wanted 1", names[i], got);
+   }
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target copies: context failed");
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(COUNT, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A geometry shader that sends one triangle to each layer of such a target. */
 static void
 scratch_target_layers(void)
@@ -10621,6 +10674,7 @@ exercise(const char *label, int api, wink_surface *surface)
          snorm16_view_loads();
          norm16_open_store_backings();
          scratch_target_writes();
+         scratch_target_copies();
          scratch_target_layers();
          scratch_target_replaced(ctx, surface);
          norm16_view_samples();
