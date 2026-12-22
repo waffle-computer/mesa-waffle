@@ -69,6 +69,21 @@ note(const char *fmt, ...)
    X(void, GetSynciv, (GLsync, GLenum, GLsizei, GLsizei *, GLint *))             \
    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                           \
    X(void, ViewportArrayv, (GLuint, GLsizei, const GLfloat *))                   \
+   X(GLuint, CreateShaderProgramv, (GLenum, GLsizei, const GLchar *const *))     \
+   X(void, GenProgramPipelines, (GLsizei, GLuint *))                             \
+   X(void, DeleteProgramPipelines, (GLsizei, const GLuint *))                    \
+   X(void, BindProgramPipeline, (GLuint))                                        \
+   X(void, UseProgramStages, (GLuint, GLbitfield, GLuint))                       \
+   X(void, ViewportIndexedf, (GLuint, GLfloat, GLfloat, GLfloat, GLfloat))       \
+   X(void, ScissorArrayv, (GLuint, GLsizei, const GLint *))                      \
+   X(void, DepthRange, (GLdouble, GLdouble))                                     \
+   X(void, DepthRangeArrayv, (GLuint, GLsizei, const GLdouble *))                \
+   X(void, DepthRangeIndexed, (GLuint, GLdouble, GLdouble))                      \
+   X(void, ClipControl, (GLenum, GLenum))                                        \
+   X(void, ProvokingVertex, (GLenum))                                            \
+   X(void, PolygonMode, (GLenum, GLenum))                                        \
+   X(void, CullFace, (GLenum))                                                   \
+   X(void, LogicOp, (GLenum))                                                    \
    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(void, ClearDepth, (GLdouble))                                               \
    X(void, ClearStencil, (GLint))                                                \
@@ -8204,6 +8219,41 @@ enum {
 /* Index i of round r: another order of all the vertices each round. */
 #define GS_INDICES_WORD "(uint(i) * 7919u + uint(r) * 1000u) % COUNT"
 
+/* How the driver took the draws whose geometry shader writes gl_ViewportIndex,
+ * by name, up to one without. */
+struct gex_wgpu_route_count {
+   const char *name;
+   uint64_t draws;
+};
+extern struct gex_wgpu_route_count gex_wgpu_routes[];
+enum { GS_ROUTES = 32 };
+static const char GS_PULLED[] = "pulled", GS_SORTED[] = "occlusion";
+static uint64_t gs_routes_before[GS_ROUTES];
+
+static void
+gs_routes_begin(void)
+{
+   p_glFinish();
+   for (unsigned i = 0; i < GS_ROUTES && gex_wgpu_routes[i].name; ++i)
+      gs_routes_before[i] = gex_wgpu_routes[i].draws;
+}
+
+/* `reason` happened to `draws` draws since, and no other. */
+static void
+gs_routes_expect(const char *label, const char *reason, unsigned draws)
+{
+   bool known = false;
+   p_glFinish();
+   for (unsigned i = 0; i < GS_ROUTES && gex_wgpu_routes[i].name; ++i) {
+      const bool wanted = !strcmp(gex_wgpu_routes[i].name, reason);
+      const unsigned happened = (unsigned)(gex_wgpu_routes[i].draws - gs_routes_before[i]);
+      known |= wanted;
+      CHECK(happened == (wanted ? draws : 0), "gs routes, %s: %u draws \"%s\", wanted %u \"%s\"",
+            label, happened, gex_wgpu_routes[i].name, draws, reason);
+   }
+   CHECK(known, "gs routes, %s: no reason \"%s\"", label, reason);
+}
+
 struct gs_indices {
    GLuint prog, vao, vertices, indices, fbo, color;
    GLint first_pixel;
@@ -8839,6 +8889,17 @@ gs_indices_scratch_target(void)
       p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, (const void *)sizeof(uint32_t));
       p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
       CHECK(!got[0] && !got[TEXELS - 1], "gs indices, %s: a draw left 0x%08x", label, got[0]);
+
+      /* Nor does a draw without indices, which has no table. */
+      gs_routes_begin();
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, white);
+      p_glDrawArrays(GL_POINTS, 0, 1);
+      gs_routes_expect(label, scratch ? "scratch" : GS_PULLED, 1);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!memcmp(got, white, sizeof(got)), "gs routes, %s: an empty draw left 0x%08x", label, got[0]);
+      p_glDrawArrays(GL_POINTS, 1, 1);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!got[0] && !got[TEXELS - 1], "gs routes, %s: a draw left 0x%08x", label, got[0]);
       CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs indices, %s: context failed", label);
       p_glDeleteTextures(2, textures);
    }
@@ -8904,6 +8965,806 @@ gs_indices(wink_context *ctx, wink_surface *surface)
    if (offers_shader_images())
       gs_indices_scratch_target();
    gs_indices_refused(ctx, surface);
+}
+
+/* A geometry shader sends each triangle to one of sixteen viewports. The
+ * driver has two ways to do that, and both have to paint the same picture: the
+ * vertex shader picks each viewport's triangles out of the list, or the CPU
+ * reads the list back and sorts it. An occlusion query makes it sort. */
+enum {
+   GS_VIEWPORTS = 16,
+   GS_VIEWPORTS_SIDE = 256,
+   GS_VIEWPORTS_TEXELS = GS_VIEWPORTS_SIDE * GS_VIEWPORTS_SIDE,
+   GS_VIEWPORTS_POINTS = 600,
+};
+struct gs_viewports_point {
+   float box[4];
+   GLuint viewport, corners;
+};
+
+struct gs_viewports {
+   GLuint prog, vao, points, fbo, color, depth;
+   uint32_t pixels[2][GS_VIEWPORTS_TEXELS];
+};
+
+/* What a program does besides. */
+struct gs_viewports_source {
+   const char *gs_declares, *gs_corner, *fs_declares, *fs_color, *fs_begin, *fs_end;
+};
+
+struct gs_viewports_text {
+   const char *vs;
+   char gs[3072], fs[2048];
+};
+
+static void
+gs_viewports_write(struct gs_viewports_text *text, const char *input, struct gs_viewports_source s)
+{
+   text->vs = "#version 450 core\n"
+      "layout(location=0) in vec4 box; layout(location=1) in uvec2 what;\n"
+      "out gl_PerVertex { vec4 gl_Position; }; out vec4 sides; flat out uvec2 plan;\n"
+      "void main() { sides = box; plan = what; gl_Position = vec4(0, 0, 0, 1); }\n";
+   snprintf(text->gs, sizeof(text->gs), "#version 450 core\n"
+            "layout(%s) in; layout(triangle_strip, max_vertices=6) out;\n"
+            "in vec4 sides[]; flat in uvec2 plan[]; flat out vec4 tone; out vec4 ramp;\n%s\n"
+            "void corner(int i, uint viewport) {\n"
+            "  vec2 at = mix(sides[0].xy, sides[0].zw, vec2(i & 1, i >> 1));\n"
+            "  gl_Position = vec4(at, 0.3 * float(i) - 0.4, 1) * (1.0 + 0.25 * float(i));\n"
+            "  tone = 0.5 * vec4(i == 0, i == 1, i == 2, 1) +\n"
+            "         0.5 * fract(float(gl_PrimitiveIDIn) * vec4(0.37, 0.61, 0.83, 0.29));\n"
+            "  ramp = vec4(at * 0.5 + 0.5, 0.25 * float(i), 0.3 * float(i));\n"
+            "  gl_ViewportIndex = int(viewport);\n  %s\n  EmitVertex();\n"
+            "}\n"
+            "void main() {\n"
+            "  for (int i = 0; i < int(plan[0].y); ++i) corner(i, plan[0].x);\n"
+            "  EndPrimitive();\n"
+            "  for (int i = 0; plan[0].y == 3u && i < 3; ++i) corner(3 - i, plan[0].x + 5u);\n"
+            "  EndPrimitive();\n"
+            "}\n", input, s.gs_declares ? s.gs_declares : "", s.gs_corner ? s.gs_corner : "");
+   snprintf(text->fs, sizeof(text->fs), "#version 450 core\n%s\n"
+            "flat in vec4 tone; in vec4 ramp; layout(location=0) %s vec4 color;\n"
+            "void main() {\n  %s\n"
+            "  vec3 c = tone.rgb * (0.5 + 0.5 * ramp.rgb);\n"
+            "  if (!gl_FrontFacing) c = c.gbr;\n"
+            "  color = vec4(c + 0.2 * fract(gl_FragCoord.xyz / vec3(16, 16, 1)), 0.25 + 0.5 * ramp.a);\n  %s\n"
+            "}\n", s.fs_declares ? s.fs_declares : "",
+            s.fs_color ? s.fs_color : "out", s.fs_begin ? s.fs_begin : "",
+            s.fs_end ? s.fs_end : "");
+}
+
+static GLuint
+gs_viewports_program(const char *input, struct gs_viewports_source s)
+{
+   struct gs_viewports_text text;
+   gs_viewports_write(&text, input, s);
+   return link_gs_program(text.vs, text.gs, text.fs, "gs viewports");
+}
+
+/* Boxes of every size. Most draw two triangles, some one here and one in
+ * another viewport, some nothing, and some name a viewport there is not. */
+static void
+gs_viewports_scatter(int only)
+{
+   struct gs_viewports_point points[GS_VIEWPORTS_POINTS];
+   uint32_t seed = 7;
+   for (unsigned i = 0; i < GS_VIEWPORTS_POINTS; ++i) {
+      float next[6];
+      for (unsigned k = 0; k < 6; ++k) {
+         seed = seed * 1664525u + 1013904223u;
+         next[k] = (float)(seed >> 8) / 16777216.0f;
+      }
+      const float x = next[0] * 2 - 1, y = next[1] * 2 - 1;
+      points[i] = (struct gs_viewports_point){
+         {x, y, x + next[2] - 0.5f, y + next[3] - 0.5f},
+         only < 0 ? (GLuint)(next[4] * (GS_VIEWPORTS + 2)) : (GLuint)only,
+         next[5] < 0.1f ? 0 : next[5] < 0.2f ? 2 : next[5] < 0.4f ? 3 : 4};
+   }
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(points), points, GL_STATIC_DRAW);
+}
+
+/* Each of another shape, inside the target, over its neighbours. */
+static void
+gs_viewports_place(void)
+{
+   GLfloat rects[GS_VIEWPORTS][4];
+   for (unsigned v = 0; v < GS_VIEWPORTS; ++v) {
+      const GLfloat rect[4] = {(GLfloat)(v % 4 * 56), (GLfloat)(v / 4 * 56),
+                               40.0f + 3 * v, 88.0f - 3 * v};
+      memcpy(rects[v], rect, sizeof(rect));
+   }
+   p_glViewportArrayv(0, GS_VIEWPORTS, rects[0]);
+}
+
+static struct gs_viewports *
+gs_viewports_new(void)
+{
+   struct gs_viewports *t = calloc(1, sizeof(*t));
+   CHECK(t != NULL, "gs viewports: no memory");
+   if (!t)
+      return NULL;
+   t->prog = gs_viewports_program("points", (struct gs_viewports_source){0});
+   p_glGenVertexArrays(1, &t->vao);
+   p_glBindVertexArray(t->vao);
+   p_glGenBuffers(1, &t->points);
+   p_glBindBuffer(GL_ARRAY_BUFFER, t->points);
+   gs_viewports_scatter(-1);
+   p_glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(struct gs_viewports_point), NULL);
+   p_glVertexAttribIPointer(1, 2, GL_UNSIGNED_INT, sizeof(struct gs_viewports_point),
+                            (const void *)offsetof(struct gs_viewports_point, viewport));
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(1);
+   p_glGenTextures(1, &t->color);
+   p_glBindTexture(GL_TEXTURE_2D, t->color);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   p_glGenTextures(1, &t->depth);
+   p_glBindTexture(GL_TEXTURE_2D, t->depth);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glGenFramebuffers(1, &t->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->color, 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, t->depth, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "gs viewports: framebuffer incomplete");
+   p_glClearColor(0, 0, 0, 0);
+   gs_viewports_place();
+   p_glUseProgram(t->prog);
+   return t;
+}
+
+static void
+gs_viewports_free(struct gs_viewports *t)
+{
+   p_glUseProgram(0);
+   p_glDeleteProgram(t->prog);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &t->vao);
+   p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &t->points);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &t->fbo);
+   p_glDeleteTextures(1, &t->color);
+   p_glDeleteTextures(1, &t->depth);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs viewports: context failed");
+   free(t);
+}
+
+static void
+gs_viewports_begin(void)
+{
+   const GLboolean scissored = p_glIsEnabled(GL_SCISSOR_TEST);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   if (scissored)
+      p_glEnable(GL_SCISSOR_TEST);
+   gs_routes_begin();
+}
+
+static void
+gs_viewports_read(uint32_t *pixels)
+{
+   p_glReadPixels(0, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+static void
+gs_viewports_same(struct gs_viewports *t, const char *label)
+{
+   unsigned different = 0, painted = 0, at = 0;
+   for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i) {
+      painted += t->pixels[1][i] != 0;
+      if (t->pixels[0][i] != t->pixels[1][i] && !different++)
+         at = i;
+   }
+   CHECK(!different, "gs viewports, %s: %u pixels differ, the first at %u,%u: 0x%08x, sorted 0x%08x",
+         label, different, at % GS_VIEWPORTS_SIDE, at / GS_VIEWPORTS_SIDE, t->pixels[0][at],
+         t->pixels[1][at]);
+   CHECK(painted > 1000, "gs viewports, %s: only %u pixels painted", label, painted);
+}
+
+/* Draws both ways into the bound framebuffer and compares. */
+static void
+gs_viewports_compare(struct gs_viewports *t, const char *label)
+{
+   GLuint query;
+   p_glGenQueries(1, &query);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 1);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_same(t, label);
+   p_glDeleteQueries(1, &query);
+}
+
+/* The colour a flat input takes depends on which corner is the first one. Both
+ * conventions in turn, with every pipeline built already the second time. */
+static void
+gs_viewports_provoking(struct gs_viewports *t)
+{
+   static const GLenum conventions[] = {GL_LAST_VERTEX_CONVENTION, GL_FIRST_VERTEX_CONVENTION};
+   const GLuint prog = link_gs_program("#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "flat out vec4 tone;\n"
+      "void main() {\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+      "    tone = vec4(i == 0, i == 1, i == 2, 1); gl_ViewportIndex = 3; EmitVertex();\n"
+      "  }\n"
+      "  EndPrimitive();\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, corners");
+   const GLuint plain = link_program("#version 450 core\nflat out vec4 tone;\n"
+      "void main() {\n"
+      "  gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0, 0, 1);\n"
+      "  tone = vec4(gl_VertexID == 0, gl_VertexID == 1, gl_VertexID == 2, 1);\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, plain corners");
+   GLuint query;
+   p_glGenQueries(1, &query);
+   for (unsigned i = 0; i < 8; ++i) {
+      const bool first = i & 1, sorted = i & 2;
+      uint8_t px[4];
+      p_glProvokingVertex(conventions[first]);
+      p_glUseProgram(prog);
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, 1);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect("corners", sorted ? GS_SORTED : GS_PULLED, 1);
+      p_glReadPixels(190, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(near(px, first ? 255 : 0, 0, first ? 0 : 255),
+            "gs viewports, corners: %s convention, %s: %u,%u,%u", first ? "first" : "last",
+            sorted ? "sorted" : "pulled", px[0], px[1], px[2]);
+      /* The draw after it has its own corners turned. */
+      p_glUseProgram(plain);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(near(px, first ? 255 : 0, 0, first ? 0 : 255),
+            "gs viewports, corners: a plain draw in the %s convention: %u,%u,%u",
+            first ? "first" : "last", px[0], px[1], px[2]);
+   }
+   p_glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+   p_glDeleteQueries(1, &query);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+   p_glDeleteProgram(plain);
+}
+
+static void
+gs_viewports_scissors(struct gs_viewports *t)
+{
+   GLint boxes[GS_VIEWPORTS][4];
+   for (int v = 0; v < GS_VIEWPORTS; ++v) {
+      /* Some cut their viewport, some reach past the target, some are empty. */
+      const GLint box[4] = {v % 4 * 56 + 7, v / 4 * 56 + 5, v % 5 == 1 ? 0 : 30 + 2 * v, v % 3 ? 40 : 400};
+      memcpy(boxes[v], box, sizeof(box));
+   }
+   p_glScissorArrayv(0, GS_VIEWPORTS, boxes[0]);
+   p_glEnable(GL_SCISSOR_TEST);
+   gs_viewports_compare(t, "scissors");
+   p_glDisable(GL_SCISSOR_TEST);
+}
+
+static void
+gs_viewports_depths(struct gs_viewports *t)
+{
+   GLdouble ranges[GS_VIEWPORTS][2];
+   for (int v = 0; v < GS_VIEWPORTS; ++v) {
+      ranges[v][0] = v % 4 * 0.1;
+      ranges[v][1] = v == 9 ? 0.1 : 1.0 - v * 0.03;
+   }
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LEQUAL);
+   p_glDepthRangeArrayv(0, GS_VIEWPORTS, ranges[0]);
+   gs_viewports_compare(t, "depth ranges");
+   p_glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+   gs_viewports_compare(t, "depth from zero to one");
+   p_glClipControl(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+   gs_viewports_compare(t, "from the upper left");
+   p_glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthRange(0, 1);
+}
+
+/* The state is just past what the vertex shader can serve. */
+static void
+gs_viewports_refuses(const char *reason)
+{
+   gs_viewports_begin();
+   p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect(reason, reason, 1);
+}
+
+static void
+gs_viewports_faces(struct gs_viewports *t)
+{
+   p_glEnable(GL_CULL_FACE);
+   gs_viewports_compare(t, "without back faces");
+   p_glCullFace(GL_FRONT);
+   gs_viewports_compare(t, "without front faces");
+   p_glCullFace(GL_FRONT_AND_BACK);
+   gs_viewports_refuses("culled");
+   p_glCullFace(GL_BACK);
+   p_glDisable(GL_CULL_FACE);
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+   gs_viewports_refuses("unfilled");
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_EQUAL, 0, 0xff);
+   p_glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR);
+   p_glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_KEEP);
+   gs_viewports_compare(t, "stencil operations by face");
+   p_glStencilFuncSeparate(GL_BACK, GL_EQUAL, 0, 0x7f);
+   gs_viewports_refuses("stencil faces");
+   p_glStencilFunc(GL_ALWAYS, 0, ~0u);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glDisable(GL_STENCIL_TEST);
+}
+
+static void
+gs_viewports_targets(struct gs_viewports *t)
+{
+   p_glEnable(GL_BLEND);
+   p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   gs_viewports_compare(t, "blending");
+   p_glDisable(GL_BLEND);
+   p_glEnable(GL_COLOR_LOGIC_OP);
+   gs_viewports_compare(t, "logic operation copy");
+   p_glLogicOp(GL_XOR);
+   gs_viewports_refuses("logic op");
+   p_glLogicOp(GL_COPY);
+   p_glDisable(GL_COLOR_LOGIC_OP);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   gs_viewports_refuses("discard");
+   p_glDisable(GL_RASTERIZER_DISCARD);
+
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE, GL_TRUE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, texture, 0);
+   GLuint query;
+   p_glGenQueries(1, &query);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS);
+      if (sorted)
+         p_glEndQuery(GL_ANY_SAMPLES_PASSED);
+      gs_routes_expect("four samples", sorted ? GS_SORTED : GS_PULLED, 1);
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+      p_glBlitFramebuffer(0, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE, 0, 0, GS_VIEWPORTS_SIDE,
+                          GS_VIEWPORTS_SIDE, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+      gs_viewports_read(t->pixels[sorted]);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   }
+   gs_viewports_same(t, "four samples");
+   p_glDeleteQueries(1, &query);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+}
+
+/* A viewport the shader never picks counts as well: only the GPU knows. */
+static void
+gs_viewports_rects(struct gs_viewports *t)
+{
+   gs_viewports_scatter(15);
+   gs_viewports_compare(t, "only the last viewport");
+   gs_viewports_scatter(2);
+   p_glViewportIndexedf(15, 0, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   gs_viewports_compare(t, "a viewport of the target's size");
+   p_glViewportIndexedf(15, 1, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   gs_viewports_refuses("viewport outside");
+   p_glViewportIndexedf(15, -40, 0, 0, GS_VIEWPORTS_SIDE);
+   gs_viewports_compare(t, "an empty viewport outside");
+   gs_viewports_place();
+   p_glDepthRangeIndexed(15, 0.5, 0.5);
+   gs_viewports_compare(t, "a depth range of nothing");
+   p_glDepthRangeIndexed(15, 0.5, 0.4);
+   gs_viewports_refuses("depth reversed");
+   p_glDepthRange(0, 1);
+   gs_viewports_scatter(-1);
+}
+
+static void
+gs_viewports_with(struct gs_viewports *t, struct gs_viewports_source source, const char *label,
+                  const char *reason)
+{
+   const GLuint prog = gs_viewports_program("points", source);
+   p_glUseProgram(prog);
+   if (reason)
+      gs_viewports_refuses(reason);
+   else
+      gs_viewports_compare(t, label);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* The stages in a program each, which keeps an input that none of them writes. */
+static void
+gs_viewports_separate(struct gs_viewports *t, struct gs_viewports_source source, const char *reason)
+{
+   static const GLenum types[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+   static const GLbitfield bits[3] = {GL_VERTEX_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_FRAGMENT_SHADER_BIT};
+   struct gs_viewports_text text;
+   gs_viewports_write(&text, "points", source);
+   const char *const sources[3] = {text.vs, text.gs, text.fs};
+   GLuint pipeline, programs[3];
+   p_glGenProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < 3; ++i) {
+      GLint linked = 0;
+      programs[i] = p_glCreateShaderProgramv(types[i], 1, &sources[i]);
+      p_glGetProgramiv(programs[i], GL_LINK_STATUS, &linked);
+      CHECK(linked, "gs viewports, separate stages: stage %u", i);
+      p_glUseProgramStages(pipeline, bits[i], programs[i]);
+   }
+   p_glUseProgram(0);
+   p_glBindProgramPipeline(pipeline);
+   gs_viewports_refuses(reason);
+   p_glBindProgramPipeline(0);
+   p_glDeleteProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < 3; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glUseProgram(t->prog);
+}
+
+static void
+gs_viewports_shaders(struct gs_viewports *t)
+{
+   p_glEnable(GL_CLIP_DISTANCE0);
+   p_glEnable(GL_CLIP_DISTANCE0 + 5);
+   gs_viewports_with(t, (struct gs_viewports_source){
+      .gs_declares = "out float gl_ClipDistance[6];",
+      .gs_corner = "for (int d = 0; d < 6; ++d) gl_ClipDistance[d] = d < 5 ? 0.6 - at.x : at.y + 0.5;"},
+      "clip distances", NULL);
+   p_glDisable(GL_CLIP_DISTANCE0);
+   p_glDisable(GL_CLIP_DISTANCE0 + 5);
+   gs_viewports_with(t, (struct gs_viewports_source){
+      .gs_declares = "out float gl_CullDistance[1];", .gs_corner = "gl_CullDistance[0] = at.x;"},
+      NULL, "cull distance");
+   /* The corner the geometry shader emitted first decides, in both conventions. */
+   const struct gs_viewports_source corners = {
+      .gs_corner = "gl_ViewportIndex = int(viewport) + i & 15;"};
+   gs_viewports_with(t, corners, "a viewport for each corner", NULL);
+   p_glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+   gs_viewports_with(t, corners, "a viewport for each corner, first convention", NULL);
+   p_glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+   gs_viewports_with(t, (struct gs_viewports_source){.gs_corner = "gl_Layer = 1;"},
+                     "a layer without layers", NULL);
+   gs_viewports_with(t, (struct gs_viewports_source){.gs_corner = "gl_PrimitiveID = gl_PrimitiveIDIn;"},
+                     "a primitive number nobody reads", NULL);
+   const struct gs_viewports_source number = {
+      .gs_corner = "gl_PrimitiveID = gl_PrimitiveIDIn;",
+      .fs_end = "color.r += float(gl_PrimitiveID & 7) / 16.0;"};
+   gs_viewports_with(t, number, "a primitive number", NULL);
+   gs_viewports_separate(t, (struct gs_viewports_source){.fs_end = number.fs_end}, "primitive id");
+
+   GLuint other;
+   p_glGenTextures(1, &other);
+   p_glBindTexture(GL_TEXTURE_2D, other);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   const struct gs_viewports_source samples = {
+      .fs_declares = "layout(binding=0) uniform sampler2D picture;",
+      .fs_end = "color += texelFetch(picture, ivec2(gl_FragCoord.xy), 0);"};
+   gs_viewports_with(t, samples, "a texture that is no target", NULL);
+   p_glBindTexture(GL_TEXTURE_2D, t->color);
+   gs_viewports_with(t, samples, NULL, "sampled target");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &other);
+
+   struct gs_viewports_source fetches = {
+      .fs_declares = "#extension GL_EXT_shader_framebuffer_fetch : require", .fs_color = "inout"};
+   gs_viewports_with(t, fetches, "a target nobody fetches", NULL);
+   fetches.fs_begin = "vec4 before = color;";
+   fetches.fs_end = "color += 0.5 * before;";
+   gs_viewports_with(t, fetches, NULL, "fetch");
+
+   /* The stores count what the depth test let through. */
+   GLuint counter;
+   const uint32_t zero = 0;
+   p_glGenBuffers(1, &counter);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counter);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_STATIC_DRAW);
+   const struct gs_viewports_source early = {
+      .fs_declares = "layout(early_fragment_tests) in;\n"
+                     "layout(std430, binding=0) buffer Data { uint passed; };",
+      .fs_end = "atomicAdd(passed, 1u);"};
+   gs_viewports_with(t, early, "early tests without a test", NULL);
+   p_glEnable(GL_DEPTH_TEST);
+   gs_viewports_with(t, early, NULL, "early tests");
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDeleteBuffers(1, &counter);
+}
+
+/* A pass keeps its viewport from one draw to the next, and a plain draw takes
+ * viewport 0. */
+static void
+gs_viewports_between(struct gs_viewports *t, const char *label)
+{
+   const GLuint plain = link_program(
+      "#version 450 core\nuniform int at;\n"
+      "void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);\n"
+      "  gl_Position = vec4((p + vec2(at % 16, at / 16)) / vec2(8, 16) - 1.0, 0, 1); }\n",
+      "#version 450 core\nuniform int at; out vec4 color;\n"
+      "void main() { color = vec4(at & 7, at >> 3 & 7, at >> 6, 7) / 7.0; }\n", "gs viewports, plain");
+   GLuint query;
+   p_glGenQueries(1, &query);
+   const GLint at = p_glGetUniformLocation(plain, "at");
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      for (int i = 0; i < 260; ++i) {
+         p_glUseProgram(plain);
+         p_glUniform1i(at, i & 255);
+         p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         if (i % 86 != 85)
+            continue;
+         p_glUseProgram(t->prog);
+         p_glDrawArrays(GL_POINTS, i, 40);
+      }
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 3);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_same(t, label);
+   p_glDeleteProgram(plain);
+   p_glDeleteQueries(1, &query);
+}
+
+/* The other ways to call for a draw. */
+static void
+gs_viewports_draws(struct gs_viewports *t)
+{
+   uint32_t order[GS_VIEWPORTS_POINTS * 2];
+   for (unsigned i = 0; i < GS_VIEWPORTS_POINTS * 2; ++i)
+      order[i] = i * 7 % GS_VIEWPORTS_POINTS;
+   GLuint indices, query;
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(order), order, GL_STATIC_DRAW);
+   p_glGenQueries(1, &query);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawElementsInstanced(GL_POINTS, 300, GL_UNSIGNED_INT, (const void *)400, 3);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect("indexed instances", sorted ? GS_SORTED : GS_PULLED, 1);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_same(t, "indexed instances");
+   p_glDeleteQueries(1, &query);
+
+   gs_viewports_between(t, "between plain draws");
+   p_glViewportIndexedf(0, 0, 0, 0, 0);
+   gs_viewports_between(t, "between plain draws that show nothing");
+   gs_viewports_place();
+
+   /* Adjacency reaches the geometry shader before a draw is split up. */
+   const GLuint adjacent = gs_viewports_program("lines_adjacency", (struct gs_viewports_source){0});
+   p_glUseProgram(adjacent);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_LINES_ADJACENCY, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect("unresolved", "unresolved", 1);
+   const GLuint lines = gs_viewports_program("lines", (struct gs_viewports_source){0});
+   p_glUseProgram(lines);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_LINE_STRIP, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect("a strip of lines", GS_PULLED, 1);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(adjacent);
+   p_glDeleteProgram(lines);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &indices);
+}
+
+/* The passes ahead of the choice run once, whichever way the triangles go:
+ * the stores, the feedback and the count of the primitives. */
+static void
+gs_viewports_feedback(struct gs_viewports *t)
+{
+   static const char *const varying = "place";
+   enum { VERTICES = GS_VIEWPORTS_POINTS * 12, STRIDE = 16 };
+   const uint32_t zero = 0;
+   const GLuint prog = gs_viewports_program("points", (struct gs_viewports_source){
+      .gs_declares = "layout(std430, binding=0) buffer Data { uint emitted; }; out vec4 place;",
+      .gs_corner = "atomicAdd(emitted, 1u); place = vec4(at, i, viewport);"});
+   p_glTransformFeedbackVaryings(prog, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(prog);
+   GLuint buffers[2], queries[2];
+   uint32_t emitted[2];
+   GLuint generated[2];
+   uint8_t *places[2] = {malloc(VERTICES * STRIDE), malloc(VERTICES * STRIDE)};
+   p_glGenBuffers(2, buffers);
+   p_glGenQueries(2, queries);
+   p_glUseProgram(prog);
+   for (unsigned sorted = 0; places[0] && places[1] && sorted < 2; ++sorted) {
+      memset(places[sorted], 0xcd, VERTICES * STRIDE);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[0]);
+      p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_STATIC_DRAW);
+      p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1]);
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, VERTICES * STRIDE, places[sorted], GL_STATIC_READ);
+      gs_viewports_begin();
+      p_glBeginQuery(GL_PRIMITIVES_GENERATED, queries[0]);
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, queries[1]);
+      p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS / 2);
+      p_glDrawArrays(GL_POINTS, GS_VIEWPORTS_POINTS / 2, GS_VIEWPORTS_POINTS / 2);
+      p_glEndTransformFeedback();
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      p_glEndQuery(GL_PRIMITIVES_GENERATED);
+      gs_routes_expect("feedback", sorted ? GS_SORTED : GS_PULLED, 2);
+      p_glGetQueryObjectuiv(queries[0], GL_QUERY_RESULT, &generated[sorted]);
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, VERTICES * STRIDE, places[sorted]);
+      p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(uint32_t), &emitted[sorted]);
+      /* A plain draw after it finds the state as it was. */
+      p_glUseProgram(t->prog);
+      p_glDrawArrays(GL_POINTS, 0, 20);
+      p_glUseProgram(prog);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   /* What the points ask for, as gs_viewports_scatter makes them. */
+   unsigned corners = 0, triangles = 0;
+   struct gs_viewports_point points[GS_VIEWPORTS_POINTS];
+   p_glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(points), points);
+   for (unsigned i = 0; i < GS_VIEWPORTS_POINTS; ++i) {
+      const unsigned c = points[i].corners;
+      corners += c == 3 ? 6 : c;
+      triangles += c == 0 || c == 2 ? 0 : 2;
+   }
+   for (unsigned sorted = 0; sorted < 2; ++sorted)
+      CHECK(emitted[sorted] == corners && generated[sorted] == triangles,
+            "gs viewports, feedback, %s: %u corners and %u triangles, wanted %u and %u",
+            sorted ? "sorted" : "pulled", emitted[sorted], generated[sorted], corners, triangles);
+   CHECK(places[0] && places[1] && !memcmp(places[0], places[1], VERTICES * STRIDE),
+         "gs viewports, feedback: other vertices");
+   gs_viewports_same(t, "feedback");
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(2, buffers);
+   free(places[0]);
+   free(places[1]);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A draw too long for one geometry pass. Its second half shows nothing, or its
+ * first, and what the fragment shader stored has to survive that. */
+static void
+gs_viewports_slices(struct gs_viewports *t)
+{
+   enum { COUNT = 16384, SIDE = GS_VIEWPORTS_SIDE };
+   static uint16_t stored[2][GS_VIEWPORTS_TEXELS];
+   const GLuint prog = link_gs_program(
+      "#version 450 core\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=32) out;\n"
+      "flat in int id[]; flat out vec4 tone[8]; uniform int half_shown;\n"
+      "void main() {\n"
+      "  if ((id[0] >= 8192) != (half_shown == 1) || id[0] % 32 != 5) return;\n"
+      "  uvec2 at = uvec2(id[0] * 7, id[0] * 13) >> 5u & 63u;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4((vec2(at) + vec2(i & 1, i >> 1) * 9.0) / 32.0 - 1.0, 0, 1);\n"
+      "    for (int k = 0; k < 8; ++k) tone[k] = vec4(at, k, 63) / 63.0;\n"
+      "    gl_ViewportIndex = id[0] / 32 & 15; EmitVertex();\n"
+      "  }\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone[8]; out vec4 color; layout(rg8, binding=0) uniform image2D marks;\n"
+      "void main() {\n"
+      "  color = vec4(tone[7].xyz, 1) + tone[0] * 0.1;\n"
+      "  ivec2 at = ivec2(gl_FragCoord.xy);\n"
+      "  imageStore(marks, at, max(imageLoad(marks, at), vec4(1, 0.5, 0, 0)));\n"
+      "}\n",
+      "gs viewports, slices");
+   GLuint image, query;
+   p_glGenQueries(1, &query);
+   p_glGenTextures(1, &image);
+   p_glBindTexture(GL_TEXTURE_2D, image);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG8, SIDE, SIDE);
+   p_glBindImageTexture(0, image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG8);
+   p_glUseProgram(prog);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   for (int shown = 0; shown < 2; ++shown) {
+      const char *label = shown ? "the second slice shows" : "the first slice shows";
+      p_glUniform1i(p_glGetUniformLocation(prog, "half_shown"), shown);
+      for (unsigned sorted = 0; sorted < 2; ++sorted) {
+         memset(stored[sorted], 0x37, sizeof(stored[sorted]));
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, GL_RG, GL_UNSIGNED_BYTE, stored[sorted]);
+         gs_viewports_begin();
+         if (sorted)
+            p_glBeginQuery(GL_SAMPLES_PASSED, query);
+         p_glDrawArrays(GL_POINTS, 0, COUNT);
+         if (sorted)
+            p_glEndQuery(GL_SAMPLES_PASSED);
+         gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 1);
+         gs_viewports_read(t->pixels[sorted]);
+         p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_UNSIGNED_BYTE, stored[sorted]);
+      }
+      gs_viewports_same(t, label);
+      unsigned kept = 0, wrong = 0;
+      for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i) {
+         kept += stored[0][i] == 0x3737;
+         wrong += (stored[0][i] == 0x3737) != !t->pixels[0][i];
+      }
+      CHECK(kept && !wrong, "gs viewports, %s: %u stores do not match the pixels, %u kept", label,
+            wrong, kept);
+      CHECK(!memcmp(stored[0], stored[1], sizeof(stored[0])), "gs viewports, %s: other stores", label);
+   }
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &image);
+   p_glDeleteQueries(1, &query);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A polygon mode for each face takes a pass for each. Only a compatibility
+ * context has it, and the primitives have to be triangles already. */
+static void
+gs_viewports_polygon_modes(void)
+{
+   struct gs_viewports *t = gs_viewports_new();
+   if (!t)
+      return;
+   const GLuint prog = gs_viewports_program("triangles", (struct gs_viewports_source){0});
+   p_glUseProgram(prog);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_TRIANGLES, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect("both faces filled", GS_PULLED, 1);
+   p_glPolygonMode(GL_BACK, GL_LINE);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_TRIANGLES, 0, GS_VIEWPORTS_POINTS);
+   /* The pass for the lines never gets here: it makes lines of the triangles
+    * the geometry shader asks for, and the driver declines them. */
+   gs_routes_expect("back faces as lines", "facing split", 1);
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+   gs_viewports_free(t);
+}
+
+static void
+gs_viewports(void)
+{
+   struct gs_viewports *t = gs_viewports_new();
+   if (!t)
+      return;
+   gs_viewports_compare(t, "all viewports");
+   gs_viewports_provoking(t);
+   gs_viewports_rects(t);
+   gs_viewports_scissors(t);
+   gs_viewports_depths(t);
+   gs_viewports_faces(t);
+   gs_viewports_targets(t);
+   gs_viewports_shaders(t);
+   gs_viewports_draws(t);
+   gs_viewports_feedback(t);
+   gs_viewports_slices(t);
+   gs_viewports_free(t);
 }
 
 /* Indices in client memory, which only a compatibility context draws from. */
@@ -13170,6 +14031,8 @@ exercise(const char *label, int api, wink_surface *surface)
       rewritten_flat_indices(true);
       gs_client_indices();
       run_from_gl(43, broadcast_color_targets, "broadcast color");
+      if (offers_shader_images())
+         gs_viewports_polygon_modes();
    }
 
    if (api == WINK_API_OPENGL_CORE) {
@@ -13224,6 +14087,7 @@ exercise(const char *label, int api, wink_surface *surface)
          r11g11b10_image_alias();
          emulated_compute_2d_dispatch();
          gs_routed_strips();
+         gs_viewports();
          gs_chunking_and_oom_guard();
          multimip_image_aliases();
          signed_deref_atomics();

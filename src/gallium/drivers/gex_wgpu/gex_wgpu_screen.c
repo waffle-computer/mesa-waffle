@@ -750,6 +750,14 @@ extern void gex_wgpu_jspi_signal(void);
  * edge's own. There is no single record index to look up there. */
 #define GEX_WGPU_PASSTHROUGH_BINDING \
    (GEX_WGPU_PACKED_IMAGE_DATA_FIRST_BINDING + GEX_WGPU_MAX_SHADER_IMAGES)
+/* The triangle list a routed draw pulls its vertices from, see
+ * gex_wgpu_gs_draw_per_viewport. Such a draw has the number of its viewport
+ * above GEX_WGPU_ROUTE_SHIFT in the vertex index, and the place in the list
+ * below. */
+#define GEX_WGPU_ROUTE_LIST_BINDING (GEX_WGPU_PASSTHROUGH_BINDING + 1)
+#define GEX_WGPU_ROUTE_SHIFT 22
+#define GEX_WGPU_DRAW_ARG_BYTES (4 * sizeof(uint32_t))
+#define GEX_WGPU_ROUTE_GROUP 256
 /* Rounded to four so a slot is a whole uvec4: the block is a *uniform* buffer
  * and WGSL gives a uniform array a 16-byte stride, so it is declared as an
  * array of uvec4 and a word is addressed as [w / 4][w % 4]. Both of those are
@@ -3341,6 +3349,10 @@ struct gex_wgpu_context {
       shader has baked in already. */
    unsigned records_stride;
    struct pipe_resource *gs_indices;
+   /* The arguments of one indirect draw per viewport, and what else such a
+    * draw needs while it is recorded. */
+   struct pipe_resource *gs_draw_args;
+   const struct gex_wgpu_route *route;
    /* Primitives closed per geometry invocation, and the exclusive prefix sum
     * of those -- the two buffers transform feedback out of a geometry shader
     * needs and rasterization does not. */
@@ -3623,6 +3635,8 @@ struct gex_wgpu_shader {
    /* Whether this is a generated passthrough that reads an emulated stage's
       record buffer; see GEX_WGPU_PASSTHROUGH_BINDING. */
    bool reads_passthrough_records;
+   /* And the triangle list; see GEX_WGPU_ROUTE_LIST_BINDING. */
+   bool reads_route_list;
    /* How many of the merged clip/cull array's components are cull distances.
     * Zero for a shader that writes none, which is almost all of them. */
    uint8_t cull_distances;
@@ -4283,6 +4297,12 @@ struct gex_wgpu_gs {
     * buffer as a vertex buffer and passes it straight through, and the vertex
     * element state describing that buffer. */
    struct gex_wgpu_shader *passthrough;
+   /* For drawing once per viewport: the passthrough that picks the triangles
+    * of one viewport, as they are and turned so that the last vertex comes
+    * first, and the pass that finds the viewports in use. Built when a draw
+    * needs them. */
+   struct gex_wgpu_shader *pull[2];
+   WGPUShaderModule mark_module;
 };
 
 /* The tessellation-control shader, lowered to compute.
@@ -16200,6 +16220,10 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          shader->reads_passthrough_records = true;
          continue;
       }
+      if (var->data.binding == GEX_WGPU_ROUTE_LIST_BINDING) {
+         shader->reads_route_list = true;
+         continue;
+      }
       if (var->data.binding >= GEX_WGPU_SSBO_FIRST_BINDING) {
          const unsigned ssbo_slot = var->data.driver_location;
          bool seen = false;
@@ -22793,6 +22817,8 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       }
       if (templ->bind & (PIPE_BIND_STREAM_OUTPUT | PIPE_BIND_SHADER_BUFFER))
          desc.usage |= WGPUBufferUsage_Storage;
+      if (templ->bind & PIPE_BIND_COMMAND_ARGS_BUFFER)
+         desc.usage |= WGPUBufferUsage_Indirect;
       /* A vertex buffer is also read as a storage buffer by the transform
        * feedback compute pass, which has no fixed-function fetch. */
       if (templ->bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_VERTEX_STATE))
@@ -35925,6 +35951,44 @@ gex_wgpu_collect_varyings(nir_shader *nir, nir_variable_mode mode,
    return true;
 }
 
+/* The triangle a vertex of a routed draw belongs to. */
+struct gex_wgpu_pulled {
+   nir_def *mine;     /* whether it goes to the viewport this draw is for */
+   nir_def *vertex;   /* and the record of this corner */
+};
+
+/* `turn` is how far each triangle is turned. The viewport is still that of
+ * the vertex the geometry shader emitted first, as in
+ * gex_wgpu_gs_route_viewports. */
+static struct gex_wgpu_pulled
+gex_wgpu_pull_vertex(nir_builder *b, const struct gex_wgpu_gs *gs,
+                     unsigned turn)
+{
+   nir_variable *list = gex_wgpu_word_block(b->shader, "gex_route_list",
+                                            GEX_WGPU_ROUTE_LIST_BINDING, 1, true);
+   list->data.descriptor_set = 1;
+   nir_deref_instr *words = gex_wgpu_block_words(b, list);
+#define GEX_LIST(at) nir_load_deref(b, nir_build_deref_array(b, words, at))
+   /* The binding is as long as the list. */
+   nir_def *runs = nir_udiv_imm(b, nir_deref_buffer_array_length(b, 32, &words->def),
+                                gex_wgpu_gs_index_words(gs, 1));
+   nir_def *routes = nir_imul_imm(b, runs, gs->max_output_prims * gs->indices_per_prim *
+                                           gs->streams);
+   nir_def *id = nir_load_vertex_id(b);
+   nir_def *at = nir_iand_imm(b, id, BITFIELD_MASK(GEX_WGPU_ROUTE_SHIFT));
+   nir_def *corner = nir_umod_imm(b, at, 3);
+   nir_def *triangle = nir_isub(b, at, corner);
+   nir_def *first = GEX_LIST(triangle);
+   nir_def *route = GEX_LIST(nir_iadd(b, routes, nir_imul_imm(b, first, gex_wgpu_gs_route_words(gs))));
+   nir_def *viewport = nir_umin(b, route, nir_imm_int(b, GEX_WGPU_MAX_VIEWPORTS - 1));
+   struct gex_wgpu_pulled pulled;
+   pulled.mine = nir_iand(b, nir_ult(b, first, nir_imul_imm(b, runs, gs->max_vertices)),
+                          nir_ieq(b, viewport, nir_ushr_imm(b, id, GEX_WGPU_ROUTE_SHIFT)));
+   pulled.vertex = GEX_LIST(nir_iadd(b, triangle, nir_umod_imm(b, nir_iadd_imm(b, corner, turn), 3)));
+#undef GEX_LIST
+   return pulled;
+}
+
 /* The rasterization half: a vertex shader that reads the geometry shader's
  * output buffer and passes it straight through.
  *
@@ -35932,11 +35996,16 @@ gex_wgpu_collect_varyings(nir_shader *nir, nir_variable_mode mode,
  * gl_VertexID is what the emulated stages use, for the three reasons at
  * GEX_WGPU_PASSTHROUGH_BINDING. One vec4 vertex attribute per varying is
  * what the flat-unfilled replay uses, because its two buffers over one
- * capture have no single record index; see gex_wgpu_flat_replay_get. */
+ * capture have no single record index; see gex_wgpu_flat_replay_get.
+ *
+ * With `pull`, the storage form of a draw that is recorded once per viewport.
+ * It finds its record through the triangle list, `turn` corners further, and
+ * puts the triangles of other viewports outside the clip volume. */
 static nir_shader *
 gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
                             const struct gex_wgpu_varying_layout *outputs,
-                            uint32_t skip, bool storage)
+                            uint32_t skip, bool storage,
+                            const struct gex_wgpu_gs *pull, unsigned turn)
 {
    /* Built with this driver's own compiler options rather than none. A shader
     * created with NULL options has `nir->options` null, and NIR dereferences
@@ -35968,6 +36037,21 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
    for (unsigned i = 0; i < outputs->count; ++i)
       if (outputs->location[i] == VARYING_SLOT_CLIP_DIST1 && !(skip & (1u << i)))
          clip1_slot = (int)i;
+   /* The layer each primitive was routed to, for a fragment shader that
+    * reads gl_Layer (gex_wgpu_lower_fs_layer_input). The builtin slot is
+    * among those skipped -- WGSL has no layer output either -- so it goes out
+    * at that generic location instead, unless an output of the shader's own
+    * is already there. */
+   int layer_slot = -1;
+   bool layer_location_taken = false;
+   for (unsigned i = 0; i < outputs->count; ++i) {
+      if (outputs->location[i] == VARYING_SLOT_LAYER)
+         layer_slot = (int)i;
+      if (outputs->location[i] == GEX_WGPU_LAYER_VARYING)
+         layer_location_taken = true;
+   }
+   if (layer_location_taken)
+      layer_slot = -1;
 
    /* Which *vertex element* feeds each forwarded slot.
     *
@@ -35998,8 +36082,7 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          element_of[i] = (skip & (1u << i)) ? ~0u : next++;
    }
 
-   /* The storage form's two shared values: the block every slot reads from,
-    * and the byte at which this vertex's record starts.
+   /* The storage form's values: this vertex's record.
     *
     * gl_VertexID rather than a sequence number, because the rasterizing draw
     * is indexed and WebGPU hands an indexed draw the index *value* there --
@@ -36008,11 +36091,10 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
     * expansion rewrites this intrinsic to the instance index and the lookup
     * follows it unchanged, which is how points keep their records after
     * every vertex buffer has been rebound per-instance. */
-   nir_variable *records = NULL;
-   nir_def *record_byte = NULL;
+   nir_def *record[GEX_WGPU_MAX_VARYINGS] = {0};
    if (storage) {
-      records = gex_wgpu_word_block(b.shader, "gex_passthrough_records",
-                                    GEX_WGPU_PASSTHROUGH_BINDING, 0, true);
+      nir_variable *records = gex_wgpu_word_block(
+         b.shader, "gex_passthrough_records", GEX_WGPU_PASSTHROUGH_BINDING, 0, true);
       /* Set one, which is the vertex stage's group. gex_wgpu_word_block
        * leaves it at zero and the storage-block pass that would have
        * assigned it now skips the driver's own blocks, so this is the only
@@ -36026,8 +36108,32 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
        * geometry_shader's 136 cases with it. The draw-parameter block sets
        * the same field for the same reason. */
       records->data.descriptor_set = 1;
-      record_byte = nir_imul_imm(&b, nir_load_vertex_id(&b),
-                                 gex_wgpu_varying_stride(outputs));
+      struct gex_wgpu_pulled pulled = {0};
+      nir_def *nothing = NULL, *outside = NULL;
+      if (pull) {
+         pulled = gex_wgpu_pull_vertex(&b, pull, turn);
+         nothing = nir_imm_ivec4(&b, 0, 0, 0, 0);
+         outside = nir_imm_vec4(&b, -2.0f, -2.0f, 0.0f, 1.0f);
+         nir_push_if(&b, pulled.mine);
+      }
+      nir_def *record_byte =
+         nir_imul_imm(&b, pull ? pulled.vertex : nir_load_vertex_id(&b),
+                      gex_wgpu_varying_stride(outputs));
+      /* A slot keeps its place in the record whether or not it is
+       * forwarded, so the offset is the slot number and not a compacted
+       * one -- which is the whole reason the storage form needs no
+       * element_of[] mapping. */
+      for (unsigned i = 0; i < outputs->count; ++i)
+         if (!(skip & (1u << i)) || (int)i == layer_slot)
+            record[i] = gex_wgpu_load_varying(
+               &b, records, nir_iadd_imm(&b, record_byte, i * 16), 4);
+      if (pull) {
+         nir_pop_if(&b, NULL);
+         for (unsigned i = 0; i < outputs->count; ++i)
+            if (record[i])
+               record[i] = nir_if_phi(&b, record[i],
+                                      outputs->location[i] == VARYING_SLOT_POS ? outside : nothing);
+      }
    }
 
    for (unsigned i = 0; i < outputs->count; ++i) {
@@ -36092,15 +36198,7 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          out->data.interpolation = base != GEX_WGPU_VARYING_FLOAT
                                       ? INTERP_MODE_FLAT
                                       : outputs->interpolation[i];
-      /* A slot keeps its place in the record whether or not it is
-       * forwarded, so the offset is the slot number and not a compacted
-       * one -- which is the whole reason the storage form needs no
-       * element_of[] mapping. */
-      nir_def *value =
-         storage ? gex_wgpu_load_varying(&b, records,
-                                         nir_iadd_imm(&b, record_byte, i * 16),
-                                         4)
-                 : nir_load_var(&b, in);
+      nir_def *value = storage ? record[i] : nir_load_var(&b, in);
       if (is_clip) {
          out->data.compact = 1;
          for (unsigned c = 0; c < 4; ++c)
@@ -36113,12 +36211,8 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          if (clip1_slot >= 0) {
             char upper[24];
             snprintf(upper, sizeof(upper), "gex_gs_varying%d", clip1_slot);
-            nir_def *hi;
-            if (storage) {
-               hi = gex_wgpu_load_varying(
-                  &b, records,
-                  nir_iadd_imm(&b, record_byte, clip1_slot * 16), 4);
-            } else {
+            nir_def *hi = record[clip1_slot];
+            if (!storage) {
                nir_variable *in_hi = nir_variable_create(
                   b.shader, nir_var_shader_in, glsl_vec4_type(), upper);
                in_hi->data.location = VERT_ATTRIB_GENERIC0 + clip1_slot;
@@ -36135,25 +36229,9 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          nir_store_var(&b, out, value, 0xf);
       }
    }
-   /* The layer each primitive was routed to, for a fragment shader that
-    * reads gl_Layer (gex_wgpu_lower_fs_layer_input). The builtin slot is
-    * skipped above -- WGSL has no layer output either -- so it goes out at
-    * that generic location instead, unless an output of the shader's own is
-    * already there. */
-   int layer_slot = -1;
-   bool layer_location_taken = false;
-   for (unsigned i = 0; i < outputs->count; ++i) {
-      if (outputs->location[i] == VARYING_SLOT_LAYER)
-         layer_slot = (int)i;
-      if (outputs->location[i] == GEX_WGPU_LAYER_VARYING)
-         layer_location_taken = true;
-   }
-   if (layer_slot >= 0 && !layer_location_taken) {
-      nir_def *value;
-      if (storage) {
-         value = gex_wgpu_load_varying(
-            &b, records, nir_iadd_imm(&b, record_byte, layer_slot * 16), 4);
-      } else {
+   if (layer_slot >= 0) {
+      nir_def *value = record[layer_slot];
+      if (!storage) {
          nir_variable *in = nir_variable_create(
             b.shader, nir_var_shader_in, glsl_vec4_type(), "gex_gs_layer_in");
          in->data.location = VERT_ATTRIB_GENERIC0 + layer_slot;
@@ -36689,7 +36767,7 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
    state.type = PIPE_SHADER_IR_NIR;
    state.ir.nir = lerp
       ? gex_wgpu_clip_replay_nir(&ctx->base, layout, flat_mask)
-      : gex_wgpu_gs_passthrough_nir(&ctx->base, layout, 0, false);
+      : gex_wgpu_gs_passthrough_nir(&ctx->base, layout, 0, false, NULL, 0);
    state.report_compile_error = true;
    replay->shader = state.ir.nir
       ? gex_wgpu_create_shader_state(&ctx->base, &state, MESA_SHADER_VERTEX)
@@ -38360,7 +38438,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
    tes->nir = nir;
    struct pipe_shader_state passthrough_state = {0};
    passthrough_state.type = PIPE_SHADER_IR_NIR;
-   passthrough_state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &tes->outputs, 0, true);
+   passthrough_state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &tes->outputs, 0, true, NULL, 0);
    /* The same inheritance the geometry passthrough needs; see the note there.
     * When tessellation is bound its evaluation stage is the last one before
     * the rasterizer, so its distances are the ones GL culls on. */
@@ -38471,6 +38549,38 @@ gex_wgpu_delete_tes_state(struct pipe_context *pipe, void *state)
       wgpuShaderModuleRelease(tes->xfb_module);
    free(tes->xfb);
    FREE(tes);
+}
+
+/* The rasterization half as a shader object, see gex_wgpu_gs_passthrough_nir. */
+static struct gex_wgpu_shader *
+gex_wgpu_gs_passthrough_create(struct pipe_context *pipe, const struct gex_wgpu_gs *gs,
+                               const struct gex_wgpu_gs *pull, unsigned turn)
+{
+   struct pipe_shader_state state = {0};
+   state.type = PIPE_SHADER_IR_NIR;
+   state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &gs->outputs, gs->passthrough_skip,
+                                              true, pull, turn);
+   /* The passthrough inherits the emulated stage's clip/cull split, or the
+    * cull filter never runs at all.
+    *
+    * gl_CullDistance is served in two halves -- the shader keeps the real
+    * distances, and gex_wgpu_cull_distance_filter reads them back and rebuilds
+    * the index list from the primitives that survive. The draw path gates that
+    * on `ctx->vs->cull_distances`, and the draw that rasterizes this stage's
+    * output comes back through it with *this* generated shader bound, whose
+    * own info says zero however many distances the stage produced.
+    *
+    * GEX_WGPU_CULL_TRACE prints a whole trace for the same test without the
+    * extra stage and nothing whatever with it, which is what located this. */
+   state.ir.nir->info.clip_distance_array_size =
+      gs->nir->info.clip_distance_array_size;
+   state.ir.nir->info.cull_distance_array_size =
+      gs->nir->info.cull_distance_array_size;
+   state.report_compile_error = true;
+   struct gex_wgpu_shader *shader =
+      gex_wgpu_create_shader_state(pipe, &state, MESA_SHADER_VERTEX);
+   free(state.error_message);
+   return shader;
 }
 
 static void *
@@ -38784,30 +38894,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
    gs->module = (gs->integer_sampled_slots || gs->textures.buftex_count)
       ? NULL : gex_wgpu_gs_build_module(pipe, gs, NULL);
 
-   struct pipe_shader_state passthrough_state = {0};
-   passthrough_state.type = PIPE_SHADER_IR_NIR;
-   passthrough_state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &gs->outputs,
-                                                 gs->passthrough_skip, true);
-   /* The passthrough inherits the emulated stage's clip/cull split, or the
-    * cull filter never runs at all.
-    *
-    * gl_CullDistance is served in two halves -- the shader keeps the real
-    * distances, and gex_wgpu_cull_distance_filter reads them back and rebuilds
-    * the index list from the primitives that survive. The draw path gates that
-    * on `ctx->vs->cull_distances`, and the draw that rasterizes this stage's
-    * output comes back through it with *this* generated shader bound, whose
-    * own info says zero however many distances the stage produced.
-    *
-    * GEX_WGPU_CULL_TRACE prints a whole trace for the same test without the
-    * extra stage and nothing whatever with it, which is what located this. */
-   passthrough_state.ir.nir->info.clip_distance_array_size =
-      nir->info.clip_distance_array_size;
-   passthrough_state.ir.nir->info.cull_distance_array_size =
-      nir->info.cull_distance_array_size;
-   passthrough_state.report_compile_error = true;
-   gs->passthrough = gex_wgpu_create_shader_state(pipe, &passthrough_state,
-                                                  MESA_SHADER_VERTEX);
-   free(passthrough_state.error_message);
+   gs->passthrough = gex_wgpu_gs_passthrough_create(pipe, gs, NULL, 0);
 
    /* A NULL base module is expected for a shader whose only modules are
     * variants -- integer sampling or a buffer texture, both of which bake in
@@ -38864,6 +38951,11 @@ gex_wgpu_delete_gs_state(struct pipe_context *pipe, void *state)
    free(gs->xfb);
    if (gs->passthrough)
       gex_wgpu_delete_shader_state(pipe, gs->passthrough);
+   for (unsigned i = 0; i < ARRAY_SIZE(gs->pull); ++i)
+      if (gs->pull[i])
+         gex_wgpu_delete_shader_state(pipe, gs->pull[i]);
+   if (gs->mark_module)
+      wgpuShaderModuleRelease(gs->mark_module);
    if (gs->nir)
       ralloc_free(gs->nir);
    FREE(gs);
@@ -40938,6 +41030,282 @@ give_up:
    return false;
 }
 
+/* Whether any of a shader's inputs is flat-interpolated, which is what makes
+ * the provoking vertex observable. */
+static bool
+gex_wgpu_shader_has_flat_varying(const struct gex_wgpu_shader *shader)
+{
+   for (unsigned i = 0; i < GEX_WGPU_MAX_VARYING_LOCATIONS; ++i)
+      if ((shader->varying_interp_mask & BITFIELD64_BIT(i)) &&
+          shader->varying_interp[i] == INTERP_MODE_FLAT)
+         return true;
+   return false;
+}
+
+/* Whether a draw of `mode` has its primitives turned so that GL's provoking
+ * vertex comes first, which is the one WGSL's flat interpolation takes.
+ *
+ * Points are excluded, and not only to save the work: a point primitive has
+ * one vertex, so its first vertex *is* its provoking one and the rewrite
+ * cannot change any flat varying's value. What it can do is turn a non-indexed
+ * draw into an indexed one, which the wide-point expansion then has to refuse
+ * -- so a program whose fragment shader happens to have a flat varying would
+ * silently lose its wide points.
+ *
+ * An unfilled polygon is excluded, and this is the *order* of the two
+ * rewrites rather than a saving.
+ *
+ * This one rotates each primitive so GL's provoking vertex comes first,
+ * which is only sound while the primitive is still a polygon. Run before
+ * the unfilled rewrite it did two things wrong at once: the rotated ring
+ * no longer starts where GL's does, so the edge list's per-polygon
+ * provoking vertex moved; and for a quad the rotation goes through
+ * u_index_translator, which emits *triangles*, so the wireframe gained
+ * the diagonal that glPolygonMode is documented not to draw. Both were
+ * visible as soon as a flat quad was drawn unfilled.
+ *
+ * The unfilled rewrite serves the provoking convention itself -- see
+ * gex_wgpu_flat_unfilled_draw, which has to, because no index order can
+ * express it -- so skipping it here loses nothing. */
+static bool
+gex_wgpu_turns_to_provoking(const struct gex_wgpu_context *ctx, enum mesa_prim mode)
+{
+   /* GEX_WGPU_NO_PROVOKING=1 turns the rewrite off, which is how its cost was
+    * measured against a run that needs it. */
+   static int no_pv = -1;
+   if (no_pv < 0)
+      no_pv = GEX_GETENV_ONCE("GEX_WGPU_NO_PROVOKING") ? 1 : 0;
+   const enum mesa_prim reduced = u_reduced_prim(mode);
+   if (no_pv || !ctx->fs || !ctx->rasterizer || ctx->rasterizer->flatshade_first ||
+       reduced == MESA_PRIM_POINTS ||
+       (reduced == MESA_PRIM_TRIANGLES &&
+        ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL))
+      return false;
+   return gex_wgpu_shader_has_flat_varying(ctx->fs);
+}
+
+/* A GL viewport in WebGPU's terms. */
+struct gex_wgpu_window {
+   /* What to set: x, y, width, height and the depth range. */
+   float rect[6];
+   /* What the vertex shader does instead, when `folded`: scale and translate
+    * x and y, and scale z. Identity, so a fold that only wants the depth half
+    * leaves x and y alone. */
+   float fold[6];
+   bool folded;
+   bool flipped;
+};
+
+/* False when the viewport covers no pixels. Without a viewport, the whole
+ * framebuffer.
+ *
+ * This and gex_wgpu_scissor_rect add ms_tile_x, and nothing else in the driver
+ * has to know: a tiled multisampled array puts layer l at x + l * width of one
+ * wide texture, so everything the pass draws moves with it. */
+static bool
+gex_wgpu_viewport_window(const struct gex_wgpu_context *ctx,
+                         const struct pipe_viewport_state *viewport,
+                         struct gex_wgpu_window *window)
+{
+   *window = (struct gex_wgpu_window){
+      .rect = {(float)ctx->ms_tile_x, 0.0f, ctx->fb_width, ctx->fb_height, 0.0f, 1.0f},
+      .fold = {1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f},
+   };
+   if (!viewport)
+      return true;
+   const float sx = viewport->scale[0];
+   const float sy = viewport->scale[1];
+   const float sz = viewport->scale[2];
+   const float x = viewport->translate[0] - sx;
+   const float y = viewport->translate[1] - fabsf(sy);
+   const float width = 2.0f * sx;
+   const float height = 2.0f * fabsf(sy);
+   /* Gallium's depth transform is z * scale + translate, over the clip
+    * volume's z: [-1, 1], or [0, 1] when the rasterizer says clip_halfz
+    * (D3D, glClipControl's GL_ZERO_TO_ONE), whose range is then
+    * translate .. translate + scale. */
+   const bool halfz = ctx->rasterizer && ctx->rasterizer->clip_halfz;
+   float min_depth = halfz ? viewport->translate[2] : viewport->translate[2] - sz;
+   float max_depth = viewport->translate[2] + sz;
+   window->flipped = sy > 0.0f;
+   /* WebGPU takes a depth range inside [0, 1]. glDepthRange clamps to that
+    * already, so a viewport outside it never came from an application:
+    * Mesa's internal helpers set the conventional full-range transform
+    * -- u_blitter uses scale 1, translate 0 -- because the range only
+    * matters to a draw that writes depth, and theirs do not. Clamping is
+    * what every other driver's viewport setup does with it. */
+   if (min_depth < 0.0f || max_depth > 1.0f) {
+      static bool said;
+      if (!said) {
+         said = true;
+         log_dbg("clamping viewport depth %.3f..%.3f into "
+                 "[0, 1]\n", min_depth, max_depth);
+      }
+      min_depth = CLAMP(min_depth, 0.0f, 1.0f);
+      max_depth = CLAMP(max_depth, 0.0f, 1.0f);
+   }
+   window->rect[0] = x + (float)ctx->ms_tile_x;
+   window->rect[1] = y;
+   window->rect[2] = width;
+   window->rect[3] = height;
+   /* Ahead of the clipping fold, not inside it: a viewport with no area
+    * that happens to sit *within* the framebuffer never reached this and
+    * went to setViewport instead. Nothing can be drawn through a rectangle
+    * covering no pixels, which is exactly what GL means by it. */
+   if (width <= 0.0f || height <= 0.0f || ctx->fb_width == 0 || ctx->fb_height == 0)
+      return false;
+   /* GL allows a viewport that reaches outside the framebuffer and simply
+    * clips; WebGPU's setViewport requires the rectangle to be inside the
+    * attachment, and passing one that is not is a validation error, which
+    * poisons the device. The transform is affine, so it is folded into
+    * gl_Position instead and WebGPU is given the whole framebuffer --
+    * which is what a driver on a clipped-viewport API does. */
+   if (x < 0.0f || y < 0.0f || x + width > ctx->fb_width || y + height > ctx->fb_height) {
+      const float full_width = (float)ctx->fb_width;
+      const float full_height = (float)ctx->fb_height;
+      window->fold[0] = width / full_width;
+      window->fold[1] = height / full_height;
+      window->fold[2] = (2.0f * x + width) / full_width - 1.0f;
+      window->fold[3] = (2.0f * y + height) / full_height - 1.0f;
+      window->folded = true;
+      window->rect[0] = (float)ctx->ms_tile_x;
+      window->rect[1] = 0.0f;
+      window->rect[2] = full_width;
+      window->rect[3] = full_height;
+   }
+   /* An inverted depth range -- glDepthRange(n, f) with n > f -- which
+    * WebGPU's viewport cannot take: it requires minDepth <= maxDepth.
+    * This used to decline the draw, and that is a poor trade, because an
+    * inverted range is how reverse-Z is spelled and modern renderers use
+    * it as a matter of course.
+    *
+    * The range is sorted for the viewport and clip z negated in the vertex
+    * shader, which is exactly equivalent; see the depth half of
+    * gex_wgpu_lower_viewport_transform for why. */
+   if (min_depth > max_depth) {
+      const float sorted_min = max_depth;
+      max_depth = min_depth;
+      min_depth = sorted_min;
+      window->fold[4] = -1.0f;
+      window->folded = true;
+      if (GEX_GETENV_ONCE("GEX_WGPU_DEPTH_LOG"))
+         log_dbg("gex-depth: inverted range folded, viewport now "
+                 "%.3f..%.3f with clip z negated\n", min_depth, max_depth);
+   }
+   window->rect[4] = min_depth;
+   window->rect[5] = max_depth;
+   return true;
+}
+
+/* The rectangle a draw may touch: the scissor, or with the test disabled what
+ * the framebuffer covers. That is the tile, not the whole attachment: for a
+ * tiled multisampled array it is one layer's slice of a wider texture. False
+ * when nothing is left.
+ *
+ * There is no scissor_set check, and deliberately no refusal either.
+ *
+ * st's update_scissor pushes a rectangle only when the one it computes
+ * differs from its own cache, and that cache is zero-initialised -- so an
+ * all-zero (empty) scissor is indistinguishable from one never sent, and
+ * set_scissor_states is simply not called for it. "Enabled and never
+ * pushed" therefore means an *empty* box, not GL's default whole-window
+ * one: an application that enables the test without ever calling glScissor
+ * gets the window dimensions from Mesa, which differ from the zero cache
+ * and are pushed normally.
+ *
+ * ctx->scissor is zero-initialised to match, so an empty box skips the
+ * draw, which is the right answer. Refusing here failed the
+ * context, and treating it as no-scissoring drew the whole framebuffer --
+ * gl44-conditional-render-probe scissors to nothing to make an occlusion
+ * query count zero samples, and got 64. */
+static bool
+gex_wgpu_scissor_rect(const struct gex_wgpu_context *ctx,
+                      const struct pipe_scissor_state *scissor, uint32_t rect[4])
+{
+   rect[0] = ctx->ms_tile_x;
+   rect[1] = 0;
+   rect[2] = ctx->fb_width;
+   rect[3] = ctx->fb_height;
+   if (!ctx->rasterizer || !ctx->rasterizer->scissor)
+      return true;
+   const uint32_t minx = MIN2(scissor->minx, ctx->fb_width);
+   const uint32_t miny = MIN2(scissor->miny, ctx->fb_height);
+   const uint32_t maxx = MIN2(scissor->maxx, ctx->fb_width);
+   const uint32_t maxy = MIN2(scissor->maxy, ctx->fb_height);
+   if (maxx <= minx || maxy <= miny)
+      return false;
+   rect[0] += minx;
+   rect[1] = miny;
+   rect[2] = maxx - minx;
+   rect[3] = maxy - miny;
+   return true;
+}
+
+/* These two return whether the open pass needed the call. */
+static bool
+gex_wgpu_emit_viewport(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
+                       const float rect[6])
+{
+   if (memcmp(ctx->emitted.viewport, rect, sizeof(ctx->emitted.viewport)) == 0)
+      return false;
+   wgpuRenderPassEncoderSetViewport(pass, rect[0], rect[1], rect[2], rect[3],
+                                    rect[4], rect[5]);
+   memcpy(ctx->emitted.viewport, rect, sizeof(ctx->emitted.viewport));
+   return true;
+}
+
+static bool
+gex_wgpu_emit_scissor(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
+                      const uint32_t rect[4])
+{
+   if (ctx->emitted.scissor_set &&
+       memcmp(ctx->emitted.scissor, rect, sizeof(ctx->emitted.scissor)) == 0)
+      return false;
+   wgpuRenderPassEncoderSetScissorRect(pass, rect[0], rect[1], rect[2], rect[3]);
+   memcpy(ctx->emitted.scissor, rect, sizeof(ctx->emitted.scissor));
+   ctx->emitted.scissor_set = true;
+   return true;
+}
+
+/* What every draw uses, slot zero of the viewports and scissors. */
+struct gex_wgpu_viewport_saved {
+   struct pipe_viewport_state viewport;
+   struct pipe_scissor_state scissor;
+   bool viewport_set, scissor_set;
+};
+
+static struct gex_wgpu_viewport_saved
+gex_wgpu_save_viewport(const struct gex_wgpu_context *ctx)
+{
+   return (struct gex_wgpu_viewport_saved){ctx->viewport, ctx->scissor,
+                                           ctx->viewport_set, ctx->scissor_set};
+}
+
+static void
+gex_wgpu_restore_viewport(struct gex_wgpu_context *ctx,
+                          const struct gex_wgpu_viewport_saved *saved)
+{
+   ctx->viewport = saved->viewport;
+   ctx->scissor = saved->scissor;
+   ctx->viewport_set = saved->viewport_set;
+   ctx->scissor_set = saved->scissor_set;
+}
+
+/* Puts another slot there. GL applies the viewport's own scissor box to a
+ * routed primitive, so the scissor array is indexed the same way. */
+static void
+gex_wgpu_use_viewport(struct gex_wgpu_context *ctx, unsigned v)
+{
+   if (ctx->viewport_slots_set & (1u << v)) {
+      ctx->viewport = ctx->viewports[v];
+      ctx->viewport_set = true;
+   }
+   if (ctx->scissor_slots_set & (1u << v)) {
+      ctx->scissor = ctx->scissors[v];
+      ctx->scissor_set = true;
+   }
+}
+
 /* Sort the geometry shader's output triangles by the viewport each one asked
  * for, and draw them in runs.
  *
@@ -41063,10 +41431,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
 
    /* One draw per viewport that got any triangles, with that viewport
     * installed for the length of it. */
-   const struct pipe_viewport_state saved = ctx->viewport;
-   const bool saved_set = ctx->viewport_set;
-   const struct pipe_scissor_state saved_scissor = ctx->scissor;
-   const bool saved_scissor_set = ctx->scissor_set;
+   const struct gex_wgpu_viewport_saved saved = gex_wgpu_save_viewport(ctx);
    unsigned saved_colors[GEX_WGPU_MAX_COLOR_TARGETS];
    for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
       saved_colors[i] = ctx->color_layers[i];
@@ -41081,21 +41446,12 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
       while (end < key_count && keys[end].viewport == v &&
              keys[end].layer == layer)
          ++end;
-      if (ctx->viewport_slots_set & (1u << v)) {
-         ctx->viewport = ctx->viewports[v];
-         ctx->viewport_set = true;
-      }
+      gex_wgpu_use_viewport(ctx, v);
       if (route_layers) {
          for (unsigned i = 0; i < ctx->color_count; ++i)
             ctx->color_layers[i] = saved_colors[i] + layer;
          ctx->depth_layer = saved_depth_layer + layer;
          gex_wgpu_update_ms_tile_x(ctx);
-      }
-      /* The scissor array is indexed the same way, and GL applies the
-       * viewport's own scissor box to a routed primitive. */
-      if (ctx->scissor_slots_set & (1u << v)) {
-         ctx->scissor = ctx->scissors[v];
-         ctx->scissor_set = true;
       }
       if (getenv("GEX_WGPU_VPROUTE_LOG"))
          log_dbg("gex-vp: v=%u tris=%u vp_set=%d sc_set=%d "
@@ -41109,10 +41465,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
       piece.count = (end - run) * 3;
       gex_wgpu_draw_vbo(&ctx->base, raster, drawid_offset, NULL, &piece, 1);
       ++passes;
-      ctx->viewport = saved;
-      ctx->viewport_set = saved_set;
-      ctx->scissor = saved_scissor;
-      ctx->scissor_set = saved_scissor_set;
+      gex_wgpu_restore_viewport(ctx, &saved);
       if (route_layers) {
          for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
             ctx->color_layers[i] = saved_colors[i];
@@ -42939,6 +43292,325 @@ gex_wgpu_gs_write_point_sentinel(struct gex_wgpu_context *ctx,
    wgpuQueueWriteBuffer(screen->queue, verts->buffer, 0, sentinel, gs_stride);
 }
 
+/* How the triangles of a geometry shader that writes gl_ViewportIndex reach
+ * their viewports: the vertex shader picks them out of the list, once per
+ * viewport, or the CPU reads the list back and sorts it, for one of these
+ * reasons. */
+enum gex_wgpu_route_choice {
+   GEX_WGPU_ROUTE_PULLED,
+   GEX_WGPU_ROUTE_UNRESOLVED,        /* not through the multi-draw, indirect and restart splits */
+   GEX_WGPU_ROUTE_FACING_SPLIT,      /* one of two passes with a polygon mode each */
+   GEX_WGPU_ROUTE_CULL_DISTANCE,     /* the CPU culls the list */
+   GEX_WGPU_ROUTE_LAYERS,            /* the sort takes the layer along */
+   GEX_WGPU_ROUTE_DISCARD,
+   GEX_WGPU_ROUTE_UNFILLED,          /* the CPU makes lines or points of the list */
+   GEX_WGPU_ROUTE_CULLED,            /* both faces */
+   GEX_WGPU_ROUTE_STENCIL_FACES,     /* drawn once for each face */
+   GEX_WGPU_ROUTE_NO_FRAGMENT_SHADER,
+   GEX_WGPU_ROUTE_PRIMITIVE_ID,      /* counted in the order of the list */
+   GEX_WGPU_ROUTE_EARLY_TESTS,       /* a copy of the depth before each draw */
+   GEX_WGPU_ROUTE_LOGIC_OP,          /* a copy of the target before each draw */
+   GEX_WGPU_ROUTE_FETCH,             /* the same */
+   GEX_WGPU_ROUTE_SAMPLED_TARGET,    /* the same */
+   GEX_WGPU_ROUTE_SCRATCH,           /* see gex_wgpu_draws_through_scratch */
+   GEX_WGPU_ROUTE_OCCLUSION,         /* a query takes a render pass per draw */
+   GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE,  /* the vertex shader folds in one viewport */
+   GEX_WGPU_ROUTE_DEPTH_REVERSED,    /* the same */
+   GEX_WGPU_ROUTE_MIXED_FLIPS,       /* the same */
+   GEX_WGPU_ROUTE_LENGTH,            /* the list has too many entries */
+   GEX_WGPU_ROUTE_LIMITS,            /* the device takes too few */
+   GEX_WGPU_ROUTE_OBJECTS,           /* a buffer or shader could not be made */
+   GEX_WGPU_ROUTE_MARK,              /* the dispatch was refused; counts slices */
+};
+
+/* How often each happened, for the smoke test and the draw census. */
+struct gex_wgpu_route_count {
+   const char *name;
+   uint64_t draws;
+} gex_wgpu_routes[] = {
+   [GEX_WGPU_ROUTE_PULLED] = {"pulled", 0},
+   [GEX_WGPU_ROUTE_UNRESOLVED] = {"unresolved", 0},
+   [GEX_WGPU_ROUTE_FACING_SPLIT] = {"facing split", 0},
+   [GEX_WGPU_ROUTE_CULL_DISTANCE] = {"cull distance", 0},
+   [GEX_WGPU_ROUTE_LAYERS] = {"layers", 0},
+   [GEX_WGPU_ROUTE_DISCARD] = {"discard", 0},
+   [GEX_WGPU_ROUTE_UNFILLED] = {"unfilled", 0},
+   [GEX_WGPU_ROUTE_CULLED] = {"culled", 0},
+   [GEX_WGPU_ROUTE_STENCIL_FACES] = {"stencil faces", 0},
+   [GEX_WGPU_ROUTE_NO_FRAGMENT_SHADER] = {"no fragment shader", 0},
+   [GEX_WGPU_ROUTE_PRIMITIVE_ID] = {"primitive id", 0},
+   [GEX_WGPU_ROUTE_EARLY_TESTS] = {"early tests", 0},
+   [GEX_WGPU_ROUTE_LOGIC_OP] = {"logic op", 0},
+   [GEX_WGPU_ROUTE_FETCH] = {"fetch", 0},
+   [GEX_WGPU_ROUTE_SAMPLED_TARGET] = {"sampled target", 0},
+   [GEX_WGPU_ROUTE_SCRATCH] = {"scratch", 0},
+   [GEX_WGPU_ROUTE_OCCLUSION] = {"occlusion", 0},
+   [GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE] = {"viewport outside", 0},
+   [GEX_WGPU_ROUTE_DEPTH_REVERSED] = {"depth reversed", 0},
+   [GEX_WGPU_ROUTE_MIXED_FLIPS] = {"mixed flips", 0},
+   [GEX_WGPU_ROUTE_LENGTH] = {"length", 0},
+   [GEX_WGPU_ROUTE_LIMITS] = {"limits", 0},
+   [GEX_WGPU_ROUTE_OBJECTS] = {"objects", 0},
+   [GEX_WGPU_ROUTE_MARK] = {"mark", 0},
+   {NULL, 0},
+};
+
+/* A draw that is recorded once per viewport. */
+struct gex_wgpu_route {
+   /* The viewports that show anything. */
+   struct gex_wgpu_route_slot {
+      unsigned viewport;
+      float window[6];
+      uint32_t scissor[4];
+   } slots[GEX_WGPU_MAX_VIEWPORTS];
+   unsigned count;
+   struct gex_wgpu_shader *vs;
+   /* This slice's list. The buffer may be longer. */
+   uint64_t list_bytes;
+};
+
+/* The parts of the list as in gex_wgpu_pull_vertex. */
+static WGPUShaderModule
+gex_wgpu_gs_mark_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
+{
+   if (gs->mark_module)
+      return gs->mark_module;
+   char code[2048];
+   const unsigned entries = gs->max_output_prims * gs->indices_per_prim;
+   snprintf(code, sizeof(code),
+      "@group(0) @binding(0) var<storage, read> list: array<u32>;\n"
+      "@group(0) @binding(1) var<storage, read_write> args: array<atomic<u32>>;\n"
+      "var<workgroup> used: atomic<u32>;\n"
+      "@compute @workgroup_size(%u)\n"
+      "fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {\n"
+      "  let runs = arrayLength(&list) / %uu;\n"
+      "  let entries = runs * %uu;\n"
+      "  let at = 3u * (%uu * (group.x + group.y * groups.x) + local);\n"
+      "  if (at < entries && list[at] < runs * %uu && (list[at] != list[at + 1u] || list[at] != list[at + 2u])) {\n"
+      "    atomicOr(&used, 1u << min(list[runs * %uu + list[at] * %uu], %uu));\n"
+      "  }\n"
+      "  workgroupBarrier();\n"
+      "  if (local < %uu && ((atomicLoad(&used) >> local) & 1u) != 0u) {\n"
+      "    atomicStore(&args[4u * local], entries);\n"
+      "    atomicStore(&args[4u * local + 1u], 1u);\n"
+      "    atomicStore(&args[4u * local + 2u], local << %uu);\n"
+      "  }\n"
+      "}\n",
+      GEX_WGPU_ROUTE_GROUP, (unsigned)gex_wgpu_gs_index_words(gs, 1), entries,
+      GEX_WGPU_ROUTE_GROUP, gs->max_vertices, entries * gs->streams,
+      gex_wgpu_gs_route_words(gs), GEX_WGPU_MAX_VIEWPORTS - 1,
+      GEX_WGPU_MAX_VIEWPORTS, GEX_WGPU_ROUTE_SHIFT);
+   WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+   wgsl.code = (WGPUStringView){code, WGPU_STRLEN};
+   WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   desc.nextInChain = &wgsl.chain;
+   desc.label = (WGPUStringView){"gs mark", WGPU_STRLEN};
+   gs->mark_module = wgpuDeviceCreateShaderModule(gex_screen(ctx->base.screen)->device, &desc);
+   return gs->mark_module;
+}
+
+static bool
+gex_wgpu_is_target(const struct gex_wgpu_context *ctx, const struct pipe_resource *resource)
+{
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (resource && ctx->colors[i] == resource)
+         return true;
+   return resource && ctx->depth == resource;
+}
+
+static bool
+gex_wgpu_samples_a_target(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   for (unsigned i = 0; i < fs->texture_count; ++i) {
+      const struct pipe_sampler_view *view = ctx->sampler_views[fs->texture_slots[i]];
+      if (view && gex_wgpu_is_target(ctx, view->texture))
+         return true;
+   }
+   for (unsigned i = 0; i < fs->image_count; ++i)
+      if (gex_wgpu_is_target(ctx, ctx->shader_images[MESA_SHADER_FRAGMENT][fs->image_slots[i]].resource))
+         return true;
+   for (unsigned i = 0; i < fs->packed_image_count; ++i)
+      if (gex_wgpu_is_target(ctx, ctx->shader_images[MESA_SHADER_FRAGMENT][fs->packed_image_slots[i]].resource))
+         return true;
+   return false;
+}
+
+/* The state of all viewports, as a draw through each would take it. */
+static enum gex_wgpu_route_choice
+gex_wgpu_route_viewports(const struct gex_wgpu_context *ctx, struct gex_wgpu_route *route)
+{
+   bool flipped = false;
+   route->count = 0;
+   for (unsigned v = 0; v < GEX_WGPU_MAX_VIEWPORTS; ++v) {
+      const struct pipe_viewport_state *viewport =
+         (ctx->viewport_slots_set & (1u << v)) ? &ctx->viewports[v]
+                                               : ctx->viewport_set ? &ctx->viewport : NULL;
+      const struct pipe_scissor_state *scissor =
+         (ctx->scissor_slots_set & (1u << v)) ? &ctx->scissors[v] : &ctx->scissor;
+      struct gex_wgpu_route_slot *slot = &route->slots[route->count];
+      struct gex_wgpu_window window;
+      if (!gex_wgpu_viewport_window(ctx, viewport, &window) ||
+          !gex_wgpu_scissor_rect(ctx, scissor, slot->scissor))
+         continue;
+      if (window.fold[4] < 0.0f)
+         return GEX_WGPU_ROUTE_DEPTH_REVERSED;
+      if (window.folded)
+         return GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE;
+      for (unsigned i = 0; i < ARRAY_SIZE(window.rect); ++i)
+         if (!isfinite(window.rect[i]))
+            return GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE;
+      if (route->count && window.flipped != flipped)
+         return GEX_WGPU_ROUTE_MIXED_FLIPS;
+      flipped = window.flipped;
+      slot->viewport = v;
+      memcpy(slot->window, window.rect, sizeof(slot->window));
+      ++route->count;
+   }
+   return GEX_WGPU_ROUTE_PULLED;
+}
+
+/* For a whole draw, before its geometry passes. `runs` is how often the
+ * geometry shader runs in the longest slice. */
+static enum gex_wgpu_route_choice
+gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
+                         bool resolved, uint64_t runs, struct gex_wgpu_route *route)
+{
+   const struct gex_wgpu_rasterizer *raster = ctx->rasterizer;
+   if (!resolved)
+      return GEX_WGPU_ROUTE_UNRESOLVED;
+   if (ctx->facing_split)
+      return GEX_WGPU_ROUTE_FACING_SPLIT;
+   if (gs->passthrough->cull_distances)
+      return GEX_WGPU_ROUTE_CULL_DISTANCE;
+   if (gs->layer_slot >= 0 && ctx->fb_layer_count > 1)
+      return GEX_WGPU_ROUTE_LAYERS;
+   if (raster && raster->discard)
+      return GEX_WGPU_ROUTE_DISCARD;
+   if (raster && (raster->fill_front != PIPE_POLYGON_MODE_FILL ||
+                  raster->fill_back != PIPE_POLYGON_MODE_FILL))
+      return GEX_WGPU_ROUTE_UNFILLED;
+   if (raster && raster->cull_face == PIPE_FACE_FRONT_AND_BACK)
+      return GEX_WGPU_ROUTE_CULLED;
+   if (gex_wgpu_stencil_faces_differ(ctx))
+      return GEX_WGPU_ROUTE_STENCIL_FACES;
+   if (!ctx->fs)
+      return GEX_WGPU_ROUTE_NO_FRAGMENT_SHADER;
+   if (ctx->fs->reads_primitive_id)
+      return GEX_WGPU_ROUTE_PRIMITIVE_ID;
+   struct gex_wgpu_early_test_key early;
+   gex_wgpu_early_test_key_build(ctx, true, 0.0f, 1.0f, &early);
+   if (early.active)
+      return GEX_WGPU_ROUTE_EARLY_TESTS;
+   if (ctx->blend && ctx->blend->logicop_enable &&
+       ctx->blend->logicop_func != PIPE_LOGICOP_COPY &&
+       ctx->blend->logicop_func != PIPE_LOGICOP_NOOP)
+      return GEX_WGPU_ROUTE_LOGIC_OP;
+   if (ctx->fs->fb_fetch)
+      return GEX_WGPU_ROUTE_FETCH;
+   if (gex_wgpu_samples_a_target(ctx))
+      return GEX_WGPU_ROUTE_SAMPLED_TARGET;
+   if (gex_wgpu_draws_through_scratch(ctx))
+      return GEX_WGPU_ROUTE_SCRATCH;
+   if (ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0])
+      return GEX_WGPU_ROUTE_OCCLUSION;
+   const enum gex_wgpu_route_choice viewports = gex_wgpu_route_viewports(ctx, route);
+   if (viewports != GEX_WGPU_ROUTE_PULLED)
+      return viewports;
+   if (runs * gs->max_output_prims * gs->indices_per_prim > BITFIELD_BIT(GEX_WGPU_ROUTE_SHIFT))
+      return GEX_WGPU_ROUTE_LENGTH;
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   /* The records and the list. Zero is a limit nobody reported. */
+   if ((screen->max_storage_buffers_vertex && screen->max_storage_buffers_vertex < 2) ||
+       screen->base.compute_caps.max_threads_per_block < GEX_WGPU_ROUTE_GROUP ||
+       screen->base.compute_caps.max_block_size[0] < GEX_WGPU_ROUTE_GROUP)
+      return GEX_WGPU_ROUTE_LIMITS;
+   /* The replay is a plain draw of triangles, so it turns them where any
+    * other would. */
+   const bool turned = !ctx->provoking_rewritten &&
+                       gex_wgpu_turns_to_provoking(ctx, MESA_PRIM_TRIANGLES);
+   if (!gs->pull[turned])
+      gs->pull[turned] = gex_wgpu_gs_passthrough_create(&ctx->base, gs, gs, turned ? 2 : 0);
+   route->vs = gs->pull[turned];
+   if (!route->vs || !gex_wgpu_gs_mark_module(ctx, gs) ||
+       !gex_wgpu_ensure_buffer(ctx, &ctx->gs_draw_args,
+                               GEX_WGPU_MAX_VIEWPORTS * GEX_WGPU_DRAW_ARG_BYTES,
+                               PIPE_BIND_SHADER_BUFFER | PIPE_BIND_COMMAND_ARGS_BUFFER))
+      return GEX_WGPU_ROUTE_OBJECTS;
+   return GEX_WGPU_ROUTE_PULLED;
+}
+
+/* Finds the viewports in use and writes each one's draw arguments. An unused
+ * one keeps zeros, which draw nothing. */
+static bool
+gex_wgpu_gs_mark_viewports(struct gex_wgpu_context *ctx, const struct gex_wgpu_gs *gs,
+                           const struct gex_wgpu_route *route, unsigned index_count)
+{
+   struct gex_wgpu_bindings group0 = {0}, group1 = {0};
+   gex_wgpu_bind_storage_access(&group0, 0, ctx->gs_indices, true);
+   group0.size[0] = route->list_bytes;
+   gex_wgpu_bind_storage(&group0, 1, ctx->gs_draw_args);
+   if (gex_wgpu_dispatch(ctx, "gs mark", gs->mark_module, &group0, &group1, ctx->gs_draw_args,
+                         gex_wgpu_workgroups_1d(index_count / 3, GEX_WGPU_ROUTE_GROUP)))
+      return true;
+   /* Nothing is lost: the list is as it was, and the CPU sorts it. */
+   ctx->dispatch_declined = false;
+   ++gex_wgpu_routes[GEX_WGPU_ROUTE_MARK].draws;
+   return false;
+}
+
+/* Draws the unsorted list once per viewport. gex_wgpu_draw_vbo prepares one
+ * draw, with the state of the first viewport, and records all of them; see
+ * gex_wgpu_emit_route. Returns false having drawn nothing. */
+static bool
+gex_wgpu_gs_draw_per_viewport(struct gex_wgpu_context *ctx, const struct gex_wgpu_gs *gs,
+                              struct gex_wgpu_route *route, unsigned index_count,
+                              unsigned runs, const struct pipe_draw_info *indexed,
+                              unsigned drawid_offset)
+{
+   if (!route->count)
+      return true;
+   route->list_bytes = gex_wgpu_gs_index_words(gs, runs) * sizeof(uint32_t);
+   if (!gex_wgpu_gs_mark_viewports(ctx, gs, route, index_count))
+      return false;
+
+   struct pipe_draw_info raster = *indexed;
+   raster.index_size = 0;
+   raster.index.resource = NULL;
+   struct pipe_draw_start_count_bias draw;
+   memset(&draw, 0, sizeof(draw));
+   draw.count = index_count;
+
+   const struct gex_wgpu_viewport_saved saved = gex_wgpu_save_viewport(ctx);
+   struct gex_wgpu_shader *saved_vs = ctx->vs;
+   const bool saved_rewritten = ctx->provoking_rewritten;
+   gex_wgpu_use_viewport(ctx, route->slots[0].viewport);
+   ctx->vs = route->vs;
+   ctx->provoking_rewritten = true;
+   ctx->route = route;
+   gex_wgpu_draw_vbo(&ctx->base, &raster, drawid_offset, NULL, &draw, 1);
+   ctx->route = NULL;
+   ctx->provoking_rewritten = saved_rewritten;
+   ctx->vs = saved_vs;
+   gex_wgpu_restore_viewport(ctx, &saved);
+   return true;
+}
+
+/* Inside the pass, with everything bound that the draws share. */
+static void
+gex_wgpu_emit_route(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass)
+{
+   const struct gex_wgpu_route *route = ctx->route;
+   const WGPUBuffer args = gex_resource(ctx->gs_draw_args)->buffer;
+   for (unsigned i = 0; i < route->count; ++i) {
+      const struct gex_wgpu_route_slot *slot = &route->slots[i];
+      gex_wgpu_emit_viewport(ctx, pass, slot->window);
+      gex_wgpu_emit_scissor(ctx, pass, slot->scissor);
+      wgpuRenderPassEncoderDrawIndirect(pass, args, slot->viewport * GEX_WGPU_DRAW_ARG_BYTES);
+   }
+   gex_wgpu_draws_issued += route->count - 1;
+}
+
 static bool
 gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        struct gex_wgpu_varying_variant *variant,
@@ -42948,7 +43620,8 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        unsigned prim_start, unsigned chunk_prims,
                        unsigned instance_start, unsigned instances,
                        unsigned vs_stride,
-                       unsigned gs_stride, enum gex_wgpu_gs_table table)
+                       unsigned gs_stride, enum gex_wgpu_gs_table table,
+                       struct gex_wgpu_route *route)
 {
    struct pipe_resource *slot_table = NULL;
 #define GEX_GS_SLICE_DECLINE(why)                                             \
@@ -43194,8 +43867,9 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    if (getenv("GEX_WGPU_GS_LOG") && atoi(getenv("GEX_WGPU_GS_LOG")) > 1 &&
        ctx->gs_vertices && ctx->gs_indices && index_count)
       gex_wgpu_gs_dump_capture(ctx, gs, index_count, active_vertex_bytes);
-   bool routed = false;
-   if (gs->viewport_slot >= 0 && raster.mode == MESA_PRIM_TRIANGLES &&
+   bool routed = route && gex_wgpu_gs_draw_per_viewport(ctx, gs, route, index_count,
+                                                        runs, &raster, drawid_offset);
+   if (!routed && gs->viewport_slot >= 0 && raster.mode == MESA_PRIM_TRIANGLES &&
        index_count % 3 == 0)
       routed = gex_wgpu_gs_route_viewports(ctx, gs, index_count,
                                            runs,
@@ -43282,6 +43956,15 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       screen, gs, vs_stride, gs_stride, table != GEX_WGPU_GS_TABLE_NONE);
    if (!max_chunk)
       GEX_GS_DECLINE("single geometry primitive exceeds buffer limits");
+   struct gex_wgpu_route route;
+   bool pulled = false;
+   if (gs->viewport_slot >= 0 && gs->indices_per_prim == 3 && gs->outputs.count) {
+      const uint64_t prims = (uint64_t)prims_per_instance * instances;
+      const enum gex_wgpu_route_choice choice = gex_wgpu_gs_choose_route(
+         ctx, gs, resolved, MIN2(prims, max_chunk) * gs->invocations, &route);
+      ++gex_wgpu_routes[choice].draws;
+      pulled = choice == GEX_WGPU_ROUTE_PULLED;
+   }
    /* Batch whole instances when they fit. If a single instance is too
     * large, finish its primitive ranges before starting the next one. */
    const unsigned batch = MAX2(1u, max_chunk / prims_per_instance);
@@ -43291,7 +43974,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       const unsigned chunk = MIN2(max_chunk, prims_per_instance - prim_start);
       if (!gex_wgpu_gs_draw_slice(ctx, gs, variant, info, drawid_offset, draw,
                                   prim_start, chunk, first, count, vs_stride,
-                                  gs_stride, table)) {
+                                  gs_stride, table, pulled ? &route : NULL)) {
          if (ctx->gs_primitive_base_active)
             ctx->gs_primitive_base += prim_start;
          return false;
@@ -49196,18 +49879,6 @@ gex_wgpu_draw_adjacency(struct pipe_context *pipe,
    return true;
 }
 
-/* Whether any of a shader's inputs is flat-interpolated, which is what makes
- * the provoking vertex observable. */
-static bool
-gex_wgpu_shader_has_flat_varying(const struct gex_wgpu_shader *shader)
-{
-   for (unsigned i = 0; i < GEX_WGPU_MAX_VARYING_LOCATIONS; ++i)
-      if ((shader->varying_interp_mask & BITFIELD64_BIT(i)) &&
-          shader->varying_interp[i] == INTERP_MODE_FLAT)
-         return true;
-   return false;
-}
-
 /* Whether bytes_written moves with everything that writes the buffer. It does
  * not for what a shader, a copy of bytes only the GPU has, or a live mapping
  * writes. */
@@ -52085,6 +52756,18 @@ gex_wgpu_draw_census(unsigned frames)
               rewrites / f, rewrite_hits / f, uploads / f,
               upload_bytes / 1024.0 / f);
 
+   at = 0;
+   static uint64_t was_routed[ARRAY_SIZE(gex_wgpu_routes)];
+   for (unsigned i = 0; gex_wgpu_routes[i].name; ++i) {
+      const uint64_t count = gex_wgpu_routes[i].draws - was_routed[i];
+      was_routed[i] += count;
+      if (count && at < (int)sizeof(line))
+         at += snprintf(line + at, sizeof(line) - at, "%s%s %.2f",
+                        at ? ", " : "", gex_wgpu_routes[i].name, count / f);
+   }
+   if (at)
+      log_dbg("frame: draws routed to viewports, or why the CPU sorted them: %s\n", line);
+
    GEX_SINCE(scans, gex_wgpu_persist_calls);
    GEX_SINCE(sent, gex_wgpu_persist_bytes);
    GEX_SINCE(compared, gex_wgpu_persist_compared);
@@ -52317,36 +53000,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * has a flat varying at all -- otherwise there is nothing to get wrong and
     * nothing to pay for. Before the unfilled rewrite and the topology
     * rewrite, both of which come back through here. */
-   /* GEX_WGPU_NO_PROVOKING=1 turns the rewrite off, which is how its cost was
-    * measured against a run that needs it. */
-   static int no_pv = -1;
-   if (no_pv < 0)
-      no_pv = GEX_GETENV_ONCE("GEX_WGPU_NO_PROVOKING") ? 1 : 0;
-   /* Points are excluded, and not only to save the work: a point primitive
-    * has one vertex, so its first vertex *is* its provoking one and the
-    * rewrite cannot change any flat varying's value. What it can do is turn a
-    * non-indexed draw into an indexed one, which the wide-point expansion
-    * below then has to refuse -- so a program whose fragment shader happens
-    * to have a flat varying would silently lose its wide points. */
-   /* An unfilled polygon is excluded, and this is the *order* of the two
-    * rewrites rather than a saving.
-    *
-    * This one rotates each primitive so GL's provoking vertex comes first,
-    * which is only sound while the primitive is still a polygon. Run before
-    * the unfilled rewrite it did two things wrong at once: the rotated ring
-    * no longer starts where GL's does, so the edge list's per-polygon
-    * provoking vertex moved; and for a quad the rotation goes through
-    * u_index_translator, which emits *triangles*, so the wireframe gained
-    * the diagonal that glPolygonMode is documented not to draw. Both were
-    * visible as soon as a flat quad was drawn unfilled.
-    *
-    * The unfilled rewrite serves the provoking convention itself -- see
-    * gex_wgpu_flat_unfilled_draw, which has to, because no index order can
-    * express it -- so skipping it here loses nothing. */
-   const bool unfilled_draw_pending =
-      ctx->rasterizer && info &&
-      ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL &&
-      u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
    /* A patch draw is excluded, and so is any draw with a tessellation or
     * geometry stage bound.
     *
@@ -52368,12 +53021,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Whether the capture below has already run for this draw, on the
     * application's own vertices, ahead of a rewrite that then declined. */
    bool captured_early = false;
-   if (!no_pv && !ctx->failed && !ctx->provoking_rewritten && info && draws &&
-       num_draws == 1 && !indirect && ctx->fs && ctx->rasterizer &&
-       !ctx->rasterizer->flatshade_first && !unfilled_draw_pending &&
-       !downstream_primitives &&
-       u_reduced_prim(info->mode) != MESA_PRIM_POINTS &&
-       gex_wgpu_shader_has_flat_varying(ctx->fs)) {
+   if (!ctx->failed && !ctx->provoking_rewritten && info && draws &&
+       num_draws == 1 && !indirect && !downstream_primitives &&
+       gex_wgpu_turns_to_provoking(ctx, info->mode)) {
       /* The rewrite re-issues this draw as an indexed *list*, and a list has
        * more vertices than the strip or fan it came from -- six against four
        * for a two-triangle strip. Invisible for an ordinary shader, and
@@ -53345,7 +53995,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       const float fixed_size = ctx->rasterizer->point_size;
       const bool want = writes_size || fixed_size > 1.0f;
       /* The GL viewport, not the WebGPU one: the clipped-viewport fold above
-       * has already replaced viewport_width with the framebuffer's. */
+       * has already replaced the window's width with the framebuffer's. */
       const float vp_width = ctx->viewport_set
          ? fabsf(2.0f * ctx->viewport.scale[0]) : (float)ctx->fb_width;
       const float vp_height = ctx->viewport_set
@@ -53779,152 +54429,20 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    if (gex_timing) gex_wgpu_time_bounds += (gex_wgpu_clock() - t_bounds_start) * gex_wgpu_timing_every();
 
-   float viewport_x = 0.0f;
-   float viewport_y = 0.0f;
-   float viewport_width = ctx->fb_width;
-   float viewport_height = ctx->fb_height;
-   float min_depth = 0.0f;
-   float max_depth = 1.0f;
-   bool vertex_flipped = false;
-   /* Filled in when the GL viewport cannot be given to WebGPU directly and is
-    * folded into the vertex shader instead. */
-   /* Identity, so a fold that only wants the depth half leaves x and y
-    * alone: scale one, translate zero, in all three axes. */
-   float viewport_fold[6] = {1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
-   bool fold_viewport = false;
-   if (ctx->viewport_set) {
-      const float sx = ctx->viewport.scale[0];
-      const float sy = ctx->viewport.scale[1];
-      const float sz = ctx->viewport.scale[2];
-      viewport_x = ctx->viewport.translate[0] - sx;
-      viewport_y = ctx->viewport.translate[1] - fabsf(sy);
-      viewport_width = 2.0f * sx;
-      viewport_height = 2.0f * fabsf(sy);
-      /* Gallium's depth transform is z * scale + translate, over the clip
-       * volume's z: [-1, 1], or [0, 1] when the rasterizer says clip_halfz
-       * (D3D, glClipControl's GL_ZERO_TO_ONE), whose range is then
-       * translate .. translate + scale. */
-      if (ctx->rasterizer && ctx->rasterizer->clip_halfz) {
-         min_depth = ctx->viewport.translate[2];
-         max_depth = ctx->viewport.translate[2] + sz;
-      } else {
-         min_depth = ctx->viewport.translate[2] - sz;
-         max_depth = ctx->viewport.translate[2] + sz;
+   struct gex_wgpu_window window;
+   uint32_t scissor[4];
+   if (!gex_wgpu_viewport_window(ctx, ctx->viewport_set ? &ctx->viewport : NULL, &window)) {
+      static bool said;
+      if (!said) {
+         said = true;
+         log_wrn("draw declined (viewport covers no pixels) "
+                 "%.1f,%.1f %.1fx%.1f fb=%ux%u\n", window.rect[0], window.rect[1],
+                 window.rect[2], window.rect[3], ctx->fb_width, ctx->fb_height);
       }
-      if (sy > 0.0f)
-         vertex_flipped = true;
-      /* WebGPU takes a depth range inside [0, 1]. glDepthRange clamps to that
-       * already, so a viewport outside it never came from an application:
-       * Mesa's internal helpers set the conventional full-range transform
-       * -- u_blitter uses scale 1, translate 0 -- because the range only
-       * matters to a draw that writes depth, and theirs do not. Clamping is
-       * what every other driver's viewport setup does with it. */
-      if (min_depth < 0.0f || max_depth > 1.0f) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_dbg("clamping viewport depth %.3f..%.3f into "
-                    "[0, 1]\n", min_depth, max_depth);
-         }
-         min_depth = CLAMP(min_depth, 0.0f, 1.0f);
-         max_depth = CLAMP(max_depth, 0.0f, 1.0f);
-      }
-      /* GL allows a viewport that reaches outside the framebuffer and simply
-       * clips; WebGPU's setViewport requires the rectangle to be inside the
-       * attachment, and passing one that is not is a validation error, which
-       * poisons the device. The transform is affine, so it is folded into
-       * gl_Position instead and WebGPU is given the whole framebuffer --
-       * which is what a driver on a clipped-viewport API does. */
-      /* Ahead of the clipping fold, not inside it: a viewport with no area
-       * that happens to sit *within* the framebuffer never reached this and
-       * went to setViewport instead. Nothing can be drawn through a rectangle
-       * covering no pixels, which is exactly what GL means by it. */
-      if (viewport_width <= 0.0f || viewport_height <= 0.0f ||
-          ctx->fb_width == 0 || ctx->fb_height == 0) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_wrn("draw declined (viewport covers no pixels) "
-                    "%.1f,%.1f %.1fx%.1f fb=%ux%u\n", viewport_x, viewport_y,
-                    viewport_width, viewport_height, ctx->fb_width,
-                    ctx->fb_height);
-         }
-         GEX_DRAW_DROP();
-      }
-      if (viewport_x < 0.0f || viewport_y < 0.0f ||
-          viewport_x + viewport_width > ctx->fb_width ||
-          viewport_y + viewport_height > ctx->fb_height) {
-         const float full_width = (float)ctx->fb_width;
-         const float full_height = (float)ctx->fb_height;
-         viewport_fold[0] = viewport_width / full_width;
-         viewport_fold[1] = viewport_height / full_height;
-         viewport_fold[2] =
-            (2.0f * viewport_x + viewport_width) / full_width - 1.0f;
-         viewport_fold[3] =
-            (2.0f * viewport_y + viewport_height) / full_height - 1.0f;
-         fold_viewport = true;
-         viewport_x = 0.0f;
-         viewport_y = 0.0f;
-         viewport_width = full_width;
-         viewport_height = full_height;
-      }
-      /* An inverted depth range -- glDepthRange(n, f) with n > f -- which
-       * WebGPU's viewport cannot take: it requires minDepth <= maxDepth.
-       * This used to decline the draw, and that is a poor trade, because an
-       * inverted range is how reverse-Z is spelled and modern renderers use
-       * it as a matter of course.
-       *
-       * The range is sorted for the viewport and clip z negated in the vertex
-       * shader, which is exactly equivalent; see the depth half of
-       * gex_wgpu_lower_viewport_transform for why. */
-      if (min_depth > max_depth) {
-         const float sorted_min = max_depth;
-         const float sorted_max = min_depth;
-         min_depth = sorted_min;
-         max_depth = sorted_max;
-         viewport_fold[4] = -1.0f;
-         fold_viewport = true;
-         if (GEX_GETENV_ONCE("GEX_WGPU_DEPTH_LOG"))
-            log_dbg("gex-depth: inverted range folded, viewport now "
-                    "%.3f..%.3f with clip z negated\n", min_depth, max_depth);
-      }
+      GEX_DRAW_DROP();
    }
-
-   bool scissor_enabled = ctx->rasterizer && ctx->rasterizer->scissor;
-   uint32_t scissor_x = 0, scissor_y = 0;
-   uint32_t scissor_width = ctx->fb_width, scissor_height = ctx->fb_height;
-   /* No scissor_set check, and deliberately not a refusal either.
-    *
-    * st's update_scissor pushes a rectangle only when the one it computes
-    * differs from its own cache, and that cache is zero-initialised -- so an
-    * all-zero (empty) scissor is indistinguishable from one never sent, and
-    * set_scissor_states is simply not called for it. "Enabled and never
-    * pushed" therefore means an *empty* box, not GL's default whole-window
-    * one: an application that enables the test without ever calling glScissor
-    * gets the window dimensions from Mesa, which differ from the zero cache
-    * and are pushed normally.
-    *
-    * ctx->scissor is zero-initialised to match, so the empty-box path below
-    * skips the draw, which is the right answer. Refusing here failed the
-    * context, and treating it as no-scissoring drew the whole framebuffer --
-    * gl44-conditional-render-probe scissors to nothing to make an occlusion
-    * query count zero samples, and got 64. */
-   if (scissor_enabled) {
-      scissor_x = MIN2(ctx->scissor.minx, ctx->fb_width);
-      scissor_y = MIN2(ctx->scissor.miny, ctx->fb_height);
-      const uint32_t maxx = MIN2(ctx->scissor.maxx, ctx->fb_width);
-      const uint32_t maxy = MIN2(ctx->scissor.maxy, ctx->fb_height);
-      if (maxx <= scissor_x || maxy <= scissor_y)
-         GEX_DRAW_DROP();
-      scissor_width = maxx - scissor_x;
-      scissor_height = maxy - scissor_y;
-   }
-   /* One place, after both are in GL's tile-relative coordinates and before
-    * either reaches WebGPU. A tiled multisampled array puts layer l at
-    * x + l * width of one wide texture, so everything the pass draws moves
-    * with it -- and nothing else in the driver has to know. */
-   viewport_x += (float)ctx->ms_tile_x;
-   scissor_x += ctx->ms_tile_x;
+   if (!gex_wgpu_scissor_rect(ctx, &ctx->scissor, scissor))
+      GEX_DRAW_DROP();
 
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    WGPUColorTargetState color_targets[GEX_WGPU_MAX_COLOR_TARGETS];
@@ -54036,7 +54554,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_pipe_memo memo_val;   /* the hit's answers; its key unused */
    if (memo_mode) {
       memo_keyed = gex_wgpu_pipe_memo_key_build(
-         ctx, screen, info, vertex_flipped, fold_viewport, viewport_fold,
+         ctx, screen, info, window.flipped, window.folded, window.fold,
          vb_slot_count, vb_buffer, vb_instanced, &memo_key);
       if (memo_keyed) {
          memo_hash = gex_wgpu_cache_hash(&memo_key,
@@ -54066,7 +54584,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       fs_topology == WGPUPrimitiveTopology_TriangleStrip;
    struct gex_wgpu_early_test_key early_key;
    gex_wgpu_early_test_key_build(ctx, fs_drawing_triangles,
-                                 min_depth, max_depth, &early_key);
+                                 window.rect[4], window.rect[5], &early_key);
    if (memo_skip) {
       fragment.module = memo_val.fs_module;
       omitted_texture_slots = memo_val.omitted_texture_slots;
@@ -54103,7 +54621,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    WGPUShaderModule vertex_module = memo_skip ? memo_val.vs_module
       : gex_wgpu_interp_variant_get(
-           ctx, vertex_flipped, fold_viewport ? viewport_fold : NULL,
+           ctx, window.flipped, window.folded ? window.fold : NULL,
            ctx->point_expand.active ? &wide_point : NULL);
    if (memo_check && vertex_module != memo_val.vs_module)
       gex_wgpu_pipe_memo_mismatch_note(ctx, info, "vertex module");
@@ -54328,10 +54846,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                     (unsigned long long)missing,
                     ctx->vertex_elements ? (int)ctx->vertex_elements->count : -1,
                     vb_slot_count,
-                    viewport_x, viewport_y, viewport_width, viewport_height,
-                    min_depth, max_depth, (int)vertex_flipped,
-                    (int)fold_viewport, (int)scissor_enabled,
-                    scissor_x, scissor_y, scissor_width, scissor_height,
+                    window.rect[0], window.rect[1], window.rect[2], window.rect[3],
+                    window.rect[4], window.rect[5], (int)window.flipped,
+                    (int)window.folded, ctx->rasterizer && ctx->rasterizer->scissor,
+                    scissor[0], scissor[1], scissor[2], scissor[3],
                     ctx->fb_width, ctx->fb_height,
                     ctx->dsa ? (int)ctx->dsa->depth_enabled : -1,
                     ctx->dsa ? (int)ctx->dsa->depth_func : -1,
@@ -54793,10 +55311,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * shader is the generated passthrough that reads it. */
    const bool vs_records =
       ctx->vs->reads_passthrough_records && ctx->passthrough_records;
+   /* And one for the list of a draw that is recorded once per viewport. */
+   const bool vs_list = ctx->vs->reads_route_list && ctx->route;
    const unsigned vertex_group_count =
       ctx->vs->ubo_count + ctx->vs->ssbo_count + ctx->vs->buftex_count +
       vs_packed_entries + ctx->vs->image_count +
-      (ctx->vs->reads_draw_params ? 1u : 0u) + (vs_records ? 1u : 0u);
+      (ctx->vs->reads_draw_params ? 1u : 0u) + (vs_records ? 1u : 0u) +
+      (vs_list ? 1u : 0u);
    const unsigned fragment_group_count =
       ctx->fs->ubo_count + ctx->fs->ssbo_count + ctx->fs->image_count +
       ctx->fs->buftex_count +
@@ -55338,7 +55859,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                or the other, never both, but a packed one
                                takes two bindings */
                             3 * GEX_WGPU_MAX_SHADER_IMAGES +
-                            /* the draw parameters */ 1];
+                            /* the draw parameters, and the records and the
+                               list of an emulated stage */ 3];
    WGPUBindGroupLayoutEntry
       fragment_layout_entries[GEX_WGPU_MAX_CONSTANT_BUFFERS +
                               GEX_WGPU_MAX_SHADER_BUFFERS +
@@ -55638,6 +56160,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * group anyway, so there is nothing for a dynamic offset to save. */
       vertex_layout_entries[at].buffer.type =
          WGPUBufferBindingType_ReadOnlyStorage;
+   }
+   if (vs_list) {
+      WGPUBindGroupLayoutEntry *entry = &vertex_layout_entries[vertex_group_count - 1];
+      *entry = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+      entry->binding = GEX_WGPU_ROUTE_LIST_BINDING;
+      entry->visibility = WGPUShaderStage_Vertex;
+      entry->buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
    }
    for (unsigned i = 0; i < ctx->fs->ubo_count; ++i) {
       const bool storage = ctx->fs->ubo_storage_mask & (UINT64_C(1) << i);
@@ -56222,7 +56751,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                  GEX_WGPU_MAX_BUFFER_TEXTURES +
                  /* images, plain and packed, as in the layout above */
                  3 * GEX_WGPU_MAX_SHADER_IMAGES +
-                 /* the draw parameters */ 1];
+                 /* the draw parameters, the records and the list */ 3];
       for (unsigned i = 0; i < ctx->vs->ubo_count; ++i) {
          const unsigned slot = ctx->vs->ubo_slots[i];
          const struct pipe_constant_buffer *constant =
@@ -56439,6 +56968,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          entries[at].buffer = rec->buffer;
          entries[at].offset = 0;
          entries[at].size = rec->allocation_size;
+      }
+      if (vs_list) {
+         WGPUBindGroupEntry *entry = &entries[vertex_group_count - 1];
+         *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+         entry->binding = GEX_WGPU_ROUTE_LIST_BINDING;
+         entry->buffer = gex_resource(ctx->gs_indices)->buffer;
+         /* The shader finds the parts of the list by its length. */
+         entry->size = ctx->route->list_bytes;
       }
       if (gex_wgpu_trace_buffer_aliasing("vertex", vertex_layout_entries,
                                         entries, vertex_group_count))
@@ -57064,8 +57601,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                            ctx->rasterizer ? (int)ctx->rasterizer->front_ccw : -1,
                            (unsigned)info->mode, MAX2(1u, ctx->fb_samples),
                            ctx->color_count ? (int)ctx->color_formats[0] : -1,
-                           viewport_width, viewport_height,
-                           (int)scissor_enabled);
+                           window.rect[2], window.rect[3],
+                           ctx->rasterizer && ctx->rasterizer->scissor);
          if (ctx->emitted.pipeline != draw_pipeline) {
             wgpuRenderPassEncoderSetPipeline(pass, draw_pipeline);
             ctx->emitted.pipeline = draw_pipeline;
@@ -57112,18 +57649,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * every resize, for every shader -- or a uniform read by every vertex
           * shader in the driver. Both are real costs for one pixel, and neither
           * has been shown to be worth it. */
-         const float wanted_viewport[6] = { viewport_x, viewport_y,
-                                            viewport_width, viewport_height,
-                                            min_depth, max_depth };
-         if (memcmp(ctx->emitted.viewport, wanted_viewport,
-                    sizeof(wanted_viewport)) != 0) {
-            wgpuRenderPassEncoderSetViewport(pass, viewport_x, viewport_y,
-                                             viewport_width, viewport_height,
-                                             min_depth, max_depth);
-            memcpy(ctx->emitted.viewport, wanted_viewport,
-                   sizeof(wanted_viewport));
+         if (gex_wgpu_emit_viewport(ctx, pass, window.rect))
             GEX_SET_CALL(GEX_SET_DYNAMIC);
-         }
          /* A draw with the scissor disabled wants the whole attachment, and has
           * to say so: the scissor belongs to the pass, and draws now share one,
           * so leaving it alone means inheriting whatever rect the last draw
@@ -57131,32 +57658,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * the icon bar beside it, and without this the two were drawn on top of
           * each other -- the sort of thing that looks like a layout quirk until
           * the same frame from softpipe is put next to it. */
-         uint32_t wanted_scissor[4];
-         if (scissor_enabled) {
-            wanted_scissor[0] = scissor_x;
-            wanted_scissor[1] = scissor_y;
-            wanted_scissor[2] = scissor_width;
-            wanted_scissor[3] = scissor_height;
-         } else {
-            /* The tile, not the whole attachment: with the scissor off a draw
-             * wants everything the framebuffer covers, and for a tiled
-             * multisampled array that is one layer's slice of a wider texture.
-             * Left at zero this let every draw write across all the layers. */
-            wanted_scissor[0] = ctx->ms_tile_x;
-            wanted_scissor[1] = 0;
-            wanted_scissor[2] = ctx->fb_width;
-            wanted_scissor[3] = ctx->fb_height;
-         }
-         if (!ctx->emitted.scissor_set ||
-             memcmp(ctx->emitted.scissor, wanted_scissor,
-                    sizeof(wanted_scissor)) != 0) {
-            wgpuRenderPassEncoderSetScissorRect(
-               pass, wanted_scissor[0], wanted_scissor[1],
-               wanted_scissor[2], wanted_scissor[3]);
-            memcpy(ctx->emitted.scissor, wanted_scissor, sizeof(wanted_scissor));
-            ctx->emitted.scissor_set = true;
+         if (gex_wgpu_emit_scissor(ctx, pass, scissor))
             GEX_SET_CALL(GEX_SET_DYNAMIC);
-         }
          GEX_SET_MARK(GEX_SET_DYNAMIC);
          for (unsigned group = 0; group < 4; ++group) {
             if (!bind_groups[group])
@@ -57365,10 +57868,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_cmd_note("draw count=%u inst=%u first=%u", vertices,
                               instances, first_vertex);
             gex_wgpu_cmd_end();
-            wgpuRenderPassEncoderDraw(pass, serial_ordered ? primitive_size : vertices,
-                                      serial_ordered ? 1 : instances,
-                                      first_vertex + (serial_ordered ? ordered_primitive * primitive_step : 0),
-                                      first_instance + (serial_ordered ? ordered_instance : 0));
+            if (vs_list)
+               gex_wgpu_emit_route(ctx, pass);
+            else
+               wgpuRenderPassEncoderDraw(pass, serial_ordered ? primitive_size : vertices,
+                                         serial_ordered ? 1 : instances,
+                                         first_vertex + (serial_ordered ? ordered_primitive * primitive_step : 0),
+                                         first_instance + (serial_ordered ? ordered_instance : 0));
          }
          if (counting)
             wgpuRenderPassEncoderEndOcclusionQuery(pass);
@@ -57549,6 +58055,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                  ctx->deindex_records_gathered)
                                    ? ctx->point_gathered_records
                                    : ctx->passthrough_records);
+   if (vs_list) {
+      gex_wgpu_batch_touch(ctx, ctx->gs_indices);
+      gex_wgpu_batch_touch(ctx, ctx->gs_draw_args);
+   }
    for (unsigned i = 0; i < ctx->vs->ubo_count; ++i) {
       const struct pipe_constant_buffer *cb =
          &ctx->constant_buffers[MESA_SHADER_VERTEX][ctx->vs->ubo_slots[i]];
@@ -57766,6 +58276,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    pipe_resource_reference(&ctx->gs_vertices, NULL);
    pipe_resource_reference(&ctx->passthrough_records, NULL);
    pipe_resource_reference(&ctx->gs_indices, NULL);
+   pipe_resource_reference(&ctx->gs_draw_args, NULL);
    pipe_resource_reference(&ctx->tess_vs_out, NULL);
    pipe_resource_reference(&ctx->tess_tcs_out, NULL);
    pipe_resource_reference(&ctx->tess_patch_out, NULL);
