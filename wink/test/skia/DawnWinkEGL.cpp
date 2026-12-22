@@ -98,7 +98,8 @@ EGLContext wink_eglCreateContext(EGLDisplay d, EGLConfig, EGLContext share, cons
     auto surface = wink_get_current_surface();
     if (wink_make_current(ctx, nullptr, nullptr) != WINK_OK) std::abort();
     auto renderer = gl<PFNGLGETSTRINGPROC>("glGetString")(GL_RENDERER);
-    if (!renderer || !std::strstr(reinterpret_cast<const char*>(renderer), "gex")) std::abort();
+    constexpr char kRenderer[] = "wink OpenGL ES ";
+    if (!renderer || std::strncmp(reinterpret_cast<const char*>(renderer), kRenderer, sizeof(kRenderer) - 1)) std::abort();
     std::fprintf(stderr, "WINK_SKIA_BACKEND\tgles\t%s\n", renderer);
     if (wink_make_current(previous, surface, surface) != WINK_OK) std::abort();
     return ctx;
