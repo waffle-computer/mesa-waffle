@@ -28917,7 +28917,12 @@ gex_wgpu_collect_stage_textures(nir_shader *nir,
       out->bindings[out->count] = var->data.binding;
       /* The split numbers the pair 2*unit and 2*unit+1 from the same base. */
       out->sampler_bindings[out->count] = var->data.binding + 1;
-      out->dimensions[out->count] = view_dimension;
+      /* An integer cube is read as a 2D array here as well; see
+       * gex_wgpu_stage_texture_view. */
+      const bool integer_cube = dim == GLSL_SAMPLER_DIM_CUBE &&
+         ((uint_slots | sint_slots) & (1u << slot));
+      out->dimensions[out->count] = integer_cube
+         ? WGPUTextureViewDimension_2DArray : view_dimension;
       out->sample_types[out->count] =
          (shadow_slots & (1u << slot)) ? WGPUTextureSampleType_Depth
          : (uint_slots & (1u << slot)) ? WGPUTextureSampleType_Uint
