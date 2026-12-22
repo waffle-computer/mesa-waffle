@@ -8654,7 +8654,7 @@ gex_wgpu_shadow_sync(struct gex_wgpu_context *ctx,
    if (!gex->shadow_behind && !gex_wgpu_shadow_is_ahead(ctx, gex))
       return true;
    if (gex_wgpu_readbacks < 16)
-      fprintf(stderr, "gex-wgpu: readback #%llu: a %u-byte buffer, bind 0x%x, "
+      log_dbg("readback #%llu: a %u-byte buffer, bind 0x%x, "
               "%llu bytes written by the CPU, gpu_written %d\n",
               (unsigned long long)gex_wgpu_readbacks + 1, gex->base.width0,
               gex->base.bind, (unsigned long long)gex->bytes_written,
@@ -12188,7 +12188,7 @@ gex_wgpu_report_texture_lowering_refused(const char *why)
    if (said)
       return;
    said = true;
-   fprintf(stderr, "gex-wgpu: texture lowering refused (%s)\n",
+   log_wrn("texture lowering refused (%s)\n",
            why ? why : "unknown");
 }
 
@@ -29060,7 +29060,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
     * that samples anything reached the emitter with no texture deref on its
     * tex instructions and asserted there, killing the application. */
    if (!gex_wgpu_prepare_textures(nir, true)) {
-      fprintf(stderr, "gex-wgpu: compute shader rejected: could not split a "
+      log_wrn("compute shader rejected: could not split a "
                       "combined sampler\n");
       ralloc_free(nir);
       FREE(compute);
@@ -30183,7 +30183,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: dispatch declined (grid %ux%ux%u exceeds "
+         log_wrn("dispatch declined (grid %ux%ux%u exceeds "
                  "device limit %u)\n", info->grid[0], info->grid[1],
                  info->grid[2], max_grid);
       }
@@ -32234,7 +32234,7 @@ gex_wgpu_probe_depth24_quant(struct gex_wgpu_screen *screen,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: depth24 precision probe failed; "
+         log_wrn("depth24 precision probe failed; "
                  "falling back to float depth comparison until probe succeeds\n");
       }
    }
@@ -32415,7 +32415,7 @@ gex_wgpu_early_test_key_build(struct gex_wgpu_context *ctx,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: early_fragment_tests with storage writes "
+         log_wrn("early_fragment_tests with storage writes "
                  "on a writable multisampled depth/stencil attachment cannot "
                  "be snapshotted in WebGPU; side effects of rejected "
                  "fragments may still happen\n");
@@ -32428,7 +32428,7 @@ gex_wgpu_early_test_key_build(struct gex_wgpu_context *ctx,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: early_fragment_tests with user discard "
+         log_wrn("early_fragment_tests with user discard "
                  "and writable depth/stencil: WebGPU late discard may "
                  "suppress depth/stencil updates for discarded fragments\n");
       }
@@ -32648,7 +32648,7 @@ gex_wgpu_fill_depth_attachment(struct gex_wgpu_context *ctx,
    static bool said;
    if (!said) {
       said = true;
-      fprintf(stderr, "gex-wgpu: depth attached read-only (it is also sampled "
+      log_dbg("depth attached read-only (it is also sampled "
               "by this draw)\n");
    }
 }
@@ -40349,7 +40349,7 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: dispatch declined (grid %ux%u exceeds "
+         log_wrn("dispatch declined (grid %ux%u exceeds "
                  "device limit %u)\n", grid_x, grid_y, max_dim);
       }
       if (!ctx->pending_pass)
@@ -40503,7 +40503,7 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: dispatch declined (%u workgroups exceed "
+         log_wrn("dispatch declined (%u workgroups exceed "
                  "device 2D grid limit %u^2)\n", workgroups, max_dim);
       }
       if (!ctx->pending_pass)
@@ -42607,14 +42607,14 @@ gex_wgpu_gs_build_slot_table(struct gex_wgpu_context *ctx,
    if (index_transfer)
       pipe_buffer_unmap(&ctx->base, index_transfer);
    if (getenv("GEX_WGPU_GS_ASSEMBLY")) {
-      fprintf(stderr, "gex-gs: mode=%u count=%u prim_start=%u prims=%u per=%u\n",
+      log_dbg("gex-gs: mode=%u count=%u prim_start=%u prims=%u per=%u\n",
               (unsigned)info->mode, draw->count, prim_start, chunk_prims,
               gs->verts_per_input_prim);
       for (unsigned i = 0; i < chunk_prims; ++i) {
-         fprintf(stderr, "gex-gs:   prim %u:", prim_start + i);
+         log_dbg("gex-gs:   prim %u:", prim_start + i);
          for (unsigned v = 0; v < gs->verts_per_input_prim; ++v)
-            fprintf(stderr, " %u", table[i * gs->verts_per_input_prim + v]);
-         fprintf(stderr, "\n");
+            log_dbg(" %u", table[i * gs->verts_per_input_prim + v]);
+         log_dbg("\n");
       }
    }
    struct pipe_resource *slot_table =
@@ -42672,17 +42672,17 @@ gex_wgpu_gs_dump_capture(struct gex_wgpu_context *ctx,
       if (vt) pipe_buffer_unmap(&ctx->base, vt);
       return;
    }
-   fprintf(stderr, "gex-wgpu: gs capture stride=%u slots=%u\n", stride,
+   log_dbg("gs capture stride=%u slots=%u\n", stride,
            gs->outputs.count);
    for (unsigned i = 0; i < show; ++i) {
       const unsigned v = idx[i];
-      fprintf(stderr, "gex-wgpu:   idx[%u]=%u", i, v);
+      log_dbg("  idx[%u]=%u", i, v);
       for (unsigned sl = 0; sl < gs->outputs.count && sl < 4; ++sl) {
          const float *f = vp + (v * stride + sl * 16) / 4;
-         fprintf(stderr, "  s%u=(%.2f %.2f %.2f %.2f)", sl,
+         log_dbg("  s%u=(%.2f %.2f %.2f %.2f)", sl,
                  f[0], f[1], f[2], f[3]);
       }
-      fprintf(stderr, "\n");
+      log_dbg("\n");
    }
    if (it) pipe_buffer_unmap(&ctx->base, it);
    if (vt) pipe_buffer_unmap(&ctx->base, vt);
@@ -42728,7 +42728,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                         \
-         fprintf(stderr, "gex-wgpu: geometry draw declined (%s)\n", (why));   \
+         log_wrn("geometry draw declined (%s)\n", (why));   \
       }                                                                       \
       pipe_resource_reference(&slot_table, NULL);                             \
       return false;                                                           \
@@ -43000,7 +43000,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       static bool said;                                                       \
       if (!said) {                                                            \
          said = true;                                                         \
-         fprintf(stderr, "gex-wgpu: geometry draw declined (%s)\n", (why));   \
+         log_wrn("geometry draw declined (%s)\n", (why));   \
       }                                                                       \
       return false;                                                           \
    } while (0)
@@ -43499,7 +43499,7 @@ gex_wgpu_tcs_dispatch(struct gex_wgpu_context *ctx, struct gex_wgpu_tcs *tcs,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: tessellated draw declined (%u patches "
+         log_wrn("tessellated draw declined (%u patches "
                  "exceed device 2D grid limit %u^2)\n", patches, max_dim);
       }
       ctx->dispatch_declined = true;
@@ -43510,7 +43510,7 @@ gex_wgpu_tcs_dispatch(struct gex_wgpu_context *ctx, struct gex_wgpu_tcs *tcs,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: tessellated draw declined (could not "
+         log_wrn("tessellated draw declined (could not "
                  "build the control variant)\n");
       }
       ctx->dispatch_declined = true;
@@ -46571,7 +46571,7 @@ gex_wgpu_norm16_convert_range(struct gex_wgpu_screen *screen,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: no pipeline to convert 16-bit normalized "
+         log_wrn("no pipeline to convert 16-bit normalized "
                  "texels; they keep their last values\n");
       }
       return false;
@@ -47295,7 +47295,7 @@ gex_wgpu_persist_send(struct gex_wgpu_screen *screen,
                       uint32_t to)
 {
    if (gex_wgpu_persist_log())
-      fprintf(stderr, "PERSIST upload res=%p [%u,%u) of %u\n",
+      log_dbg("PERSIST upload res=%p [%u,%u) of %u\n",
               (void *)&gex->base, from, to, gex_wgpu_persist_size(gex));
    memcpy(gex->persistent_sent + from, gex->shadow + from, to - from);
    wgpuQueueWriteBuffer(screen->queue, gex->buffer, from,
@@ -47681,7 +47681,7 @@ gex_wgpu_persist_read_back(struct gex_wgpu_context *ctx,
                                              gex->shadow);
    uint32_t *device = MALLOC(size);
    if (!device) {
-      fprintf(stderr, "gex-wgpu: no memory to refresh a persistent mapping\n");
+      log_wrn("no memory to refresh a persistent mapping\n");
       return false;
    }
    if (!gex_wgpu_buffer_readback_locked(&ctx->base, gex, 0, size, device)) {
@@ -47736,7 +47736,7 @@ gex_wgpu_refresh_persistent_maps(struct gex_wgpu_context *ctx, bool barrier)
           !(gex->persistent_usage & (PIPE_MAP_COHERENT | PIPE_MAP_WRITE)))
          continue;
       if (gex_wgpu_persist_log())
-         fprintf(stderr, "PERSIST refresh res=%p size=%u\n",
+         log_dbg("PERSIST refresh res=%p size=%u\n",
                  (void *)resource, gex_wgpu_persist_size(gex));
       ++gex_wgpu_persist_readbacks;
       gex_wgpu_shadow_sync(ctx, gex);
@@ -54636,7 +54636,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!gex_wgpu_early_ds_views(ctx, &early_key, pipeline_writes_depth,
                                 pipeline_writes_stencil, &early_depth_view,
                                 &early_stencil_view, &early_used_snapshot)) {
-      fprintf(stderr, "gex-wgpu: early_fragment_tests depth/stencil view failed\n");
+      log_wrn("early_fragment_tests depth/stencil view failed\n");
       GEX_DRAW_DROP();
    }
    if (screen->max_sampled_textures && early_tex_count) {
@@ -54649,7 +54649,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            fprintf(stderr, "gex-wgpu: draw declined (fragment stage wants %u "
+            log_wrn("draw declined (fragment stage wants %u "
                     "sampled textures, the device takes %u)\n",
                     total_fs_sampled, screen->max_sampled_textures);
          }
@@ -56645,7 +56645,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       static bool said;
       if (!said) {
          said = true;
-         fprintf(stderr, "gex-wgpu: early_fragment_tests with writable "
+         log_wrn("early_fragment_tests with writable "
                  "depth/stencil on an indirect/restarted draw uses a single "
                  "pre-draw snapshot; intra-draw overdraw may still execute "
                  "side effects\n");
