@@ -7,7 +7,6 @@
 #include "util/macros.h"
 
 #include <stdarg.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +16,12 @@ static _Thread_local char *pending;
 static _Thread_local size_t pending_len;
 /* The most severe of its parts'. */
 static _Thread_local enum mesa_log_level pending_level;
+
+bool
+wink_log_wanted(enum mesa_log_level level)
+{
+   return pending_len || mesa_log_enabled(level);
+}
 
 void
 wink_log(enum mesa_log_level level, const char *tag, const char *format, ...)

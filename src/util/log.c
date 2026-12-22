@@ -519,6 +519,22 @@ mesa_log_get_file(void)
    return mesa_log_file;
 }
 
+bool
+mesa_log_enabled(enum mesa_log_level level)
+{
+   mesa_log_init();
+
+   if (unlikely(mesa_max_log_level >= MESA_NUM_LOG_LEVELS)) {
+      /* Set to the default since this function will call back into mesa_log()
+       * and we don't want to recurse back into the once.
+       */
+      mesa_max_log_level = MESA_DEFAULT_LOG_LEVEL;
+      mesa_warn_invalid_level();
+   }
+
+   return level <= mesa_max_log_level;
+}
+
 void
 mesa_log(enum mesa_log_level level, const char *tag, const char *format, ...)
 {
@@ -555,17 +571,7 @@ mesa_log_v(enum mesa_log_level level, const char *tag, const char *format,
 #endif
    };
 
-   mesa_log_init();
-
-   if (unlikely(mesa_max_log_level >= MESA_NUM_LOG_LEVELS)) {
-      /* Set to the default since this function will call back into mesa_log()
-       * and we don't want to recurse back into the once.
-       */
-      mesa_max_log_level = MESA_DEFAULT_LOG_LEVEL;
-      mesa_warn_invalid_level();
-   }
-
-   if (level > mesa_max_log_level)
+   if (!mesa_log_enabled(level))
       return;
 
    for (uint32_t i = 0; i < ARRAY_SIZE(loggers); i++) {

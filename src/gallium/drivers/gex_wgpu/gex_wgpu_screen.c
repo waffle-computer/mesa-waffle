@@ -8941,7 +8941,7 @@ gex_wgpu_mark_failed(struct gex_wgpu_context *ctx, const char *fn, int line)
    static unsigned seen_count;
    static bool capped;
    if (!ctx->failed) {
-      log_dbg("first refusal at %s:%d\n", fn, line);
+      log_wrn("first refusal at %s:%d\n", fn, line);
       seen[0].fn = fn;
       seen[0].line = line;
       seen_count = 1;
@@ -8959,10 +8959,10 @@ gex_wgpu_mark_failed(struct gex_wgpu_context *ctx, const char *fn, int line)
          seen[seen_count].fn = fn;
          seen[seen_count].line = line;
          ++seen_count;
-         log_dbg("also refused at %s:%d\n", fn, line);
+         log_wrn("also refused at %s:%d\n", fn, line);
       } else if (!capped) {
          capped = true;
-         log_dbg("further refusal sites not listed\n");
+         log_wrn("further refusal sites not listed\n");
       }
    }
    ctx->failed = true;
@@ -23169,6 +23169,8 @@ static void
 gex_wgpu_log_upload(const char *via, unsigned width0, uint32_t offset,
                     const void *data, size_t size)
 {
+   if (!wink_log_wanted(MESA_LOG_DEBUG))
+      return;
    /* GEX_WGPU_UPLOAD_BIG=<bytes> logs every upload to a buffer at least that
     * large, for the whole run and with a checksum. The scene meshes live in
     * one big buffer filled at load time, so a window of the first N uploads
@@ -53635,7 +53637,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          static bool said;
          if (!said) {
             said = true;
-            log_dbg("draw declined (viewport covers no pixels) "
+            log_wrn("draw declined (viewport covers no pixels) "
                     "%.1f,%.1f %.1fx%.1f fb=%ux%u\n", viewport_x, viewport_y,
                     viewport_width, viewport_height, ctx->fb_width,
                     ctx->fb_height);
@@ -56648,7 +56650,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       (needs_vertex_texture && !bind_groups[3]);
    if (!pipeline || (!reuse && (missing_view || (ctx->depth && !depth_view))) ||
        !encoder || bind_failed) {
-      log_dbg("draw objects pipeline=%s view=%s encoder=%s bind=%s\n",
+      log_err("draw objects pipeline=%s view=%s encoder=%s bind=%s\n",
               pipeline ? "ok" : "failed", !missing_view ? "ok" : "failed",
               encoder ? "ok" : "failed",
               !bind_failed ? "ok" : "failed");

@@ -25,6 +25,7 @@
 #define MESA_LOG_H
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 
 #include "util/macros.h"
@@ -57,6 +58,12 @@ enum mesa_log_level {
 
 FILE *
 mesa_log_get_file(void);
+
+/* Whether a message of this level is printed, to ask before making one that
+ * takes work.
+ */
+bool
+mesa_log_enabled(enum mesa_log_level level);
 
 void PRINTFLIKE(3, 4)
 mesa_log(enum mesa_log_level, const char *tag, const char *format, ...);
