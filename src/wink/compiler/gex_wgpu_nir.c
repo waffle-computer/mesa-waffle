@@ -329,9 +329,11 @@ gex_wgpu_lower_old_style_shadow(nir_builder *b, nir_instr *instr, void *data)
     * -- so a txs on a 2D shadow texture matched everything below and had its
     * two components collapsed to one and splatted. `sampler2DRectShadow`
     * then divided its coordinate by vec2(width, width), and Tint refused the
-    * module with "Result Type has 1 components, but 2 expected". */
+    * module with "Result Type has 1 components, but 2 expected". A fetch from
+    * a depth texture compares nothing either. */
    if (!tex->is_shadow || tex->is_new_style_shadow ||
-       nir_tex_instr_is_query(tex) || tex->def.num_components < 2 ||
+       nir_tex_instr_is_query(tex) || tex->op == nir_texop_txf ||
+       tex->def.num_components < 2 ||
        tex->op == nir_texop_tg4 || tex->is_sparse)
       return false;
    const unsigned components = tex->def.num_components;

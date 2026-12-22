@@ -71,6 +71,7 @@ struct ntv_context {
    nir_variable *ssbo_vars;
 
    struct hash_table image_types;
+   struct set fetched_depth_textures;
    unsigned bindless_set_idx;
 
    SpvId entry_ifaces[PIPE_MAX_SHADER_INPUTS * 4 + PIPE_MAX_SHADER_OUTPUTS * 4];
@@ -1343,6 +1344,15 @@ get_image_format(struct ntv_context *ctx, enum pipe_format format)
    return ret;
 }
 
+static bool
+add_fetched_depth_texture(UNUSED nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const int source = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (tex->op == nir_texop_txf && tex->is_shadow && source >= 0)
+      _mesa_set_add(data, nir_deref_instr_get_variable(nir_src_as_deref(tex->src[source].src)));
+   return false;
+}
+
 static SpvId
 get_bare_image_type(struct ntv_context *ctx, struct nir_variable *var, bool is_sampler)
 {
@@ -1380,8 +1390,11 @@ get_bare_image_type(struct ntv_context *ctx, struct nir_variable *var, bool is_s
       spirv_builder_emit_cap(&ctx->builder, SpvCapabilityImageMSArray);
 
    SpvId result_type = get_glsl_basetype(ctx, glsl_get_sampler_result_type(type));
+   /* A comparison marks a depth texture by itself. A fetch does not, and a
+    * consumer with a depth texture type needs to know. */
+   const bool is_depth = _mesa_set_search(&ctx->fetched_depth_textures, var);
    return spirv_builder_type_image(&ctx->builder, result_type,
-                                               dimension, false,
+                                               dimension, is_depth,
                                                arrayed,
                                                is_ms, is_sampler ? 1 : 2,
                                                get_image_format(ctx, var->data.image.format));
@@ -5458,6 +5471,8 @@ nir_to_spirv(struct nir_shader *s, const struct ntv_info *sinfo)
       goto fail;
 
    _mesa_hash_table_init(&ctx.image_types, ctx.mem_ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   _mesa_set_init(&ctx.fetched_depth_textures, ctx.mem_ctx, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   nir_shader_tex_pass(s, add_fetched_depth_texture, nir_metadata_all, &ctx.fetched_depth_textures);
 
    spirv_builder_emit_cap(&ctx.builder, SpvCapabilityShader);
 
