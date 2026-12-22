@@ -96,12 +96,54 @@ static struct gex_wgpu_made {
       render_passes;
 } gex_wgpu_made;
 #define GEX_WGPU_MADE(field, call) (++gex_wgpu_made.field, (call))
+
+/* For the smoke test, under names that a Mac's library exports: the compute
+ * pipelines made so far, and the layouts and compute pipelines alive now. A
+ * call that returned nothing counts for neither. Atomic, because two threads
+ * can let go of their programs at the same time. */
+uint64_t wink_test_compute_pipelines_made(void);
+uint64_t wink_test_layouts_and_compute_pipelines(void);
+static unsigned gex_wgpu_test_pipelines_made, gex_wgpu_test_alive;
+
+PUBLIC uint64_t
+wink_test_compute_pipelines_made(void)
+{
+   return p_atomic_read(&gex_wgpu_test_pipelines_made);
+}
+
+PUBLIC uint64_t
+wink_test_layouts_and_compute_pipelines(void)
+{
+   return p_atomic_read(&gex_wgpu_test_alive);
+}
+
+static inline void *
+gex_wgpu_test_acquired(void *object)
+{
+   if (object)
+      p_atomic_inc(&gex_wgpu_test_alive);
+   return object;
+}
+
+static inline void *
+gex_wgpu_test_acquired_pipeline(void *pipeline)
+{
+   if (pipeline)
+      p_atomic_inc(&gex_wgpu_test_pipelines_made);
+   return gex_wgpu_test_acquired(pipeline);
+}
+#define GEX_WGPU_TEST_RELEASED(call) (p_atomic_dec(&gex_wgpu_test_alive), (call))
+#define wgpuRenderPipelineGetBindGroupLayout(...) gex_wgpu_test_acquired(wgpuRenderPipelineGetBindGroupLayout(__VA_ARGS__))
+#define wgpuComputePipelineRelease(...) GEX_WGPU_TEST_RELEASED(wgpuComputePipelineRelease(__VA_ARGS__))
+#define wgpuPipelineLayoutRelease(...) GEX_WGPU_TEST_RELEASED(wgpuPipelineLayoutRelease(__VA_ARGS__))
+#define wgpuBindGroupLayoutRelease(...) GEX_WGPU_TEST_RELEASED(wgpuBindGroupLayoutRelease(__VA_ARGS__))
+
 #define wgpuDeviceCreateRenderPipeline(...) GEX_WGPU_MADE(render_pipelines, wgpuDeviceCreateRenderPipeline(__VA_ARGS__))
-#define wgpuDeviceCreateComputePipeline(...) GEX_WGPU_MADE(compute_pipelines, wgpuDeviceCreateComputePipeline(__VA_ARGS__))
+#define wgpuDeviceCreateComputePipeline(...) GEX_WGPU_MADE(compute_pipelines, gex_wgpu_test_acquired_pipeline(wgpuDeviceCreateComputePipeline(__VA_ARGS__)))
 #define wgpuDeviceCreateShaderModule(...) GEX_WGPU_MADE(shader_modules, wgpuDeviceCreateShaderModule(__VA_ARGS__))
 #define wgpuDeviceCreateBindGroup(...) GEX_WGPU_MADE(bind_groups, wgpuDeviceCreateBindGroup(__VA_ARGS__))
-#define wgpuDeviceCreateBindGroupLayout(...) GEX_WGPU_MADE(bind_group_layouts, wgpuDeviceCreateBindGroupLayout(__VA_ARGS__))
-#define wgpuDeviceCreatePipelineLayout(...) GEX_WGPU_MADE(pipeline_layouts, wgpuDeviceCreatePipelineLayout(__VA_ARGS__))
+#define wgpuDeviceCreateBindGroupLayout(...) GEX_WGPU_MADE(bind_group_layouts, gex_wgpu_test_acquired(wgpuDeviceCreateBindGroupLayout(__VA_ARGS__)))
+#define wgpuDeviceCreatePipelineLayout(...) GEX_WGPU_MADE(pipeline_layouts, gex_wgpu_test_acquired(wgpuDeviceCreatePipelineLayout(__VA_ARGS__)))
 #define wgpuDeviceCreateSampler(...) GEX_WGPU_MADE(samplers, wgpuDeviceCreateSampler(__VA_ARGS__))
 #define wgpuDeviceCreateBuffer(...) GEX_WGPU_MADE(buffers, wgpuDeviceCreateBuffer(__VA_ARGS__))
 #define wgpuDeviceCreateTexture(...) GEX_WGPU_MADE(textures, wgpuDeviceCreateTexture(__VA_ARGS__))
@@ -164,9 +206,6 @@ static struct gex_wgpu_made {
    X(DeviceHasFeature) \
    X(RenderPipelineAddRef) \
    X(RenderPipelineRelease) \
-   X(ComputePipelineRelease) \
-   X(PipelineLayoutRelease) \
-   X(BindGroupLayoutRelease) \
    X(BindGroupAddRef) \
    X(BufferAddRef) \
    X(TextureViewAddRef) \
@@ -228,9 +267,6 @@ static uint64_t gex_wgpu_calls[GEX_WGPU_CALL_COUNT];
 #define wgpuDeviceHasFeature(...) GEX_WGPU_CALL(DeviceHasFeature, wgpuDeviceHasFeature(__VA_ARGS__))
 #define wgpuRenderPipelineAddRef(...) GEX_WGPU_CALL(RenderPipelineAddRef, wgpuRenderPipelineAddRef(__VA_ARGS__))
 #define wgpuRenderPipelineRelease(...) GEX_WGPU_CALL(RenderPipelineRelease, wgpuRenderPipelineRelease(__VA_ARGS__))
-#define wgpuComputePipelineRelease(...) GEX_WGPU_CALL(ComputePipelineRelease, wgpuComputePipelineRelease(__VA_ARGS__))
-#define wgpuPipelineLayoutRelease(...) GEX_WGPU_CALL(PipelineLayoutRelease, wgpuPipelineLayoutRelease(__VA_ARGS__))
-#define wgpuBindGroupLayoutRelease(...) GEX_WGPU_CALL(BindGroupLayoutRelease, wgpuBindGroupLayoutRelease(__VA_ARGS__))
 #define wgpuBindGroupAddRef(...) GEX_WGPU_CALL(BindGroupAddRef, wgpuBindGroupAddRef(__VA_ARGS__))
 #define wgpuBufferAddRef(...) GEX_WGPU_CALL(BufferAddRef, wgpuBufferAddRef(__VA_ARGS__))
 #define wgpuTextureViewAddRef(...) GEX_WGPU_CALL(TextureViewAddRef, wgpuTextureViewAddRef(__VA_ARGS__))
@@ -253,27 +289,6 @@ static uint64_t gex_wgpu_index_uploads, gex_wgpu_index_upload_bytes;
 enum { GEX_FLIP_SAME, GEX_FLIP_SHAPE, GEX_FLIP_STATE, GEX_FLIP_FORMAT,
        GEX_FLIP_TARGET, GEX_FLIP_TEXTURE, GEX_FLIP_REASONS };
 static uint64_t gex_wgpu_flip_declined[GEX_FLIP_REASONS];
-
-/* For the smoke test, under names that a Mac's library exports: the compute
- * pipelines made so far, and the layouts and compute pipelines alive now. */
-uint64_t wink_test_compute_pipelines_made(void);
-uint64_t wink_test_layouts_and_compute_pipelines(void);
-
-PUBLIC uint64_t
-wink_test_compute_pipelines_made(void)
-{
-   return gex_wgpu_made.compute_pipelines;
-}
-
-PUBLIC uint64_t
-wink_test_layouts_and_compute_pipelines(void)
-{
-   return gex_wgpu_made.compute_pipelines + gex_wgpu_made.pipeline_layouts +
-          gex_wgpu_made.bind_group_layouts -
-          gex_wgpu_calls[GEX_WGPU_CALL_ComputePipelineRelease] -
-          gex_wgpu_calls[GEX_WGPU_CALL_PipelineLayoutRelease] -
-          gex_wgpu_calls[GEX_WGPU_CALL_BindGroupLayoutRelease];
-}
 
 /* The WebGPU calls a frame since the last census, over `frames` frames: every
  * kind made at least once in 20 frames, most first, then what the made
@@ -31063,7 +31078,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
 
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
-   if (pipeline && encoder && (!count || group)) {
+   bool ok = pipeline && encoder && (!count || group);
+   if (ok) {
       /* Before the pass, on the same encoder, so the copy is ordered ahead of
        * the work that reads it without a separate submit. */
       for (unsigned i = 0; i < snapshot_count; ++i)
@@ -31086,6 +31102,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          gex_wgpu_flush_packed_images(ctx, encoder);
          packed_flushed = true;
          gex_wgpu_flush_image_aliases(ctx, encoder, &aliases);
+      } else {
+         ok = false;
       }
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
@@ -31094,10 +31112,13 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          gex_wgpu_queue_submit_batch(screen, 1, &commands);
          gex_wgpu_stage_image_writes(ctx, MESA_SHADER_COMPUTE, written_images);
          wgpuCommandBufferRelease(commands);
+      } else {
+         ok = false;
       }
-   } else {
-      gex_fail(ctx);
    }
+   /* WebGPU says nothing itself when it has no handle left for one of them. */
+   if (!ok)
+      gex_fail(ctx);
 
    if (encoder) gex_wgpu_local_encoder_release(screen, encoder);
    gex_wgpu_submit_idle(screen);
@@ -45335,8 +45356,9 @@ gex_wgpu_make_dispatch_pipeline(const struct gex_wgpu_dispatch_module *module,
 }
 
 /* These three return an object that is kept, or NULL. A dispatch passes how
- * many more may be kept, and gets NULL when it needs one more. What a draw uses
- * is always kept, and it passes NULL. Call them with cache_lock held.
+ * many more may be kept, none to only look, and gets NULL when it needs one
+ * more. What a draw uses is always kept, and it passes NULL. Call them with
+ * cache_lock held.
  *
  * The label is *not* part of a layout's key, and deliberately: the key is the
  * entry array, so two programs whose group 1 has the same shape share one
@@ -45448,7 +45470,36 @@ gex_wgpu_cached_pipeline_layout(struct gex_wgpu_screen *screen,
    return layout;
 }
 
-/* Fills `setup` with kept objects. Its pipeline stays NULL if one is missing. */
+/* Fills `setup` with what is kept already and returns how many are missing.
+ * Nothing is kept for a layout that is new. */
+static unsigned
+gex_wgpu_dispatch_setup_find(struct gex_wgpu_dispatch_module *module,
+                             const char *label,
+                             const struct gex_wgpu_dispatch_group *groups,
+                             unsigned count,
+                             struct gex_wgpu_dispatch_setup *setup)
+{
+   const unsigned pipeline = 1, layout_and_pipeline = 2;
+   struct gex_wgpu_screen *screen = module->screen;
+   unsigned none = 0, missing = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      setup->groups[i] = gex_wgpu_kept_bind_group_layout(
+         screen, groups[i].label, groups[i].entries, groups[i].count, &none);
+      missing += !setup->groups[i];
+   }
+   if (missing)
+      return missing + layout_and_pipeline;
+   setup->layout =
+      gex_wgpu_kept_pipeline_layout(screen, label, setup->groups, count, &none);
+   if (!setup->layout)
+      return layout_and_pipeline;
+   setup->pipeline =
+      gex_wgpu_kept_dispatch_pipeline(module, label, setup->layout, &none);
+   return setup->pipeline ? 0 : pipeline;
+}
+
+/* Fills `setup` with kept objects and makes the missing ones, which have to
+ * fit. Its pipeline stays NULL if WebGPU refuses one. */
 static void
 gex_wgpu_dispatch_setup_keep(struct gex_wgpu_dispatch_module *module,
                              const char *label,
@@ -45500,11 +45551,20 @@ gex_wgpu_dispatch_setup_get(struct gex_wgpu_dispatch_module *module,
                             const struct gex_wgpu_dispatch_group *groups,
                             unsigned count)
 {
+   struct gex_wgpu_screen *screen = module->screen;
    struct gex_wgpu_dispatch_setup setup = {0};
-   simple_mtx_lock(&module->screen->cache_lock);
-   gex_wgpu_dispatch_setup_keep(module, label, groups, count, &setup);
-   simple_mtx_unlock(&module->screen->cache_lock);
-   if (setup.pipeline)
+   simple_mtx_lock(&screen->cache_lock);
+   const unsigned missing =
+      gex_wgpu_dispatch_setup_find(module, label, groups, count, &setup);
+   /* All of a set is kept, or nothing more of it: a part would hold handles
+    * beside the temporary set, which the dispatch may not have. Places are
+    * taken under this lock only, so those counted here stay free. */
+   const bool fits = missing <= p_atomic_read(&screen->compute_room);
+   if (missing && fits)
+      gex_wgpu_dispatch_setup_keep(module, label, groups, count, &setup);
+   simple_mtx_unlock(&screen->cache_lock);
+   /* If WebGPU refused one of a set that fits, another set needs even more. */
+   if (fits)
       return setup;
    return gex_wgpu_dispatch_setup_make(module, label, groups, count);
 }
@@ -59175,6 +59235,33 @@ gex_wgpu_init_nir_options(struct gex_wgpu_screen *screen)
       screen->base.nir_options[stage] = gex_wgpu_nir_options();
 }
 
+/* The places `asked` gives compute dispatches, at most the default. It is the
+ * environment's GEX_WGPU_KEPT_COMPUTE, or NULL. */
+static unsigned
+gex_wgpu_kept_compute_limit(const char *asked)
+{
+   if (!asked)
+      return GEX_WGPU_KEPT_COMPUTE;
+   const size_t digits = strspn(asked, "0123456789");
+   if (!digits || asked[digits]) {
+      log_wrn("GEX_WGPU_KEPT_COMPUTE=%s is not a whole number, using %u\n",
+              asked, GEX_WGPU_KEPT_COMPUTE);
+      return GEX_WGPU_KEPT_COMPUTE;
+   }
+   /* A number too long for strtoul comes back as the largest it has. */
+   const unsigned long limit = strtoul(asked, NULL, 10);
+   return MIN2(limit, GEX_WGPU_KEPT_COMPUTE);
+}
+
+/* For the smoke test, which can't tell a wrong limit from a high one. */
+unsigned wink_test_kept_compute_limit(const char *asked);
+
+PUBLIC unsigned
+wink_test_kept_compute_limit(const char *asked)
+{
+   return gex_wgpu_kept_compute_limit(asked);
+}
+
 struct pipe_screen *
 gex_wgpu_screen_create(WGPUDevice device)
 {
@@ -59486,9 +59573,8 @@ gex_wgpu_screen_create(WGPUDevice device)
            (int)screen->depth_clip_control, (int)screen->rg11b10_renderable,
            (int)screen->float32_filterable, (int)screen->float32_blendable,
            (int)screen->dual_source_blending, (int)screen->timestamp_query);
-   const char *kept_compute = getenv("GEX_WGPU_KEPT_COMPUTE");
    screen->compute_room =
-      kept_compute ? strtoul(kept_compute, NULL, 10) : GEX_WGPU_KEPT_COMPUTE;
+      gex_wgpu_kept_compute_limit(getenv("GEX_WGPU_KEPT_COMPUTE"));
    screen->queue = wgpuDeviceGetQueue(device);
    rb_tree_init(&screen->gpu_written);
    screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);

@@ -296,8 +296,9 @@ Driver switches worth knowing:
 * `GEX_WGPU_NO_ASTC`, `GEX_WGPU_NO_ETC2`, `GEX_WGPU_NO_BC` hide a compression
   feature, so st/mesa decodes on the CPU instead.
 * `GEX_WGPU_KEPT_COMPUTE=n` limits the layouts and pipelines kept for compute
-  dispatches to `n` (4096 by default). A dispatch past the limit makes its own
-  each time, and with 0 every dispatch does.
+  dispatches to `n`, from 0 to the default of 4096. A dispatch past the limit
+  makes its own each time, and with 0 every dispatch does. A larger number counts
+  as 4096. So does anything that isn't a whole number, with a warning.
 * `GEX_WGPU_TIMING=1` shows the share of time spent in draws and in present.
 * `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every buffer copy, which
   is otherwise recorded into it. Texture copies and blits always submit it.

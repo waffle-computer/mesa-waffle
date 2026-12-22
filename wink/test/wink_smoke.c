@@ -10762,6 +10762,7 @@ newest_core_context(const char *label, wink_surface *surface)
  * run with a pipeline of another program, or of another kind of texture. */
 extern uint64_t wink_test_compute_pipelines_made(void);
 extern uint64_t wink_test_layouts_and_compute_pipelines(void);
+extern unsigned wink_test_kept_compute_limit(const char *asked);
 
 /* What a program adds: four times a texel of 1 or 0.5, a uniform and a constant
  * of its own. A depth texture behind a sampler2D needs a bind group layout
@@ -10860,8 +10861,12 @@ static const struct pipeline_path {
    {"transform feedback", 32, pipeline_link_feedback, pipeline_run_feedback, "5"},
 };
 
+#define PIPELINE_PATHS (sizeof(pipeline_paths) / sizeof(pipeline_paths[0]))
+
 struct pipeline_scene {
    const struct pipeline_path *path;
+   wink_context *ctx;
+   wink_surface *surface;
    GLuint textures[PIPELINE_TEXELS];
 };
 
@@ -11087,17 +11092,25 @@ pipeline_path_runs(const struct pipeline_path *path)
    return 10 * major + minor >= path->version;
 }
 
-/* With nothing kept, every run makes its own and lets go of all of it. */
+/* With nothing kept, every run makes its own and lets go of all of it. One place
+ * is too few for any path, so then the same is kept as with none: what the
+ * draws around the first run keep. */
 static void
-pipelines_kept_by_none(struct pipeline_scene *s)
+pipelines_none_fits(struct pipeline_scene *s, bool one_place)
 {
-   for (unsigned i = 0; i < sizeof(pipeline_paths) / sizeof(pipeline_paths[0]); ++i) {
+   static uint64_t of_draws[PIPELINE_PATHS];
+   for (unsigned i = 0; i < PIPELINE_PATHS; ++i) {
       s->path = &pipeline_paths[i];
       if (!pipeline_path_runs(s->path))
          continue;
       const GLuint program = pipeline_program(s, 1);
+      const uint64_t before = wink_test_layouts_and_compute_pipelines();
       pipeline_run(s, "a first run with nothing kept", program, 1, PIPELINE_COLOR, true);
       const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+      if (!one_place)
+         of_draws[i] = alive - before;
+      CHECK(alive - before == of_draws[i], "pipelines, %s, one place: kept %u objects, wanted %u", s->path->name,
+            (unsigned)(alive - before), (unsigned)of_draws[i]);
       pipeline_run(s, "a second run with nothing kept", program, 1, PIPELINE_COLOR, true);
       pipeline_run(s, "a depth texture with nothing kept", program, 1, PIPELINE_DEPTH, true);
       const uint64_t after = wink_test_layouts_and_compute_pipelines();
@@ -11106,6 +11119,18 @@ pipelines_kept_by_none(struct pipeline_scene *s)
       p_glUseProgram(0);
       p_glDeleteProgram(program);
    }
+}
+
+static void
+pipelines_kept_by_none(struct pipeline_scene *s)
+{
+   pipelines_none_fits(s, false);
+}
+
+static void
+pipelines_with_one_place(struct pipeline_scene *s)
+{
+   pipelines_none_fits(s, true);
 }
 
 static void
@@ -11144,6 +11169,144 @@ pipelines_kept_by_two(struct pipeline_scene *s)
    p_glDeleteProgram(programs[2]);
 }
 
+/* A WebGPU library can have a fixed number of handles for all its objects.
+ *
+ * A dispatch that keeps nothing takes seven while it runs: a group layout, a
+ * pipeline layout, a pipeline, a bind group, an encoder, a pass and a command
+ * buffer. With as many left it has to work, also when a part of its set could
+ * be kept. With fewer it must not go wrong in silence. The context is marked as
+ * failed then, so its next dispatch does nothing either. */
+enum { DISPATCH_HANDLES = 7, MOST_HANDLES = 1 << 14 };
+
+static GLuint
+dispatch_target(float start)
+{
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(start), &start, GL_DYNAMIC_COPY);
+   return buffer;
+}
+
+static float
+dispatch_result(GLuint buffer)
+{
+   float value = 0;
+   p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffer);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(value), &value);
+   return value;
+}
+
+/* A small buffer takes a handle. Returns how many there were. */
+static unsigned
+take_all_handles(GLuint buffers[MOST_HANDLES])
+{
+   unsigned taken = 0;
+   p_glGenBuffers(MOST_HANDLES, buffers);
+   while (taken < MOST_HANDLES) {
+      p_glBindBuffer(GL_ARRAY_BUFFER, buffers[taken]);
+      p_glBufferData(GL_ARRAY_BUFFER, 16, NULL, GL_STATIC_DRAW);
+      if (p_glGetError() == GL_OUT_OF_MEMORY)
+         break;
+      ++taken;
+   }
+   p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+   return taken;
+}
+
+/* `kept` is a program that holds a place for a pipeline, or 0. It is deleted
+ * after a first dispatch has made what this one needs only once. */
+static void
+dispatch_with_handles(unsigned left, GLuint kept)
+{
+   static GLuint taken[MOST_HANDLES];
+   const float start = -1, computed = 7;
+   const GLuint program = fetch_link(
+      (GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){
+         "#version 430 core\nlayout(local_size_x=1) in;\n"
+         "layout(std430,binding=0) buffer Result { float value; };\nvoid main() { value=7.0; }\n"},
+      1, "a dispatch with few handles");
+   const GLuint later = dispatch_target(start), few = dispatch_target(start), many = dispatch_target(start);
+   p_glUseProgram(program);
+   p_glDispatchCompute(1, 1, 1);
+   const float warm = dispatch_result(many);
+   CHECK(warm == computed, "a dispatch before the handles are taken: got %g, wanted %g", warm, computed);
+   p_glDeleteProgram(kept);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, few);
+   p_glFinish();
+   const unsigned count = take_all_handles(taken);
+   if (count < MOST_HANDLES && count > left) {
+      p_glDeleteBuffers(left, taken + count - left);
+      const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+      p_glDispatchCompute(1, 1, 1);
+      const uint64_t after = wink_test_layouts_and_compute_pipelines();
+      p_glDeleteBuffers(count - left, taken);
+      const float want = left < DISPATCH_HANDLES ? start : computed;
+      const float value = dispatch_result(few);
+      CHECK(value == want, "a dispatch with %u handles left: got %g, wanted %g", left, value, want);
+      CHECK(after == alive, "a dispatch with %u handles left: %u objects became %u", left, (unsigned)alive,
+            (unsigned)after);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, later);
+      p_glDispatchCompute(1, 1, 1);
+      const float next = dispatch_result(later);
+      CHECK(next == want, "the dispatch after one with %u handles left: got %g, wanted %g", left, next, want);
+   } else {
+      note("a dispatch with few handles: skipped, there are more than %u", (unsigned)MOST_HANDLES);
+      p_glDeleteBuffers(count, taken);
+   }
+   p_glDeleteBuffers(MOST_HANDLES - count, taken + count);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteBuffers(3, (GLuint[]){many, few, later});
+}
+
+/* The first program's set fits and fills the limit, so there is no place while
+ * the next one warms up, and one when the first is gone. */
+static void
+dispatches_with_few_handles(struct pipeline_scene *s)
+{
+   if (!pipeline_path_runs(s->path)) {
+      note("a dispatch with few handles: skipped, it needs GL %d", s->path->version);
+      return;
+   }
+   const GLuint kept = pipeline_program(s, 1);
+   pipeline_run(s, "a set that fits", kept, 1, PIPELINE_COLOR, true);
+   pipeline_run(s, "a set that was kept", kept, 1, PIPELINE_COLOR, false);
+   dispatch_with_handles(DISPATCH_HANDLES, kept);
+   /* Without a handle for the command buffer, and for the pass. */
+   for (unsigned left = DISPATCH_HANDLES - 1; left >= DISPATCH_HANDLES - 2; --left) {
+      wink_context *own = shared_context(NULL, "a dispatch with too few handles");
+      if (!own)
+         return;
+      wink_make_current(own, s->surface, s->surface);
+      dispatch_with_handles(left, 0);
+      wink_make_current(s->ctx, s->surface, s->surface);
+      wink_context_destroy(own);
+   }
+}
+
+static void
+kept_compute_limits(void)
+{
+   enum { DEFAULT = 4096 };
+   static const struct {
+      const char *asked;
+      unsigned limit;
+   } cases[] = {
+      {NULL, DEFAULT}, {"0", 0}, {"1", 1}, {"0012", 12}, {"4095", 4095}, {"4096", DEFAULT},
+      /* More than the default, than 32 bits and than 64 bits hold. */
+      {"4097", DEFAULT}, {"4294967296", DEFAULT}, {"4294967297", DEFAULT}, {"18446744073709551617", DEFAULT},
+      /* Not a whole number. */
+      {"", DEFAULT}, {"-1", DEFAULT}, {"+4", DEFAULT}, {" 4", DEFAULT}, {"4 ", DEFAULT}, {"4oops", DEFAULT},
+      {"0x10", DEFAULT}, {"none", DEFAULT},
+   };
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      const unsigned limit = wink_test_kept_compute_limit(cases[i].asked);
+      CHECK(limit == cases[i].limit, "GEX_WGPU_KEPT_COMPUTE=\"%s\": %u, wanted %u",
+            cases[i].asked ? cases[i].asked : "(unset)", limit, cases[i].limit);
+   }
+}
+
 static wink_surface *
 canvas_surface(void)
 {
@@ -11162,12 +11325,11 @@ canvas_surface(void)
    return surface;
 }
 
-/* On a device of its own, because the limit is for all that its contexts do.
- * Without a path, nothing is kept. */
+/* On a device of its own, because the limit is for all that its contexts do. */
 static void
-pipelines_past_the_limit(const struct pipeline_path *path)
+pipelines_past_the_limit(const char *kept, const struct pipeline_path *path,
+                         void (*check)(struct pipeline_scene *s))
 {
-   const char *kept = path ? path->keeps_two : "0";
    wink_setenv("GEX_WGPU_KEPT_COMPUTE", kept);
    wink_init_attribs ia;
    wink_init_attribs_default(&ia);
@@ -11182,13 +11344,10 @@ pipelines_past_the_limit(const struct pipeline_path *path)
    wink_context *ctx = shared_context(NULL, "pipelines past the limit");
    if (surface && ctx) {
       wink_make_current(ctx, surface, surface);
-      struct pipeline_scene s = {.path = path};
+      struct pipeline_scene s = {.path = path, .ctx = ctx, .surface = surface};
       pipeline_textures(s.textures);
       p_glClearColor(0, 0, 0, 1);
-      if (path)
-         pipelines_kept_by_two(&s);
-      else
-         pipelines_kept_by_none(&s);
+      check(&s);
       p_glDeleteTextures(PIPELINE_TEXELS, s.textures);
       CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s pipelines kept: context failed", kept);
       wink_make_current(NULL, NULL, NULL);
@@ -11208,7 +11367,7 @@ compute_pipelines(wink_context *ctx, wink_surface *surface)
    p_glClearColor(0, 0, 0, 1);
    p_glFinish();
    pipelines_of_uniform_ranges();
-   for (unsigned i = 0; i < sizeof(pipeline_paths) / sizeof(pipeline_paths[0]); ++i) {
+   for (unsigned i = 0; i < PIPELINE_PATHS; ++i) {
       s.path = &pipeline_paths[i];
       if (!pipeline_path_runs(s.path))
          continue;
@@ -11512,10 +11671,13 @@ run_all(void)
    run_pass("cpu-decoded compression");
    wink_setenv("GEX_WGPU_NO_ASTC", NULL);
    wink_setenv("GEX_WGPU_NO_ETC2", NULL);
-   pipelines_past_the_limit(NULL);
-   for (unsigned i = 0; i < sizeof(pipeline_paths) / sizeof(pipeline_paths[0]); ++i)
+   kept_compute_limits();
+   pipelines_past_the_limit("0", NULL, pipelines_kept_by_none);
+   pipelines_past_the_limit("1", NULL, pipelines_with_one_place);
+   pipelines_past_the_limit("3", &pipeline_paths[0], dispatches_with_few_handles);
+   for (unsigned i = 0; i < PIPELINE_PATHS; ++i)
       if (pipeline_paths[i].keeps_two)
-         pipelines_past_the_limit(&pipeline_paths[i]);
+         pipelines_past_the_limit(pipeline_paths[i].keeps_two, &pipeline_paths[i], pipelines_kept_by_two);
    note(failures ? "FAILED %d" : "PASS", failures);
    return failures;
 }
