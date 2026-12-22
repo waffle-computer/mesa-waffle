@@ -30946,16 +30946,20 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
 
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
-   if (pipeline && encoder && (!count || group)) {
+   const bool built = pipeline && encoder && (!count || group);
+   if (!built)
+      gex_fail(ctx);
+   /* Without its images the dispatch is dropped with all that was recorded
+    * for it. A partial submit would also mark what the shader never wrote. */
+   if (built && gex_wgpu_load_packed_images(ctx, encoder)) {
       /* Before the pass, on the same encoder, so the copy is ordered ahead of
        * the work that reads it without a separate submit. */
       for (unsigned i = 0; i < snapshot_count; ++i)
          gex_wgpu_alias_snapshot_copy(snapshot_of[i], encoder);
-      const bool loaded = gex_wgpu_load_packed_images(ctx, encoder);
       const struct gex_wgpu_stage_images *written_images = NULL;
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass = loaded
-         ? wgpuCommandEncoderBeginComputePass(encoder, &pass_desc) : NULL;
+      WGPUComputePassEncoder pass =
+         wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
       if (pass) {
          wgpuComputePassEncoderSetPipeline(pass, pipeline);
          if (group)
@@ -30979,8 +30983,6 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          gex_wgpu_stage_image_writes(ctx, MESA_SHADER_COMPUTE, written_images);
          wgpuCommandBufferRelease(commands);
       }
-   } else {
-      gex_fail(ctx);
    }
 
    if (encoder) gex_wgpu_local_encoder_release(screen, encoder);
@@ -40570,49 +40572,47 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       gex_wgpu_local_encoder(screen);
 
    bool ok = pipeline && group0 && group1 && encoder;
+   if (ok && !gex_wgpu_load_packed_images(ctx, encoder)) {
+      ctx->dispatch_declined = true;
+      ok = false;
+   }
+   WGPUComputePassEncoder pass = NULL;
    if (ok) {
       if (zero)
          wgpuCommandEncoderClearBuffer(encoder, gex_resource(zero)->buffer, 0,
                                        gex_resource(zero)->allocation_size);
-      const bool loaded = gex_wgpu_load_packed_images(ctx, encoder);
-      if (!loaded)
-         ctx->dispatch_declined = true;
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass = loaded
-         ? wgpuCommandEncoderBeginComputePass(encoder, &pass_desc) : NULL;
-      if (pass) {
-         wgpuComputePassEncoderSetPipeline(pass, pipeline);
-         wgpuComputePassEncoderSetBindGroup(pass, 0, group0, 0, NULL);
-         wgpuComputePassEncoderSetBindGroup(pass, 1, group1, 0, NULL);
-         wgpuComputePassEncoderDispatchWorkgroups(pass, grid_x, grid_y, 1);
-         wgpuComputePassEncoderEnd(pass);
-         wgpuComputePassEncoderRelease(pass);
-      } else {
-         ok = false;
-      }
+      pass = wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+      ok = pass != NULL;
+   }
+   WGPUCommandBuffer commands = NULL;
+   if (ok) {
+      wgpuComputePassEncoderSetPipeline(pass, pipeline);
+      wgpuComputePassEncoderSetBindGroup(pass, 0, group0, 0, NULL);
+      wgpuComputePassEncoderSetBindGroup(pass, 1, group1, 0, NULL);
+      wgpuComputePassEncoderDispatchWorkgroups(pass, grid_x, grid_y, 1);
+      wgpuComputePassEncoderEnd(pass);
+      wgpuComputePassEncoderRelease(pass);
       /* The copies the pass owes its packed images' textures. Every
        * compute-emulated stage reaches the queue through here, so this is the
        * one place all of them can settle it -- and it must be after the pass
        * ends, because a texture copy cannot be recorded inside one. */
-      if (ok)
-         gex_wgpu_flush_packed_images(ctx, encoder);
-      else
-         gex_wgpu_discard_packed_copies(ctx, 0);
-      if (ok && g0)
+      gex_wgpu_flush_packed_images(ctx, encoder);
+      if (g0)
          gex_wgpu_flush_image_aliases(ctx, encoder, &g0->aliases);
-      WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-      if (commands) {
-         GEX_PERSIST_GUARD(screen);
-         gex_wgpu_persist_use_group(screen, g0);
-         gex_wgpu_persist_use_group(screen, g1);
-         gex_wgpu_queue_submit_batch(screen, 1, &commands);
-         wgpuCommandBufferRelease(commands);
-      } else {
-         ok = false;
-      }
-   } else {
-      gex_wgpu_discard_packed_copies(ctx, 0);
+      commands = wgpuCommandEncoderFinish(encoder, NULL);
+      ok = commands != NULL;
    }
+   if (commands) {
+      GEX_PERSIST_GUARD(screen);
+      gex_wgpu_persist_use_group(screen, g0);
+      gex_wgpu_persist_use_group(screen, g1);
+      gex_wgpu_queue_submit_batch(screen, 1, &commands);
+      wgpuCommandBufferRelease(commands);
+   }
+   /* Nothing of a dispatch that did not run is submitted or marked. */
+   if (!ok)
+      gex_wgpu_discard_packed_copies(ctx, 0);
    if (ok && g0 && g0->images)
       gex_wgpu_stage_image_writes(ctx, g0->image_stage, g0->images);
    if (encoder)
@@ -40656,6 +40656,21 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
       return false;
    }
    return gex_wgpu_dispatch_grid(ctx, what, module, g0, g1, zero, gx, gy);
+}
+
+/* For a caller that draws another way when its dispatch does not run. It never
+ * asks whether the device refused, so the refusal ends here. Kept, it would
+ * excuse the next dispatch that really fails. */
+static bool
+gex_wgpu_try_dispatch(struct gex_wgpu_context *ctx, const char *what,
+                      WGPUShaderModule module,
+                      const struct gex_wgpu_bindings *g0,
+                      const struct gex_wgpu_bindings *g1, unsigned workgroups)
+{
+   const bool ran =
+      gex_wgpu_dispatch(ctx, what, module, g0, g1, NULL, workgroups);
+   ctx->dispatch_declined = false;
+   return ran;
 }
 
 /* A small storage buffer holding the parameter words, valid for one dispatch. */
@@ -41334,9 +41349,9 @@ gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
       gex_wgpu_bind_storage(&group0, GEX_WGPU_GATHER_DST_BINDING,
                             ctx->point_gathered[buffer]);
       ok = param_buffer &&
-           gex_wgpu_dispatch(ctx, "point gather (vertices)", module,
-                             &group0, &group1, NULL,
-                             DIV_ROUND_UP(total, GEX_WGPU_GATHER_GROUP));
+           gex_wgpu_try_dispatch(ctx, "point gather (vertices)", module,
+                                 &group0, &group1,
+                                 DIV_ROUND_UP(total, GEX_WGPU_GATHER_GROUP));
       if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG")) {
          static unsigned told;
          if (told < 6) { ++told;
@@ -41384,9 +41399,10 @@ gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
          gex_wgpu_bind_storage(&group0, GEX_WGPU_GATHER_DST_BINDING,
                                ctx->point_gathered_records);
          ok = param_buffer &&
-              gex_wgpu_dispatch(ctx, "point gather (records)", module,
-                                &group0, &group1, NULL,
-                                DIV_ROUND_UP(total, GEX_WGPU_GATHER_GROUP));
+              gex_wgpu_try_dispatch(ctx, "point gather (records)", module,
+                                    &group0, &group1,
+                                    DIV_ROUND_UP(total,
+                                                 GEX_WGPU_GATHER_GROUP));
          pipe_resource_reference(&param_buffer, NULL);
          if (ok)
             ctx->point_records_gathered = true;
@@ -41864,10 +41880,10 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
       ok = gex_wgpu_bind_varying_ssbos(ctx, variant, "line vertex capture",
                                        &vs_group1);
    if (ok)
-      ok = gex_wgpu_dispatch(ctx, "line vs capture", variant->module,
-                             &vs_group0, &vs_group1, NULL,
-                             DIV_ROUND_UP(draw->count,
-                                          GEX_WGPU_CAPTURE_GROUP));
+      ok = gex_wgpu_try_dispatch(ctx, "line vs capture", variant->module,
+                                 &vs_group0, &vs_group1,
+                                 DIV_ROUND_UP(draw->count,
+                                              GEX_WGPU_CAPTURE_GROUP));
    pipe_resource_reference(&vs_params, NULL);
    pipe_resource_reference(&slot_table, NULL);
    if (!ok) {
@@ -41940,9 +41956,9 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
          gex_wgpu_bind_storage(&prefix_group0, GEX_WGPU_PREFIX_OUT_BINDING,
                                ctx->line_starts);
          have_starts = prefix_buffer &&
-                       gex_wgpu_dispatch(ctx, "line prefix scan", prefix,
-                                         &prefix_group0,
-                                         &prefix_group1, NULL, 1);
+                       gex_wgpu_try_dispatch(ctx, "line prefix scan", prefix,
+                                             &prefix_group0, &prefix_group1,
+                                             1);
          pipe_resource_reference(&prefix_buffer, NULL);
       }
    }
@@ -49519,9 +49535,9 @@ gex_wgpu_capture_positions(struct gex_wgpu_context *ctx, unsigned first,
       ok = gex_wgpu_bind_varying_ssbos(ctx, variant, "position capture",
                                        &group1);
    if (ok)
-      ok = gex_wgpu_dispatch(ctx, "position capture", variant->module,
-                             &group0, &group1, NULL,
-                             DIV_ROUND_UP(count, GEX_WGPU_CAPTURE_GROUP));
+      ok = gex_wgpu_try_dispatch(ctx, "position capture", variant->module,
+                                 &group0, &group1,
+                                 DIV_ROUND_UP(count, GEX_WGPU_CAPTURE_GROUP));
    pipe_resource_reference(&param_buffer, NULL);
    if (ok)
       *out_record = record;
@@ -50449,10 +50465,10 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
            gex_wgpu_bind_varying_ssbos(ctx, variant,
                                        "flat-unfilled vertex capture",
                                        &vs_group1) &&
-           gex_wgpu_dispatch(ctx, "flat-unfilled vs capture",
-                             variant->module, &vs_group0, &vs_group1, NULL,
-                             DIV_ROUND_UP(sections * count,
-                                          GEX_WGPU_CAPTURE_GROUP));
+           gex_wgpu_try_dispatch(ctx, "flat-unfilled vs capture",
+                                 variant->module, &vs_group0, &vs_group1,
+                                 DIV_ROUND_UP(sections * count,
+                                              GEX_WGPU_CAPTURE_GROUP));
    } else {
       ok = false;
    }
@@ -50753,9 +50769,9 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
                                    ctx->vs->ubo_storage_mask) &&
            gex_wgpu_bind_varying_ssbos(ctx, variant, "atomic-result replay",
                                        &vs_group1) &&
-           gex_wgpu_dispatch(ctx, "atomic-result replay", variant->module,
-                             &vs_group0, &vs_group1, NULL,
-                             DIV_ROUND_UP(count, GEX_WGPU_CAPTURE_GROUP));
+           gex_wgpu_try_dispatch(ctx, "atomic-result replay", variant->module,
+                                 &vs_group0, &vs_group1,
+                                 DIV_ROUND_UP(count, GEX_WGPU_CAPTURE_GROUP));
    } else {
       ok = false;
    }
