@@ -10763,6 +10763,8 @@ newest_core_context(const char *label, wink_surface *surface)
 extern uint64_t wink_test_compute_pipelines_made(void);
 extern uint64_t wink_test_layouts_and_compute_pipelines(void);
 extern unsigned wink_test_kept_compute_limit(const char *asked);
+extern bool wink_test_groups_share_a_layout(void *device, unsigned places, unsigned *kept, unsigned *left,
+                                            unsigned *stale);
 
 /* What a program adds: four times a texel of 1 or 0.5, a uniform and a constant
  * of its own. A depth texture behind a sampler2D needs a bind group layout
@@ -11429,6 +11431,30 @@ dispatches_after_a_refusal(struct pipeline_scene *s)
          wink_context_destroy(ready[i].ctx);
 }
 
+/* The two groups of a set can share a new layout. With one handle left it is
+ * made and the pipeline layout is refused. It then goes once, and nothing looks
+ * at it after that. */
+static void
+shared_layout_after_a_refusal(struct pipeline_scene *s)
+{
+   enum { PLACES = 4 };
+   static GLuint taken[MOST_HANDLES];
+   (void)s;
+   const unsigned count = leave_handles(taken, 1);
+   if (!count)
+      return;
+   unsigned kept = 0, left = 0, stale = 0;
+   const uint64_t alive = wink_test_layouts_and_compute_pipelines();
+   const bool made = wink_test_groups_share_a_layout(wink_webgpu_device(), PLACES, &kept, &left, &stale);
+   const uint64_t after = wink_test_layouts_and_compute_pipelines();
+   p_glDeleteBuffers(count, taken);
+   CHECK(!made && kept == 0 && left == PLACES, "a refused set with a shared layout: made %d, kept %u, %u places",
+         made, kept, left);
+   CHECK(after == alive, "a refused set with a shared layout: %u objects became %u", (unsigned)alive,
+         (unsigned)after);
+   CHECK(stale == 0, "a refused set with a shared layout: looked up %u times after its release", stale);
+}
+
 /* Samples a view that needs the first conversion of 16-bit texels, with `left`
  * handles. Returns by how many the layouts and compute pipelines grew. */
 static int
@@ -11890,6 +11916,7 @@ run_all(void)
    pipelines_past_the_limit("1", NULL, pipelines_with_one_place);
    pipelines_past_the_limit("3", &pipeline_paths[0], dispatches_with_few_handles);
    pipelines_past_the_limit("7", &pipeline_paths[0], dispatches_after_a_refusal);
+   pipelines_past_the_limit("0", NULL, shared_layout_after_a_refusal);
    pipelines_past_the_limit("0", &pipeline_paths[0], conversions_without_handles);
    for (unsigned i = 0; i < PIPELINE_PATHS; ++i)
       if (pipeline_paths[i].keeps_two)

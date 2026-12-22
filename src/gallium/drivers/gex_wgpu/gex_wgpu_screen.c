@@ -104,6 +104,10 @@ static struct gex_wgpu_made {
 uint64_t wink_test_compute_pipelines_made(void);
 uint64_t wink_test_layouts_and_compute_pipelines(void);
 static unsigned gex_wgpu_test_pipelines_made, gex_wgpu_test_alive;
+/* The last one that was released, as a number, because the pointer means
+ * nothing from then on, and how often one was looked up after its release. */
+static uintptr_t gex_wgpu_test_last_released;
+static unsigned gex_wgpu_test_stale_lookups;
 
 PUBLIC uint64_t
 wink_test_compute_pipelines_made(void)
@@ -120,8 +124,11 @@ wink_test_layouts_and_compute_pipelines(void)
 static inline void *
 gex_wgpu_test_acquired(void *object)
 {
-   if (object)
-      p_atomic_inc(&gex_wgpu_test_alive);
+   if (!object)
+      return NULL;
+   p_atomic_inc(&gex_wgpu_test_alive);
+   /* A new one can have the address of the last. */
+   p_atomic_cmpxchg(&gex_wgpu_test_last_released, (uintptr_t)object, 0);
    return object;
 }
 
@@ -137,8 +144,17 @@ gex_wgpu_test_acquired_pipeline(void *pipeline)
 static inline void
 gex_wgpu_test_released(const void *object)
 {
-   if (object)
-      p_atomic_dec(&gex_wgpu_test_alive);
+   if (!object)
+      return;
+   p_atomic_dec(&gex_wgpu_test_alive);
+   p_atomic_set(&gex_wgpu_test_last_released, (uintptr_t)object);
+}
+
+static inline void
+gex_wgpu_test_looked_up(const void *object)
+{
+   if (object && (uintptr_t)object == p_atomic_read(&gex_wgpu_test_last_released))
+      p_atomic_inc(&gex_wgpu_test_stale_lookups);
 }
 #define wgpuRenderPipelineGetBindGroupLayout(...) gex_wgpu_test_acquired(wgpuRenderPipelineGetBindGroupLayout(__VA_ARGS__))
 #define wgpuComputePipelineRelease(object) (gex_wgpu_test_released(object), wgpuComputePipelineRelease(object))
@@ -45308,6 +45324,7 @@ gex_wgpu_layout_cache_add(struct hash_table *cache, uint32_t hash,
 static bool
 gex_wgpu_layout_cache_drop(struct hash_table *cache, const void *layout)
 {
+   gex_wgpu_test_looked_up(layout);
    hash_table_foreach(cache, entry) {
       if (entry->data != layout)
          continue;
@@ -45527,15 +45544,23 @@ gex_wgpu_dispatch_setup_undo(struct gex_wgpu_screen *screen,
                              const struct gex_wgpu_dispatch_setup *before,
                              struct gex_wgpu_dispatch_setup *setup)
 {
-   if (setup->layout != before->layout &&
-       gex_wgpu_layout_cache_drop(screen->pl_cache, setup->layout)) {
+   /* Groups of the same shape share a layout, which is in there once. So all of
+    * them come out before the first is released: its pointer means nothing
+    * from then on, not even for a comparison. */
+   const bool new_layout =
+      setup->layout != before->layout &&
+      gex_wgpu_layout_cache_drop(screen->pl_cache, setup->layout);
+   bool new_groups[ARRAY_SIZE(setup->groups)];
+   for (unsigned i = 0; i < ARRAY_SIZE(setup->groups); ++i)
+      new_groups[i] =
+         setup->groups[i] != before->groups[i] &&
+         gex_wgpu_layout_cache_drop(screen->bgl_cache, setup->groups[i]);
+   if (new_layout) {
       wgpuPipelineLayoutRelease(setup->layout);
       p_atomic_inc(&screen->compute_room);
    }
    for (unsigned i = 0; i < ARRAY_SIZE(setup->groups); ++i) {
-      /* Groups of the same shape share a layout, which is in there once. */
-      if (setup->groups[i] == before->groups[i] ||
-          !gex_wgpu_layout_cache_drop(screen->bgl_cache, setup->groups[i]))
+      if (!new_groups[i])
          continue;
       wgpuBindGroupLayoutRelease(setup->groups[i]);
       p_atomic_inc(&screen->compute_room);
@@ -59309,6 +59334,43 @@ PUBLIC unsigned
 wink_test_kept_compute_limit(const char *asked)
 {
    return gex_wgpu_kept_compute_limit(asked);
+}
+
+/* For the smoke test: a dispatch whose two groups have one new layout between
+ * them, on a cache of its own with this many places. No GL program is known to
+ * make one. Returns whether it got its pipeline, how many layouts the cache
+ * has then, the places left, and the lookups of a layout after its release. */
+bool wink_test_groups_share_a_layout(void *device, unsigned places, unsigned *kept,
+                                     unsigned *left, unsigned *stale);
+
+PUBLIC bool
+wink_test_groups_share_a_layout(void *device, unsigned places, unsigned *kept,
+                                unsigned *left, unsigned *stale)
+{
+   struct gex_wgpu_screen *screen = CALLOC_STRUCT(gex_wgpu_screen);
+   if (!screen)
+      return false;
+   screen->device = device;
+   screen->compute_room = places;
+   simple_mtx_init(&screen->cache_lock, mtx_plain);
+   screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
+   screen->pl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
+   struct gex_wgpu_dispatch_module module = {.screen = screen};
+   WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+   entry.visibility = WGPUShaderStage_Compute;
+   entry.buffer.type = WGPUBufferBindingType_Storage;
+   const struct gex_wgpu_dispatch_group groups[] = {{"one", &entry, 1}, {"other", &entry, 1}};
+   const unsigned before = p_atomic_read(&gex_wgpu_test_stale_lookups);
+   const struct gex_wgpu_dispatch_setup setup =
+      gex_wgpu_dispatch_setup_get(&module, "groups with one layout", groups, ARRAY_SIZE(groups));
+   *kept = screen->bgl_cache->entries + screen->pl_cache->entries;
+   *left = screen->compute_room;
+   *stale = p_atomic_read(&gex_wgpu_test_stale_lookups) - before;
+   _mesa_hash_table_destroy(screen->bgl_cache, NULL);
+   _mesa_hash_table_destroy(screen->pl_cache, NULL);
+   simple_mtx_destroy(&screen->cache_lock);
+   FREE(screen);
+   return setup.pipeline != NULL;
 }
 
 struct pipe_screen *
