@@ -3740,6 +3740,15 @@ struct gex_wgpu_shader {
    struct gex_wgpu_interp_variant *interp_variants;
 };
 
+/* The sampler state and view a module's texture lookups were lowered for. The
+ * swizzle is kept beside it. */
+struct gex_wgpu_sampler_key {
+   struct pipe_sampler_state state;
+   /* GL clamps what a fixed-point depth is compared with. False when no
+    * lookup is lowered that would have to know. */
+   bool unorm_depth;
+};
+
 struct gex_wgpu_interp_variant {
    /* Which clip space this module was built for.
     *
@@ -3781,7 +3790,7 @@ struct gex_wgpu_interp_variant {
     * keys its own variants. */
    uint32_t sampler_mask;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    /* The vertex-element unpack signature this module was built for. A vertex
     * shader compiled for one attribute layout cannot be reused for another:
@@ -3943,7 +3952,7 @@ struct gex_wgpu_shader_variant {
    uint32_t stipple[32];
    struct gex_wgpu_early_test_key early_test;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    struct gex_wgpu_shader_variant *next;
 };
@@ -4124,7 +4133,7 @@ struct gex_wgpu_gs_variant {
     * lowering was built against; bound state, so part of the key. */
    uint8_t buftex_words[GEX_WGPU_MAX_BUFFER_TEXTURES];
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -4253,7 +4262,7 @@ struct gex_wgpu_tcs_variant {
    /* Bound state, so part of the key; see the geometry variant's copy. */
    uint8_t buftex_words[GEX_WGPU_MAX_BUFFER_TEXTURES];
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -4326,7 +4335,7 @@ struct gex_wgpu_tes_variant {
     * is rare. */
    bool texture_specialized;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -4415,7 +4424,7 @@ struct gex_wgpu_varying_variant {
     * every other shader these are unread and the first variant matches. */
    bool texture_specialized;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    /* Texel word counts of the buffer textures this module's texelFetch
@@ -4478,7 +4487,7 @@ struct gex_wgpu_capture_variant {
     * swizzle, and a module built against one state cannot serve another. */
    bool texture_specialized;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    /* The formats this module's packed images were lowered against. Part of
@@ -9105,22 +9114,24 @@ gex_wgpu_sampler_has_border(const struct pipe_sampler_state *state)
           state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
 }
 
-/* The sampler state a variant is built for. A comparison against the border
- * also depends on the kind of depth format, which the state does not name. */
-static struct pipe_sampler_state
+/* `lowered` says that the shader has lookups in this slot that are lowered
+ * whatever the sampler state is. A lookup that keeps WebGPU's own comparison
+ * does not depend on the depth format. */
+static struct gex_wgpu_sampler_key
 gex_wgpu_slot_sampler_key(const struct gex_wgpu_sampler *sampler,
-                          const struct pipe_sampler_view *view)
+                          const struct pipe_sampler_view *view, bool lowered)
 {
-   struct pipe_sampler_state key = sampler->state;
-   if (key.compare_mode != PIPE_TEX_COMPARE_NONE &&
-       gex_wgpu_sampler_has_border(&key) && gex_wgpu_samples_unorm_depth(view))
-      key.border_color_format = view->format;
-   return key;
+   return (struct gex_wgpu_sampler_key) {
+      .state = sampler->state,
+      .unorm_depth = (lowered || gex_wgpu_sampler_has_border(&sampler->state)) &&
+                     gex_wgpu_samples_unorm_depth(view),
+   };
 }
 
 static bool
-gex_wgpu_slot_sampler_key_matches(const struct pipe_sampler_state *cached_key,
+gex_wgpu_slot_sampler_key_matches(const struct gex_wgpu_sampler_key *cached_key,
                                   uint32_t cached_present_mask,
+                                  uint32_t lowered_slots,
                                   unsigned slot,
                                   const struct gex_wgpu_sampler *sampler,
                                   const struct pipe_sampler_view *view)
@@ -9131,20 +9142,24 @@ gex_wgpu_slot_sampler_key_matches(const struct pipe_sampler_state *cached_key,
       return false;
    if (!want_present)
       return true;
-   const struct pipe_sampler_state key = gex_wgpu_slot_sampler_key(sampler, view);
-   return memcmp(cached_key, &key, sizeof(*cached_key)) == 0;
+   const struct gex_wgpu_sampler_key key =
+      gex_wgpu_slot_sampler_key(sampler, view, lowered_slots & (1u << slot));
+   return cached_key->unorm_depth == key.unorm_depth &&
+          memcmp(&cached_key->state, &key.state, sizeof(key.state)) == 0;
 }
 
 static void
-gex_wgpu_slot_sampler_key_store(struct pipe_sampler_state *cached_key,
+gex_wgpu_slot_sampler_key_store(struct gex_wgpu_sampler_key *cached_key,
                                 uint32_t *cached_present_mask,
+                                uint32_t lowered_slots,
                                 unsigned slot,
                                 const struct gex_wgpu_sampler *sampler,
                                 const struct pipe_sampler_view *view)
 {
    if (view && sampler) {
       *cached_present_mask |= 1u << slot;
-      *cached_key = gex_wgpu_slot_sampler_key(sampler, view);
+      *cached_key = gex_wgpu_slot_sampler_key(sampler, view,
+                                              lowered_slots & (1u << slot));
       return;
    }
    *cached_present_mask &= ~(1u << slot);
@@ -9214,7 +9229,8 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
       gex_tex_lower_fail(table, "a LOD-bias slot with no sampler state");
       return false;
    }
-   const float bias = table->slots[slot].lod_bias;
+   /* WGSL takes a bias from -16 to 15.99. */
+   const float bias = CLAMP(table->slots[slot].lod_bias, -15.0f, 15.0f);
    if (bias == 0.0f)
       return false;
    /* Gallium sampler bias does not affect textureGather. */
@@ -10061,17 +10077,22 @@ gex_wgpu_border_anisotropic(nir_builder *b,
    return nir_load_var(b, sum);
 }
 
-/* The bias of the sampler and of the shader together (equation 8.8). */
+static float
+gex_wgpu_limit_bias(float bias)
+{
+   return CLAMP(bias, -GEX_WGPU_MAX_LOD_BIAS, GEX_WGPU_MAX_LOD_BIAS);
+}
+
+/* The bias of the sampler and of the shader together (equation 8.8). GL
+ * limits the sum, not its parts. */
 static nir_def *
 gex_wgpu_border_bias(nir_builder *b, nir_tex_instr *tex,
                      const struct gex_wgpu_slot_lowering *lower)
 {
    nir_def *bias = nir_get_tex_src(tex, nir_tex_src_bias);
-   const float sampler = lower->lod_bias;
    if (!bias)
-      return nir_imm_float(b, CLAMP(sampler, -GEX_WGPU_MAX_LOD_BIAS,
-                                    GEX_WGPU_MAX_LOD_BIAS));
-   return nir_fclamp(b, nir_fadd_imm(b, bias, sampler),
+      return nir_imm_float(b, gex_wgpu_limit_bias(lower->lod_bias));
+   return nir_fclamp(b, nir_fadd_imm(b, bias, lower->lod_bias),
                      nir_imm_float(b, -GEX_WGPU_MAX_LOD_BIAS),
                      nir_imm_float(b, GEX_WGPU_MAX_LOD_BIAS));
 }
@@ -11404,10 +11425,11 @@ gex_wgpu_sample_gradients(nir_builder *b, nir_instr *instr, void *data)
       nir_def *bias = tex->src[bias_src].src.ssa;
       const struct gex_wgpu_slot_lowering *lower =
          gex_wgpu_lookup_slot(tex, data);
-      /* GL limits the sum with the sampler's bias, which is added later. */
+      /* The border lowering finds no bias of the shader any more and adds the
+       * sampler's alone, so take just that out of the limited sum. */
       if (lower && gex_wgpu_reaches_border(tex, lower))
          bias = nir_fadd_imm(b, gex_wgpu_border_bias(b, tex, lower),
-                             -lower->lod_bias);
+                             -gex_wgpu_limit_bias(lower->lod_bias));
       nir_def *scale = nir_fexp2(b, bias);
       dx = nir_fmul(b, dx, scale);
       dy = nir_fmul(b, dy, scale);
@@ -18671,7 +18693,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
                     &cached->sampler_keys[slot], cached->sampler_present_mask,
-                    slot, ctx->samplers[slot], view) &&
+                    fs->integer_sampled_slots, slot, ctx->samplers[slot],
+                    view) &&
                  memcmp(cached->swizzles[slot], swizzle, sizeof(swizzle)) == 0;
       }
       if (match)
@@ -18912,7 +18935,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          continue;
       const struct pipe_sampler_view *view = ctx->sampler_views[slot];
       gex_wgpu_slot_sampler_key_store(&cached->sampler_keys[slot],
-                                      &cached->sampler_present_mask, slot,
+                                      &cached->sampler_present_mask,
+                                      fs->integer_sampled_slots, slot,
                                       ctx->samplers[slot], view);
       for (unsigned channel = 0; channel < 4; ++channel)
          cached->swizzles[slot][channel] =
@@ -24990,9 +25014,16 @@ gex_wgpu_sampler_refused(const struct pipe_sampler_state *state,
 
 static void *
 gex_wgpu_create_sampler_state(struct pipe_context *pipe,
-                              const struct pipe_sampler_state *state)
+                              const struct pipe_sampler_state *requested)
 {
    GEX_ENTRY_TIMER();
+   /* Mesa raises a negative GL_TEXTURE_MIN_LOD to zero and passes the maximum
+    * as it is. A level below zero reads the base level and magnifies, like
+    * zero, so the range may end there; WebGPU takes no other. */
+   struct pipe_sampler_state ranged = *requested;
+   ranged.min_lod = MAX2(ranged.min_lod, 0.0f);
+   ranged.max_lod = MAX2(ranged.max_lod, ranged.min_lod);
+   const struct pipe_sampler_state *state = &ranged;
    const bool comparison =
       state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
    if ((state->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
@@ -25033,10 +25064,8 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
        (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
         state->min_mip_filter != PIPE_TEX_MIPFILTER_NEAREST &&
         state->min_mip_filter != PIPE_TEX_MIPFILTER_LINEAR) ||
-       state->min_lod < 0.0f || state->max_lod < state->min_lod ||
-       !isfinite(state->lod_bias) || state->lod_bias < -15.0f ||
-       state->lod_bias > 15.0f)
-      return gex_wgpu_sampler_refused(state, "filter, wrap or lod range");
+       !isfinite(state->lod_bias))
+      return gex_wgpu_sampler_refused(state, "filter, wrap or lod bias");
    if (state->compare_mode != PIPE_TEX_COMPARE_NONE && !comparison)
       return gex_wgpu_sampler_refused(state, "compare mode");
    if (comparison && (state->compare_func < PIPE_FUNC_NEVER ||
@@ -28841,7 +28870,7 @@ struct gex_wgpu_compute_variant {
    uint8_t image_slots[GEX_WGPU_MAX_SHADER_IMAGES];
    uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -29676,7 +29705,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
                     &cached->sampler_keys[slot], cached->sampler_present_mask,
-                    slot, ctx->compute_samplers[slot], view) &&
+                    compute->integer_sampled_slots, slot,
+                    ctx->compute_samplers[slot], view) &&
                  memcmp(cached->swizzles[slot], swizzle,
                         sizeof(swizzle)) == 0 &&
                  cached->targets[slot] == (view ? view->target : 0xffu) &&
@@ -29794,7 +29824,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       const unsigned slot = compute->texture_slots[i];
       const struct pipe_sampler_view *view = ctx->compute_sampler_views[slot];
       gex_wgpu_slot_sampler_key_store(&cached->sampler_keys[slot],
-                                      &cached->sampler_present_mask, slot,
+                                      &cached->sampler_present_mask,
+                                      compute->integer_sampled_slots, slot,
                                       ctx->compute_samplers[slot], view);
       for (unsigned channel = 0; channel < 4; ++channel)
          cached->swizzles[slot][channel] =
@@ -34310,7 +34341,8 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
          };
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
-                    &v->sampler_keys[slot], v->sampler_present_mask, slot,
+                    &v->sampler_keys[slot], v->sampler_present_mask,
+                    vs->integer_sampled_slots, slot,
                     ctx->vertex_samplers[slot], view) &&
                  memcmp(v->swizzles[slot], swizzle, sizeof(swizzle)) == 0 &&
                  v->targets[slot] == (view ? view->target : 0xffu);
@@ -34548,7 +34580,8 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
          const struct pipe_sampler_view *view =
             ctx->vertex_sampler_views[slot];
          gex_wgpu_slot_sampler_key_store(&variant->sampler_keys[slot],
-                                         &variant->sampler_present_mask, slot,
+                                         &variant->sampler_present_mask,
+                                         vs->integer_sampled_slots, slot,
                                          ctx->vertex_samplers[slot], view);
          for (unsigned channel = 0; channel < 4; ++channel)
             variant->swizzles[slot][channel] =
@@ -34795,7 +34828,8 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
          };
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
-                    &v->sampler_keys[slot], v->sampler_present_mask, slot,
+                    &v->sampler_keys[slot], v->sampler_present_mask,
+                    vs->integer_sampled_slots, slot,
                     ctx->vertex_samplers[slot], view) &&
                  memcmp(v->swizzles[slot], swizzle, sizeof(swizzle)) == 0 &&
                  v->targets[slot] == (view ? view->target : 0xffu);
@@ -35068,7 +35102,8 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
          const struct pipe_sampler_view *view =
             ctx->vertex_sampler_views[slot];
          gex_wgpu_slot_sampler_key_store(&variant->sampler_keys[slot],
-                                         &variant->sampler_present_mask, slot,
+                                         &variant->sampler_present_mask,
+                                         vs->integer_sampled_slots, slot,
                                          ctx->vertex_samplers[slot], view);
          for (unsigned channel = 0; channel < 4; ++channel)
             variant->swizzles[slot][channel] =
@@ -36621,10 +36656,11 @@ gex_wgpu_gs_build_module(struct pipe_context *pipe, struct gex_wgpu_gs *gs,
  */
 static bool
 gex_wgpu_texture_keys_match(unsigned count, const uint8_t *slots,
+                            uint32_t lowered_slots,
                             struct gex_wgpu_sampler *const *samplers,
                             struct pipe_sampler_view *const *views,
                             uint32_t sampler_present_mask,
-                            const struct pipe_sampler_state *sampler_keys,
+                            const struct gex_wgpu_sampler_key *sampler_keys,
                             const uint8_t (*swizzles)[4],
                             const uint8_t *targets,
                             const uint8_t *first_level,
@@ -36640,8 +36676,8 @@ gex_wgpu_texture_keys_match(unsigned count, const uint8_t *slots,
          gex_wgpu_effective_view_swizzle(view, 3),
       };
       if (!gex_wgpu_slot_sampler_key_matches(
-             &sampler_keys[slot], sampler_present_mask, slot, samplers[slot],
-             view))
+             &sampler_keys[slot], sampler_present_mask, lowered_slots, slot,
+             samplers[slot], view))
          return false;
       if (memcmp(swizzles[slot], swizzle, sizeof(swizzle)) != 0 ||
           targets[slot] != (view ? (uint8_t)view->target : 0xffu) ||
@@ -36655,10 +36691,11 @@ gex_wgpu_texture_keys_match(unsigned count, const uint8_t *slots,
 
 static void
 gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
+                           uint32_t lowered_slots,
                            struct gex_wgpu_sampler *const *samplers,
                            struct pipe_sampler_view *const *views,
                            uint32_t *sampler_present_mask,
-                           struct pipe_sampler_state *sampler_keys,
+                           struct gex_wgpu_sampler_key *sampler_keys,
                            uint8_t (*swizzles)[4], uint8_t *targets,
                            uint8_t *first_level, uint8_t *last_level)
 {
@@ -36666,8 +36703,8 @@ gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
       const unsigned slot = slots[i];
       const struct pipe_sampler_view *view = views[slot];
       gex_wgpu_slot_sampler_key_store(&sampler_keys[slot],
-                                      sampler_present_mask, slot,
-                                      samplers[slot], view);
+                                      sampler_present_mask, lowered_slots,
+                                      slot, samplers[slot], view);
       for (unsigned channel = 0; channel < 4; ++channel)
          swizzles[slot][channel] =
             gex_wgpu_effective_view_swizzle(view, channel);
@@ -36708,7 +36745,8 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
       if (memcmp(cached->buftex_words, want_buftex, sizeof(want_buftex)) != 0)
          continue;
       if (gex_wgpu_texture_keys_match(
-             gs->textures.count, gs->textures.slots, samplers, views,
+             gs->textures.count, gs->textures.slots,
+             gs->integer_sampled_slots, samplers, views,
              cached->sampler_present_mask, cached->sampler_keys,
              cached->swizzles, cached->targets, cached->first_level,
              cached->last_level))
@@ -36756,6 +36794,7 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
       return NULL;
    }
    gex_wgpu_texture_keys_fill(gs->textures.count, gs->textures.slots,
+                              gs->integer_sampled_slots,
                               samplers, views, &cached->sampler_present_mask,
                               cached->sampler_keys, cached->swizzles,
                               cached->targets, cached->first_level,
@@ -37387,7 +37426,8 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
           v->texture_specialized == key_textures &&
           (!key_textures ||
            gex_wgpu_texture_keys_match(
-              tes->textures.count, tes->textures.slots, samplers, views,
+              tes->textures.count, tes->textures.slots,
+              tes->integer_sampled_slots, samplers, views,
               v->sampler_present_mask, v->sampler_keys, v->swizzles,
               v->targets, v->first_level, v->last_level)))
          return v;
@@ -37439,6 +37479,7 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
    memcpy(variant->buftex_words, want_buftex, sizeof(variant->buftex_words));
    if (key_textures)
       gex_wgpu_texture_keys_fill(tes->textures.count, tes->textures.slots,
+                                 tes->integer_sampled_slots,
                                  samplers, views,
                                  &variant->sampler_present_mask,
                                  variant->sampler_keys, variant->swizzles,
@@ -37714,7 +37755,8 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
       if (memcmp(cached->buftex_words, want_buftex, sizeof(want_buftex)) != 0)
          continue;
       if (gex_wgpu_texture_keys_match(
-             tcs->textures.count, tcs->textures.slots, samplers, views,
+             tcs->textures.count, tcs->textures.slots,
+             tcs->integer_sampled_slots, samplers, views,
              cached->sampler_present_mask, cached->sampler_keys,
              cached->swizzles, cached->targets, cached->first_level,
              cached->last_level))
@@ -37756,6 +37798,7 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
       return NULL;
    }
    gex_wgpu_texture_keys_fill(tcs->textures.count, tcs->textures.slots,
+                              tcs->integer_sampled_slots,
                               samplers, views, &cached->sampler_present_mask,
                               cached->sampler_keys, cached->swizzles,
                               cached->targets, cached->first_level,
@@ -44135,7 +44178,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
           * this loop, and every slot compared before this one. */
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
-                    &v->sampler_keys[slot], v->sampler_present_mask, slot,
+                    &v->sampler_keys[slot], v->sampler_present_mask,
+                    vs->integer_sampled_slots, slot,
                     ctx->vertex_samplers[slot], view) &&
                  memcmp(v->swizzles[slot], swizzle, sizeof(swizzle)) == 0;
       }
@@ -44177,7 +44221,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
          if (!(sampler_mask & (UINT64_C(1) << slot)))
             continue;
          gex_wgpu_slot_sampler_key_store(&variant->sampler_keys[slot],
-                                         &variant->sampler_present_mask, slot,
+                                         &variant->sampler_present_mask,
+                                         vs->integer_sampled_slots, slot,
                                          ctx->vertex_samplers[slot],
                                          ctx->vertex_sampler_views[slot]);
          for (unsigned channel = 0; channel < 4; ++channel)

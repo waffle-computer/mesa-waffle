@@ -9061,8 +9061,8 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
  *
  * Red names the texel, 1 + x + 4 y + 16 layer + 64 level, and is 512 in the
  * border, so a weight, a wrap or a level that is off shows in the value. The
- * other components are 2, 3, 4 and 6, 7, 8. A depth is 0.75, or 0.95 in
- * level 2, with a border of 1. A reference of 0.9 passes against the last two. */
+ * other components are 2, 3, 4 and 6, 7, 8. A depth is 0.75, or 1 in level 2
+ * and in the border. A reference of 0.9 passes against the last two. */
 #define BORDER_ALL(value) {value, value, value, value}
 #define BORDER_COLOR(dimensions, name, call)                                   \
    {.sampler = name, .target = GL_TEXTURE_##dimensions, .format = GL_RGBA16F, .fetch = call}
@@ -9163,7 +9163,7 @@ border_level(const struct fetch_case *source, int level)
       memcpy(texels[i], texel, sizeof(texel));
       for (int c = 0; c < 4; ++c)
          integers[i][c] = (GLint)texel[c];
-      depths[i] = level < 2 ? 0.75f : 0.95f;
+      depths[i] = level < 2 ? 0.75f : 1;
    }
    const void *pixels = depths;
    GLenum layout = GL_DEPTH_COMPONENT, type = GL_FLOAT;
@@ -9250,6 +9250,94 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
    CHECK(error == GL_NO_ERROR, "border %s, %s: GL error 0x%x", c->name, stage->name, error);
 }
 
+/* One program draws with each of these settings in turn and then, linked again,
+ * in the opposite order: what was compiled for one must not serve the next. */
+#define TURNS_ANY (-1)   /* GL leaves this value open */
+#define TURNS_LOD(sampler, kind)                                               \
+   BORDER_##kind(2D, sampler, "textureLod(tex,vec2(p.xy)/8.0,float(p.w)/2.0).rrrr")
+/* One row further is one texel of the first level, so its level is 0. */
+#define TURNS_BIAS(sampler, kind)                                              \
+   BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y/4.0),ivec2(1,0),float(p.w)).rrrr")
+#define TURNS_NEAREST GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
+#define TURNS_DEPTH                                                            \
+   {{GL_DEPTH_COMPONENT16, 0, -1000, 1000, {1, 1}}, {GL_DEPTH_COMPONENT32F, 0, -1000, 1000, {0, 0}}}
+#define TURNS_RANGES                                                           \
+   {{0, 0, -1000, 1000, {512, 129}}, {0, 0, -1000, -1, {512, 10}}, {0, 16, -1000, 1000, {512, 129}},  \
+    {0, -16, -1000, 1000, {512, 10}}, {0, 0, 2, 1, {512, TURNS_ANY}}, {0, 16, -1000, -1, {512, 10}}}
+#define TURNS_BIASES                                                           \
+   {{0, 0, -1000, 1000, {512, 129}}, {0, 3, -1000, 1000, {129, 129}}, {0, -3, -1000, 1000, {512, 65}}, \
+    {0, 16, -1000, 1000, {129, 129}}, {0, -16, -1000, 1000, {512, 1}}}
+
+static const struct turns_case {
+   struct border_case base;
+   struct turn {
+      GLenum format;   /* 0 for that of the case */
+      float bias, min_lod, max_lod, want[2];
+   } turns[6];
+   bool fragment_only;
+} turns_cases[] = {
+   /* GL limits a reference of 1.5 to 1 for fixed-point depth only. */
+   {{"depth formats, no border", BORDER_DEPTH(GL_DEPTH_COMPONENT16,
+      "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"), TURNS_NEAREST,
+     {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
+   {{"depth formats", BORDER_DEPTH(GL_DEPTH_COMPONENT16, "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"),
+     TURNS_NEAREST, BORDER_EDGE, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
+   {{"level ranges", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, BORDER_EDGE,
+     2, {{{-2, 4, 0, 0}}, {{3, 4, 0, 4}}}}, TURNS_RANGES},
+   {{"integer level ranges", TURNS_LOD("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
+     2, {{{-2, 4, 0, 0}}, {{3, 4, 0, 4}}}}, TURNS_RANGES},
+   {{"two biases", TURNS_BIAS("sampler2D", COLOR), TURNS_NEAREST, BORDER_EDGE,
+     2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+   {{"two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
+     2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+};
+
+static void
+turns_draw(const struct fetch_stage *stage, const struct turns_case *c, const struct turn *turn, GLuint prog,
+           const char *order)
+{
+   struct border_case one = c->base;
+   if (turn->format)
+      one.source.format = turn->format;
+   const GLuint texture = border_texture(&one);
+   const GLenum target = one.source.target;
+   p_glTexParameterf(target, GL_TEXTURE_LOD_BIAS, turn->bias);
+   p_glTexParameterf(target, GL_TEXTURE_MIN_LOD, turn->min_lod);
+   p_glTexParameterf(target, GL_TEXTURE_MAX_LOD, turn->max_lod);
+   for (int i = 0; i < one.count; ++i)
+      memcpy(one.source.points[i].p, one.points[i].p, sizeof(one.points[i].p));
+   one.source.points[one.count].id = FETCH_LAST;
+   float got[FETCH_POINTS][4];
+   if (stage->mode)
+      fetch_draw_points(&one.source, prog, stage->mode, got);
+   else
+      fetch_dispatch_points(&one.source, prog, got);
+   for (int i = 0; i < one.count; ++i)
+      CHECK(turn->want[i] == TURNS_ANY || got[i][0] == turn->want[i],
+            "border %s, %s, %s, turn %d, point %d: %g instead of %g", one.name, stage->name, order,
+            (int)(turn - c->turns), i, got[i][0], turn->want[i]);
+   p_glDeleteTextures(1, &texture);
+}
+
+static void
+turns_from_stage(const struct fetch_stage *stage, const struct turns_case *c, GLuint target)
+{
+   int count = 0;
+   while (count < (int)FETCH_COUNT(c->turns) && c->turns[count].max_lod)
+      ++count;
+   for (int backwards = 0; backwards < 2; ++backwards) {
+      const GLuint prog = fetch_program(stage, &c->base.source);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+      p_glUseProgram(prog);
+      for (int i = 0; i < count; ++i)
+         turns_draw(stage, c, &c->turns[backwards ? count - 1 - i : i], prog, backwards ? "backwards" : "forwards");
+      p_glUseProgram(0);
+      p_glDeleteProgram(prog);
+   }
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "border %s, %s: GL error 0x%x", c->base.name, stage->name, error);
+}
+
 static void
 sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint target)
 {
@@ -9259,6 +9347,9 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
       offset_from_stage(stage, &offset_cases[i], context, target);
    for (unsigned i = 0; i < FETCH_COUNT(border_cases); ++i)
       border_from_stage(stage, &border_cases[i], target);
+   for (unsigned i = 0; i < FETCH_COUNT(turns_cases); ++i)
+      if (stage == fetch_stages || !turns_cases[i].fragment_only)
+         turns_from_stage(stage, &turns_cases[i], target);
    if (stage->mode)
       sampled_after_refused_draw(stage, context, target);
 }
