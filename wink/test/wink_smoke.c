@@ -132,21 +132,8 @@ note(const char *fmt, ...)
    X(void, CopyImageSubData, (GLuint, GLenum, GLint, GLint, GLint, GLint,        \
                               GLuint, GLenum, GLint, GLint, GLint, GLint,        \
                               GLsizei, GLsizei, GLsizei))                        \
-   X(void, CreateTextures, (GLenum, GLsizei, GLuint *))                          \
-   X(void, CreateFramebuffers, (GLsizei, GLuint *))                              \
-   X(void, CreateVertexArrays, (GLsizei, GLuint *))                              \
-   X(void, CreateSamplers, (GLsizei, GLuint *))                                  \
-   X(void, CreateBuffers, (GLsizei, GLuint *))                                   \
    X(void, GenSamplers, (GLsizei, GLuint *))                                     \
-   X(void, GenRenderbuffers, (GLsizei, GLuint *))                                \
    X(void, DeleteSamplers, (GLsizei, const GLuint *))                            \
-   X(void, DeleteRenderbuffers, (GLsizei, const GLuint *))                       \
-   X(GLboolean, IsTexture, (GLuint))                                             \
-   X(GLboolean, IsFramebuffer, (GLuint))                                         \
-   X(GLboolean, IsVertexArray, (GLuint))                                         \
-   X(GLboolean, IsSampler, (GLuint))                                             \
-   X(GLboolean, IsBuffer, (GLuint))                                              \
-   X(void, GetTexLevelParameteriv, (GLenum, GLint, GLenum, GLint *))             \
    X(void, GenTextures, (GLsizei, GLuint *))                                     \
    X(void, TexBuffer, (GLenum, GLenum, GLuint))                                  \
    X(void, BindTexture, (GLenum, GLuint))                                        \
@@ -7245,128 +7232,6 @@ batched_copies(void)
    p_glDeleteTextures(2, depth);
 }
 
-/* Names from glGen* and glCreate* of each kind, few and many at a time, with
- * some deleted in between and some deleted that were never given: each name in
- * use once, and only glCreate*'s with an object. */
-static void
-object_names(void)
-{
-   if (!p_glCreateTextures) {
-      note("object names: no direct state access, skipped");
-      return;
-   }
-#define NAMES(gen, create, del, is)                                          \
-   {                                                                         \
-      GLuint live[600] = {0};                                                \
-      unsigned n = 0, bad = 0;                                               \
-      for (unsigned round = 0; round < 30; ++round) {                        \
-         const GLsizei want = round % 7 == 6 ? 40 : 1 + round % 5;           \
-         GLuint made[2][40];                                                 \
-         gen(want, made[0]);                                                 \
-         create(want, made[1]);                                              \
-         for (unsigned k = 0; k < 2; ++k) {                                  \
-            for (GLsizei i = 0; i < want; ++i) {                             \
-               bad += !made[k][i];                                           \
-               for (unsigned j = 0; j < n; ++j)                              \
-                  bad += live[j] == made[k][i];                              \
-               live[n++] = made[k][i];                                       \
-            }                                                                \
-         }                                                                   \
-         bad += is(made[0][0]) != GL_FALSE;                                  \
-         bad += is(made[1][0]) != GL_TRUE;                                   \
-         if (round % 3 == 2) {                                               \
-            del(2, live + n - 2);                                            \
-            n -= 2;                                                          \
-            /* the next ones, reserved or not */                             \
-            GLuint next[8];                                                  \
-            unsigned others = 0;                                             \
-            for (GLuint i = 1; i <= 8; ++i) {                                \
-               bool mine = false;                                            \
-               for (unsigned j = 0; j < n; ++j)                              \
-                  mine |= live[j] == live[n - 1] + i;                        \
-               if (!mine)                                                    \
-                  next[others++] = live[n - 1] + i;                          \
-            }                                                                \
-            del(others, next);                                               \
-         }                                                                   \
-      }                                                                      \
-      CHECK(!bad, "object names: %u wrong from " #gen " and " #create, bad);  \
-      del(n, live);                                                          \
-   }
-#define CREATE_2D(n, names) p_glCreateTextures(GL_TEXTURE_2D, n, names)
-#define CREATE_CUBE(n, names) p_glCreateTextures(GL_TEXTURE_CUBE_MAP, n, names)
-   NAMES(p_glGenTextures, CREATE_2D, p_glDeleteTextures, p_glIsTexture)
-   NAMES(p_glGenTextures, CREATE_CUBE, p_glDeleteTextures, p_glIsTexture)
-   NAMES(p_glGenFramebuffers, p_glCreateFramebuffers, p_glDeleteFramebuffers,
-         p_glIsFramebuffer)
-   NAMES(p_glGenVertexArrays, p_glCreateVertexArrays, p_glDeleteVertexArrays,
-         p_glIsVertexArray)
-   NAMES(p_glGenBuffers, p_glCreateBuffers, p_glDeleteBuffers, p_glIsBuffer)
-#undef NAMES
-   /* glGenSamplers' names have objects already. */
-   GLuint samplers[100], textures[2];
-   for (unsigned i = 0; i < 50; ++i) {
-      p_glGenSamplers(1, samplers + 2 * i);
-      p_glCreateSamplers(1, samplers + 2 * i + 1);
-   }
-   unsigned bad = 0;
-   for (unsigned i = 0; i < 100; ++i) {
-      bad += !p_glIsSampler(samplers[i]);
-      for (unsigned j = 0; j < i; ++j)
-         bad += samplers[i] == samplers[j];
-   }
-   CHECK(!bad, "object names: %u wrong samplers", bad);
-   p_glDeleteSamplers(100, samplers);
-   /* Each its own kind of texture. */
-   p_glCreateTextures(GL_TEXTURE_2D, 1, textures);
-   p_glCreateTextures(GL_TEXTURE_CUBE_MAP, 1, textures + 1);
-   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
-   p_glBindTexture(GL_TEXTURE_CUBE_MAP, textures[1]);
-   p_glBindTexture(GL_TEXTURE_2D, 0);
-   p_glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
-   p_glDeleteTextures(2, textures);
-   GLenum err = p_glGetError();
-   CHECK(err == GL_NO_ERROR, "object names: GL error 0x%x", err);
-}
-
-/* Outside the core profile an application may bind a name it made up, also
- * one the driver was about to give out. Each name must stay one object:
- * textures of different sizes tell. */
-static void
-made_up_names(void)
-{
-   enum { N = 24 };
-   GLuint names[3 * N];
-   unsigned n = 0, bad = 0;
-   for (unsigned i = 0; i < N; ++i)
-      p_glGenTextures(1, &names[n++]);
-   for (unsigned i = 0; i < N; ++i) /* the next ones, never asked for */
-      names[n++] = names[N - 1] + 1 + i;
-   for (unsigned i = N; i < n; ++i) {
-      p_glBindTexture(GL_TEXTURE_2D, names[i]);
-      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1 + i, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-   }
-   for (unsigned i = 0; i < N; ++i) {
-      p_glGenTextures(1, &names[n]);
-      for (unsigned j = 0; j < n; ++j)
-         bad += names[j] == names[n];
-      p_glBindTexture(GL_TEXTURE_2D, names[n]);
-      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1 + n, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-      ++n;
-   }
-   CHECK(!bad, "made-up names: glGenTextures gave out %u that were in use", bad);
-   for (unsigned i = N; i < n; ++i) {
-      GLint width = 0;
-      p_glBindTexture(GL_TEXTURE_2D, names[i]);
-      p_glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
-      bad += width != (GLint)(1 + i);
-   }
-   CHECK(!bad, "made-up names: %u textures are not the ones made", bad);
-   p_glBindTexture(GL_TEXTURE_2D, 0);
-   p_glDeleteTextures(n, names);
-   CHECK(p_glGetError() == GL_NO_ERROR, "made-up names: GL error");
-}
-
 /* GL's provoking vertex is the last of a triangle and WGSL's the first: the
  * driver turns the indices, of each draw and then of the whole buffer. Every
  * vertex but the provoking ones is white. Drawn often enough to get to the
@@ -10002,17 +9867,11 @@ exercise(const char *label, int api, wink_surface *surface)
       buffer_read_sources();
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
-      object_names();
       batched_copies();
       run_from_gl(43, shader_barriers, "shader barriers");
 #ifndef __wasi__
       unlimited_frames(surface);
 #endif
-   }
-
-   if (api == WINK_API_OPENGL_COMPAT) {
-      object_names();
-      made_up_names();
    }
 
    p_glBindVertexArray(0);

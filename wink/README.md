@@ -306,13 +306,9 @@ Driver switches worth knowing:
 
 With the GL of a worker on the main thread:
 
-* `WINK_ASYNC_NAMES=0` waits for the main thread in every `glGen*` and
-  `glCreate*`, which otherwise take names made ahead. Outside the core
-  profile that ends for textures, framebuffers or renderbuffers once the
-  application binds a name it made up, or once contexts share objects.
-* `WINK_GETERROR_NOWAIT=1` answers `glGetError` without waiting, except after
-  an allocation that may run out of memory. Other errors are only logged.
-  Off by default.
+* `WINK_GETERROR_NOWAIT=1` answers `glGetError` without waiting. An error the
+  main thread raises after that, a failed allocation among them, is only
+  logged. Off by default.
 
 #### Driver strings
 
