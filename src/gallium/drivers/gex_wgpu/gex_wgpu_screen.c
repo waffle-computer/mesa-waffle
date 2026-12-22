@@ -3768,6 +3768,8 @@ struct gex_wgpu_interp_variant {
    /* Query answers are compiled into the module and change with the view. */
    uint32_t query_only_slots;
    uint32_t query_only_geom[GEX_WGPU_MAX_SAMPLERS][5];
+   /* So is the tile width and the size of a tiled multisampled array. */
+   uint32_t tiled_ms_geom[GEX_WGPU_MAX_SAMPLERS][3];
    /* Sampler state this variant's texture lowering was built against, for a
     * vertex shader that samples an integer texture. The lowering reads
     * filters, wrap modes and view swizzles, so two draws with different
@@ -4265,9 +4267,8 @@ struct gex_wgpu_tcs {
     * and none of this costs anything. */
    uint32_t integer_sampled_slots;
    struct gex_wgpu_tcs_variant *variants;
-   /* Kept only when there are integer-sampled slots, because then the
-    * variants are the only modules this shader ever has and each is built
-    * from a clone of it. NULL otherwise. */
+   /* Kept only when the shader has textures: each variant is built from a
+    * clone of it. NULL otherwise. */
    nir_shader *nir;
    /* And its images; see gex_wgpu_collect_stage_images. This stage
     * runs as a compute pass too, so a writable storage texture is
@@ -4317,8 +4318,9 @@ struct gex_wgpu_tes_variant {
    /* And the bound texture state, for the same reason the geometry variant
     * carries it: an integer sampler is replaced by a fetch that applies the
     * wrap, filter, swizzle and level range itself. Untouched -- and not
-    * compared -- for a shader that samples no integer texture, which is
-    * almost all of them. */
+    * compared -- unless texture_specialized says the module needs it, which
+    * is rare. */
+   bool texture_specialized;
    uint32_t sampler_present_mask;
    struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
@@ -5093,6 +5095,123 @@ gex_wgpu_lower_ubo_load(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* Return zero from a texelFetch outside its texture.
+ *
+ * WGSL lets textureLoad answer an invalid address with zero or with any texel
+ * of the texture, and the backends differ: Vulkan gives zero, Metal a texel at
+ * the edge. OpenGL 4.6 section 11.1.3.2 requires zero from a context with
+ * robust buffer access, for a coordinate, layer or level out of range, and
+ * native drivers give it to every context.
+ *
+ * The test is built once, on the shader the application wrote, so a fetch the
+ * driver adds later has none. It travels as a source of the fetch until the
+ * module is emitted, because the zero is a texel: the view's swizzle, and one
+ * for an alpha the format lacks, still apply to it. */
+#define GEX_WGPU_TEX_SRC_IN_BOUNDS nir_tex_src_backend1
+
+static nir_def *
+gex_wgpu_fetch_query(nir_builder *b, nir_tex_instr *fetch, nir_texop op, nir_def *lod)
+{
+   nir_def *answer = nir_build_texture_query(b, fetch, op, 0, nir_type_int32,
+                                             false, lod != NULL);
+   if (!lod)
+      return answer;
+   nir_tex_instr *query = nir_def_as_tex(answer);
+   nir_src_rewrite(&query->src[nir_tex_instr_src_index(query, nir_tex_src_lod)].src, lod);
+   return answer;
+}
+
+/* Unsigned, so that a negative index is out of range too. */
+static nir_def *
+gex_wgpu_index_in_bounds(nir_builder *b, nir_def *valid, nir_def *index, nir_def *limit)
+{
+   nir_def *inside = nir_ult(b, index, limit);
+   return valid ? nir_iand(b, valid, inside) : inside;
+}
+
+/* Level zero and sample zero always exist. */
+static nir_def *
+gex_wgpu_fetch_source_in_bounds(nir_builder *b, nir_def *valid, nir_tex_instr *tex,
+                                nir_tex_src_type type, nir_texop limit)
+{
+   const int src = nir_tex_instr_src_index(tex, type);
+   if (src < 0)
+      return valid;
+   nir_def *index = tex->src[src].src.ssa;
+   if (nir_scalar_is_zero(nir_scalar_resolved(index, 0)))
+      return valid;
+   return gex_wgpu_index_in_bounds(b, valid, index, gex_wgpu_fetch_query(b, tex, limit, NULL));
+}
+
+/* A level that varies is one shift from the base size, where a query for each
+ * level would take the hardware's texture unit. A level the shift cannot
+ * represent fails the level test. */
+static nir_def *
+gex_wgpu_fetch_size(nir_builder *b, nir_tex_instr *tex)
+{
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_MS)
+      return gex_wgpu_fetch_query(b, tex, nir_texop_txs, NULL);
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   nir_def *level = src >= 0 ? tex->src[src].src.ssa : nir_imm_int(b, 0);
+   if (nir_scalar_is_const(nir_scalar_resolved(level, 0)) ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_BUF)
+      return gex_wgpu_fetch_query(b, tex, nir_texop_txs, level);
+   nir_def *base = gex_wgpu_fetch_query(b, tex, nir_texop_txs, nir_imm_int(b, 0));
+   nir_def *size[4];
+   for (unsigned i = 0; i < tex->coord_components; ++i) {
+      size[i] = nir_channel(b, base, i);
+      if (i < tex->coord_components - tex->is_array)
+         size[i] = nir_umax_imm(b, nir_ushr(b, size[i], level), 1);
+   }
+   return nir_vec(b, size, tex->coord_components);
+}
+
+static bool
+gex_wgpu_test_fetch_bounds(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *coord = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+   const int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (offset >= 0) {
+      nir_def *moved = tex->src[offset].src.ssa;
+      coord = nir_iadd(b, coord, nir_pad_vector_imm_int(b, moved, 0, tex->coord_components));
+   }
+
+   nir_def *valid = NULL;
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
+      valid = gex_wgpu_fetch_source_in_bounds(b, valid, tex, nir_tex_src_lod,
+                                              nir_texop_query_levels);
+   valid = gex_wgpu_fetch_source_in_bounds(b, valid, tex, nir_tex_src_ms_index,
+                                           nir_texop_texture_samples);
+   nir_def *size = gex_wgpu_fetch_size(b, tex);
+   for (unsigned i = 0; i < tex->coord_components; ++i) {
+      /* A level has at least one texel on every axis. */
+      if (nir_scalar_is_zero(nir_scalar_resolved(coord, i)))
+         continue;
+      valid = gex_wgpu_index_in_bounds(b, valid, nir_channel(b, coord, i),
+                                       nir_channel(b, size, i));
+   }
+   if (!valid)
+      return false;
+   nir_tex_instr_add_src(tex, GEX_WGPU_TEX_SRC_IN_BOUNDS, valid);
+   return true;
+}
+
+/* The last pass before the module: nothing after it knows the source. */
+static bool
+gex_wgpu_apply_fetch_bounds(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   nir_def *valid = nir_steal_tex_src(tex, GEX_WGPU_TEX_SRC_IN_BOUNDS);
+   if (!valid)
+      return false;
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *outside = nir_imm_zero(b, tex->def.num_components, tex->def.bit_size);
+   nir_def_rewrite_uses_after(&tex->def, nir_bcsel(b, valid, &tex->def, outside));
+   return true;
+}
+
 /* GL's `samplerBuffer`, lowered to loads from a read-only storage buffer.
  *
  * WebGPU has no texel buffer of any kind, so a texture buffer is bound as a
@@ -5228,6 +5347,8 @@ gex_wgpu_lower_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
     * that word both come out of the byte offset. */
    nir_def *byte_base =
       nir_imul_imm(b, tex->src[coord_src].src.ssa, n * bytes);
+   const int in_bounds = nir_tex_instr_src_index(tex, GEX_WGPU_TEX_SRC_IN_BOUNDS);
+   nir_def *valid = in_bounds >= 0 ? tex->src[in_bounds].src.ssa : NULL;
    nir_def *comp[4];
    for (unsigned k = 0; k < 4; ++k) {
       if (k >= n) {
@@ -5288,6 +5409,8 @@ gex_wgpu_lower_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
             ? gex_wgpu_small_float_to_float(b, raw, 10, true) : raw;
          break;
       }
+      if (valid)
+         comp[k] = nir_bcsel(b, valid, comp[k], nir_imm_int(b, 0));
    }
    nir_def *result = nir_vec(b, comp, 4);
    if (tex->def.num_components < 4)
@@ -9057,10 +9180,9 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
    /* Gallium sampler bias does not affect textureGather. */
    if (tex->op == nir_texop_tg4)
       return true;
-   if (tex->is_shadow) {
-      gex_tex_lower_fail(table, "sampler LOD bias on a shadow lookup");
+   /* WGSL has no comparison with a bias, so a shadow lookup ignores it. */
+   if (tex->is_shadow)
       return false;
-   }
 
    b->cursor = nir_before_instr(instr);
    if (tex->op == nir_texop_tex) {
@@ -9799,6 +9921,40 @@ gex_wgpu_mip_border_sample(nir_builder *b, nir_tex_instr *tex,
    return mip_linear ? nir_flrp(b, colors[0], colors[1], level_weight) : colors[0];
 }
 
+/* The size of the level that a nearest border lookup reads. Only a comparison
+ * gets here with mip levels: gex_wgpu_mip_border_sample has the colors. WGSL's
+ * comparison at an explicit level always asks for the first one, and the
+ * sampler's LOD range still applies to it. */
+static nir_def *
+gex_wgpu_border_level_size(nir_builder *b, nir_tex_instr *tex,
+                           const struct gex_wgpu_border_lowering *lower,
+                           nir_def *texture)
+{
+   nir_def *level = nir_imm_int(b, 0);
+   if (lower->integer_mip_filter != PIPE_TEX_MIPFILTER_NONE) {
+      nir_def *lod = nir_imm_float(b, 0.0f);
+      if (tex->op == nir_texop_tex)
+         lod = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_lod, 2,
+                                                      nir_type_float32, true, false), 1);
+      lod = nir_fclamp(b, lod, nir_imm_float(b, lower->integer_min_lod),
+                       nir_imm_float(b, lower->integer_max_lod));
+      nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
+                                                nir_type_int32, false, false);
+      level = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, lod, 0.5f)));
+      level = nir_iclamp(b, level, nir_imm_int(b, 0), nir_iadd_imm(b, levels, -1));
+   }
+   nir_tex_instr *txs = nir_tex_instr_create(b->shader, 2);
+   txs->op = nir_texop_txs;
+   txs->sampler_dim = tex->sampler_dim;
+   txs->is_array = tex->is_array;
+   txs->dest_type = nir_type_int32;
+   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
+   txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
+   nir_def_init(&txs->instr, &txs->def, tex->coord_components, 32);
+   nir_builder_instr_insert(b, &txs->instr);
+   return nir_i2f32(b, &txs->def);
+}
+
 static bool
 gex_wgpu_lower_nearest_border_instr(nir_builder *b, nir_instr *instr,
                                     void *data)
@@ -9974,6 +10130,11 @@ gex_wgpu_lower_nearest_border_instr(nir_builder *b, nir_instr *instr,
       }
       result = nir_flrp(b, border, &tex->def, inside_weight);
    } else if (bordered) {
+      nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+      nir_def *size = offset
+         ? gex_wgpu_border_level_size(b, tex, lower,
+                                      nir_get_tex_src(tex, nir_tex_src_texture_deref))
+         : NULL;
       nir_def *outside = nir_imm_false(b);
          /* `>= 1`, not `> 1`. A nearest sample picks texel
           * floor(c * size), so the coordinate is outside exactly when that
@@ -9993,9 +10154,16 @@ gex_wgpu_lower_nearest_border_instr(nir_builder *b, nir_instr *instr,
          if (!axis_bordered)
             continue;
          nir_def *c = nir_channel(b, coord, axis);
+         nir_def *end = nir_imm_float(b, 1.0f);
+         if (size) {
+            /* GL adds the offset, in texels of that level, before it wraps.
+             * The sample itself has it already. */
+            end = nir_channel(b, size, axis);
+            c = nir_ffma(b, c, end, nir_i2f32(b, nir_channel(b, offset, axis)));
+         }
          outside = nir_ior(b, outside,
                            nir_ior(b, nir_flt_imm(b, c, 0.0f),
-                                   nir_fge_imm(b, c, 1.0f)));
+                                   nir_fge(b, c, end)));
       }
       result = nir_bcsel(b, outside, border, &tex->def);
    }
@@ -11445,6 +11613,12 @@ gex_wgpu_demote_ms_instr(nir_builder *b, nir_instr *instr, void *data)
    if (tex->texture_index >= GEX_WGPU_MAX_SAMPLERS ||
        !(state->slots & (uint32_t)(1u << tex->texture_index)))
       return false;
+   state->progress = true;
+   if (tex->op == nir_texop_texture_samples) {
+      b->cursor = nir_before_instr(instr);
+      nir_def_replace(&tex->def, nir_imm_intN_t(b, 1, tex->def.bit_size));
+      return true;
+   }
    tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
    /* The sample index has no meaning once the texture has one sample, and
     * leaving it makes the instruction disagree with its own op. */
@@ -11471,7 +11645,6 @@ gex_wgpu_demote_ms_instr(nir_builder *b, nir_instr *instr, void *data)
          nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_int(b, 0));
       }
    }
-   state->progress = true;
    return true;
 }
 
@@ -13022,6 +13195,8 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
                      enum mesa_shader_stage stage, bool flip_y,
                      bool clip_halfz, char **error_out)
 {
+   NIR_PASS(_, nir, nir_shader_tex_pass, gex_wgpu_apply_fetch_bounds,
+            nir_metadata_control_flow, NULL);
    /* NIR to WGSL is src/wink/compiler's, which the Vulkan driver shares;
     * what is left here is the module, and saying how long it all took. */
    struct gex_wgpu_wgsl_info out;
@@ -14576,6 +14751,19 @@ gex_wgpu_split_combined_samplers(nir_shader *nir)
    return true;
 }
 
+/* What every stage's texture instructions need when the shader is created. */
+static bool
+gex_wgpu_prepare_textures(nir_shader *nir, bool application)
+{
+   if (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
+       !gex_wgpu_split_combined_samplers(nir))
+      return false;
+   if (application && !nir->info.internal)
+      NIR_PASS(_, nir, nir_shader_tex_pass, gex_wgpu_test_fetch_bounds,
+               nir_metadata_control_flow, NULL);
+   return true;
+}
+
 /* Whether a varying slot reaches WGSL as an @location rather than a builtin.
  * ntv gives a location to everything its builtin switch does not claim, and
  * gl_Color / gl_TexCoord sit below VARYING_SLOT_VAR0 while still being
@@ -15395,8 +15583,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
     * away, so the texture metadata came out empty and the shader was rejected
     * as having "no dereferenced texture slots". That rejected all 162 cases
     * of texture_repeat_mode over an ordinary `texture(texture0, texCoord)`. */
-   if (nir && (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
-               !gex_wgpu_split_combined_samplers(nir))) {
+   /* A TGSI shader is one of Gallium's own helpers. */
+   if (nir && !gex_wgpu_prepare_textures(nir, state->type == PIPE_SHADER_IR_NIR)) {
       gex_wgpu_set_compile_error(
          mutable_state, "gex_wgpu could not split a combined sampler");
       ralloc_free(nir);
@@ -28776,8 +28964,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
     * the shader arrives. Only the graphics path ran this, so a compute shader
     * that samples anything reached the emitter with no texture deref on its
     * tex instructions and asserted there, killing the application. */
-   if (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
-       !gex_wgpu_split_combined_samplers(nir)) {
+   if (!gex_wgpu_prepare_textures(nir, true)) {
       fprintf(stderr, "gex-wgpu: compute shader rejected: could not split a "
                       "combined sampler\n");
       ralloc_free(nir);
@@ -36553,10 +36740,9 @@ gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
 
 /* The geometry module to dispatch, for the sampler state bound right now.
  *
- * Almost always the base module: only a shader that *samples an integer
- * texture* needs anything else, because WGSL cannot sample one and the fetch
- * that replaces it has to apply the wrap, filter and swizzle itself -- all
- * bound state. Keyed and cached exactly as gex_wgpu_compute_module is; see the
+ * Almost always the base module. An integer or buffer texture has none, and
+ * gex_wgpu_stage_wants_texture_variant names the bound state that has to be
+ * compiled in. Keyed and cached exactly as gex_wgpu_compute_module is; see the
  * note on struct gex_wgpu_gs_variant.
  *
  * Returns NULL only when a variant was needed and could not be built, which
@@ -36564,14 +36750,16 @@ gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
 static WGPUShaderModule
 gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
 {
-   if (!gs->integer_sampled_slots && !gs->textures.buftex_count)
-      return gs->module;
-
    const int stage = gex_wgpu_compute_stage_index(MESA_SHADER_GEOMETRY);
    if (stage < 0)
       return gs->module;
    struct gex_wgpu_sampler *const *samplers = ctx->stage_samplers[stage];
    struct pipe_sampler_view *const *views = ctx->stage_sampler_views[stage];
+   if (!gs->textures.buftex_count &&
+       !gex_wgpu_stage_wants_texture_variant(
+          gs->textures.count, gs->textures.slots, gs->integer_sampled_slots,
+          samplers, views))
+      return gs->module;
 
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(gs->textures.buftex_count, gs->textures.buftex_slots,
@@ -37237,14 +37425,16 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    const int stage = gex_wgpu_compute_stage_index(MESA_SHADER_TESS_EVAL);
-   /* Only consulted when the shader samples an integer texture; otherwise the
-    * layouts alone decide the variant, as they always have. */
+   /* Consulted only where the textures have to be compiled in; otherwise the
+    * layouts alone decide the variant. */
    struct gex_wgpu_sampler *const *samplers =
       stage >= 0 ? ctx->stage_samplers[stage] : NULL;
    struct pipe_sampler_view *const *views =
       stage >= 0 ? ctx->stage_sampler_views[stage] : NULL;
-   const bool key_textures =
-      tes->integer_sampled_slots != 0 && samplers && views;
+   const bool key_textures = samplers && views &&
+      gex_wgpu_stage_wants_texture_variant(
+         tes->textures.count, tes->textures.slots, tes->integer_sampled_slots,
+         samplers, views);
    /* Bound state the buffer-texture lowering bakes in, so part of the key. */
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(tes->textures.buftex_count,
@@ -37255,6 +37445,7 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
           !memcmp(&v->tcs_patch_outputs, producer_patch,
                   sizeof(*producer_patch)) &&
           !memcmp(v->buftex_words, want_buftex, sizeof(want_buftex)) &&
+          v->texture_specialized == key_textures &&
           (!key_textures ||
            gex_wgpu_texture_keys_match(
               tes->textures.count, tes->textures.slots, samplers, views,
@@ -37302,6 +37493,7 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
       wgpuShaderModuleRelease(module);
       return NULL;
    }
+   variant->texture_specialized = key_textures;
    variant->tcs_outputs = *producer;
    variant->tcs_patch_outputs = *producer_patch;
    variant->verts_per_patch = verts_per_patch;
@@ -37396,8 +37588,7 @@ gex_wgpu_create_tcs_state(struct pipe_context *pipe,
     * This is the third stage to need it -- compute, then geometry, now the
     * two tessellation stages -- so it belongs with whatever creates a shader,
     * not with the graphics path only. */
-   if (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
-       !gex_wgpu_split_combined_samplers(nir)) {
+   if (!gex_wgpu_prepare_textures(nir, true)) {
       gex_wgpu_set_compile_error(
          mutable_state, "gex_wgpu could not split a combined sampler");
       ralloc_free(nir);
@@ -37534,11 +37725,19 @@ gex_wgpu_create_tcs_state(struct pipe_context *pipe,
       tcs->module = NULL;
       return tcs;
    }
-   tcs->module = gex_wgpu_tcs_module(pipe, nir, tcs);
+   /* The build consumes its shader, and a texture's bound state may need
+    * another one. */
+   if (tcs->textures.count) {
+      tcs->nir = nir;
+      nir = nir_shader_clone(NULL, tcs->nir);
+   }
+   tcs->module = nir ? gex_wgpu_tcs_module(pipe, nir, tcs) : NULL;
    if (!tcs->module) {
       gex_wgpu_set_compile_error(
          mutable_state, "gex_wgpu could not compile the tessellation control "
                         "shader as compute");
+      if (tcs->nir)
+         ralloc_free(tcs->nir);
       FREE(tcs);
       return NULL;
    }
@@ -37547,9 +37746,8 @@ gex_wgpu_create_tcs_state(struct pipe_context *pipe,
 
 /* The control module to dispatch, for the sampler state bound right now.
  *
- * Almost always the base module: only a shader that samples an integer
- * texture needs anything else, and such a shader has no base module at all.
- * Keyed and cached exactly as gex_wgpu_gs_module is.
+ * Almost always the base module. When it is not, and how the others are keyed
+ * and cached, is the same as in gex_wgpu_gs_module.
  *
  * Returns NULL only when a variant was needed and could not be built, which
  * the caller must treat as a decline. */
@@ -37557,13 +37755,16 @@ static WGPUShaderModule
 gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
                             struct gex_wgpu_tcs *tcs)
 {
-   if (!tcs->integer_sampled_slots && !tcs->textures.buftex_count)
-      return tcs->module;
    const int stage = gex_wgpu_compute_stage_index(MESA_SHADER_TESS_CTRL);
    if (stage < 0 || !tcs->nir)
       return tcs->module;
    struct gex_wgpu_sampler *const *samplers = ctx->stage_samplers[stage];
    struct pipe_sampler_view *const *views = ctx->stage_sampler_views[stage];
+   if (!tcs->textures.buftex_count &&
+       !gex_wgpu_stage_wants_texture_variant(
+          tcs->textures.count, tcs->textures.slots, tcs->integer_sampled_slots,
+          samplers, views))
+      return tcs->module;
 
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(tcs->textures.buftex_count,
@@ -37680,8 +37881,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
               nir->info.tess._primitive_mode);
    }
    /* The same split the control stage needs; see the note there. */
-   if (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
-       !gex_wgpu_split_combined_samplers(nir)) {
+   if (!gex_wgpu_prepare_textures(nir, true)) {
       gex_wgpu_set_compile_error(
          mutable_state, "gex_wgpu could not split a combined sampler");
       ralloc_free(nir);
@@ -37989,8 +38189,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
     * the tessellation control stage. A geometry shader that samples a texture
     * otherwise reaches the SPIR-V emitter with a tex instruction carrying no
     * texture deref. */
-   if (!gex_wgpu_lower_dynamic_sampler_index(nir) ||
-       !gex_wgpu_split_combined_samplers(nir)) {
+   if (!gex_wgpu_prepare_textures(nir, true)) {
       gex_wgpu_set_compile_error(
          mutable_state, "gex_wgpu could not split a combined sampler");
       ralloc_free(nir);
@@ -43130,6 +43329,7 @@ gex_wgpu_tcs_dispatch(struct gex_wgpu_context *ctx, struct gex_wgpu_tcs *tcs,
          fprintf(stderr, "gex-wgpu: tessellated draw declined (could not "
                  "build the control variant)\n");
       }
+      ctx->dispatch_declined = true;
       return false;
    }
    if (patches <= max_dim)
@@ -43944,6 +44144,9 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
    uint32_t want_query_geom[GEX_WGPU_MAX_SAMPLERS][5];
    const uint32_t want_query_only = gex_wgpu_query_only_geom(
       vs, ctx->vertex_sampler_views, want_query_geom);
+   uint32_t want_tiled_geom[GEX_WGPU_MAX_SAMPLERS][3];
+   (void)gex_wgpu_tiled_ms_slots_for(vs, ctx->vertex_sampler_views,
+                                     want_tiled_geom);
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(vs->buftex_count, vs->buftex_slots,
                          ctx->vertex_sampler_views, want_buftex);
@@ -43954,6 +44157,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
                    v->query_only_slots == want_query_only &&
                    memcmp(v->query_only_geom, want_query_geom,
                           sizeof(v->query_only_geom)) == 0 &&
+                   memcmp(v->tiled_ms_geom, want_tiled_geom,
+                          sizeof(v->tiled_ms_geom)) == 0 &&
                    v->clip_halfz == want_halfz &&
                    v->clip_dist_for == want_clip_dist &&
                    v->inv_w_location == want_inv_w &&
@@ -44024,6 +44229,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
       variant->query_only_slots = want_query_only;
       memcpy(variant->query_only_geom, want_query_geom,
              sizeof(variant->query_only_geom));
+      memcpy(variant->tiled_ms_geom, want_tiled_geom,
+             sizeof(variant->tiled_ms_geom));
       for (unsigned slot = 0; slot < GEX_WGPU_MAX_SAMPLERS; ++slot) {
          if (!(sampler_mask & (UINT64_C(1) << slot)))
             continue;
@@ -44145,12 +44352,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
        * The geometry comes from the binding where there is one and is zero
        * where there is not; a slot with nothing bound samples nothing that
        * anything reads. */
-      if (vs->ms_array_slots) {
-         uint32_t vs_tiled_geom[GEX_WGPU_MAX_SAMPLERS][3];
-         (void)gex_wgpu_tiled_ms_slots_for(vs, ctx->vertex_sampler_views,
-                                           vs_tiled_geom);
-         gex_wgpu_flatten_ms_array(clone, vs->ms_array_slots, vs_tiled_geom);
-      }
+      if (vs->ms_array_slots)
+         gex_wgpu_flatten_ms_array(clone, vs->ms_array_slots, want_tiled_geom);
       /* And the vertex stage's query-only slots, for the same reason: three
        * of texture_query_levels' six shadow cases read the level count from
        * the vertex stage. */

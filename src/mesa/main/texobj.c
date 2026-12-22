@@ -1079,6 +1079,11 @@ _mesa_get_fallback_texture(struct gl_context *ctx, gl_texture_index tex, bool is
       texObj->Sampler.Attrib.state.min_img_filter = PIPE_TEX_FILTER_NEAREST;
       texObj->Sampler.Attrib.state.min_mip_filter = PIPE_TEX_MIPFILTER_NONE;
       texObj->Sampler.Attrib.state.mag_img_filter = PIPE_TEX_FILTER_NEAREST;
+      /* An incomplete texture has no texel outside itself: alpha is one there
+       * too, not the zero that a driver returns out of bounds. */
+      if (!is_depth)
+         texObj->Attrib._Swizzle =
+            MAKE_SWIZZLE4(SWIZZLE_X, SWIZZLE_Y, SWIZZLE_Z, SWIZZLE_ONE);
 
       if (is_depth)
          texFormat = st_ChooseTextureFormat(ctx, target,
