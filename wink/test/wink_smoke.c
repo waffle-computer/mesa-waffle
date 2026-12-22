@@ -10335,6 +10335,22 @@ static const struct border_case {
      "textureGrad(tex,vec3(vec2(p.xy)/8.0,0.9),vec2(float(p.w)/4.0,0),vec2(0))"),
     GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
     2, {{{4, 4, 0, 1}, BORDER_ALL(0)}, {{4, 4, 0, 4}, BORDER_ALL(1)}}},
+   /* GL_NEAREST reads the base level at any level of detail. */
+   {"no border, integer without mips", BORDER_WHOLE(2D, "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,float(p.w)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
+    3, {{{4, 4, 0, 0}, BORDER_ALL(11)}, {{4, 4, 0, 2}, BORDER_ALL(11)}, {{4, 4, 0, 4}, BORDER_ALL(11)}}},
+   {"no border, integer with mips", BORDER_WHOLE(2D, "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,float(p.w)/2.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
+    3, {{{4, 4, 0, 0}, BORDER_ALL(11)}, {{4, 4, 0, 2}, BORDER_ALL(70)}, {{4, 4, 0, 4}, BORDER_ALL(129)}}},
+   {"no border, integer rectangle", BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}},
+   {"integer rectangle", BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, BORDER_EDGE, 2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(512)}}},
+   /* The faces are the layers: +X, then -Z. */
+   {"no border, integer cube", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),float(p.w)/2.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    3, {{{8, -1, -1, 0}, BORDER_ALL(11)}, {{1, 1, -8, 0}, BORDER_ALL(86)}, {{8, -1, -1, 2}, BORDER_ALL(70)}}},
 };
 
 static void
@@ -10342,9 +10358,10 @@ border_level(const struct fetch_case *source, int level)
 {
    const GLenum target = source->target;
    const int size = 4 >> level;
-   float texels[64][4], depths[64];
-   GLint integers[64][4];
-   for (int i = 0; i < 64; ++i) {
+   enum { FACES = 6, TEXELS = FACES * 16 };
+   float texels[TEXELS][4], depths[TEXELS];
+   GLint integers[TEXELS][4];
+   for (int i = 0; i < TEXELS; ++i) {
       const int x = i % size, y = i / size % size, z = i / (size * size);
       const float texel[] = {1 + x + 4 * y + 16 * z + 64 * level, 2, 3, 4};
       memcpy(texels[i], texel, sizeof(texel));
@@ -10367,6 +10384,10 @@ border_level(const struct fetch_case *source, int level)
    else if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY)
       p_glTexImage3D(target, level, source->format, size, size, target == GL_TEXTURE_3D ? size : 4, 0,
                      layout, type, pixels);
+   else if (target == GL_TEXTURE_CUBE_MAP)
+      for (int face = 0; face < FACES; ++face)
+         p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, source->format, size, size, 0, layout, type,
+                        integers[face * size * size]);
    else
       p_glTexImage2D(target, level, source->format, size, target == GL_TEXTURE_1D_ARRAY ? 4 : size, 0,
                      layout, type, pixels);
@@ -10639,6 +10660,44 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
       sampled_after_refused_draw(stage, context, target);
 }
 
+/* A 1D array keeps every level it was given, in any order. Its first level is
+ * 7 texels wide, which cannot be guessed from the levels above. */
+static void
+array_levels(bool smallest_first, GLuint target)
+{
+   enum { WIDTH = 7, LAYERS = 3, LEVELS = 3 };
+   static const struct fetch_case c = {
+      "levels of a 1d array", "sampler1DArray", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_1D_ARRAY, GL_R32F, FETCH_WHOLE, 0,
+      {{{0}, 1}, {{6, 2}, 23}, {{0, 0, 0, 1}, 65}, {{2, 1, 0, 1}, 75}, {{0, 0, 0, 2}, 129}, {{0, 2, 0, 2}, 145}, FETCH_END}};
+   const char *order = smallest_first ? "smallest first" : "largest first";
+   GLuint texture;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(c.target, texture);
+   for (int i = 0; i < LEVELS; ++i) {
+      const int level = smallest_first ? LEVELS - 1 - i : i, width = WIDTH >> level;
+      float texels[WIDTH * LAYERS];
+      for (int at = 0; at < width * LAYERS; ++at)
+         texels[at] = 1 + at % width + 8 * (at / width) + 64 * level;
+      p_glTexImage2D(c.target, level, c.format, width, LAYERS, 0, GL_RED, GL_FLOAT, texels);
+   }
+   p_glTexParameteri(c.target, GL_TEXTURE_MAX_LEVEL, LEVELS - 1);
+   p_glTexParameteri(c.target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(c.target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   const GLuint prog = fetch_program(&fetch_stages[0], &c);
+   float got[FETCH_POINTS][4];
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   fetch_draw_points(&c, prog, fetch_stages[0].mode, got);
+   for (unsigned i = 0; c.points[i].id != FETCH_LAST; ++i)
+      CHECK(got[i][0] == c.points[i].id, "%s, %s, point %u: %g instead of %d", c.name, order, i, got[i][0],
+            c.points[i].id);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteTextures(1, &texture);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c.name, order, error);
+}
+
 static void
 texel_fetch_bounds(const char *context)
 {
@@ -10657,6 +10716,8 @@ texel_fetch_bounds(const char *context)
    p_glGenFramebuffers(1, &fbo);
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   array_levels(false, fbo);
+   array_levels(true, fbo);
    for (unsigned i = 0; i < FETCH_COUNT(fetch_stages); ++i) {
       if (!all && fetch_stages[i].mode != GL_TRIANGLES)
          continue;
