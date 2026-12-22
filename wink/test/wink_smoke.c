@@ -7682,24 +7682,42 @@ rewritten_flat_indices(bool compatibility)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* A buffer no device takes is GL_OUT_OF_MEMORY, and larger than what GL says a
+ * storage block can be. */
+static void
+refused_buffer(GLsizeiptr size, GLint largest_block)
+{
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffer);
+   p_glBufferStorage(GL_COPY_WRITE_BUFFER, size, NULL, 0);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_OUT_OF_MEMORY, "a buffer of %u bytes: error 0x%x", (unsigned)size, error);
+   CHECK(largest_block < size, "a storage block of %d bytes, and no buffer of %u", largest_block,
+         (unsigned)size);
+   p_glDeleteBuffers(1, &buffer);
+}
+
 /* A buffer past WebGPU's default maxBufferSize of 256 MiB, which Sodium's
- * vertex arenas are with a shader pack, takes copies at its far end; and one
- * no device takes is GL_OUT_OF_MEMORY, with the context as it was. The big
- * one is read through a small one: a read of it would copy it whole. */
+ * vertex arenas are with a shader pack, takes copies at its far end, and
+ * the context is as it was after buffers no device takes. The big one is read
+ * through a small one: a read of it would copy it whole. */
 static void
 large_buffers(void)
 {
    const GLsizeiptr size = 440611920;
    GLint most = 0;
    p_glGetIntegerv(GL_MAX_SHADER_STORAGE_BLOCK_SIZE, &most);
+   refused_buffer(0x40000010, most);
+   refused_buffer(0x7ffffff8, most);
    if (most < size) {
       note("large buffers: the device binds %d bytes, skipped", most);
       return;
    }
    const uint32_t original[4] = {5, 13, 31, 53};
    uint32_t data[4] = {0};
-   GLuint buffers[3];
-   p_glGenBuffers(3, buffers);
+   GLuint buffers[2];
+   p_glGenBuffers(2, buffers);
    p_glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]);
    p_glBufferData(GL_COPY_READ_BUFFER, sizeof(original), original, GL_STATIC_DRAW);
    p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
@@ -7713,11 +7731,7 @@ large_buffers(void)
    CHECK(memcmp(data, original, sizeof(data)) == 0, "large buffer copy: %u %u %u %u",
          data[0], data[1], data[2], data[3]);
 
-   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[2]);
-   p_glBufferStorage(GL_COPY_WRITE_BUFFER, 0x7ffffff8, NULL, 0);
-   error = p_glGetError();
-   CHECK(error == GL_OUT_OF_MEMORY, "too large a buffer: error 0x%x", error);
-   p_glDeleteBuffers(3, buffers);
+   p_glDeleteBuffers(2, buffers);
    p_glFinish();
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "large buffers: context failed");
 }

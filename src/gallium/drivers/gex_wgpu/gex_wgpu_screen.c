@@ -59138,13 +59138,16 @@ gex_wgpu_screen_create(WGPUDevice device)
       if (samplers_cap && atoi(samplers_cap) > 0)
          screen->max_samplers =
             MIN2(screen->max_samplers, (uint32_t)atoi(samplers_cap));
-      screen->max_storage_buffer_size =
-         limits.maxStorageBufferBindingSize == WGPU_LIMIT_U64_UNDEFINED
-            ? 0 : (uint32_t)MIN2(limits.maxStorageBufferBindingSize,
-                                 (uint64_t)INT32_MAX & ~15ull);
       if (limits.maxBufferSize != WGPU_LIMIT_U64_UNDEFINED &&
           limits.maxBufferSize > 0)
          screen->max_buffer_size = limits.maxBufferSize;
+      /* No more than a buffer can hold, in the 16 bytes its size is padded
+       * to: GL_MAX_SHADER_STORAGE_BLOCK_SIZE is a promise to allocate it. */
+      const uint64_t largest_buffer =
+         MIN2(screen->max_buffer_size, GEX_WGPU_MAX_BUFFER_BYTES) & ~15ull;
+      screen->max_storage_buffer_size =
+         limits.maxStorageBufferBindingSize == WGPU_LIMIT_U64_UNDEFINED
+            ? 0 : (uint32_t)MIN2(limits.maxStorageBufferBindingSize, largest_buffer);
       if (limits.maxComputeWorkgroupsPerDimension != WGPU_LIMIT_U32_UNDEFINED &&
           limits.maxComputeWorkgroupsPerDimension > 0)
          screen->max_compute_workgroups_per_dimension =
@@ -59339,8 +59342,8 @@ gex_wgpu_screen_create(WGPUDevice device)
       compute->max_grid_size[2] = limits.maxComputeWorkgroupsPerDimension;
       compute->max_local_size = limits.maxComputeWorkgroupStorageSize;
       compute->address_bits = 32;
-      compute->max_mem_alloc_size = limits.maxStorageBufferBindingSize;
-      compute->max_global_size = limits.maxStorageBufferBindingSize;
+      compute->max_mem_alloc_size = screen->max_storage_buffer_size;
+      compute->max_global_size = screen->max_storage_buffer_size;
       compute->max_compute_units = 1;
       compute->max_clock_frequency = 0;
       compute->subgroup_sizes = 0;
