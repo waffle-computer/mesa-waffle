@@ -10044,6 +10044,327 @@ texel_fetch_contexts(const char *label, wink_surface *surface)
    }
 }
 
+/* What writes a texel between two draws in scratch_target_writes. */
+enum scratch_writer {
+   WRITER_NONE,
+   WRITER_DISPATCH,
+   WRITER_UPLOAD,
+   WRITER_DRAW,       /* through a framebuffer of the texture's own format */
+   WRITER_COPY_AFTER, /* a dispatch, and then a batch that draws nothing */
+   WRITER_COUNT,
+};
+
+enum { SCRATCH_TEXELS = 4, SCRATCH_LAYERS = 3 };
+
+struct scratch_programs {
+   GLuint view_draw, own_draw, store;
+};
+
+static void
+scratch_draw(GLuint program, float value, int texel)
+{
+   p_glUseProgram(program);
+   p_glUniform1f(p_glGetUniformLocation(program, "value"), value);
+   p_glScissor(texel, 0, 1, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void
+scratch_store(GLuint program, GLuint texture, float value, int texel, int layer)
+{
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   p_glUseProgram(program);
+   p_glUniform1f(p_glGetUniformLocation(program, "value"), value);
+   p_glUniform1i(p_glGetUniformLocation(program, "texel"), texel);
+   p_glBindImageTexture(0, texture, 0, GL_FALSE, layer, GL_WRITE_ONLY, GL_R32F);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+}
+
+static void
+scratch_write(enum scratch_writer writer, const struct scratch_programs *programs,
+              GLuint texture, const GLuint fbos[2], const GLuint buffers[2])
+{
+   const float value = 20.0f;
+   switch (writer) {
+   case WRITER_DISPATCH:
+   case WRITER_COPY_AFTER:
+      scratch_store(programs->store, texture, value, 1, 0);
+      break;
+   case WRITER_UPLOAD:
+      p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 1, 0, 0, 1, 1, 1, GL_RED, GL_FLOAT, &value);
+      break;
+   case WRITER_DRAW:
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      scratch_draw(programs->own_draw, value, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+      break;
+   default:
+      break;
+   }
+   if (writer != WRITER_COPY_AFTER)
+      return;
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 16);
+   p_glFlush();
+}
+
+/* A target whose view names another format class is drawn through a second
+ * texture. Whatever else writes the texture between two draws has to survive
+ * the second one, and so has every layer that a pass drew. */
+static void
+scratch_target_writes(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *uint_fs = "#version 430 core\n"
+      "uniform float value;\n"
+      "layout(location=0) out uvec4 first; layout(location=1) out uvec4 second;\n"
+      "void main() { first=uvec4(floatBitsToUint(value));"
+      "second=uvec4(floatBitsToUint(value+1.0)); }\n";
+   const char *norm_fs = "#version 430 core\n"
+      "uniform float value;\n"
+      "layout(location=0) out vec4 first; layout(location=1) out vec4 second;\n"
+      "void main() { first=vec4(unpackUnorm2x16(floatBitsToUint(value)),0,1);"
+      "second=vec4(unpackUnorm2x16(floatBitsToUint(value+1.0)),0,1); }\n";
+   const char *own_fs = "#version 430 core\n"
+      "uniform float value; out vec4 color; void main() { color=vec4(value); }\n";
+   const char *store_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in; uniform float value; uniform int texel;\n"
+      "layout(r32f,binding=0) writeonly uniform image2D image;\n"
+      "void main() { imageStore(image,ivec2(texel,0),vec4(value)); }\n";
+   static const char *const writers[WRITER_COUNT] = {
+      "nothing", "a dispatch", "an upload", "a draw", "a dispatch and a copy",
+   };
+   static const struct {
+      const char *name;
+      GLenum format;
+   } views[] = {{"r32ui", GL_R32UI}, {"rg16", GL_RG16}};
+   static const float start[SCRATCH_LAYERS][SCRATCH_TEXELS] = {
+      {1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12},
+   };
+   GLuint vao, fbos[2], buffers[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(2, fbos);
+   p_glGenBuffers(2, buffers);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[i]);
+      p_glBufferData(GL_COPY_WRITE_BUFFER, 16, NULL, GL_DYNAMIC_DRAW);
+   }
+   struct scratch_programs programs = {
+      .own_draw = link_program(vs, own_fs, "scratch target: own format"),
+      .store = view_compute_program(store_cs),
+   };
+   p_glViewport(0, 0, SCRATCH_TEXELS, 1);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (unsigned c = 0; c < sizeof(views) / sizeof(views[0]); ++c) {
+      programs.view_draw = link_program(vs, views[c].format == GL_R32UI ? uint_fs : norm_fs,
+                                        "scratch target: view");
+      for (enum scratch_writer writer = WRITER_NONE; writer < WRITER_COUNT; ++writer) {
+         GLuint textures[2];
+         p_glGenTextures(2, textures);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+         p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, SCRATCH_TEXELS, 1, SCRATCH_LAYERS);
+         p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, SCRATCH_TEXELS, 1, SCRATCH_LAYERS,
+                           GL_RED, GL_FLOAT, start);
+         p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], views[c].format,
+                         0, 1, 0, SCRATCH_LAYERS);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[0], 0, 0);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, 0);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, textures[1], 0, 1);
+         p_glDrawBuffers(2, (const GLenum[2]){GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+         CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+               "scratch target: %s incomplete", views[c].name);
+         p_glFinish();
+         scratch_draw(programs.view_draw, 30.0f, 0);
+         scratch_write(writer, &programs, textures[0], fbos, buffers);
+         const bool drawn_after = writer != WRITER_COPY_AFTER;
+         if (drawn_after)
+            scratch_draw(programs.view_draw, 40.0f, 2);
+         p_glFlush();
+         if (writer == WRITER_NONE)
+            scratch_draw(programs.view_draw, 50.0f, 3);
+         float want[SCRATCH_LAYERS][SCRATCH_TEXELS];
+         memcpy(want, start, sizeof(want));
+         for (int layer = 0; layer < 2; ++layer) {
+            want[layer][0] = 30.0f + layer;
+            if (drawn_after)
+               want[layer][2] = 40.0f + layer;
+            if (writer == WRITER_NONE)
+               want[layer][3] = 50.0f + layer;
+         }
+         if (writer != WRITER_NONE)
+            want[0][1] = 20.0f;
+         float got[SCRATCH_LAYERS][SCRATCH_TEXELS] = {{0}};
+         p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
+         for (int layer = 0; layer < SCRATCH_LAYERS; ++layer)
+            CHECK(!memcmp(got[layer], want[layer], sizeof(want[layer])),
+                  "scratch target: %s, %s between: layer %d reads %g,%g,%g,%g, wanted %g,%g,%g,%g",
+                  views[c].name, writers[writer], layer,
+                  got[layer][0], got[layer][1], got[layer][2], got[layer][3],
+                  want[layer][0], want[layer][1], want[layer][2], want[layer][3]);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+         p_glDeleteTextures(2, textures);
+      }
+      p_glDeleteProgram(programs.view_draw);
+   }
+   p_glDisable(GL_SCISSOR_TEST);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(programs.own_draw);
+   p_glDeleteProgram(programs.store);
+   p_glDeleteBuffers(2, buffers);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A geometry shader that sends one triangle to each layer of such a target. */
+static void
+scratch_target_layers(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *gs = "#version 430 core\n"
+      "layout(triangles) in; layout(triangle_strip,max_vertices=9) out;\n"
+      "flat out uint bits;\n"
+      "void main() { for (int l=0; l<3; ++l) { for (int v=0; v<3; ++v) {\n"
+      "gl_Layer=l; bits=floatBitsToUint(float(l+1)*100.0);\n"
+      "gl_Position=gl_in[v].gl_Position; EmitVertex(); } EndPrimitive(); } }\n";
+   const char *fs = "#version 430 core\n"
+      "flat in uint bits; out uvec4 color; void main() { color=uvec4(bits); }\n";
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, SCRATCH_TEXELS, 1, SCRATCH_LAYERS);
+   p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], GL_R32UI, 0, 1, 0, SCRATCH_LAYERS);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "scratch target layers: incomplete");
+   const GLuint prog = link_gs_program(vs, gs, fs, "scratch target layers");
+   p_glUseProgram(prog);
+   p_glViewport(0, 0, SCRATCH_TEXELS, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   float got[SCRATCH_LAYERS][SCRATCH_TEXELS] = {{0}};
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
+   for (int layer = 0; layer < SCRATCH_LAYERS; ++layer)
+      CHECK(got[layer][1] == 100.0f * (layer + 1), "scratch target layers: layer %d reads %g, wanted %g",
+            layer, got[layer][1], 100.0f * (layer + 1));
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target layers: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* Two mips of a texture take turns in its one scratch texture: under draws, and
+ * under a draw and a clear. With `other`, that context draws the first mip and
+ * does not submit it until the second is done. */
+static void
+scratch_target_mips(wink_context *original, wink_context *other, wink_surface *surface, bool clear)
+{
+   static const float start[2][SCRATCH_TEXELS] = {{1, 2, 3, 4}, {5, 6}};
+   const char *label = clear ? "with a clear" : "of one context";
+   if (other)
+      label = "of two contexts";
+   wink_context *const drawers[2] = {other ? other : original, original};
+   GLuint textures[2], vaos[2], fbos[2];
+   const GLuint prog = link_program(
+      "#version 150 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 430 core\nuniform float value; out uvec4 color;\n"
+      "void main() { color=uvec4(floatBitsToUint(value)); }\n", "scratch target mips");
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 2, GL_R32F, SCRATCH_TEXELS, 2);
+   for (int level = 0; level < 2; ++level)
+      p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, SCRATCH_TEXELS >> level, 1, GL_RED, GL_FLOAT, start[level]);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 2, 0, 1);
+   p_glFinish();
+   for (int level = 0; level < 2; ++level) {
+      wink_make_current(drawers[level], surface, surface);
+      p_glGenVertexArrays(1, &vaos[level]);
+      p_glGenFramebuffers(1, &fbos[level]);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[level]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], level);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "scratch target mips %s: incomplete", label);
+   }
+   for (int turn = 0; turn < 4; ++turn) {
+      const int level = turn % 2;
+      wink_make_current(drawers[level], surface, surface);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[level]);
+      p_glBindVertexArray(vaos[level]);
+      p_glViewport(0, 0, SCRATCH_TEXELS >> level, 1);
+      p_glEnable(GL_SCISSOR_TEST);
+      if (clear && level) {
+         p_glDisable(GL_SCISSOR_TEST);
+         p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){0x42c80000}); /* 100.0f */
+         continue;
+      }
+      scratch_draw(prog, 30.0f + turn, turn / 2);
+   }
+   if (other) {
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      wink_make_current(original, surface, surface);
+   }
+   const float want[2][SCRATCH_TEXELS] = {
+      {30, 32, 3, 4}, {clear ? 100 : 31, clear ? 100 : 33},
+   };
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   for (int level = 0; level < 2; ++level) {
+      float got[2 * SCRATCH_TEXELS] = {0};
+      p_glGetTexImage(GL_TEXTURE_2D, level, GL_RED, GL_FLOAT, got);
+      CHECK(!memcmp(got, want[level], (SCRATCH_TEXELS >> level) * sizeof(got[0])),
+            "scratch target mips %s: level %d reads %g,%g,%g,%g, wanted %g,%g,%g,%g", label, level,
+            got[0], got[1], got[2], got[3], want[level][0], want[level][1], want[level][2], want[level][3]);
+   }
+   for (int level = 0; level < 2; ++level) {
+      wink_make_current(drawers[level], surface, surface);
+      p_glDisable(GL_SCISSOR_TEST);
+      p_glUseProgram(0);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glBindVertexArray(0);
+      p_glDeleteFramebuffers(1, &fbos[level]);
+      p_glDeleteVertexArrays(1, &vaos[level]);
+      CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target mips %s: context failed", label);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(prog);
+}
+
+static void
+scratch_target_replaced(wink_context *original, wink_surface *surface)
+{
+   scratch_target_mips(original, NULL, surface, false);
+   scratch_target_mips(original, NULL, surface, true);
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "scratch target mips");
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   scratch_target_mips(original, other, surface, false);
+   wink_context_destroy(other);
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -10191,6 +10512,9 @@ exercise(const char *label, int api, wink_surface *surface)
          repeated_image_draws();
          norm16_view_targets();
          norm16_view_open_stores();
+         scratch_target_writes();
+         scratch_target_layers();
+         scratch_target_replaced(ctx, surface);
          norm16_view_samples();
          large_view_samples();
          /* Both patterns and their doubles are normal floats. The low

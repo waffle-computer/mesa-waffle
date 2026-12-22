@@ -2463,6 +2463,34 @@ struct gex_wgpu_norm16 {
    uint32_t width, rows;
 };
 
+/* A render target in another format, for a surface that reinterprets its
+ * texture's format; see gex_wgpu_color_needs_scratch. One level, with a
+ * staging buffer to move the bytes either way. */
+struct gex_wgpu_rt_scratch {
+   WGPUTexture texture;
+   WGPUBuffer staging;
+   enum pipe_format format;
+   unsigned level;
+   /* A layer of the scratch for each layer (or 3D slice) of the level, so
+    * that two layers attached together -- Blender's G-buffer closures, two
+    * layers of one array -- are two attachments rather than one twice. */
+   uint32_t layers;
+   uint32_t width, height, row_bytes;
+   uint64_t bytes;
+   /* For a scratch whose texels are not the texture's bytes. */
+   struct gex_wgpu_norm16 norm16;
+};
+
+/* A target that a pass draws through a scratch texture. The scratch is a copy
+ * of the resource's: another level of the texture, or another context, can
+ * replace that one before the pass ends, and what a pass attached stays alive
+ * until its encoder is submitted. */
+struct gex_wgpu_scratch_target {
+   struct gex_wgpu_rt_scratch scratch;
+   struct pipe_resource *resource;
+   unsigned layer;
+};
+
 #define GEX_WGPU_MAX_RESOURCE_IMAGE_ALIASES (2 * GEX_WGPU_MAX_SHADER_IMAGES)
 
 struct gex_wgpu_image_alias {
@@ -2646,21 +2674,7 @@ struct gex_wgpu_resource {
     * it -- see the StorageBinding note in gex_wgpu_create_sampler_view -- and
     * the descriptor is not readable back from the object. */
    WGPUTextureUsage texture_usage;
-   /* A render target in another format, for a surface that reinterprets this
-    * texture's format; see gex_wgpu_color_needs_scratch. One level of one
-    * layer, with a staging buffer to move the bytes either way. */
-   WGPUTexture rt_scratch;
-   WGPUBuffer rt_scratch_staging;
-   enum pipe_format rt_scratch_format;
-   unsigned rt_scratch_level;
-   /* A layer of the scratch for each layer (or 3D slice) of the level, so
-    * that two layers attached together -- Blender's G-buffer closures, two
-    * layers of one array -- are two attachments rather than one twice. */
-   uint32_t rt_scratch_layers;
-   uint32_t rt_scratch_width, rt_scratch_height, rt_scratch_row_bytes;
-   uint64_t rt_scratch_bytes;
-   /* For a scratch whose texels are not the texture's bytes. */
-   struct gex_wgpu_norm16 rt_scratch_norm16;
+   struct gex_wgpu_rt_scratch rt_scratch;
    /* Per-mip buffers where a packed shader image's texels land before they
     * are copied into this texture -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING.
     * Allocated lazily to last_level + 1 so binding two mips of one texture
@@ -2831,6 +2845,9 @@ struct gex_wgpu_context {
    unsigned color_levels[GEX_WGPU_MAX_COLOR_TARGETS];
    unsigned color_layers[GEX_WGPU_MAX_COLOR_TARGETS];
    unsigned color_count;
+   /* What the open pass draws through scratch textures. */
+   struct gex_wgpu_scratch_target pass_scratches[GEX_WGPU_MAX_COLOR_TARGETS];
+   unsigned pass_scratch_count;
    struct pipe_resource *depth;
    /* And for the depth attachment, for the same reason: a cascaded shadow
     * map renders each cascade into one layer of a depth array. */
@@ -8239,10 +8256,9 @@ gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
 
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
-static bool gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx);
 static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
                                          struct pipe_resource *texture);
-static WGPUTexture gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
+static const struct gex_wgpu_rt_scratch *gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
                                               struct pipe_resource *resource,
                                               enum pipe_format format,
                                               unsigned level);
@@ -8253,13 +8269,14 @@ static bool gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
                                  uint32_t rows, uint32_t wide_row_bytes);
 static void gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
                                     struct gex_wgpu_norm16 *norm16);
-static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
+static bool gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                                     const struct gex_wgpu_norm16 *norm16,
                                     WGPUBuffer wide, WGPUCommandEncoder encoder,
                                     bool pack);
-static void gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
-                                     struct pipe_resource *resource,
-                                     unsigned layer, bool into_scratch);
+static bool gex_wgpu_rt_scratch_copy(struct gex_wgpu_screen *screen,
+                                     WGPUCommandEncoder encoder,
+                                     const struct gex_wgpu_scratch_target *target,
+                                     bool into_scratch);
 
 static void gex_wgpu_end_pass(struct gex_wgpu_context *ctx);
 /* For the timing report: what closed each render pass (a write staged into
@@ -23063,9 +23080,9 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
     * the hit rate outright, and browser STK lost about a point of frame
     * freshness to this one. */
    gex_wgpu_doom_texture(gscreen, gex->texture);
-   gex_wgpu_doom_texture(gscreen, gex->rt_scratch);
-   gex_wgpu_doom_buffer(gscreen, gex->rt_scratch_staging);
-   gex_wgpu_norm16_release(gscreen, &gex->rt_scratch_norm16);
+   gex_wgpu_doom_texture(gscreen, gex->rt_scratch.texture);
+   gex_wgpu_doom_buffer(gscreen, gex->rt_scratch.staging);
+   gex_wgpu_norm16_release(gscreen, &gex->rt_scratch.norm16);
    gex_wgpu_versions_free(gscreen, gex);
    if (gex->gpu_written) {
       GEX_PERSIST_GUARD(gscreen);
@@ -27745,7 +27762,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       !GEX_GETENV_ONCE("GEX_WGPU_NO_CLEAR_VIEW_CACHE");
    WGPUTextureView view = view_borrowed
       ? gex_wgpu_attachment_view(ctx, gex_resource(resource)->texture, &clear_view)
-      : wgpuTextureCreateView(clear_scratch ? gex_resource(resource)->rt_scratch
+      : wgpuTextureCreateView(clear_scratch ? gex_resource(resource)->rt_scratch.texture
                                             : gex_resource(resource)->texture,
                               &clear_view);
    /* Into the batch unless the clear goes to a scratch, whose bytes are
@@ -27822,6 +27839,14 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
          gex_decline(ctx);
       return;
    }
+   const struct gex_wgpu_scratch_target scratch = {
+      .scratch = gex_resource(resource)->rt_scratch,
+      .resource = resource,
+      .layer = dst->first_layer,
+   };
+   if (pass && clear_scratch &&
+       !gex_wgpu_rt_scratch_copy(screen, encoder, &scratch, false))
+      gex_fail(ctx);
    WGPUCommandBuffer command = wgpuCommandEncoderFinish(encoder, NULL);
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!view_borrowed)
@@ -27833,10 +27858,6 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
-   /* This surface may not be the bound framebuffer's, in which case no submit
-    * would ever copy the cleared bytes out of the scratch. */
-   if (clear_scratch)
-      gex_wgpu_rt_scratch_copy(ctx, resource, dst->first_layer, false);
 }
 
 static void
@@ -30865,14 +30886,13 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
               flags, gex_screen(pipe->screen)->persistent_count);
    /* Shaders reading what shaders wrote need another pass and no more: WebGPU
     * orders the passes of an encoder, and what a pass stores to packed images
-    * is copied as it ends. Iris asks for this before most of its programs, and
-    * each submit compares the persistent mappings again: nine of the ten a
-    * frame, and most of 40 MiB compared. A colour target drawn through a
-    * scratch texture gets its texels at the submit, so that one stays. */
+    * and scratch textures is copied as it ends. Iris asks for this before most
+    * of its programs, and each submit compares the persistent mappings again:
+    * nine of the ten a frame, and most of 40 MiB compared. */
    const unsigned between_shaders =
       PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
       PIPE_BARRIER_FRAMEBUFFER;
-   if (!(flags & ~between_shaders) && !gex_wgpu_draws_through_scratch(ctx) &&
+   if (!(flags & ~between_shaders) &&
        !GEX_GETENV_ONCE("GEX_WGPU_BARRIER_SUBMIT")) {
       GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
       gex_wgpu_end_pass(ctx);
@@ -31065,7 +31085,7 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
    ++gex_wgpu_view_conversions;
 }
 
-static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
+static bool gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                                     const struct gex_wgpu_norm16 *norm16,
                                     WGPUBuffer wide, WGPUCommandEncoder encoder,
                                     bool pack);
@@ -31306,7 +31326,7 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    struct gex_wgpu_resource *gex = gex_resource(resource);
-   if (ctx->failed || !gex->texture || gex->rt_scratch ||
+   if (ctx->failed || !gex->texture || gex->rt_scratch.texture ||
        GEX_GETENV_ONCE("GEX_WGPU_NO_MIPMAP"))
       return false;
    if (format != resource->format || MAX2(resource->nr_samples, 1) != 1 ||
@@ -31403,9 +31423,10 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
  * The bytes are the same, though. Every pair asked for here is equal in bytes
  * per texel, and a copy through a buffer is format-agnostic -- the same
  * reasoning the cross-class sampler views rest on. So the pass renders into a
- * scratch texture of the *surface's* format; the texture's bytes are copied
- * in when the framebuffer is bound, and the scratch's bytes are copied back
- * at every submit.
+ * scratch texture of the *surface's* format. The texture's bytes are copied in
+ * before the pass and the scratch's are copied back after it, on the encoder
+ * of the pass. Whatever is recorded before or after it, or between two such
+ * passes, then finds and leaves the texels in the texture.
  *
  * This used to latch the context, which stopped every draw that came after:
  * Blender's window froze on a half-painted frame with no viewport and half
@@ -31438,7 +31459,7 @@ gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
              WGPUTextureFormat_Undefined;
 }
 
-static WGPUTexture
+static const struct gex_wgpu_rt_scratch *
 gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
                            struct pipe_resource *resource,
                            enum pipe_format format, unsigned level)
@@ -31449,16 +31470,16 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
    const uint32_t layers = resource->target == PIPE_TEXTURE_3D
       ? MAX2(u_minify(resource->depth0, level), 1u)
       : MAX2(resource->array_size, 1u);
-   if (gex->rt_scratch && gex->rt_scratch_format == format &&
-       gex->rt_scratch_level == level && gex->rt_scratch_layers == layers &&
-       gex->rt_scratch_width == width && gex->rt_scratch_height == height)
-      return gex->rt_scratch;
+   if (gex->rt_scratch.texture && gex->rt_scratch.format == format &&
+       gex->rt_scratch.level == level && gex->rt_scratch.layers == layers &&
+       gex->rt_scratch.width == width && gex->rt_scratch.height == height)
+      return &gex->rt_scratch;
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   gex_wgpu_doom_texture(screen, gex->rt_scratch);
-   gex_wgpu_doom_buffer(screen, gex->rt_scratch_staging);
-   gex_wgpu_norm16_release(screen, &gex->rt_scratch_norm16);
-   gex->rt_scratch = NULL;
-   gex->rt_scratch_staging = NULL;
+   gex_wgpu_doom_texture(screen, gex->rt_scratch.texture);
+   gex_wgpu_doom_buffer(screen, gex->rt_scratch.staging);
+   gex_wgpu_norm16_release(screen, &gex->rt_scratch.norm16);
+   gex->rt_scratch.texture = NULL;
+   gex->rt_scratch.staging = NULL;
    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
    desc.dimension = WGPUTextureDimension_2D;
    desc.size = (WGPUExtent3D){width, height, layers};
@@ -31469,7 +31490,7 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
     * cases this exists to serve. */
    desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc |
                 WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
-   gex->rt_scratch = wgpuDeviceCreateTexture(screen->device, &desc);
+   gex->rt_scratch.texture = wgpuDeviceCreateTexture(screen->device, &desc);
    /* copyTextureToBuffer wants a 256-byte row pitch, and the pitch has to be
     * measured in the format the scratch was just *created* as -- which is
     * gex_wgpu_texture_format(format), the promotion applied. Measuring the
@@ -31482,73 +31503,68 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
     * cross-class sampler view and the image alias. Anything that both creates
     * a texture from gex_wgpu_texture_format and measures its rows has to ask
     * gex_wgpu_stored_format for the size. */
-   gex->rt_scratch_row_bytes = ALIGN_POT(
+   gex->rt_scratch.row_bytes = ALIGN_POT(
       width * util_format_get_blocksize(gex_wgpu_stored_format(format)), 256u);
-   gex->rt_scratch_bytes = (uint64_t)gex->rt_scratch_row_bytes * height;
+   gex->rt_scratch.bytes = (uint64_t)gex->rt_scratch.row_bytes * height;
    WGPUBufferDescriptor staging_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
    /* A 16-bit normalized scratch is stored wider than the bytes GL defines the
     * reinterpretation over, so those have to be converted on the way. */
    const bool convert = gex_wgpu_norm16_mode(format) != GEX_WGPU_NORM16_NONE;
    staging_desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
                         (convert ? WGPUBufferUsage_Storage : 0);
-   staging_desc.size = gex->rt_scratch_bytes;
-   gex->rt_scratch_staging = gex_wgpu_create_buffer(screen, &staging_desc);
+   staging_desc.size = gex->rt_scratch.bytes;
+   gex->rt_scratch.staging = gex_wgpu_create_buffer(screen, &staging_desc);
    const bool converts =
-      !convert || gex_wgpu_norm16_init(screen, &gex->rt_scratch_norm16, format,
-                                       width, height, gex->rt_scratch_row_bytes);
-   if (!gex->rt_scratch || !gex->rt_scratch_staging || !converts) {
-      gex_wgpu_free_texture(gex->rt_scratch);
-      gex_wgpu_free_buffer(gex->rt_scratch_staging);
-      gex_wgpu_norm16_release(screen, &gex->rt_scratch_norm16);
-      gex->rt_scratch = NULL;
-      gex->rt_scratch_staging = NULL;
+      !convert || gex_wgpu_norm16_init(screen, &gex->rt_scratch.norm16, format,
+                                       width, height, gex->rt_scratch.row_bytes);
+   if (!gex->rt_scratch.texture || !gex->rt_scratch.staging || !converts) {
+      gex_wgpu_free_texture(gex->rt_scratch.texture);
+      gex_wgpu_free_buffer(gex->rt_scratch.staging);
+      gex_wgpu_norm16_release(screen, &gex->rt_scratch.norm16);
+      gex->rt_scratch.texture = NULL;
+      gex->rt_scratch.staging = NULL;
       return NULL;
    }
-   gex->rt_scratch_format = format;
-   gex->rt_scratch_level = level;
-   gex->rt_scratch_layers = layers;
-   gex->rt_scratch_width = width;
-   gex->rt_scratch_height = height;
-   return gex->rt_scratch;
+   gex->rt_scratch.format = format;
+   gex->rt_scratch.level = level;
+   gex->rt_scratch.layers = layers;
+   gex->rt_scratch.width = width;
+   gex->rt_scratch.height = height;
+   return &gex->rt_scratch;
 }
 
 /* Moves one level of one layer between the texture and its scratch. The two
  * are equal in bytes per texel as GL counts them. Where they are stored so too,
  * the buffer in between needs no conversion; a 16-bit normalized scratch is
  * stored wider, and is converted between a buffer of each.
- * Recorded on its own command buffer and submitted, which is what orders it:
- * the caller submits the work that produced the bytes first. */
-static void
-gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
-                         struct pipe_resource *resource, unsigned layer,
+ * Recorded on the caller's encoder, outside any pass. False if it was not. */
+static bool
+gex_wgpu_rt_scratch_copy(struct gex_wgpu_screen *screen,
+                         WGPUCommandEncoder encoder,
+                         const struct gex_wgpu_scratch_target *target,
                          bool into_scratch)
 {
-   struct gex_wgpu_resource *gex = gex_resource(resource);
-   if (!gex->texture || !gex->rt_scratch || !gex->rt_scratch_staging)
-      return;
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   WGPUCommandEncoder encoder =
-      gex_wgpu_local_encoder(screen);
-   if (!encoder)
-      return;
+   struct gex_wgpu_resource *gex = gex_resource(target->resource);
+   const struct gex_wgpu_rt_scratch *from = &target->scratch;
+   if (!encoder || !gex->texture)
+      return false;
    WGPUTexelCopyTextureInfo real = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    real.texture = gex->texture;
-   real.mipLevel = gex->rt_scratch_level;
-   real.origin = (WGPUOrigin3D){0, 0, layer};
+   real.mipLevel = from->level;
+   real.origin = (WGPUOrigin3D){0, 0, target->layer};
    real.aspect = WGPUTextureAspect_All;
    WGPUTexelCopyTextureInfo scratch = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   scratch.texture = gex->rt_scratch;
+   scratch.texture = from->texture;
    scratch.mipLevel = 0;
-   scratch.origin = (WGPUOrigin3D){0, 0, MIN2(layer, gex->rt_scratch_layers - 1)};
+   scratch.origin = (WGPUOrigin3D){0, 0, MIN2(target->layer, from->layers - 1)};
    scratch.aspect = WGPUTextureAspect_All;
    WGPUTexelCopyBufferInfo staging = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-   staging.buffer = gex->rt_scratch_staging;
+   staging.buffer = from->staging;
    staging.layout.offset = 0;
-   staging.layout.bytesPerRow = gex->rt_scratch_row_bytes;
-   staging.layout.rowsPerImage = gex->rt_scratch_height;
-   const WGPUExtent3D extent = {gex->rt_scratch_width,
-                                gex->rt_scratch_height, 1};
-   const struct gex_wgpu_norm16 *norm16 = &gex->rt_scratch_norm16;
+   staging.layout.bytesPerRow = from->row_bytes;
+   staging.layout.rowsPerImage = from->height;
+   const WGPUExtent3D extent = {from->width, from->height, 1};
+   const struct gex_wgpu_norm16 *norm16 = &from->norm16;
    WGPUTexelCopyBufferInfo real_bytes = staging;
    if (norm16->mode) {
       real_bytes.buffer = norm16->staging;
@@ -31560,25 +31576,64 @@ gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
    else
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &scratch, &staging,
                                       &extent);
-   if (norm16->mode)
-      gex_wgpu_norm16_convert(screen, norm16, gex->rt_scratch_staging, encoder,
-                              !into_scratch);
-   if (into_scratch)
+   if (norm16->mode &&
+       !gex_wgpu_norm16_convert(screen, norm16, from->staging, encoder,
+                                !into_scratch))
+      return false;
+   if (into_scratch) {
       wgpuCommandEncoderCopyBufferToTexture(encoder, &staging, &scratch, &extent);
-   else
-      wgpuCommandEncoderCopyBufferToTexture(encoder, &real_bytes, &real, &extent);
-   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-   gex_wgpu_local_encoder_release(screen, encoder);
-   if (!commands)
-      return;
-   gex_wgpu_queue_submit(screen, 1, &commands);
-   wgpuCommandBufferRelease(commands);
-   if (!into_scratch) {
-      /* The texture has new bytes, so a reinterpreting sampler view of it
-       * has to copy them again. */
-      gex->texture_written = true;
-      gex->write_serial++;
+      return true;
    }
+   wgpuCommandEncoderCopyBufferToTexture(encoder, &real_bytes, &real, &extent);
+   /* The texture has new bytes, so a reinterpreting sampler view of it has to
+    * copy them again. */
+   gex->texture_written = true;
+   gex->write_serial++;
+   return true;
+}
+
+/* Gives the scratches that a pass is about to draw into the texels of their
+ * textures. Without them the pass would copy others back, so on false it must
+ * not begin. */
+static bool
+gex_wgpu_fill_scratches(struct gex_wgpu_context *ctx, WGPUCommandEncoder encoder,
+                        const struct gex_wgpu_scratch_target *targets,
+                        unsigned count)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   for (unsigned i = 0; i < count; ++i)
+      if (!gex_wgpu_rt_scratch_copy(screen, encoder, &targets[i], true))
+         return false;
+   return true;
+}
+
+static void
+gex_wgpu_set_pass_scratches(struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_scratch_target *targets,
+                            unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      ctx->pass_scratches[i] = targets[i];
+      ctx->pass_scratches[i].resource = NULL;
+      pipe_resource_reference(&ctx->pass_scratches[i].resource,
+                              targets[i].resource);
+   }
+   ctx->pass_scratch_count = count;
+}
+
+/* What the pass that just ended drew into scratches, for their textures. */
+static void
+gex_wgpu_drain_scratches(struct gex_wgpu_context *ctx,
+                         WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   for (unsigned i = 0; i < ctx->pass_scratch_count; ++i) {
+      struct gex_wgpu_scratch_target *target = &ctx->pass_scratches[i];
+      if (!gex_wgpu_rt_scratch_copy(screen, encoder, target, false))
+         gex_fail(ctx);
+      pipe_resource_reference(&target->resource, NULL);
+   }
+   ctx->pass_scratch_count = 0;
 }
 
 static void
@@ -32894,8 +32949,7 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
  * copies its colour and depth targets between its passes, ~4 times a frame,
  * and gex_wgpu_copy_texture_region costs two submits, the batch's and its own.
  * Only what it would do with one copy command, no scratch and no refusal, and
- * between textures whose bytes are all in the texture: a scratch or an alias
- * is copied back at the submit. */
+ * between textures that have no scratch, alias or packed level. */
 static bool
 gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
                                struct pipe_resource *dst, unsigned dst_level,
@@ -32909,7 +32963,7 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
    struct gex_wgpu_resource *gdst = gex_resource(dst);
    struct gex_wgpu_resource *gsrc = gex_resource(src);
    if (!gdst->texture || !gsrc->texture || gdst->texture == gsrc->texture ||
-       gdst->rt_scratch || gsrc->rt_scratch || gdst->image_alias_count ||
+       gdst->rt_scratch.texture || gsrc->rt_scratch.texture || gdst->image_alias_count ||
        gsrc->image_alias_count || gdst->packed_image_levels ||
        gsrc->packed_image_levels || gdst->ms_tile_layers ||
        gsrc->ms_tile_layers || dst->nr_samples > 1 || src->nr_samples > 1 ||
@@ -33593,7 +33647,7 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
       GEX_FLIP_DECLINE(TARGET);
    struct gex_wgpu_resource *gsrc = gex_resource(src), *gdst = gex_resource(dst);
    if (!gsrc->texture || !gdst->texture || gsrc->texture == gdst->texture ||
-       gsrc->rt_scratch || gdst->rt_scratch || gsrc->ms_tile_layers ||
+       gsrc->rt_scratch.texture || gdst->rt_scratch.texture || gsrc->ms_tile_layers ||
        gdst->ms_tile_layers ||
        !(gsrc->texture_usage & WGPUTextureUsage_TextureBinding) ||
        !(gdst->texture_usage & WGPUTextureUsage_RenderAttachment))
@@ -34109,27 +34163,6 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
    }
 }
 
-/* Whether a colour target of the bound framebuffer is drawn through a scratch
- * texture. */
-static bool
-gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx)
-{
-   for (unsigned i = 0; i < ctx->color_count; ++i)
-      if (gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
-         return true;
-   return false;
-}
-
-/* The same of a framebuffer about to be bound. */
-static bool
-gex_wgpu_will_draw_through_scratch(const struct pipe_framebuffer_state *state)
-{
-   for (unsigned i = 0; state && i < state->nr_cbufs; ++i)
-      if (gex_wgpu_color_needs_scratch(state->cbufs[i].format, state->cbufs[i].texture))
-         return true;
-   return false;
-}
-
 static void
 gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
                                const struct pipe_framebuffer_state *state)
@@ -34137,13 +34170,6 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    GEX_ENTRY_TIMER();
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
-   /* A colour target rendered through a scratch texture is copied back at
-    * submit, and that reads ctx->colors -- so anything still pending for the
-    * *outgoing* framebuffer has to be submitted while those still name it.
-    * For the incoming one the scratch is filled below, in a submit of its own,
-    * from a texture that a pending copy or image store may write. */
-   if (gex_wgpu_draws_through_scratch(ctx) || gex_wgpu_will_draw_through_scratch(state))
-      gex_wgpu_submit_pending(ctx);
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    struct pipe_resource *colors[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
@@ -34430,19 +34456,6 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
       ctx->color_layers[i] = i < color_count ? color_layers[i] : 0;
    }
    ctx->color_count = color_count;
-   /* The pass loads what is already there (loadOp is always Load), so the
-    * scratch has to start as a copy of the texture. Done here rather than per
-    * pass: between binds the scratch stays authoritative, and the copy back
-    * at each submit leaves the two agreeing. */
-   for (unsigned i = 0; i < ctx->color_count; ++i) {
-      if (!ctx->colors[i] ||
-          !gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
-         continue;
-      if (gex_wgpu_rt_scratch_ensure(ctx, ctx->colors[i], ctx->color_formats[i],
-                                     ctx->color_levels[i]))
-         gex_wgpu_rt_scratch_copy(ctx, ctx->colors[i], ctx->color_layers[i],
-                                  true);
-   }
    pipe_resource_reference(&ctx->depth, depth);
    ctx->depth_level = depth_level;
    ctx->depth_layer = depth_layer;
@@ -46660,13 +46673,13 @@ gex_wgpu_norm16_convert_range(struct gex_wgpu_screen *screen,
    return true;
 }
 
-static void
+static bool
 gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                         const struct gex_wgpu_norm16 *norm16, WGPUBuffer wide,
                         WGPUCommandEncoder encoder, bool pack)
 {
-   gex_wgpu_norm16_convert_range(screen, norm16, wide, 0, WGPU_WHOLE_SIZE,
-                                 encoder, pack);
+   return gex_wgpu_norm16_convert_range(screen, norm16, wide, 0, WGPU_WHOLE_SIZE,
+                                        encoder, pack);
 }
 
 /* The conversion and its texture copy run together on one encoder.
@@ -47236,6 +47249,7 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    struct gex_wgpu_image_aliases *writes = &ctx->render_aliases;
    gex_wgpu_flush_image_aliases(ctx, ctx->pending_encoder, writes);
    gex_wgpu_clear_render_aliases(writes);
+   gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
 }
 
 /* ARB_buffer_storage: hand the device whatever has been written into a
@@ -47980,15 +47994,6 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why,
    gex_wgpu_pending_encoder_closed(ctx);
    gex_wgpu_batched_submits++;
    gex_wgpu_batched_draws += draws;
-   /* After the submit, so the copy reads what these draws wrote. A colour
-    * target whose surface reinterprets its format was rendered into a scratch
-    * texture; this is where the bytes go back. */
-   for (unsigned i = 0; i < ctx->color_count; ++i) {
-      if (ctx->colors[i] &&
-          gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
-         gex_wgpu_rt_scratch_copy(ctx, ctx->colors[i], ctx->color_layers[i],
-                                  false);
-   }
 }
 
 /* Dynamic offsets, which WebGPU takes as one array per bind group in
@@ -55781,6 +55786,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Which targets ended up attached through their scratch texture, which the
     * pass descriptor below needs because a scratch takes no depth slice. */
    bool scratch_attached[GEX_WGPU_MAX_COLOR_TARGETS] = {false};
+   struct gex_wgpu_scratch_target scratches[GEX_WGPU_MAX_COLOR_TARGETS];
+   unsigned scratch_count = 0;
    WGPUTextureView depth_view = NULL;
    bool missing_view = false;
    /* Only a pass that is about to begin needs attachment views. Making them
@@ -55833,12 +55840,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       WGPUTexture attach = gex_resource(ctx->colors[i])->texture;
       if (gex_wgpu_color_needs_scratch(ctx->color_formats[i],
                                        ctx->colors[i])) {
-         WGPUTexture scratch =
+         const struct gex_wgpu_rt_scratch *scratch =
             gex_wgpu_rt_scratch_ensure(ctx, ctx->colors[i],
                                        ctx->color_formats[i],
                                        ctx->color_levels[i]);
          if (scratch) {
-            attach = scratch;
+            attach = scratch->texture;
+            scratches[scratch_count++] = (struct gex_wgpu_scratch_target){
+               *scratch, ctx->colors[i], ctx->color_layers[i],
+            };
             /* The scratch is a plain 2D texture holding one slice, whatever
              * the resource behind it is, so the view has to describe *it*
              * rather than the resource. Left at the resource's shape a 3D
@@ -56787,9 +56797,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (!reuse || serial_ordered) {
          GEX_WGPU_PASS_END(ctx, serial_ordered ? GEX_WGPU_PASS_END_ORDERED : GEX_WGPU_PASS_END_TARGETS);
          gex_wgpu_end_pass(ctx);
+         if (!gex_wgpu_fill_scratches(ctx, encoder, scratches, scratch_count)) {
+            pass = NULL;
+            break;
+         }
          gex_wgpu_cmd_note("BEGIN-PASS");
          ctx->pending_pass =
             wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+         if (ctx->pending_pass)
+            gex_wgpu_set_pass_scratches(ctx, scratches, scratch_count);
          /* The descriptor, when the pass could not be begun.
           *
           * Dawn raises a validation error and returns an *invalid* object rather
