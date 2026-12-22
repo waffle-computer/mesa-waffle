@@ -46072,6 +46072,10 @@ gex_wgpu_queue_packed_copy(struct gex_wgpu_context *ctx,
    *queued = *copy;
    queued->resource = NULL;
    pipe_resource_reference(&queued->resource, copy->resource);
+   /* A draw's copy waits in the batch, so a clear or an upload of the texture
+    * has to wait for it too. A dispatch submits its own before it returns. */
+   if (!copy->load)
+      gex_wgpu_batch_touch(ctx, copy->resource);
 }
 
 /* A dispatch has a pass of its own, so it always loads its images. The load

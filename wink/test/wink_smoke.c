@@ -214,6 +214,7 @@ note(const char *fmt, ...)
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
    X(void, DisableVertexAttribArray, (GLuint))                                   \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))         \
+   X(void, ClearTexSubImage, (GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
    X(void, GenSamplers, (GLsizei, GLuint *))                                     \
    X(void, DeleteSamplers, (GLsizei, const GLuint *))                            \
    X(void, BindSampler, (GLuint, GLuint))                                        \
@@ -10768,8 +10769,8 @@ link_stages(const GLenum *stages, const char *const *sources, unsigned count, co
  * store, and what can change the level between two stores. */
 enum { STORE_W = 24, STORE_H = 16, STORE_LAYERS = 3, STORE_TEXELS = STORE_W * STORE_H * STORE_LAYERS };
 enum store_stage { STORE_COMPUTE, STORE_FRAGMENT, STORE_VERTEX, STORE_GEOMETRY, STORE_TESS_EVAL, STORE_STAGES };
-/* Which of the two sets of tiles a store writes. */
-enum store_tiles { STORE_EVEN, STORE_ODD, STORE_ALL };
+/* Which of the two sets of tiles a store writes, or only the first texel. */
+enum store_tiles { STORE_EVEN, STORE_ODD, STORE_ALL, STORE_FIRST, STORE_NONE };
 
 struct store_format {
    const char *name, *layout;
@@ -10823,10 +10824,11 @@ store_program(enum store_stage stage, const struct store_format *f, const char *
    static const char *point = "#version 430 core\nvoid main() {" STORE_POINT " }";
    static const char *control = "#version 430 core\nlayout(vertices=1) out; void main() {"
       " gl_TessLevelOuter=float[4](1,1,1,1); gl_TessLevelInner=float[2](1,1); }";
-   char store[1200];
+   char store[1300];
    snprintf(store, sizeof(store), "#version 430 core\n%s\n"
       "layout(%s,binding=0) writeonly uniform %s dst; uniform float value; uniform int tiles, layer;\n"
-      "void main() { ivec2 p=%s; if (tiles==2 || ((p.x/4+p.y/4)&1)==tiles) imageStore(dst,%s,vec4(value));%s }",
+      "void main() { ivec2 p=%s; if (tiles==2 || (tiles==3 && p==ivec2(0)) || ((p.x/4+p.y/4)&1)==tiles)"
+      " imageStore(dst,%s,vec4(value));%s }",
       store_stages[stage].header, f->layout, image, store_stages[stage].texel, at, store_stages[stage].after);
    const char *name = store_stages[stage].name;
    switch (stage) {
@@ -10918,14 +10920,20 @@ store_upload(const struct store_scene *s, GLuint t, float value)
 }
 
 static GLuint
-store_texture(const struct store_format *f, int levels)
+store_sized_texture(const struct store_format *f, int levels, int w, int h)
 {
    GLuint t;
    p_glGenTextures(1, &t);
    p_glBindTexture(GL_TEXTURE_2D, t);
-   p_glTexStorage2D(GL_TEXTURE_2D, levels, f->internal, STORE_W, STORE_H);
+   p_glTexStorage2D(GL_TEXTURE_2D, levels, f->internal, w, h);
    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
    return t;
+}
+
+static GLuint
+store_texture(const struct store_format *f, int levels)
+{
+   return store_sized_texture(f, levels, STORE_W, STORE_H);
 }
 
 /* A first store into the level, and one after a store that wrote all of it. */
@@ -11113,10 +11121,10 @@ static const struct {
 /* Mesa offers compute shaders from 1024 invocations a workgroup, and WebGPU
  * promises only 256. A check that needs one is named and left out there. */
 static bool
-store_lacks_compute(const struct store_scene *s, const char *check)
+store_lacks_compute(const struct store_scene *s, const char *check, const char *format)
 {
    if (!s->compute)
-      note("skipped, no compute shaders on this device: partial store, %s", check);
+      note("skipped, no compute shaders on this device: partial store, %s %s", check, format);
    return !s->compute;
 }
 
@@ -11125,7 +11133,7 @@ store_after_event(struct store_scene *s, GLuint prog, enum store_stage stage, un
 {
    char name[96];
    snprintf(name, sizeof(name), "%s, level %d after %s", store_stages[stage].name, s->level, store_events[event].name);
-   if (store_events[event].compute && store_lacks_compute(s, name))
+   if (store_events[event].compute && store_lacks_compute(s, name, s->f->name))
       return;
    s->t = store_texture(s->f, 2);
    s->other = store_texture(s->f, 2);
@@ -11164,6 +11172,105 @@ store_after_events(struct store_scene *s, enum store_stage stage, const char *qu
    s->h = STORE_H;
    p_glDeleteProgram(prog);
    p_glDeleteProgram(s->bits);
+}
+
+/* What changes one texel, or all of them, right after a store into another. */
+enum { STORE_ROW = 4 };
+static void
+store_then_clear_texel(struct store_scene *s)
+{
+   p_glClearTexSubImage(s->t, 0, 1, 0, 0, 1, 1, 1, GL_RGBA, GL_FLOAT, store_texels(0.5f));
+}
+static void
+store_then_upload_texel(struct store_scene *s)
+{
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_FLOAT, store_texels(0.5f));
+}
+/* Mesa sends texels that already have the texture's format, RG16F here,
+ * straight to it, and others through a texture of their own and a blit. */
+static void
+store_then_upload_own_texel(struct store_scene *s)
+{
+   static const GLushort half[2] = {0x3800, 0x3800};
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RG, GL_HALF_FLOAT, half);
+}
+static void
+store_then_copy_texel(struct store_scene *s)
+{
+   p_glCopyImageSubData(s->other, GL_TEXTURE_2D, 0, 0, 0, 0, s->t, GL_TEXTURE_2D, 0, 1, 0, 0, 1, 1, 1);
+}
+static void
+store_then_clear_all(struct store_scene *s)
+{
+   p_glClearTexImage(s->t, 0, GL_RGBA, GL_FLOAT, store_texels(0.5f));
+}
+static const struct {
+   const char *name;
+   void (*run)(struct store_scene *);
+   bool all;
+} store_followers[] = {
+   {"glClearTexSubImage", store_then_clear_texel, false},
+   {"glTexSubImage2D", store_then_upload_texel, false},
+   {"glTexSubImage2D in the texture's format", store_then_upload_own_texel, false},
+   {"glCopyImageSubData", store_then_copy_texel, false},
+   {"glClearTexImage", store_then_clear_all, true},
+};
+
+/* A draw fetches texel 2, a store writes texel 0 or nothing, and another
+ * command writes texel 1 with no barrier between them. They touch different
+ * texels, so none may undo another. */
+static void
+store_before_follower(struct store_scene *s, enum store_stage stage, GLuint fetch, unsigned follower, bool stores)
+{
+   const GLuint prog = store_program(stage, s->f, "image2D", "p");
+   s->t = store_sized_texture(s->f, 1, s->w, s->h);
+   s->other = store_sized_texture(s->f, 1, s->w, s->h);
+   store_upload(s, s->other, 0.5f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   /* Fills the level, and leaves the driver's buffer and header as the next
+    * store wants them. */
+   store_put(s, prog, stage, 0.25f, STORE_ALL);
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glViewport(0, 0, s->w, s->h);
+   p_glUseProgram(fetch);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   store_draw(prog, stage, 0.75f, stores ? STORE_FIRST : STORE_NONE, s->w, s->h);
+   store_followers[follower].run(s);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   GLfloat red[STORE_ROW] = {-1, -1, -1, -1};
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, red);
+   const bool all = store_followers[follower].all;
+   const float rest = all ? 0.5f : 0.25f;
+   /* Nothing orders a store and a command that both write texel 0. */
+   const bool first = red[0] == (stores ? 0.75f : rest) || (all && red[0] == rest);
+   const GLenum error = p_glGetError();
+   CHECK(first && red[1] == 0.5f && red[2] == rest && red[3] == rest && error == GL_NO_ERROR,
+         "partial store, %s, %s right after %s %s: %g %g %g %g, error 0x%x", store_stages[stage].name,
+         store_followers[follower].name, stores ? "a store into another texel" : "a draw that could store", s->f->name,
+         red[0], red[1], red[2], red[3], error);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteTextures(1, &s->other);
+   p_glDeleteProgram(prog);
+}
+
+static void
+store_before_followers(struct store_scene *s, enum store_stage stage)
+{
+   const GLuint fetch = link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){STORE_TRIANGLE,
+      "#version 430 core\nuniform sampler2D t; out vec4 color; void main() { color=texelFetch(t,ivec2(2,0),0); }"}, 2,
+      "fetch a texel");
+   s->w = STORE_ROW;
+   s->h = 1;
+   for (unsigned follower = 0; follower < sizeof(store_followers) / sizeof(store_followers[0]); ++follower) {
+      store_before_follower(s, stage, fetch, follower, true);
+      store_before_follower(s, stage, fetch, follower, false);
+   }
+   s->w = STORE_W;
+   s->h = STORE_H;
+   p_glDeleteProgram(fetch);
 }
 
 /* The two halves of a level, each stored by a pass of its own. */
@@ -11290,7 +11397,7 @@ store_expect_counts(const char *name, GLuint t, unsigned counted, GLuint added, 
 static void
 store_atomics(const struct store_scene *s, enum store_stage stage)
 {
-   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, atomics"))
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, atomics", "R32UI"))
       return;
    char source[400];
    snprintf(source, sizeof(source), "#version 430 core\n%s\nlayout(r32ui,binding=0) uniform uimage2D dst;\n"
@@ -11319,7 +11426,7 @@ store_atomics(const struct store_scene *s, enum store_stage stage)
 static void
 store_read_write(struct store_scene *s, enum store_stage stage)
 {
-   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, read and write"))
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, read and write", "RG16F"))
       return;
    char source[500];
    snprintf(source, sizeof(source), "#version 430 core\n%s\nlayout(rg16f,binding=0) uniform image2D dst;\n"
@@ -11477,7 +11584,7 @@ static void
 store_refused_dispatch(const struct store_scene *s, bool overlap)
 {
    const char *name = overlap ? "compute, two blocks over one buffer" : "compute, more buffers than a stage takes";
-   if (store_lacks_compute(s, name))
+   if (store_lacks_compute(s, name, "R32UI"))
       return;
    GLint blocks = 2;
    if (!overlap)
@@ -11517,7 +11624,7 @@ store_refused_dispatch(const struct store_scene *s, bool overlap)
 static void
 store_from_stage(struct store_scene *s, enum store_stage stage)
 {
-   if (stage == STORE_COMPUTE && store_lacks_compute(s, "every check of the compute stage"))
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "every check of the compute stage", "in every format"))
       return;
    GLint images = 0;
    p_glGetIntegerv(store_stages[stage].images, &images);
@@ -11530,6 +11637,7 @@ store_from_stage(struct store_scene *s, enum store_stage stage)
    s->f = STORE_RG16F;
    store_after_events(s, stage, "packHalf2x16(vec2(0.25))");
    store_two_halves(s, stage);
+   store_before_followers(s, stage);
    store_layer(s, stage, GL_TEXTURE_2D_ARRAY, false);
    store_layer(s, stage, GL_TEXTURE_2D_ARRAY, true);
    if (stage > STORE_FRAGMENT)
