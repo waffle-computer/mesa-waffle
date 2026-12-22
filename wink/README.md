@@ -296,10 +296,10 @@ Driver switches worth knowing:
 * `GEX_WGPU_NO_ASTC`, `GEX_WGPU_NO_ETC2`, `GEX_WGPU_NO_BC` hide a compression
   feature, so st/mesa decodes on the CPU instead.
 * `GEX_WGPU_TIMING=1` shows the share of time spent in draws and in present.
-* `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every copy and blit,
-  as it was before they were recorded into it. `GEX_WGPU_BARRIER_SUBMIT=1`
-  does so at every `glMemoryBarrier` between shaders, which otherwise only
-  ends the render pass.
+* `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every buffer copy, which
+  is otherwise recorded into it. Texture copies and blits always submit it.
+  `GEX_WGPU_BARRIER_SUBMIT=1` does so at every `glMemoryBarrier` between
+  shaders, which otherwise only ends the render pass.
 * `GEX_WGPU_NO_PROVOKING=1` draws flat varyings from the first vertex, as
   WebGPU has them, where GL's are the last's: wrong, but it shows what the
   reordered index buffers cost.
