@@ -5905,13 +5905,14 @@ shared_persistent_map(wink_context *original, wink_surface *surface)
    wink_context_destroy(other);
 }
 
-/* Read layer 1 while the other context has a draw to layer 0 pending.
+/* Read layer 1 while the other context has a draw or a copy to layer 0 pending.
  * This converts both layers but never samples the one being written until
- * its writer finishes. The next sample must see the submitted draw. */
+ * its writer finishes. The next sample must see what was submitted. */
 static void
-view_follows_other_context(wink_context *original, wink_surface *surface)
+view_follows_other_context(wink_context *original, wink_surface *surface, bool copied)
 {
-   const char *label = "view follows another context";
+   const char *label = copied ? "view follows another context's copy"
+                              : "view follows another context";
    wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
    if (!other)
       return;
@@ -5940,8 +5941,17 @@ view_follows_other_context(wink_context *original, wink_surface *surface)
    p_glViewport(0, 0, W, H);
    p_glFinish();
    for (int turn = 0; turn < 4; ++turn) {
-      GLuint fbo, other_vao;
+      GLuint fbo, other_vao, source;
       wink_make_current(other, surface, surface);
+      /* Sent before the copy, so that only the copy is pending. */
+      float texels[16];
+      for (unsigned i = 0; i < 16; ++i)
+         texels[i] = turn & 1 ? 2 : 1;
+      p_glGenTextures(1, &source);
+      p_glBindTexture(GL_TEXTURE_2D, source);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 4, 4);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RED, GL_FLOAT, texels);
+      p_glFinish();
       p_glGenVertexArrays(1, &other_vao);
       p_glBindVertexArray(other_vao);
       p_glGenFramebuffers(1, &fbo);
@@ -5953,7 +5963,11 @@ view_follows_other_context(wink_context *original, wink_surface *surface)
       p_glUseProgram(writer);
       /* 0x3f800000 or 0x40000000. */
       p_glUniform4f(p_glGetUniformLocation(writer, "value"), turn & 1 ? 2 : 1, 0, 0, 0);
-      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      if (copied)
+         p_glCopyImageSubData(source, GL_TEXTURE_2D, 0, 0, 0, 0, textures[0],
+                              GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1);
+      else
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
       wink_make_current(original, surface, surface);
       p_glUniform1i(layer, 1);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -5967,6 +5981,7 @@ view_follows_other_context(wink_context *original, wink_surface *surface)
       p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
       p_glDeleteFramebuffers(1, &fbo);
       p_glDeleteVertexArrays(1, &other_vao);
+      p_glDeleteTextures(1, &source);
       wink_make_current(original, surface, surface);
       p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
       p_glUniform1i(layer, 0);
@@ -9944,7 +9959,8 @@ exercise(const char *label, int api, wink_surface *surface)
          view_follows_writes(GL_RGBA8, 0x3e802010, 16, 32);
          view_follows_writes(GL_RG16, 0x20001000, 16, 32);
          multimip_reinterpret_views();
-         view_follows_other_context(ctx, surface);
+         view_follows_other_context(ctx, surface, false);
+         view_follows_other_context(ctx, surface, true);
          swizzled_compute();
          compute_sampler_state_lowering();
          packed_image_headers();
