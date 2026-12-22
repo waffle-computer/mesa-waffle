@@ -2776,6 +2776,26 @@ gex_wgpu_image_texels(const struct pipe_image_view *iv)
    };
 }
 
+/* Whether the texture is out of date for any of these layers, and the buffer of
+ * their level can take its place in one binding. */
+static inline bool
+gex_wgpu_buffer_is_ahead(const struct gex_wgpu_screen *screen,
+                         const struct gex_wgpu_resource *gex,
+                         struct gex_wgpu_texels texels)
+{
+   if (!gex->packed_levels || !gex->packed_levels[texels.level].buffer)
+      return false;
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[texels.level];
+   const unsigned end = MIN2(texels.first_layer + texels.layers, packed->layers);
+   if (texels.first_layer >= end)
+      return false;
+   const uint64_t bytes =
+      (uint64_t)packed->row_bytes * packed->height * (end - texels.first_layer);
+   return bytes <= screen->max_storage_binding_size &&
+          memchr(&packed->stale[texels.first_layer], GEX_WGPU_HALF_TEXTURE,
+                 end - texels.first_layer);
+}
+
 /* The texture itself: to compare it, create it or free it, or for work whose
  * use of it was named before. Also for a texture that no image unit can name:
  * depth, the window's, and the copies this driver makes for itself. */
@@ -8519,6 +8539,7 @@ static void gex_wgpu_wrote_half(struct gex_wgpu_resource *gex,
                                 enum gex_wgpu_half half);
 static WGPUBuffer gex_wgpu_packed_image_scratch(struct gex_wgpu_context *ctx);
 static bool gex_wgpu_image_is_bound(const struct pipe_image_view *iv);
+static bool gex_wgpu_image_has_halves(const struct pipe_image_view *iv);
 static uint32_t gex_wgpu_packed_buffer_image_span(
    const struct pipe_image_view *iv);
 static void gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
@@ -29628,12 +29649,13 @@ struct gex_wgpu_compute_state {
     * layout entry per image the way the graphics stages do. The table is
     * shared with the compute-emulated stages, which need the same one. */
    struct gex_wgpu_stage_images images;
-   /* The unformatted images this dispatch serves through a packed buffer,
-    * by position in `images`: their unit resolved to a format WebGPU has no
-    * storage texture for (r16f, r8, rg16f, ...). Set per dispatch by
-    * gex_wgpu_resolve_unformatted_images and implied by the resolved
-    * formats, which key the module variant -- so the variant, the layout and
-    * the bindings all read the same answer. */
+   /* The images this dispatch serves through a packed buffer although the
+    * shader alone doesn't ask for one, by position in `images`: the unit of an
+    * unformatted one resolved to a format WebGPU has no storage texture for
+    * (r16f, r8, rg16f, ...), or the newest texels are in the buffer
+    * (gex_wgpu_choose_packed_stores). Set per dispatch and part of the module
+    * variant's key -- so the variant, the layout and the bindings all read the
+    * same answer. */
    uint16_t dyn_packed;
    /* Sampled textures, which a compute shader may have like any other stage.
     * GL 4.3's compute shaders sample as freely as a fragment shader does, and
@@ -29711,6 +29733,16 @@ struct gex_wgpu_compute_variant {
    WGPUShaderModule module;
    struct gex_wgpu_compute_variant *next;
 };
+
+/* A plain store to one of these can go to the buffer that the atomics on the
+ * same texture use. */
+static bool
+gex_wgpu_may_store_to_buffer(const struct gex_wgpu_stage_images *images,
+                             unsigned i)
+{
+   return images->access[i] == WGPUStorageTextureAccess_WriteOnly &&
+          images->formats[i] == PIPE_FORMAT_R32_UINT;
+}
 
 static void *
 gex_wgpu_create_compute_state(struct pipe_context *pipe,
@@ -30105,13 +30137,17 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
    }
 
    /* Compiling the base module consumes nir. A later dispatch may
-    * need a swizzle or bind two writable images to the same view. */
+    * need a swizzle, bind two writable images to the same view or store
+    * through a buffer. */
    unsigned writable = 0;
-   for (unsigned i = 0; i < compute->images.count; ++i)
+   bool may_take_buffer = false;
+   for (unsigned i = 0; i < compute->images.count; ++i) {
       writable += compute->images.access[i] != WGPUStorageTextureAccess_ReadOnly;
+      may_take_buffer |= gex_wgpu_may_store_to_buffer(&compute->images, i);
+   }
    for (unsigned i = 0; i < compute->images.packed_count; ++i)
       writable += compute->images.packed_write[i];
-   if (compute->texture_count || writable > 1) {
+   if (compute->texture_count || writable > 1 || may_take_buffer) {
       compute->nir = nir_shader_clone(NULL, nir);
       if (!compute->nir) {
          ralloc_free(nir);
@@ -30324,6 +30360,77 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* Whether another image of this shader names the same texture. One buffer can't
+ * be bound both writable and read-only, or writable twice over the same bytes,
+ * and stores through two units belong in one place. */
+static bool
+gex_wgpu_compute_image_shared(const struct gex_wgpu_context *ctx,
+                              const struct gex_wgpu_stage_images *images,
+                              unsigned slot)
+{
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_COMPUTE];
+   unsigned users = 0;
+   for (unsigned i = 0; i < images->count; ++i)
+      users += views[images->slots[i]].resource == views[slot].resource;
+   for (unsigned i = 0; i < images->packed_count; ++i)
+      users += views[images->packed_slots[i]].resource == views[slot].resource;
+   return users > 1;
+}
+
+/* Whether the newest texels of an image that this shader only stores to are in
+ * its packed buffer. A store to the texture would need them copied there, and
+ * the next atomic would need them copied back. With both halves up to date the
+ * texture is the one to take, because anything can read it. */
+static bool
+gex_wgpu_store_belongs_in_buffer(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_stage_images *images,
+                                 unsigned i)
+{
+   const struct pipe_image_view *iv =
+      &ctx->shader_images[MESA_SHADER_COMPUTE][images->slots[i]];
+   if (!gex_wgpu_may_store_to_buffer(images, i) || !gex_wgpu_image_has_halves(iv) ||
+       iv->format != PIPE_FORMAT_R32_UINT ||
+       iv->resource->format != PIPE_FORMAT_R32_UINT || iv->resource->last_level)
+      return false;
+   return gex_wgpu_buffer_is_ahead(gex_screen(ctx->base.screen),
+                                   gex_resource(iv->resource),
+                                   gex_wgpu_image_texels(iv)) &&
+          !gex_wgpu_compute_image_shared(ctx, images, images->slots[i]);
+}
+
+/* Whether the device takes this dispatch's buffers, with dyn_packed as it is.
+ * A packed image is a storage buffer, and all of them share a uniform one. */
+static bool
+gex_wgpu_compute_buffers_fit(const struct gex_wgpu_screen *screen,
+                             const struct gex_wgpu_compute_state *compute)
+{
+   const unsigned packed =
+      compute->images.packed_count + util_bitcount(compute->dyn_packed);
+   unsigned blocks = 0;
+   for (unsigned i = 0; i < compute->binding_count; ++i)
+      blocks += compute->bindings[i].kind != GEX_WGPU_COMPUTE_UNIFORM;
+   const unsigned storage = blocks + compute->buftex_count + packed;
+   const unsigned uniform = compute->binding_count - blocks + 1;
+   return (!screen->max_storage_buffers || storage <= screen->max_storage_buffers) &&
+          uniform <= screen->max_uniform_buffers;
+}
+
+static void
+gex_wgpu_choose_packed_stores(const struct gex_wgpu_context *ctx,
+                              struct gex_wgpu_compute_state *compute)
+{
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   if (!screen->has_packed_levels)
+      return;
+   for (unsigned i = 0; i < compute->images.count; ++i) {
+      if (!gex_wgpu_store_belongs_in_buffer(ctx, &compute->images, i))
+         continue;
+      compute->dyn_packed |= (uint16_t)1u << i;
+      if (!gex_wgpu_compute_buffers_fit(screen, compute))
+         compute->dyn_packed &= ~((uint16_t)1u << i);
+   }
+}
+
 static bool
 gex_wgpu_stage_wants_texture_variant(
    unsigned count, const uint8_t *slots, uint32_t integer_sampled_slots,
@@ -30516,7 +30623,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       packed_count &&
       memcmp(packed_bind_slots, packed_orig_slots, packed_count) != 0;
    if (!shared && !packed_shared && !compute->buftex_count &&
-       !compute->images.unformatted &&
+       !compute->images.unformatted && !compute->dyn_packed &&
        !gex_wgpu_stage_wants_texture_variant(
           compute->texture_count, compute->texture_slots,
           compute->integer_sampled_slots, ctx->compute_samplers,
@@ -30579,8 +30686,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
                                  compute->images.slots, compute->images.formats);
    if (shared)
       gex_wgpu_share_compute_images(clone, &compute->images, image_slots);
-   /* And the ones resolved to a format with no storage texture become
-    * packed images in this variant; see dyn_packed. */
+   /* And the ones that this dispatch stores through a buffer become packed
+    * images in this variant; see dyn_packed. */
    if (compute->dyn_packed) {
       uint8_t slots[GEX_WGPU_MAX_SHADER_IMAGES];
       uint32_t bindings[GEX_WGPU_MAX_SHADER_IMAGES];
@@ -30604,7 +30711,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          if (!said) {
             said = true;
             log_wrn("dispatch declined (packing an "
-                    "unformatted image: %s)\n", why[0] ? why : "failed");
+                    "image: %s)\n", why[0] ? why : "failed");
          }
          ralloc_free(clone);
          return NULL;
@@ -30876,6 +30983,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
     * and the module both do, and they have to agree. */
    if (!gex_wgpu_resolve_unformatted_images(ctx, compute))
       return;
+   gex_wgpu_choose_packed_stores(ctx, compute);
 
    /* glDispatchComputeIndirect: the workgroup counts live in a buffer.
     *
