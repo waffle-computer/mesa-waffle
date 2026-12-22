@@ -2566,7 +2566,8 @@ struct gex_wgpu_image_alias {
 
 struct gex_wgpu_resource {
    struct pipe_resource base;
-   WGPUTexture texture;
+   /* Read by gex_wgpu_texture_id and gex_wgpu_use_texture_in_batch only. */
+   WGPUTexture raw_texture;
    /* A multisampled 2D *array*, held as one wide multisampled 2D texture with
     * the layers side by side. Zero when this is not one.
     *
@@ -2740,6 +2741,38 @@ struct gex_wgpu_resource {
    unsigned image_alias_count;
    unsigned image_alias_cap;
 };
+
+/* Part of a texture: some levels, and some layers of each. The layers of a 3D
+ * texture are its slices. */
+struct gex_wgpu_texels {
+   unsigned level, levels;
+   unsigned first_layer, layers;
+};
+
+/* The texture itself: to compare it, create it or free it, or for work whose
+ * use of it was named before. Also for a texture that no image unit can name:
+ * depth, the window's, and the copies this driver makes for itself. */
+static inline WGPUTexture
+gex_wgpu_texture_id(const struct gex_wgpu_resource *gex)
+{
+   return gex->raw_texture;
+}
+
+/* The texture for work that reads these texels, or writes some of them. For a
+ * queue write or an encoder of its own: work that overtakes the batch. It may
+ * ask at any time before it reaches the queue. */
+struct gex_wgpu_context;
+static WGPUTexture
+gex_wgpu_use_texture(struct gex_wgpu_context *ctx,
+                     struct gex_wgpu_resource *gex,
+                     struct gex_wgpu_texels texels, bool writes);
+/* The same for work in the pending batch. It has to ask before it takes the
+ * encoder. Nothing but this and gex_wgpu_texture_id reads raw_texture, so that
+ * no use of a texture can forget to say what it uses. */
+static WGPUTexture
+gex_wgpu_use_texture_in_batch(struct gex_wgpu_context *ctx,
+                              struct gex_wgpu_resource *gex,
+                              struct gex_wgpu_texels texels, bool writes);
 
 struct gex_wgpu_query;
 
@@ -22484,7 +22517,7 @@ gex_wgpu_color_renderable(struct pipe_screen *screen, enum pipe_format format)
 WGPUTexture
 gex_wgpu_resource_texture(struct pipe_resource *resource)
 {
-   return resource ? gex_resource(resource)->texture : NULL;
+   return resource ? gex_wgpu_texture_id(gex_resource(resource)) : NULL;
 }
 
 #if defined(__wasi__) && !MESA_GLTHREAD_REMOTE
@@ -23426,8 +23459,8 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
    desc.format = gex_wgpu_texture_format(templ->format);
    desc.mipLevelCount = templ->last_level + 1;
    desc.sampleCount = samples;
-   resource->texture = wgpuDeviceCreateTexture(gex_screen(screen)->device, &desc);
-   if (!resource->texture) {
+   resource->raw_texture = wgpuDeviceCreateTexture(gex_screen(screen)->device, &desc);
+   if (!resource->raw_texture) {
       FREE(resource);
       return NULL;
    }
@@ -23459,7 +23492,7 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
     * note in gex_wgpu_cached_bind_group measures a comparable bump destroying
     * the hit rate outright, and browser STK lost about a point of frame
     * freshness to this one. */
-   gex_wgpu_doom_texture(gscreen, gex->texture);
+   gex_wgpu_doom_texture(gscreen, gex_wgpu_texture_id(gex));
    gex_wgpu_rt_scratches_drop(gscreen, gex);
    gex_wgpu_versions_free(gscreen, gex);
    if (gex->gpu_written) {
@@ -24715,7 +24748,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
         resource->target != PIPE_TEXTURE_3D &&
         resource->target != PIPE_TEXTURE_CUBE &&
         resource->target != PIPE_TEXTURE_CUBE_ARRAY) ||
-       !gex_resource(resource)->texture || level > resource->last_level ||
+       !gex_wgpu_texture_id(gex_resource(resource)) || level > resource->last_level ||
        !box || !data || (!bytes_per_pixel && !compressed) ||
        (usage & PIPE_MAP_READ) || box->x < 0 || box->y < 0 || box->z < 0 ||
        box->width <= 0 || box->height <= 0 || box->depth <= 0 ||
@@ -24762,7 +24795,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
                  box ? box->depth : -1, resource ? resource->target : 0,
                  resource ? resource->format : 0, bytes_per_pixel,
                  (int)compressed,
-                 resource && gex_resource(resource)->texture ? 1 : 0,
+                 resource && gex_wgpu_texture_id(gex_resource(resource)) ? 1 : 0,
                  stride, (unsigned long long)row_bytes, data,
                  resource ? resource->width0 : 0,
                  resource ? resource->height0 : 0,
@@ -24822,7 +24855,9 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
    }
 
    WGPUTexelCopyTextureInfo destination = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   destination.texture = gex_resource(resource)->texture;
+   destination.texture = gex_wgpu_use_texture(
+      ctx, gex_resource(resource),
+      (struct gex_wgpu_texels){level, 1, layer_origin, layer_count}, true);
    destination.mipLevel = level;
    destination.origin.x = box->x;
    destination.origin.y = one_d_array ? 0 : box->y;
@@ -25284,7 +25319,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
     * the view's format; the guard above bounded this to one level of one
     * layer of a 2D texture, so the scratch is a plain 2D texture and the view
     * over it starts at level zero. */
-   WGPUTexture view_source = gex_resource(texture)->texture;
+   WGPUTexture view_source = gex_wgpu_texture_id(gex_resource(texture));
    /* The sRGB pair is the same format class, so the test above does not catch
     * it -- resource_create declares the counterpart in viewFormats precisely
     * so the view can be made directly. WebGPU then refuses to *use* it:
@@ -26233,9 +26268,10 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
       return false;
    const int slot = gex_wgpu_depth_upload_slot(wgpu);
 
-   WGPUTextureView msaa = wgpuTextureCreateView(gex_resource(src)->texture, NULL);
+   WGPUTextureView msaa =
+      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(src)), NULL);
    WGPUTextureView single =
-      wgpuTextureCreateView(gex_resource(dst)->texture, NULL);
+      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(dst)), NULL);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    WGPUBindGroup bind = NULL;
@@ -26307,7 +26343,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
                  "ok=%d dst=%p tex=%p\n", util_format_short_name(src->format),
                  src->width0, src->height0,
                  MAX2(1u, (unsigned)src->nr_samples), (int)ok,
-                 (void *)dst, (void *)gex_resource(dst)->texture);
+                 (void *)dst, (void *)gex_wgpu_texture_id(gex_resource(dst)));
       }
    }
    return ok;
@@ -26442,7 +26478,8 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
    target_view_desc.baseArrayLayer = box->z;
    target_view_desc.arrayLayerCount = 1;
    WGPUTextureView target_view = ok
-      ? wgpuTextureCreateView(gex_resource(resource)->texture, &target_view_desc)
+      ? wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(resource)),
+                              &target_view_desc)
       : NULL;
 
    /* Where the staging texture sits in the level, for the shader above. */
@@ -26508,7 +26545,7 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
 
       if (has_stencil) {
          WGPUTexelCopyTextureInfo sdst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         sdst.texture = gex_resource(resource)->texture;
+         sdst.texture = gex_wgpu_texture_id(gex_resource(resource));
          sdst.mipLevel = level;
          sdst.origin.x = box->x;
          sdst.origin.y = box->y;
@@ -26709,7 +26746,8 @@ gex_wgpu_read_depth(struct gex_wgpu_context *ctx,
    src_view_desc.arrayLayerCount = 1;
    src_view_desc.aspect = WGPUTextureAspect_DepthOnly;
    WGPUTextureView src_view =
-      wgpuTextureCreateView(gex_resource(resource)->texture, &src_view_desc);
+      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(resource)),
+                            &src_view_desc);
    WGPUTextureView colour_view = wgpuTextureCreateView(colour, NULL);
 
    WGPUBindGroupEntry bind_entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -26785,7 +26823,7 @@ gex_wgpu_read_depth(struct gex_wgpu_context *ctx,
 
       if (has_stencil) {
          WGPUTexelCopyTextureInfo sfrom = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         sfrom.texture = gex_resource(resource)->texture;
+         sfrom.texture = gex_wgpu_texture_id(gex_resource(resource));
          sfrom.mipLevel = level;
          sfrom.aspect = WGPUTextureAspect_StencilOnly;
          WGPUTexelCopyBufferInfo sto = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
@@ -27191,7 +27229,9 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
    }
 
    WGPUTexelCopyTextureInfo source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   source.texture = gex_resource(resource)->texture;
+   source.texture = gex_wgpu_use_texture(
+      ctx, gex_resource(resource),
+      (struct gex_wgpu_texels){level, 1, box->z, copy_slices}, false);
    source.mipLevel = level;
    source.origin.x = copy_x;
    source.origin.y = copy_y;
@@ -27256,7 +27296,7 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
          log_dbg("depth read %s res=%p tex=%p %dx%d bytes "
                  "%02x%02x %02x%02x %02x%02x %02x%02x\n",
                  util_format_short_name(resource->format), (void *)resource,
-                 (void *)gex_resource(resource)->texture,
+                 (void *)gex_wgpu_texture_id(gex_resource(resource)),
                  box->width, box->height,
                  first[0], first[1], first[2], first[3],
                  first[4], first[5], first[6], first[7]);
@@ -28387,11 +28427,14 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
     * released here. A 3D slice or a scratch keeps a view of its own. */
    const bool view_borrowed = !clear_three_d && !clear_scratch &&
       !GEX_GETENV_ONCE("GEX_WGPU_NO_CLEAR_VIEW_CACHE");
+   WGPUTexture texture = gex_wgpu_use_texture_in_batch(
+      ctx, gex_resource(resource),
+      (struct gex_wgpu_texels){level, 1, dst->first_layer, 1}, true);
+   if (clear_scratch)
+      texture = targets.scratches[0].scratch->texture;
    WGPUTextureView view = view_borrowed
-      ? gex_wgpu_attachment_view(ctx, gex_resource(resource)->texture, &clear_view)
-      : wgpuTextureCreateView(clear_scratch ? targets.scratches[0].scratch->texture
-                                            : gex_resource(resource)->texture,
-                              &clear_view);
+      ? gex_wgpu_attachment_view(ctx, texture, &clear_view)
+      : wgpuTextureCreateView(texture, &clear_view);
    /* Into the batch unless the clear goes to a scratch, whose bytes are
     * copied back right after it. */
    bool batched = false;
@@ -28530,8 +28573,10 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
     * colour clear above. Borrowed: not released here. */
    const bool view_borrowed = !GEX_GETENV_ONCE("GEX_WGPU_NO_CLEAR_VIEW_CACHE");
    WGPUTextureView view = view_borrowed
-      ? gex_wgpu_attachment_view(ctx, gex_resource(resource)->texture, &clear_desc)
-      : wgpuTextureCreateView(gex_resource(resource)->texture, &clear_desc);
+      ? gex_wgpu_attachment_view(ctx, gex_wgpu_texture_id(gex_resource(resource)),
+                                 &clear_desc)
+      : wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(resource)),
+                              &clear_desc);
    bool batched = false;
    WGPUCommandEncoder encoder = view
       ? gex_wgpu_clear_encoder(ctx, resource, &batched) : NULL;
@@ -30081,7 +30126,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    const struct pipe_image_view *iv = &ctx->shader_images[stage][slot];
    *out_view = NULL;
    *owned = false;
-   if (!iv->resource || !gex_resource(iv->resource)->texture) {
+   if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
       /* GL says such a unit reads zero and discards its stores rather than
        * being an error, so the binding still has to exist -- and it has to be
        * the *kind* the shader declared. A read-only image is a sampled
@@ -30111,7 +30156,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    }
    /* An image bound at another format in its class needs a texture of its
     * own, exactly as in the draw path; see gex_wgpu_image_alias. */
-   WGPUTexture image_texture = gex_resource(iv->resource)->texture;
+   WGPUTexture image_texture = gex_wgpu_texture_id(gex_resource(iv->resource));
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
        gex_wgpu_texture_format(gex_wgpu_stored_format(iv->resource->format)) ||
        (images->access[i] != WGPUStorageTextureAccess_ReadOnly &&
@@ -30144,7 +30189,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    }
    /* An alias holds one level and the bound layers, so a view of it starts at
     * zero whatever the image named. */
-   if (image_texture != gex_resource(iv->resource)->texture) {
+   if (image_texture != gex_wgpu_texture_id(gex_resource(iv->resource))) {
       view_desc.baseMipLevel = 0;
       if (view_desc.dimension != WGPUTextureViewDimension_3D)
          view_desc.baseArrayLayer = 0;
@@ -30203,7 +30248,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
        * format and binds r16f and r8 textures to them, so its ambient
        * occlusion was never written and every lit surface in Muck rendered
        * black from GL 4.3 up. */
-      if (!gex_wgpu_unit_is_storable(iv, format) && iv->resource && gex_resource(iv->resource)->texture &&
+      if (!gex_wgpu_unit_is_storable(iv, format) && iv->resource && gex_wgpu_texture_id(gex_resource(iv->resource)) &&
           compute->images.dimensions[i] != WGPUTextureViewDimension_Undefined &&
           gex_wgpu_image_is_packed(
              format, true, false,
@@ -30252,7 +30297,7 @@ gex_wgpu_compute_image_slots(const struct gex_wgpu_context *ctx,
       const struct pipe_image_view *a = &views[images->slots[i]];
       if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
           (compute->dyn_packed & BITFIELD_BIT(i)) ||
-          !a->resource || !gex_resource(a->resource)->texture)
+          !a->resource || !gex_wgpu_texture_id(gex_resource(a->resource)))
          continue;
       for (unsigned j = 0; j < i; ++j) {
          const struct pipe_image_view *b = &views[images->slots[j]];
@@ -30719,7 +30764,8 @@ gex_wgpu_stage_image_writes(struct gex_wgpu_context *ctx, mesa_shader_stage stag
       if (stage == MESA_SHADER_COMPUTE && (ctx->compute->dyn_packed & ((uint16_t)1u << i)))
          continue;
       struct pipe_resource *image = ctx->shader_images[stage][images->slots[i]].resource;
-      if (!image || image->target == PIPE_BUFFER || !gex_resource(image)->texture)
+      if (!image || image->target == PIPE_BUFFER ||
+          !gex_wgpu_texture_id(gex_resource(image)))
          continue;
       gex_resource(image)->texture_written = true;
       ++gex_resource(image)->write_serial;
@@ -31575,6 +31621,20 @@ gex_wgpu_decode_pipeline(struct gex_wgpu_screen *screen,
 
 uint64_t gex_wgpu_view_conversions;
 
+/* What a sampler view reads of its texture. */
+static struct gex_wgpu_texels
+gex_wgpu_sampled_texels(const struct pipe_sampler_view *view)
+{
+   const bool slices = view->target == PIPE_TEXTURE_3D;
+   return (struct gex_wgpu_texels){
+      .level = view->u.tex.first_level,
+      .levels = view->u.tex.last_level - view->u.tex.first_level + 1,
+      .first_layer = slices ? 0 : view->u.tex.first_layer,
+      .layers = slices ? view->texture->depth0
+                       : view->u.tex.last_layer - view->u.tex.first_layer + 1,
+   };
+}
+
 /* A decoded view's scratch brought up to date with its texture: every level
  * and layer of the view, if the texture was written since. False if it was
  * not. */
@@ -31584,7 +31644,11 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_resource *source = gex_resource(view->base.texture);
-   if (!source->texture || view->decoded_serial == source->write_serial)
+   if (!gex_wgpu_texture_id(source))
+      return true;
+   WGPUTexture texture = gex_wgpu_use_texture(
+      ctx, source, gex_wgpu_sampled_texels(&view->base), false);
+   if (view->decoded_serial == source->write_serial)
       return true;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    WGPURenderPipeline pipeline = gex_wgpu_decode_pipeline(screen, view->decoded_which);
@@ -31611,7 +31675,7 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
          from_desc.baseArrayLayer = view->base.u.tex.first_layer + layer;
          from_desc.arrayLayerCount = 1;
          from_desc.aspect = WGPUTextureAspect_All;
-         WGPUTextureView from = wgpuTextureCreateView(source->texture, &from_desc);
+         WGPUTextureView from = wgpuTextureCreateView(texture, &from_desc);
          WGPUTextureViewDescriptor into_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
          into_desc.format = view->decoded_format;
          into_desc.dimension = WGPUTextureViewDimension_2D;
@@ -31680,7 +31744,7 @@ gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
 {
    const struct pipe_resource *texture = view->base.texture;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gex_resource((struct pipe_resource *)texture)->texture;
+   from.texture = gex_wgpu_texture_id(gex_resource((struct pipe_resource *)texture));
    from.mipLevel = view->base.u.tex.first_level + level;
    from.origin = at;
    if (texture->target != PIPE_TEXTURE_3D)
@@ -31760,7 +31824,10 @@ gex_wgpu_sampler_view_reinterpret(struct pipe_context *pipe,
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_resource *source = gex_resource(view->base.texture);
-   if (!source->texture || view->reinterpret_serial == source->write_serial)
+   if (!gex_wgpu_texture_id(source))
+      return true;
+   gex_wgpu_use_texture(ctx, source, gex_wgpu_sampled_texels(&view->base), false);
+   if (view->reinterpret_serial == source->write_serial)
       return true;
    /* The source's writes have to reach the queue before they are copied. */
    gex_wgpu_submit_pending(ctx);
@@ -31937,7 +32004,7 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    struct gex_wgpu_resource *gex = gex_resource(resource);
-   if (ctx->failed || !gex->texture || gex->rt_scratches[0] ||
+   if (ctx->failed || !gex_wgpu_texture_id(gex) || gex->rt_scratches[0] ||
        GEX_GETENV_ONCE("GEX_WGPU_NO_MIPMAP"))
       return false;
    if (format != resource->format || MAX2(resource->nr_samples, 1) != 1 ||
@@ -31964,6 +32031,11 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    WGPURenderPipeline pipeline = gex_wgpu_mip_pipeline(screen, wgpu_format);
    if (!pipeline)
       return false;
+   WGPUTexture texture = gex_wgpu_use_texture_in_batch(
+      ctx, gex,
+      (struct gex_wgpu_texels){base_level, last_level - base_level + 1,
+                               first_layer, last_layer - first_layer + 1},
+      true);
    gex_wgpu_end_pass(ctx);
    WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
    if (!encoder)
@@ -31978,9 +32050,9 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
          view_desc.arrayLayerCount = 1;
          view_desc.aspect = WGPUTextureAspect_All;
          view_desc.baseMipLevel = level;
-         WGPUTextureView from = wgpuTextureCreateView(gex->texture, &view_desc);
+         WGPUTextureView from = wgpuTextureCreateView(texture, &view_desc);
          view_desc.baseMipLevel = level + 1;
-         WGPUTextureView into = wgpuTextureCreateView(gex->texture, &view_desc);
+         WGPUTextureView into = wgpuTextureCreateView(texture, &view_desc);
          WGPUBindGroup group = NULL;
          if (from) {
             WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -32284,7 +32356,7 @@ gex_wgpu_rt_scratch_copy_rows(struct gex_wgpu_screen *screen,
 {
    const struct gex_wgpu_rt_scratch *from = target->scratch;
    WGPUTexelCopyTextureInfo real = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   real.texture = gex_resource(target->resource)->texture;
+   real.texture = gex_wgpu_texture_id(gex_resource(target->resource));
    real.mipLevel = from->level;
    real.origin = (WGPUOrigin3D){0, y, target->layer};
    real.aspect = WGPUTextureAspect_All;
@@ -32339,7 +32411,7 @@ gex_wgpu_rt_scratch_copy(struct gex_wgpu_screen *screen,
 {
    struct gex_wgpu_resource *gex = gex_resource(target->resource);
    const struct gex_wgpu_rt_scratch *scratch = target->scratch;
-   if (!encoder || !gex->texture)
+   if (!encoder || !gex_wgpu_texture_id(gex))
       return false;
    for (uint32_t y = 0; y < scratch->height; y += scratch->step_rows) {
       const WGPUExtent3D extent = {
@@ -32509,15 +32581,16 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       (util_format_linear(dst->format) == util_format_linear(src->format) &&
        gex_wgpu_texture_format(util_format_linear(dst->format)) ==
           gex_wgpu_texture_format(util_format_linear(src->format)));
-   if (!gex_dst->texture || !gex_src->texture || !same_bytes ||
+   if (!gex_wgpu_texture_id(gex_dst) || !gex_wgpu_texture_id(gex_src) ||
+       !same_bytes ||
        box->width <= 0 || (flip_y && box->depth != 1)) {
       log_wrn("copy region refused (%s) dst_target=%d src_target=%d "
               "dst_format=%d src_format=%d box=%d,%d,%d %dx%dx%d dst=%u,%u,%u "
               "levels=%u<-%u\n",
-              !gex_dst->texture
+              !gex_wgpu_texture_id(gex_dst)
                  ? (dst->target == PIPE_BUFFER ? "destination is a buffer"
                                        : "destination has no texture")
-                 : !gex_src->texture
+                 : !gex_wgpu_texture_id(gex_src)
                     ? (src->target == PIPE_BUFFER ? "source is a buffer"
                                           : "source has no texture")
                  : !same_bytes ? "format mismatch"
@@ -32610,13 +32683,13 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       const unsigned bw = util_format_get_blockwidth(src->format);
       const unsigned bh = util_format_get_blockheight(src->format);
       const uint32_t src_w = util_align_npot(
-         MAX2(1u, wgpuTextureGetWidth(gex_src->texture) >> src_level), bw);
+         MAX2(1u, wgpuTextureGetWidth(gex_wgpu_texture_id(gex_src)) >> src_level), bw);
       const uint32_t src_h = util_align_npot(
-         MAX2(1u, wgpuTextureGetHeight(gex_src->texture) >> src_level), bh);
+         MAX2(1u, wgpuTextureGetHeight(gex_wgpu_texture_id(gex_src)) >> src_level), bh);
       const uint32_t dst_w = util_align_npot(
-         MAX2(1u, wgpuTextureGetWidth(gex_dst->texture) >> dst_level), bw);
+         MAX2(1u, wgpuTextureGetWidth(gex_wgpu_texture_id(gex_dst)) >> dst_level), bw);
       const uint32_t dst_h = util_align_npot(
-         MAX2(1u, wgpuTextureGetHeight(gex_dst->texture) >> dst_level), bh);
+         MAX2(1u, wgpuTextureGetHeight(gex_wgpu_texture_id(gex_dst)) >> dst_level), bh);
       const uint32_t w = util_align_npot((uint32_t)box->width, bw);
       const uint32_t h = util_align_npot((uint32_t)box->height, bh);
       block_box = *box;
@@ -32627,6 +32700,9 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       box = &block_box;
    }
 
+   const unsigned slices = (unsigned)box->depth;
+   const struct gex_wgpu_texels src_texels = {src_level, 1, box->z, slices};
+   const struct gex_wgpu_texels dst_texels = {dst_level, 1, dstz, slices};
    WGPUTexture scratch = NULL;
    static int copy_log = -1;
    if (copy_log < 0) {
@@ -32635,8 +32711,9 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
    }
    if (copy_log)
       log_dbg("copy_region src=%p dst=%p flip=%d\n",
-              (void *)gex_src->texture, (void *)gex_dst->texture, (int)flip_y);
-   if (gex_src->texture == gex_dst->texture) {
+              (void *)gex_wgpu_texture_id(gex_src),
+              (void *)gex_wgpu_texture_id(gex_dst), (int)flip_y);
+   if (gex_wgpu_texture_id(gex_src) == gex_wgpu_texture_id(gex_dst)) {
       WGPUTextureDescriptor scratch_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
       scratch_desc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
       scratch_desc.dimension = WGPUTextureDimension_2D;
@@ -32655,7 +32732,7 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
        * box->y - |height|, not box->y. */
       const uint32_t rows = (uint32_t)abs(box->height);
       WGPUTexelCopyTextureInfo aside = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-      aside.texture = gex_src->texture;
+      aside.texture = gex_wgpu_use_texture(ctx, gex_src, src_texels, false);
       aside.mipLevel = src_level;
       aside.origin = (WGPUOrigin3D){(uint32_t)box->x,
                                     flip_y ? (uint32_t)box->y - rows
@@ -32669,10 +32746,11 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
    }
 
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = scratch ? scratch : gex_src->texture;
+   from.texture = scratch ? scratch
+      : gex_wgpu_use_texture(ctx, gex_src, src_texels, false);
    from.mipLevel = scratch ? 0 : src_level;
    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   to.texture = gex_dst->texture;
+   to.texture = gex_wgpu_use_texture(ctx, gex_dst, dst_texels, true);
    to.mipLevel = dst_level;
    /* The scratch holds only the requested region, so it is read from its
     * own origin rather than the source's. */
@@ -32796,7 +32874,8 @@ gex_wgpu_fetch_snapshot(struct gex_wgpu_context *ctx, unsigned rt)
       if (!copy)
          return NULL;
       ctx->fetch_copies[rt] = copy;
-      ctx->fetch_views[rt] = wgpuTextureCreateView(gex_resource(copy)->texture, NULL);
+      ctx->fetch_views[rt] = wgpuTextureCreateView(
+         gex_wgpu_texture_id(gex_resource(copy)), NULL);
    }
    const struct pipe_box box = {.x = 0, .y = 0, .z = ctx->color_layers[rt],
                                 .width = width, .height = height, .depth = 1};
@@ -32879,7 +32958,8 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
       return NULL;
 
    if (!source->feedback_copy_view) {
-      WGPUTexture texture = gex_resource(source->feedback_copy)->texture;
+      WGPUTexture texture =
+         gex_wgpu_texture_id(gex_resource(source->feedback_copy));
       if (!texture) return NULL;
       WGPUTextureViewDescriptor desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
       desc.dimension = WGPUTextureViewDimension_2D;
@@ -33344,12 +33424,12 @@ gex_wgpu_early_ds_snapshot(struct gex_wgpu_context *ctx)
    if (!encoder)
       return NULL;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gex_resource(attachment)->texture;
+   from.texture = gex_wgpu_texture_id(gex_resource(attachment));
    from.mipLevel = level;
    from.origin = (WGPUOrigin3D){0, 0, ctx->depth_layer};
    from.aspect = WGPUTextureAspect_All;
    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   to.texture = gex_resource(copy)->texture;
+   to.texture = gex_wgpu_texture_id(gex_resource(copy));
    to.mipLevel = 0;
    to.origin = (WGPUOrigin3D){0, 0, 0};
    to.aspect = WGPUTextureAspect_All;
@@ -33390,7 +33470,7 @@ gex_wgpu_early_ds_views(struct gex_wgpu_context *ctx,
       *used_snapshot_out = true;
    }
 
-   WGPUTexture tex = gex_resource(src)->texture;
+   WGPUTexture tex = gex_wgpu_texture_id(gex_resource(src));
    if (!tex)
       return false;
    const WGPUTextureFormat tex_fmt = gex_wgpu_texture_format(src->format);
@@ -33722,7 +33802,8 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
       return false;
    struct gex_wgpu_resource *gdst = gex_resource(dst);
    struct gex_wgpu_resource *gsrc = gex_resource(src);
-   if (!gdst->texture || !gsrc->texture || gdst->texture == gsrc->texture ||
+   if (!gex_wgpu_texture_id(gdst) || !gex_wgpu_texture_id(gsrc) ||
+       gex_wgpu_texture_id(gdst) == gex_wgpu_texture_id(gsrc) ||
        gdst->rt_scratches[0] || gsrc->rt_scratches[0] || gdst->image_alias_count ||
        gsrc->image_alias_count || gdst->packed_image_levels ||
        gsrc->packed_image_levels || gdst->ms_tile_layers ||
@@ -33748,17 +33829,19 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
        (box->width != src_w || box->height != src_h || src_w != dst_w ||
         src_h != dst_h))
       return false;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gex_wgpu_use_texture_in_batch(
+      ctx, gsrc, (struct gex_wgpu_texels){src_level, 1, box->z, box->depth}, false);
+   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   to.texture = gex_wgpu_use_texture_in_batch(
+      ctx, gdst, (struct gex_wgpu_texels){dst_level, 1, dstz, box->depth}, true);
    gex_wgpu_end_pass(ctx);
    WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
    if (!encoder)
       return false;
-   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gsrc->texture;
    from.mipLevel = src_level;
    from.origin = (WGPUOrigin3D){(uint32_t)box->x, (uint32_t)box->y,
                                 (uint32_t)box->z};
-   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   to.texture = gdst->texture;
    to.mipLevel = dst_level;
    to.origin = (WGPUOrigin3D){dstx, dsty, dstz};
    const WGPUExtent3D extent = {(uint32_t)box->width, (uint32_t)box->height,
@@ -33916,8 +33999,12 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
    vd.dimension = WGPUTextureViewDimension_2D;
    vd.mipLevelCount = 1;
    vd.arrayLayerCount = 1;
-   WGPUTextureView msaa = wgpuTextureCreateView(gex_resource(src)->texture, &vd);
-   WGPUTextureView single = wgpuTextureCreateView(gex_resource(dst)->texture, &vd);
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   const struct gex_wgpu_texels texels = {0, 1, 0, 1};
+   WGPUTextureView msaa = wgpuTextureCreateView(
+      gex_wgpu_use_texture(ctx, gex_resource(src), texels, false), &vd);
+   WGPUTextureView single = wgpuTextureCreateView(
+      gex_wgpu_use_texture(ctx, gex_resource(dst), texels, true), &vd);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    if (!msaa || !single || !encoder) {
@@ -34410,7 +34497,8 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
        MAX2(src->nr_samples, 1) != 1 || MAX2(dst->nr_samples, 1) != 1)
       GEX_FLIP_DECLINE(TARGET);
    struct gex_wgpu_resource *gsrc = gex_resource(src), *gdst = gex_resource(dst);
-   if (!gsrc->texture || !gdst->texture || gsrc->texture == gdst->texture ||
+   if (!gex_wgpu_texture_id(gsrc) || !gex_wgpu_texture_id(gdst) ||
+       gex_wgpu_texture_id(gsrc) == gex_wgpu_texture_id(gdst) ||
        gsrc->rt_scratches[0] || gdst->rt_scratches[0] || gsrc->ms_tile_layers ||
        gdst->ms_tile_layers ||
        !(gsrc->texture_usage & WGPUTextureUsage_TextureBinding) ||
@@ -34431,9 +34519,16 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
    view_desc.arrayLayerCount = 1;
    view_desc.aspect = WGPUTextureAspect_All;
    view_desc.baseMipLevel = info->src.level;
-   WGPUTextureView from = wgpuTextureCreateView(gsrc->texture, &view_desc);
+   WGPUTextureView from = wgpuTextureCreateView(
+      gex_wgpu_use_texture_in_batch(
+         ctx, gsrc, (struct gex_wgpu_texels){info->src.level, 1, 0, 1}, false),
+      &view_desc);
    view_desc.baseMipLevel = info->dst.level;
-   WGPUTextureView into = gex_wgpu_attachment_view(ctx, gdst->texture, &view_desc);
+   WGPUTextureView into = gex_wgpu_attachment_view(
+      ctx,
+      gex_wgpu_use_texture_in_batch(
+         ctx, gdst, (struct gex_wgpu_texels){info->dst.level, 1, 0, 1}, true),
+      &view_desc);
    WGPUBindGroup group = NULL;
    if (from) {
       WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -34500,7 +34595,7 @@ static void
 gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    if (gex_wgpu_presented_texture && info && info->dst.resource &&
-       gex_resource(info->dst.resource)->texture ==
+       gex_wgpu_texture_id(gex_resource(info->dst.resource)) ==
           gex_wgpu_presented_texture)
       gex_wgpu_presented_note("blit(%dx%d->%dx%d) ",
                               info->src.box.width, info->src.box.height,
@@ -34826,7 +34921,8 @@ gex_wgpu_clear(struct pipe_context *pipe, unsigned buffers,
          if (!resource || !(buffers & (PIPE_CLEAR_COLOR0 << i)))
             continue;
          if (gex_wgpu_presented_texture &&
-             gex_resource(resource)->texture == gex_wgpu_presented_texture)
+             gex_wgpu_texture_id(gex_resource(resource)) ==
+                gex_wgpu_presented_texture)
             gex_wgpu_presented_note("clear(%.2f,%.2f,%.2f,%.2f) ",
                                     color ? color->f[0] : 0.0f,
                                     color ? color->f[1] : 0.0f,
@@ -47869,7 +47965,7 @@ gex_wgpu_image_is_bound(const struct pipe_image_view *iv)
       return false;
    return iv->resource->target == PIPE_BUFFER
       ? gex_resource(iv->resource)->buffer != NULL
-      : gex_resource(iv->resource)->texture != NULL;
+      : gex_wgpu_texture_id(gex_resource(iv->resource)) != NULL;
 }
 
 /* Somewhere for a packed image bound to an incomplete texture to write.
@@ -48120,7 +48216,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
       gex_wgpu_stage_image_format(ctx, shader, stage, i);
    *out_view = NULL;
    *owned = false;
-   if (!iv->resource || !gex_resource(iv->resource)->texture) {
+   if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
       /* GL says a unit bound to an incomplete texture reads zero rather than
          being an error, so the binding still has to exist. */
       *out_view = gex_wgpu_default_storage_view(
@@ -48129,7 +48225,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
          WGPUStorageTextureAccess_ReadOnly);
       return *out_view != NULL;
    }
-   WGPUTexture texture = gex_resource(iv->resource)->texture;
+   WGPUTexture texture = gex_wgpu_texture_id(gex_resource(iv->resource));
    /* An image bound at another format in its class needs a texture of that
       format to view; see the fragment group. */
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
@@ -48149,7 +48245,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
    }
    /* An alias holds one level and the bound layers, so a view of it starts at
       the beginning of what was copied. */
-   if (texture != gex_resource(iv->resource)->texture) {
+   if (texture != gex_wgpu_texture_id(gex_resource(iv->resource))) {
       desc.baseMipLevel = 0;
       desc.baseArrayLayer = 0;
    }
@@ -48698,7 +48794,7 @@ gex_wgpu_transfer_packed_image(struct gex_wgpu_context *ctx,
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   texture.texture = gex_resource(copy->resource)->texture;
+   texture.texture = gex_wgpu_texture_id(gex_resource(copy->resource));
    texture.mipLevel = copy->level;
    texture.origin.z = copy->first_layer;
    texture.aspect = WGPUTextureAspect_All;
@@ -48731,6 +48827,25 @@ gex_wgpu_transfer_packed_image(struct gex_wgpu_context *ctx,
       return false;
    wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
    return true;
+}
+
+static WGPUTexture
+gex_wgpu_use_texture_in_batch(struct gex_wgpu_context *ctx,
+                              struct gex_wgpu_resource *gex,
+                              struct gex_wgpu_texels texels, bool writes)
+{
+   (void)ctx;
+   (void)texels;
+   (void)writes;
+   return gex->raw_texture;
+}
+
+static WGPUTexture
+gex_wgpu_use_texture(struct gex_wgpu_context *ctx,
+                     struct gex_wgpu_resource *gex,
+                     struct gex_wgpu_texels texels, bool writes)
+{
+   return gex_wgpu_use_texture_in_batch(ctx, gex, texels, writes);
 }
 
 /* A texture of the *image's* format standing in for one bound at another
@@ -48884,17 +48999,21 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
 
 /* False if the alias does not have the texture's texels. */
 static bool
-gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
+gex_wgpu_image_alias_seed(struct gex_wgpu_context *ctx,
                           struct gex_wgpu_resource *gex,
                           const struct gex_wgpu_image_alias *alias)
 {
-   if (!gex->texture)
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   if (!gex_wgpu_texture_id(gex))
       return true;
    WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
    if (!encoder)
       return false;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gex->texture;
+   from.texture = gex_wgpu_use_texture(
+      ctx, gex,
+      (struct gex_wgpu_texels){alias->level, 1, alias->first_layer, alias->layers},
+      false);
    from.mipLevel = alias->level;
    from.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
    from.aspect = WGPUTextureAspect_All;
@@ -49125,7 +49244,7 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
     * never stores to would take the alias's contents rather than keeping its
     * own -- and GL is explicit that a store touches only the texel it names.
     * So without the seed there is no alias. */
-   if (!gex_wgpu_image_alias_seed(screen, gex, alias))
+   if (!gex_wgpu_image_alias_seed(ctx, gex, alias))
       return NULL;
 
    if (!writes)
@@ -49168,7 +49287,7 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
    through.layout.rowsPerImage = alias->height;
    gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
    WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   into.texture = gex->texture;
+   into.texture = gex_wgpu_texture_id(gex);
    into.mipLevel = alias->level;
    into.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
    into.aspect = WGPUTextureAspect_All;
@@ -49200,7 +49319,8 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
       const struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
          gex, writes->copies[i].format, writes->copies[i].level,
          writes->copies[i].first_layer, writes->copies[i].layers, true);
-      if (!alias || !alias->texture || !gex->texture || !alias->staging)
+      if (!alias || !alias->texture || !gex_wgpu_texture_id(gex) ||
+          !alias->staging)
          continue;
       gex_wgpu_flush_one_image_alias(screen, encoder, gex, alias);
    }
@@ -49250,7 +49370,7 @@ gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
    for (unsigned i = 0; i < ctx->packed_copy_count; ++i) {
       struct gex_wgpu_resource *gex =
          gex_resource(ctx->packed_copies[i].resource);
-      if (!gex->texture || !ctx->packed_copies[i].store)
+      if (!gex_wgpu_texture_id(gex) || !ctx->packed_copies[i].store)
          continue;
       if (!gex_wgpu_transfer_packed_image(ctx, &ctx->packed_copies[i], encoder, true)) {
          gex_wgpu_say_store_lost();
@@ -57757,7 +57877,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * itself would build an *invalid* view, and wgpuTextureCreateView hands
        * back a non-null one, so missing_view below cannot even see it: the
        * whole pass would be dropped with nothing said. */
-      WGPUTexture attach = gex_resource(ctx->colors[i])->texture;
+      WGPUTexture attach = gex_wgpu_texture_id(gex_resource(ctx->colors[i]));
       if (targets.scratches[i].scratch) {
          attach = targets.scratches[i].scratch->texture;
          /* The scratch is a plain 2D texture holding one slice, whatever
@@ -57801,7 +57921,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       view_desc.baseArrayLayer = ctx->depth_layer;
       view_desc.arrayLayerCount = 1;
       targets.depth_view = gex_wgpu_attachment_view(
-         ctx, gex_resource(ctx->depth)->texture, &view_desc);
+         ctx, gex_wgpu_texture_id(gex_resource(ctx->depth)), &view_desc);
       if (targets.depth_view)
          wgpuTextureViewAddRef(targets.depth_view);
    }
@@ -58278,7 +58398,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned slot = ctx->fs->image_slots[i];
          const struct pipe_image_view *iv =
             &ctx->shader_images[MESA_SHADER_FRAGMENT][slot];
-         if (!iv->resource || !gex_resource(iv->resource)->texture) {
+         if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
             /* The stand-in, because GL says an image unit bound to an
              * incomplete texture reads zero and discards its stores -- the
              * draw is meant to happen. This used to fail the *context*, so
@@ -58314,7 +58434,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        gex_wgpu_stored_format(iv->resource->format)));
          /* An image bound at another format in its class needs a texture of
           * its own; see gex_wgpu_image_alias. */
-         WGPUTexture image_texture = gex_resource(iv->resource)->texture;
+         WGPUTexture image_texture =
+            gex_wgpu_texture_id(gex_resource(iv->resource));
          if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
              gex_wgpu_texture_format(
                 gex_wgpu_stored_format(iv->resource->format)) ||
@@ -58356,7 +58477,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          /* An alias holds one level and the bound layers, so a view of it
           * starts at zero whatever the image named. */
-         if (image_texture != gex_resource(iv->resource)->texture) {
+         if (image_texture != gex_wgpu_texture_id(gex_resource(iv->resource))) {
             desc.baseMipLevel = 0;
             if (desc.dimension != WGPUTextureViewDimension_3D)
                desc.baseArrayLayer = 0;
@@ -58977,10 +59098,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_count_draw_target(
                ctx->fb_width, ctx->fb_height,
                ctx->color_count && ctx->colors[0]
-                  ? gex_resource(ctx->colors[0])->texture : NULL,
+                  ? gex_wgpu_texture_id(gex_resource(ctx->colors[0])) : NULL,
                ctx->color_count ? ctx->color_formats[0] : PIPE_FORMAT_NONE);
             if (ctx->color_count && ctx->colors[0] &&
-                gex_resource(ctx->colors[0])->texture ==
+                gex_wgpu_texture_id(gex_resource(ctx->colors[0])) ==
                    gex_wgpu_presented_texture) {
                ++gex_wgpu_draws_to_presented;
                gex_wgpu_presented_note("draw ");
@@ -59013,7 +59134,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_count_draw_target(
                ctx->fb_width, ctx->fb_height,
                ctx->color_count && ctx->colors[0]
-                  ? gex_resource(ctx->colors[0])->texture : NULL,
+                  ? gex_wgpu_texture_id(gex_resource(ctx->colors[0])) : NULL,
                ctx->color_count ? ctx->color_formats[0] : PIPE_FORMAT_NONE);
             /* An expanded point draw is six vertices by one instance per
              * point, and firstInstance carries the draw's start -- which is
