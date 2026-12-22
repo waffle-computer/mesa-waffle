@@ -146,7 +146,8 @@ note(const char *fmt, ...)
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
    X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLint)) \
-   X(void, PrimitiveRestartIndex, (GLuint))                                  \
+   X(void, MultiDrawElements, (GLenum, const GLsizei *, GLenum, const void *const *, GLsizei)) \
+   X(void, PrimitiveRestartIndex, (GLuint))                                      \
    X(void, BindVertexBuffer, (GLuint, GLuint, GLintptr, GLsizei))                \
    X(void, VertexAttribFormat, (GLuint, GLint, GLenum, GLboolean, GLuint))       \
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
@@ -11053,6 +11054,86 @@ large_buffers(void)
    p_glDeleteBuffers(2, buffers);
    p_glFinish();
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "large buffers: context failed");
+}
+
+/* The picture is blue without the draw under test and green with it, and the
+ * plain draw after it is always green. */
+static void
+restart_check(const char *name, bool draws)
+{
+   uint8_t px[4];
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   read_center(px, W, H);
+   CHECK(draws ? near(px, 0, 255, 0) : near(px, 0, 0, 255), "restart with %s: read %u,%u,%u",
+         name, px[0], px[1], px[2]);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   read_center(px, W, H);
+   const GLenum error = p_glGetError();
+   CHECK(near(px, 0, 255, 0) && error == GL_NO_ERROR,
+         "the draw after a restart with %s: read %u,%u,%u, GL error 0x%x", name, px[0], px[1],
+         px[2], error);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+}
+
+/* With primitive restart, a draw can have indices and no primitive: they are
+ * all restarts, or too few stand between them. One of several draws can also
+ * have no indices at all. Those draw nothing, and what follows still draws. */
+static void
+restart_without_primitives(void)
+{
+   enum { CUT = 0xffff };
+   static const struct {
+      const char *name;
+      GLenum mode;
+      GLsizei start, count;
+      GLushort indices[9];
+      bool draws;
+   } cases[] = {
+      {"nothing else", GL_TRIANGLES, 0, 3, {CUT, CUT, CUT}, false},
+      {"nothing else in a strip", GL_TRIANGLE_STRIP, 0, 3, {CUT, CUT, CUT}, false},
+      {"too few indices", GL_TRIANGLES, 0, 5, {0, 1, CUT, 2, CUT}, false},
+      {"a triangle at the end", GL_TRIANGLES, 3, 6, {0, 1, 2, CUT, 0, CUT, 0, 1, 2}, true},
+   };
+   GLuint prog = link_program(
+      "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0,1,0,1); }\n",
+      "restart without primitives");
+   GLuint vao, elements;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &elements);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
+   p_glUseProgram(prog);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glPrimitiveRestartIndex(CUT);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(cases[i].indices), cases[i].indices,
+                     GL_STATIC_DRAW);
+      p_glDrawElements(cases[i].mode, cases[i].count, GL_UNSIGNED_SHORT,
+                       (const void *)(cases[i].start * sizeof(GLushort)));
+      restart_check(cases[i].name, cases[i].draws);
+   }
+
+   static const GLushort triangle[3] = {0, 1, 2};
+   static const GLsizei counts[2] = {0, 3};
+   static const void *const offsets[2] = {NULL, NULL};
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(triangle), triangle, GL_STATIC_DRAW);
+   p_glMultiDrawElements(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, offsets, 2);
+   restart_check("an empty draw before a triangle", true);
+
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &elements);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
 }
 
 /* Repeated triangles in a single draw must read earlier primitives' writes.
@@ -23770,6 +23851,7 @@ exercise(const char *label, int api, wink_surface *surface)
 #ifndef __wasi__
       unlimited_frames(surface);
 #endif
+      restart_without_primitives();
    }
 
    p_glBindVertexArray(0);

@@ -142,10 +142,16 @@ add_range(enum mesa_prim mode, struct range_info *info, unsigned start, unsigned
    return true;
 }
 
-struct pipe_draw_start_count_bias *
+/**
+ * Find the ranges between the restart indexes that hold whole primitives.
+ * There may be none, and then *direct_draws is NULL and *num_draws is 0.
+ * \return true for success, false if out of memory
+ */
+bool
 util_prim_restart_convert_to_direct(const void *index_map,
                                     const struct pipe_draw_info *info,
                                     const struct pipe_draw_start_count_bias *draw,
+                                    struct pipe_draw_start_count_bias **direct_draws,
                                     unsigned *num_draws,
                                     unsigned *min_index,
                                     unsigned *max_index,
@@ -165,7 +171,7 @@ util_prim_restart_convert_to_direct(const void *index_map,
          /* cut / restart */ \
          if (count > 0) { \
             if (!add_range(info->mode, &ranges, draw->start + start, count, draw->index_bias)) { \
-               return NULL; \
+               return false; \
             } \
          } \
          start = i + 1; \
@@ -190,20 +196,22 @@ util_prim_restart_convert_to_direct(const void *index_map,
       break;
    default:
       assert(!"Bad index size");
-      return NULL;
+      return false;
    }
 
+   *direct_draws = ranges.draws;
    *num_draws = ranges.count;
    *min_index = ranges.min_index;
    *max_index = ranges.max_index;
    *total_index_count = ranges.total_index_count;
-   return ranges.draws;
+   return true;
 }
 
 /**
  * Implement primitive restart by breaking an indexed primitive into
  * pieces which do not contain restart indexes.  Each piece is then
- * drawn by calling pipe_context::draw_vbo().
+ * drawn by calling pipe_context::draw_vbo(). If there are none, nothing is
+ * drawn, which is not an error.
  * \return PIPE_OK if no error, an error code otherwise.
  */
 enum pipe_error
@@ -219,7 +227,7 @@ util_draw_vbo_without_prim_restart(struct pipe_context *context,
    struct pipe_transfer *src_transfer = NULL;
    DrawElementsIndirectCommand indirect;
    struct pipe_draw_start_count_bias *direct_draws;
-   unsigned num_draws = 0;
+   unsigned num_draws;
 
    assert(info->index_size);
    assert(info->primitive_restart);
@@ -240,6 +248,10 @@ util_draw_vbo_without_prim_restart(struct pipe_context *context,
       new_draw.start = indirect.firstIndex;
       new_info.instance_count = indirect.primCount;
    }
+
+   /* No indexes, and a buffer has no empty range to map */
+   if (!new_draw.count)
+      return PIPE_OK;
 
    /* Get pointer to the index data */
    if (!info->has_user_indices) {
@@ -263,12 +275,15 @@ util_draw_vbo_without_prim_restart(struct pipe_context *context,
    }
 
    unsigned total_index_count;
-   direct_draws = util_prim_restart_convert_to_direct(src_map, &new_info, &new_draw, &num_draws,
-                                                      &new_info.min_index, &new_info.max_index,
-                                                      &total_index_count);
+   const bool converted =
+      util_prim_restart_convert_to_direct(src_map, &new_info, &new_draw, &direct_draws, &num_draws,
+                                          &new_info.min_index, &new_info.max_index,
+                                          &total_index_count);
    /* unmap index buffer */
    if (src_transfer)
       pipe_buffer_unmap(context, src_transfer);
+   if (!converted)
+      return PIPE_ERROR_OUT_OF_MEMORY;
 
    new_info.primitive_restart = false;
    new_info.index_bounds_valid = true;
@@ -276,5 +291,5 @@ util_draw_vbo_without_prim_restart(struct pipe_context *context,
       context->draw_vbo(context, &new_info, drawid_offset, NULL, direct_draws, num_draws);
    free(direct_draws);
 
-   return num_draws > 0 ? PIPE_OK : PIPE_ERROR_OUT_OF_MEMORY;
+   return PIPE_OK;
 }
