@@ -1901,12 +1901,33 @@ repeated_image_draws(void)
    p_glDeleteTextures(4, images);
 }
 
+/* Fills `texture`, 3x1, with the texels of `source`, by a copy or by the
+ * image stores of a draw to another framebuffer. Nothing waits for either. */
+static void
+view_target_fill(bool by_store, GLuint store, GLuint source, GLuint texture,
+                 GLenum format)
+{
+   if (!by_store) {
+      p_glCopyImageSubData(source, GL_TEXTURE_2D, 0, 0, 0, 0, texture,
+                           GL_TEXTURE_2D, 0, 0, 0, 0, 3, 1, 1);
+      return;
+   }
+   p_glBindTexture(GL_TEXTURE_2D, source);
+   p_glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_WRITE_ONLY, format);
+   p_glUseProgram(store);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+}
+
 /* A 16-bit normalized view of a float texture, drawn into over all but its
  * first texel. Both are views of the same bytes, so the float texture has to
- * hold the drawn channels as 16-bit words, and the first texel what it had. */
+ * hold the drawn channels as 16-bit words, and the first texel what it had:
+ * from an upload, or from a copy or a shader's stores just before the draw. */
 static void
 norm16_view_targets(void)
 {
+   enum { UPLOADED, COPIED, STORED, FILLS };
+   static const char *const fills[FILLS] = {"uploaded", "copied", "stored"};
    const char *vs = "#version 150 core\n"
       "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
       "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
@@ -1924,14 +1945,18 @@ norm16_view_targets(void)
       "if (word!=uint(12288+256*i+4096*x)) return 0.0; }\n"
       "return 1.0; }\n"
       "void main() { color=vec4(right(0),right(1),right(2),1); }\n";
+   const char *store = "#version 430 core\n"
+      "uniform sampler2D tex; layout(%s) uniform writeonly image2D image; out vec4 color;\n"
+      "void main() { ivec2 p=ivec2(gl_FragCoord.xy); color=vec4(1);\n"
+      "imageStore(image,p,texelFetch(tex,p,0)); }\n";
    static const struct {
-      const char *name;
+      const char *name, *layout;
       GLenum stored, format, type, view;
       int channels;
    } cases[] = {
-      {"r16", GL_R16F, GL_RED, GL_HALF_FLOAT, GL_R16, 1},
-      {"rg16", GL_R32F, GL_RED, GL_FLOAT, GL_RG16, 2},
-      {"rgba16", GL_RG32F, GL_RG, GL_FLOAT, GL_RGBA16, 4},
+      {"r16", "r16f", GL_R16F, GL_RED, GL_HALF_FLOAT, GL_R16, 1},
+      {"rg16", "r32f", GL_R32F, GL_RED, GL_FLOAT, GL_RG16, 2},
+      {"rgba16", "rg32f", GL_RG32F, GL_RG, GL_FLOAT, GL_RGBA16, 4},
    };
    GLuint vao, fbo;
    p_glGenVertexArrays(1, &vao);
@@ -1939,25 +1964,42 @@ norm16_view_targets(void)
    p_glGenFramebuffers(1, &fbo);
    GLuint prog = link_program(vs, fs, "norm16 view targets");
    GLuint shown = link_program(vs, show, "norm16 view targets: stored words");
-   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
-      uint16_t words[12] = {0};
-      for (int i = 0; i < cases[c].channels; ++i)
-         words[i] = 12288 + 256 * i;
-      GLuint textures[2];
-      p_glGenTextures(2, textures);
-      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
-      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[c].stored, 3, 1);
-      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, cases[c].format,
-                        cases[c].type, words);
-      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], cases[c].view,
+   GLuint store_prog = 0;
+   for (unsigned n = 0; n < FILLS * sizeof(cases) / sizeof(cases[0]); ++n) {
+      const unsigned c = n / FILLS, fill = n % FILLS;
+      if (fill == STORED) {
+         char source[512];
+         snprintf(source, sizeof(source), store, cases[c].layout);
+         store_prog = link_program(vs, source, "norm16 view targets: store");
+      }
+      uint16_t words[12];
+      for (int i = 0; i < 12; ++i)
+         words[i] = 12288 + 256 * (i % cases[c].channels);
+      const uint16_t zeros[12] = {0};
+      GLuint textures[3];
+      p_glGenTextures(3, textures);
+      for (int i = 0; i < 2; ++i) {
+         p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[c].stored, 3, 1);
+         p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 3, 1, cases[c].format,
+                           cases[c].type, i || fill == UPLOADED ? words : zeros);
+      }
+      p_glTextureView(textures[2], GL_TEXTURE_2D, textures[0], cases[c].view,
                       0, 1, 0, 1);
       p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
       p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, textures[1], 0);
+                               GL_TEXTURE_2D, textures[2], 0);
       CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
             "norm16 view targets: %s incomplete", cases[c].name);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
       p_glViewport(0, 0, 3, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glFinish();
+      if (fill != UPLOADED)
+         view_target_fill(fill == STORED, store_prog, textures[1], textures[0],
+                          cases[c].stored);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
       p_glEnable(GL_SCISSOR_TEST);
       p_glScissor(1, 0, 2, 1);
       p_glUseProgram(prog);
@@ -1965,16 +2007,19 @@ norm16_view_targets(void)
       p_glDisable(GL_SCISSOR_TEST);
       p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
       p_glViewport(0, 0, W, H);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
       p_glUseProgram(shown);
       p_glUniform1i(p_glGetUniformLocation(shown, "channels"), cases[c].channels);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
       uint8_t px[4];
       read_center(px, W, H);
       CHECK(near(px, 255, 255, 255),
-            "norm16 view targets: %s kept %d, drew %d and %d", cases[c].name,
-            px[0] != 0, px[1] != 0, px[2] != 0);
+            "norm16 view targets: %s, %s: kept %d, drew %d and %d", cases[c].name,
+            fills[fill], px[0] != 0, px[1] != 0, px[2] != 0);
       p_glBindTexture(GL_TEXTURE_2D, 0);
-      p_glDeleteTextures(2, textures);
+      p_glDeleteTextures(3, textures);
+      p_glDeleteProgram(store_prog);
+      store_prog = 0;
    }
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
          "norm16 view targets: context failed");

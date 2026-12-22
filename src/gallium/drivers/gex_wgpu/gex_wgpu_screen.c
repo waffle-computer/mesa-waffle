@@ -8238,6 +8238,7 @@ gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
 
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
+static bool gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx);
 static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
                                          struct pipe_resource *texture);
 static WGPUTexture gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
@@ -30844,11 +30845,7 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
    const unsigned between_shaders =
       PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
       PIPE_BARRIER_FRAMEBUFFER;
-   bool scratch = false;
-   for (unsigned i = 0; i < ctx->color_count; ++i)
-      scratch |= ctx->colors[i] &&
-                 gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]);
-   if (!(flags & ~between_shaders) && !scratch &&
+   if (!(flags & ~between_shaders) && !gex_wgpu_draws_through_scratch(ctx) &&
        !GEX_GETENV_ONCE("GEX_WGPU_BARRIER_SUBMIT")) {
       GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
       gex_wgpu_end_pass(ctx);
@@ -34085,6 +34082,27 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
    }
 }
 
+/* Whether a colour target of the bound framebuffer is drawn through a scratch
+ * texture. */
+static bool
+gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx)
+{
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
+         return true;
+   return false;
+}
+
+/* The same of a framebuffer about to be bound. */
+static bool
+gex_wgpu_will_draw_through_scratch(const struct pipe_framebuffer_state *state)
+{
+   for (unsigned i = 0; state && i < state->nr_cbufs; ++i)
+      if (gex_wgpu_color_needs_scratch(state->cbufs[i].format, state->cbufs[i].texture))
+         return true;
+   return false;
+}
+
 static void
 gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
                                const struct pipe_framebuffer_state *state)
@@ -34094,14 +34112,11 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
    /* A colour target rendered through a scratch texture is copied back at
     * submit, and that reads ctx->colors -- so anything still pending for the
-    * *outgoing* framebuffer has to be submitted while those still name it. */
-   for (unsigned i = 0; i < ctx->color_count; ++i) {
-      if (ctx->colors[i] &&
-          gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i])) {
-         gex_wgpu_submit_pending(ctx);
-         break;
-      }
-   }
+    * *outgoing* framebuffer has to be submitted while those still name it.
+    * For the incoming one the scratch is filled below, in a submit of its own,
+    * from a texture that a pending copy or image store may write. */
+   if (gex_wgpu_draws_through_scratch(ctx) || gex_wgpu_will_draw_through_scratch(state))
+      gex_wgpu_submit_pending(ctx);
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    struct pipe_resource *colors[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
