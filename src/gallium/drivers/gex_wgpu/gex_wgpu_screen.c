@@ -5919,7 +5919,9 @@ gex_wgpu_norm_kind(enum pipe_format format)
 {
    if (gex_wgpu_format_backing(format) == PIPE_FORMAT_NONE)
       return 0;
-   return util_format_is_unorm(format) ? 1 : util_format_is_snorm(format) ? 2 : 0;
+   if (util_format_is_unorm(format))
+      return 1;
+   return util_format_is_snorm(format) ? 2 : 0;
 }
 
 /* imageStore, whose variable names the format. */
@@ -38685,7 +38687,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
    NIR_PASS(_, nir, nir_lower_gs_intrinsics,
             gs->streams > 1 ? nir_lower_gs_intrinsics_per_stream : 0);
    if (getenv("GEX_WGPU_GS_VARYING_LOG")) {
-      log_dbg("gex-gsvary: clip=%u cull=%u outputs:", 
+      log_dbg("gex-gsvary: clip=%u cull=%u outputs:",
               nir->info.clip_distance_array_size,
               nir->info.cull_distance_array_size);
       for (unsigned i = 0; i < gs->outputs.count; ++i)
