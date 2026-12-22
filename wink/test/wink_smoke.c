@@ -2367,6 +2367,56 @@ view_compute_program(const char *source)
    return program;
 }
 
+/* One program that stores without naming a format, into a texture of the unit's
+ * format and through a view of an integer one: the first takes the store as it
+ * is, the second has it packed. In both orders, each with a new program. */
+static void
+norm16_open_store_backings(void)
+{
+   static const char *cs =
+      "#version 430 core\n"
+      "layout(local_size_x=1) in;\n"
+      "uniform writeonly image2D image;\n"
+      "void main() { imageStore(image,ivec2(0),vec4(1)); }\n";
+   static const struct {
+      const char *name;
+      GLenum stored, format;
+   } backings[2] = {
+      {"texture", GL_RGBA16, GL_RGBA},
+      {"view", GL_RGBA16UI, GL_RGBA_INTEGER},
+   };
+   for (int first = 0; first < 2; ++first) {
+      const GLuint program = view_compute_program(cs);
+      p_glUseProgram(program);
+      for (int turn = 0; turn < 2; ++turn) {
+         const int b = first ^ turn;
+         const uint16_t zeros[4] = {0};
+         GLuint textures[2];
+         p_glGenTextures(2, textures);
+         p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, backings[b].stored, 1, 1);
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, backings[b].format,
+                           GL_UNSIGNED_SHORT, zeros);
+         p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16, 0, 1, 0, 1);
+         p_glBindImageTexture(0, textures[b], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+         p_glDispatchCompute(1, 1, 1);
+         p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+         uint16_t got[4] = {0};
+         p_glGetTexImage(GL_TEXTURE_2D, 0, backings[b].format, GL_UNSIGNED_SHORT, got);
+         CHECK(got[0] == 65535 && got[1] == 65535 && got[2] == 65535 && got[3] == 65535,
+               "norm16 open store backings: %s %s is %u,%u,%u,%u", turn ? "then" : "first",
+               backings[b].name, got[0], got[1], got[2], got[3]);
+         p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+         p_glBindTexture(GL_TEXTURE_2D, 0);
+         p_glDeleteTextures(2, textures);
+      }
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "norm16 open store backings: context failed");
+}
+
 /* std430 keeps the unreferenced block active at GL link time. Only ten
  * buffers are used. Slot 10 must still read its own bit past the hole. */
 static void
@@ -10512,6 +10562,7 @@ exercise(const char *label, int api, wink_surface *surface)
          repeated_image_draws();
          norm16_view_targets();
          norm16_view_open_stores();
+         norm16_open_store_backings();
          scratch_target_writes();
          scratch_target_layers();
          scratch_target_replaced(ctx, surface);

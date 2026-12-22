@@ -29019,6 +29019,8 @@ struct gex_wgpu_compute_variant {
    enum pipe_format image_formats[GEX_WGPU_MAX_SHADER_IMAGES];
    uint8_t image_slots[GEX_WGPU_MAX_SHADER_IMAGES];
    uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   /* One packed image in slot zero leaves the same slots as none. */
+   uint16_t dyn_packed;
    uint32_t sampler_present_mask;
    struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
@@ -29843,6 +29845,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
         cached = cached->next) {
       bool match = memcmp(cached->buftex_words, want_buftex,
                           sizeof(want_buftex)) == 0 &&
+                   cached->dyn_packed == compute->dyn_packed &&
                    memcmp(cached->image_slots, image_slots, sizeof(cached->image_slots)) == 0 &&
                    memcmp(cached->packed_bind_slots, packed_bind_slots,
                           sizeof(cached->packed_bind_slots)) == 0 &&
@@ -29985,6 +29988,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       cached->last_level[slot] = view ? (uint8_t)view->u.tex.last_level : 0u;
    }
    memcpy(cached->buftex_words, want_buftex, sizeof(cached->buftex_words));
+   cached->dyn_packed = compute->dyn_packed;
    memcpy(cached->image_slots, image_slots, sizeof(cached->image_slots));
    memcpy(cached->packed_bind_slots, packed_bind_slots,
           sizeof(cached->packed_bind_slots));
