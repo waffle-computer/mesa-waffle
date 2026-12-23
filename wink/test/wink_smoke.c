@@ -22944,14 +22944,18 @@ packed_units_in_a_draw(const struct half_context *context, const char *format)
 }
 
 /* A draw whose colour output and image writes go to different texels of one
- * layer. The driver has the image writes in a buffer. It keeps a 16-bit image
- * that is only written in a texture, so that one is read as well, which adds
- * nothing to what it stores. It can't draw to that texture in another format. */
-static const struct store_beside_target {
+ * layer. */
+struct store_beside_target {
    const char *name;
    GLenum parent, target, image;
    const char *declaration, *store, *output, *extension;
-} stores_beside_targets[] = {
+   bool volume;
+};
+
+/* The driver has these image writes in a buffer. It keeps a 16-bit image that
+ * is only written in a texture, so that one is read as well, which adds nothing
+ * to what it stores. It can't draw to that texture in another format. */
+static const struct store_beside_target packed_beside_targets[] = {
 #define STORE_WORDS "layout(r32ui, binding = 0) uniform uimage2DArray image;\n"
 #define STORE_NORM16 "layout(rg16, binding = 0) uniform image2DArray image;\n"
 #define SWAP_WORD "imageAtomicExchange(image, p, v);"
@@ -22964,9 +22968,28 @@ static const struct store_beside_target {
    {"a store beside a 16-bit target", GL_RG16, GL_RG16, GL_RG16, STORE_NORM16, STORE_PAIR, OUTPUT_PAIR},
 };
 
+/* These are only written, so the driver has them in a texture. WebGPU takes none
+ * that is also the target of the pass. */
+static const struct store_beside_target written_beside_targets[] = {
+#define WRITE_WORDS "layout(r32ui, binding = 0) writeonly uniform uimage2DArray image;\n"
+#define WRITE_VOLUME "layout(r32ui, binding = 0) writeonly uniform uimage3D image;\n"
+#define WRITE_NORM16 "layout(rg16, binding = 0) writeonly uniform image2DArray image;\n"
+#define SAMPLED "layout(binding = 0) uniform sampler2DArray own;\n"
+#define WRITE_WORD "imageStore(image, p, uvec4(v));"
+#define WRITE_PAIR "imageStore(image, p, vec4(unpackUnorm2x16(v), 0.0, 1.0));"
+#define WRITE_SAMPLED "imageStore(image, p, uvec4(v + uint(texelFetch(own, p, 0).z)));"
+   {"a written image", GL_R32UI, GL_R32UI, GL_R32UI, WRITE_WORDS, WRITE_WORD, OUTPUT_WORD},
+   {"a written volume", GL_R32UI, GL_R32UI, GL_R32UI, WRITE_VOLUME, WRITE_WORD, OUTPUT_WORD, .volume = true},
+   {"a written 16-bit image", GL_RG16, GL_RG16, GL_RG16, WRITE_NORM16, WRITE_PAIR, OUTPUT_PAIR},
+   {"a written view", GL_R32UI, GL_R32UI, GL_RG16, WRITE_NORM16, WRITE_PAIR, OUTPUT_WORD},
+   {"a written image beside a view's target", GL_R32UI, GL_RG16, GL_R32UI, WRITE_WORDS, WRITE_WORD, OUTPUT_PAIR},
+   {"a written view beside a view's target", GL_R32UI, GL_RG16, GL_RG16, WRITE_NORM16, WRITE_PAIR, OUTPUT_PAIR},
+   {"a written and sampled image", GL_R32UI, GL_RG16, GL_R32UI, WRITE_WORDS SAMPLED, WRITE_SAMPLED, OUTPUT_PAIR},
+};
+
 struct beside_target {
    GLuint texture, view, program;
-   GLenum layout, type, image;
+   GLenum shape, layout, type, image;
    uint32_t want[PACKED_TEXELS];
 };
 
@@ -22983,17 +23006,19 @@ beside_target_create(struct beside_target *scene, const struct store_beside_targ
    scene->layout = pairs ? GL_RG : GL_RED_INTEGER;
    scene->type = pairs ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
    scene->image = kind->image;
+   scene->shape = kind->volume ? GL_TEXTURE_3D : GL_TEXTURE_2D_ARRAY;
    for (int i = 0; i < PACKED_TEXELS; ++i)
       scene->want[i] = 0x01000100u + i;
    p_glGenTextures(1, &scene->texture);
-   p_glBindTexture(GL_TEXTURE_2D_ARRAY, scene->texture);
-   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, kind->parent, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS);
-   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
+   p_glBindTexture(scene->shape, scene->texture);
+   p_glTexStorage3D(scene->shape, 1, kind->parent, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS);
+   p_glTexParameteri(scene->shape, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(scene->shape, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexSubImage3D(scene->shape, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
                      scene->layout, scene->type, scene->want);
    p_glGenTextures(1, &scene->view);
-   p_glTextureView(scene->view, GL_TEXTURE_2D_ARRAY, scene->texture, kind->target, 0, 1, 0, PACKED_LAYERS);
+   p_glTextureView(scene->view, scene->shape, scene->texture, kind->target, 0, 1, 0,
+                    kind->volume ? 1 : PACKED_LAYERS);
 }
 
 static void
@@ -23017,6 +23042,7 @@ beside_target_bind(struct beside_target *scene, const struct half_context *conte
    p_glEnable(GL_SCISSOR_TEST);
    p_glScissor(x, row, count, 1);
    p_glBindImageTexture(0, scene->texture, 0, GL_TRUE, 0, GL_READ_WRITE, scene->image);
+   p_glBindTexture(scene->shape, scene->view);
    half_use_program(scene->program, packed_store_at(0, !row, store_layer), value);
    for (int i = x; i < x + count; ++i) {
       scene->want[color_layer * PACKED_WIDTH * PACKED_HEIGHT + row * PACKED_WIDTH + i] = value + i;
@@ -23037,8 +23063,8 @@ static void
 beside_target_read(const struct beside_target *scene, uint32_t got[PACKED_TEXELS])
 {
    p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-   p_glBindTexture(GL_TEXTURE_2D_ARRAY, scene->texture);
-   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, scene->layout, scene->type, got);
+   p_glBindTexture(scene->shape, scene->texture);
+   p_glGetTexImage(scene->shape, 0, scene->layout, scene->type, got);
 }
 
 static void
@@ -23051,10 +23077,10 @@ beside_target_holds(const struct beside_target *scene, const char *name, const c
 }
 
 static void
-packed_stores_beside_targets(const struct half_context *context)
+stores_beside_targets(const struct half_context *context, const struct store_beside_target *kinds, unsigned count)
 {
-   for (unsigned i = 0; i < sizeof(stores_beside_targets) / sizeof(stores_beside_targets[0]); ++i) {
-      const struct store_beside_target *kind = &stores_beside_targets[i];
+   for (unsigned i = 0; i < count; ++i) {
+      const struct store_beside_target *kind = &kinds[i];
       struct beside_target scene;
       beside_target_create(&scene, kind);
       beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x02000200u);
@@ -23065,6 +23091,11 @@ packed_stores_beside_targets(const struct half_context *context)
       beside_target_draw(&scene, context, 1, 2, 0, 1, 1, 0x04000400u);
       beside_target_draw(&scene, context, 3, 1, 1, 2, 0, 0x05000500u);
       beside_target_holds(&scene, kind->name, "after more draws");
+      /* The second draw colours what the first one stored. */
+      beside_target_draw(&scene, context, 0, 3, 0, 1, 1, 0x06000600u);
+      p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+      beside_target_draw(&scene, context, 0, 2, 1, 1, 0, 0x07000700u);
+      beside_target_holds(&scene, kind->name, "after a draw over a store");
       beside_target_destroy(&scene);
    }
 }
@@ -23073,13 +23104,12 @@ packed_stores_beside_targets(const struct half_context *context)
  * the second one needs what the first one left there. It covers all texels but
  * the first. */
 static void
-packed_store_beside_fetch(const struct half_context *context)
+store_beside_fetch(const struct half_context *context, const char *name, const char *declaration, const char *store)
 {
    enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
    const uint32_t value = 0x02000200u;
-   const char *name = "a store beside a fetch";
    const struct store_beside_target kind = {
-      name, GL_R32UI, GL_R32UI, GL_R32UI, STORE_WORDS, SWAP_WORD,
+      name, GL_R32UI, GL_R32UI, GL_R32UI, declaration, store,
       "layout(location = 0) inout uvec4 color;\nvoid put(uint v) { color = uvec4(2u * color.r + v); }\n",
       "#extension GL_EXT_shader_framebuffer_fetch : require\n"};
    struct beside_target scene;
@@ -23104,7 +23134,7 @@ static void
 packed_store_beside_target_refused(const struct half_context *context, unsigned nth)
 {
    enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
-   const struct store_beside_target *kind = &stores_beside_targets[2];
+   const struct store_beside_target *kind = &packed_beside_targets[2];
    struct beside_target scene;
    beside_target_create(&scene, kind);
    uint32_t before[PACKED_TEXELS], got[PACKED_TEXELS] = {0};
@@ -23136,8 +23166,12 @@ packed_units(void)
    packed_units_reader(&context, &programs);
    packed_units_in_a_draw(&context, "r32ui, ");
    packed_units_in_a_draw(&context, "");
-   packed_stores_beside_targets(&context);
-   packed_store_beside_fetch(&context);
+   stores_beside_targets(&context, packed_beside_targets,
+                         sizeof(packed_beside_targets) / sizeof(packed_beside_targets[0]));
+   stores_beside_targets(&context, written_beside_targets,
+                         sizeof(written_beside_targets) / sizeof(written_beside_targets[0]));
+   store_beside_fetch(&context, "a store beside a fetch", STORE_WORDS, SWAP_WORD);
+   store_beside_fetch(&context, "a written image beside a fetch", WRITE_WORDS, WRITE_WORD);
 #ifdef __wasi__
    /* The first conversions fill the buffer. The next two are the copies. */
    packed_store_beside_target_refused(&context, PACKED_LAYERS);
