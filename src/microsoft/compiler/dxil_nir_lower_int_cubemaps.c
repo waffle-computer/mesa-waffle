@@ -26,6 +26,11 @@
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
 
+struct lower_int_cubemaps_options {
+   bool lower_samplers;
+   uint32_t one_face_samplers;
+};
+
 static bool
 type_needs_lowering(const struct glsl_type *type, bool lower_samplers)
 {
@@ -44,7 +49,8 @@ static bool
 lower_int_cubmap_to_array_filter(const nir_instr *instr,
                                  const void *options)
 {
-   bool lower_samplers = *(bool *)options;
+   const struct lower_int_cubemaps_options *opts = options;
+   bool lower_samplers = opts->lower_samplers;
    if (instr->type == nir_instr_type_intrinsic) {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       switch (intr->intrinsic) {
@@ -189,6 +195,9 @@ create_array_tex_from_cube_tex(nir_builder *b, nir_tex_instr *tex, nir_def *coor
    array_tex->dest_type = tex->dest_type;
    array_tex->coord_components = 3;
    array_tex->can_speculate = tex->can_speculate;
+   /* A fetch returns every component, and NIR allows it no choice. */
+   if (op == nir_texop_tg4)
+      array_tex->component = tex->component;
 
    nir_src coord_src = nir_src_for_ssa(coord);
    for (unsigned i = 0; i < tex->num_srcs; i++) {
@@ -322,7 +331,8 @@ handle_cube_edge(nir_builder *b, nir_def *x, nir_def *y, nir_def *face, nir_def 
    }
 
    /* Three faces meet in a corner, so there is no fourth texel. OpenGL leaves
-    * its value open; take the nearest one on this face. */
+    * its value open, but not when the other three are equal; the nearest one on
+    * this face is one of them. */
    x_result = nir_iclamp(b, x_result, zero, tex_size);
    y_result = nir_iclamp(b, y_result, zero, tex_size);
 
@@ -454,8 +464,22 @@ lower_cube_coords(nir_builder *b, nir_def *coord, nir_def *first_face, bool is_i
    return coord_and_face;
 }
 
+static bool
+samples_one_face(const nir_tex_instr *tex, uint32_t one_face_samplers)
+{
+   int sampler_deref =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (!one_face_samplers || sampler_deref < 0)
+      return false;
+   nir_variable *sampler = nir_deref_instr_get_variable(
+      nir_def_as_deref(tex->src[sampler_deref].src.ssa));
+   return sampler && sampler->data.driver_location < 32 &&
+          (one_face_samplers & BITFIELD_BIT(sampler->data.driver_location));
+}
+
 static nir_def *
-lower_cube_sample(nir_builder *b, nir_tex_instr *tex)
+lower_cube_sample(nir_builder *b, nir_tex_instr *tex,
+                  uint32_t one_face_samplers)
 {
    int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    assert(coord_index >= 0);
@@ -466,7 +490,7 @@ lower_cube_sample(nir_builder *b, nir_tex_instr *tex)
       ? first_face_of_cube(b, tex, coord) : NULL;
    nir_def *coord_and_face = lower_cube_coords(b, coord, first_face, false);
 
-   if (tex->op == nir_texop_tg4)
+   if (tex->op == nir_texop_tg4 && !samples_one_face(tex, one_face_samplers))
       return handle_cube_gather(b, tex, coord_and_face);
    else
       return create_array_tex_from_cube_tex(b, tex, coord_and_face, tex->op);
@@ -552,7 +576,8 @@ make_2darray_from_cubemap_with_array(const struct glsl_type *type, bool is_image
 }
 
 static nir_def *
-lower_int_cubemap_to_array_tex(nir_builder *b, nir_tex_instr *tex)
+lower_int_cubemap_to_array_tex(nir_builder *b, nir_tex_instr *tex,
+                               uint32_t one_face_samplers)
 {
    switch (tex->op) {
    case nir_texop_tex:
@@ -561,7 +586,7 @@ lower_int_cubemap_to_array_tex(nir_builder *b, nir_tex_instr *tex)
    case nir_texop_txl:
    case nir_texop_lod:
    case nir_texop_tg4:
-      return lower_cube_sample(b, tex);
+      return lower_cube_sample(b, tex, one_face_samplers);
    case nir_texop_txs:
       return lower_cube_txs(b, tex);
    default:
@@ -592,9 +617,10 @@ static nir_def *
 lower_int_cubmap_to_array_impl(nir_builder *b, nir_instr *instr,
                                void *options)
 {
-   bool lower_samplers = *(bool *)options;
-   if (instr->type == nir_instr_type_tex && lower_samplers)
-      return lower_int_cubemap_to_array_tex(b, nir_instr_as_tex(instr));
+   const struct lower_int_cubemaps_options *opts = options;
+   if (instr->type == nir_instr_type_tex && opts->lower_samplers)
+      return lower_int_cubemap_to_array_tex(b, nir_instr_as_tex(instr),
+                                            opts->one_face_samplers);
    else if (instr->type == nir_instr_type_intrinsic)
       return lower_cube_image_intrinsic(b, nir_instr_as_intrinsic(instr));
    else if (instr->type == nir_instr_type_deref)
@@ -603,13 +629,18 @@ lower_int_cubmap_to_array_impl(nir_builder *b, nir_instr *instr,
 }
 
 bool
-dxil_nir_lower_int_cubemaps(nir_shader *s, bool lower_samplers)
+dxil_nir_lower_int_cubemaps(nir_shader *s, bool lower_samplers,
+                            uint32_t one_face_samplers)
 {
+   struct lower_int_cubemaps_options options = {
+      .lower_samplers = lower_samplers,
+      .one_face_samplers = one_face_samplers,
+   };
    bool result =
          nir_shader_lower_instructions(s,
                                        lower_int_cubmap_to_array_filter,
                                        lower_int_cubmap_to_array_impl,
-                                       &lower_samplers);
+                                       &options);
 
    if (result) {
       nir_foreach_variable_with_modes_safe(var, s, nir_var_uniform | nir_var_image) {

@@ -1330,7 +1330,7 @@ d3d12_create_shader_impl(struct d3d12_context *ctx,
    /* Integer cube maps are not supported in DirectX because sampling is not supported
     * on integer textures and TextureLoad is not supported for cube maps, so we have to
     * lower integer cube maps to be handled like 2D textures arrays*/
-   NIR_PASS(_, nir, dxil_nir_lower_int_cubemaps, true);
+   NIR_PASS(_, nir, dxil_nir_lower_int_cubemaps, true, 0);
 
    NIR_PASS(_, nir, dxil_nir_lower_subgroup_id);
    NIR_PASS(_, nir, dxil_nir_lower_num_subgroups);

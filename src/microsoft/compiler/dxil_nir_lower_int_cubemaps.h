@@ -30,8 +30,11 @@
 extern "C" {
 #endif
 
+/* `one_face_samplers` has a bit for each driver location of a sampler that is
+ * not seamless: its gathers stay on their face and wrap there. */
 bool
-dxil_nir_lower_int_cubemaps(nir_shader *s, bool lower_samplers);
+dxil_nir_lower_int_cubemaps(nir_shader *s, bool lower_samplers,
+                            uint32_t one_face_samplers);
 
 #ifdef __cplusplus
 }

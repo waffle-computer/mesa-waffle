@@ -12297,6 +12297,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
    nir_shader_tex_pass(nir, gex_wgpu_add_shadow_slot, nir_metadata_all,
                        &shadow_slots);
    bool has_integer_cube = false;
+   uint32_t one_face_slots = 0;
    for (unsigned i = 0; i < texture_count; ++i) {
       const unsigned slot = texture_slots[i];
       if (slot >= GEX_WGPU_MAX_SAMPLERS)
@@ -12318,6 +12319,8 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       has_integer_cube |= integer_sampled &&
          (view->target == PIPE_TEXTURE_CUBE ||
           view->target == PIPE_TEXTURE_CUBE_ARRAY);
+      if (!state->seamless_cube_map)
+         one_face_slots |= 1u << slot;
       if (integer_sampled && !gex_wgpu_integer_sampler_supported(state, view)) {
          gex_tex_lower_fail(&table, "an unsupported integer sampler state");
          gex_wgpu_report_texture_lowering_refused(table.why);
@@ -12363,7 +12366,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
             gex_wgpu_sample_gradients, nir_metadata_control_flow, &table);
    NIR_PASS(progress, nir, nir_lower_tex, &rect_options);
    progress |= has_integer_cube &&
-      dxil_nir_lower_int_cubemaps(nir, true);
+      dxil_nir_lower_int_cubemaps(nir, true, one_face_slots);
    /* Cleared before anything below marks one: GEX_WGPU_TEX_PASS_LOWERED is
     * how the swizzle pass tells an instruction these passes produced from one
     * the application wrote, and a stale flag from an earlier pass would make
@@ -25370,13 +25373,12 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
     * not change the physical WebGPU sampler descriptor. */
    supported.unnormalized_coords = state->unnormalized_coords;
    /* WebGPU filters across cube face edges unconditionally, so seamless is
-    * what this driver does whatever the bit says. Leaving it out of the
-    * whitelist refused it, and st/mesa sets it for every sampler in a core
-    * profile (st_atom_sampler.c: seamless unless the API is compatibility) --
-    * which is every context this driver hands out in the browser. Minecraft
-    * 26.2's terrain sampler was refused for it, and a refused sampler is
-    * served by the default one, so the refusal is silent and the picture is
-    * wrong. */
+    * what this driver does whatever the bit says. Only the gathers of integer
+    * cubes, which read a 2D array, follow it. st/mesa sets it for every
+    * sampler of an OpenGL ES 3 context, and of any other while the application
+    * has GL_TEXTURE_CUBE_MAP_SEAMLESS on. Minecraft 26.2's terrain sampler was
+    * refused for it, and a refused sampler is served by the default one, so
+    * the refusal is silent and the picture is wrong. */
    supported.seamless_cube_map = state->seamless_cube_map;
    /* reduction_mode is deliberately *not* whitelisted: MIN and MAX are
     * EXT_texture_filter_minmax, which WebGPU has no equivalent for and this
