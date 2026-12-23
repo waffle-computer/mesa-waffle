@@ -59150,6 +59150,43 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
 }
 
+#define GEX_WGPU_MARKER_BYTES 4
+
+/* Records a write to a buffer of its own as the last thing of the pending
+ * batch, for gex_wgpu_wait_for_marker. In the batch and not after it, because
+ * a submit costs more than what it would carry here. NULL when there is no
+ * memory for the buffer. */
+static WGPUBuffer
+gex_wgpu_record_marker(struct gex_wgpu_context *ctx)
+{
+   WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+   desc.size = GEX_WGPU_MARKER_BYTES;
+   WGPUBuffer marker = gex_wgpu_create_buffer(gex_screen(ctx->base.screen), &desc);
+   if (!marker)
+      return NULL;
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_SUBMIT);
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (encoder)
+      wgpuCommandEncoderClearBuffer(encoder, marker, 0, GEX_WGPU_MARKER_BYTES);
+   return marker;
+}
+
+/* Waits until the GPU has done the batch the marker was recorded in and all
+ * before it, the way a readback waits for its bytes: a buffer cannot be mapped
+ * before the writes to it are done. */
+static void
+gex_wgpu_wait_for_marker(WGPUBuffer marker)
+{
+   if (!marker)
+      return;
+   struct gex_wgpu_map_state state = {WGPUMapAsyncStatus_Success, false};
+   gex_wgpu_map_read_blocking(marker, 0, GEX_WGPU_MARKER_BYTES, &state);
+   wgpuBufferUnmap(marker);
+   gex_wgpu_free_buffer(marker);
+}
+
 static void
 gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                unsigned flags)
@@ -59159,6 +59196,9 @@ gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * would keep everything let go of from being destroyed (gex_wgpu_reap). */
    assert(gex_screen(pipe->screen)->local_encoders == 0);
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   WGPUBuffer marker = NULL;
+   if (flags & PIPE_FLUSH_HINT_FINISH)
+      marker = gex_wgpu_record_marker(ctx);
    gex_wgpu_submit_pending(ctx);
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    ++screen->flushes;
@@ -59175,7 +59215,7 @@ gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       may have written since the last flush, which a streaming vertex or
       uniform ring is not, so the common pool costs nothing. */
    gex_wgpu_refresh_persistent_maps(ctx, false);
-   (void)flags;
+   gex_wgpu_wait_for_marker(marker);
    if (fence)
       *fence = NULL;
 }
@@ -59571,8 +59611,9 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
 /* Fences.
  *
  * gex_wgpu_flush never produces one -- every submission this driver makes is
- * already ordered on the WebGPU queue and readback waits on it explicitly --
- * so a fence handle is always NULL.  These still have to exist: st/mesa's
+ * already ordered on the WebGPU queue, and a readback and glFinish wait in
+ * the driver -- so a fence handle is always NULL, and glClientWaitSync says a
+ * sync object is signalled while the GPU still works.  These still have to exist: st/mesa's
  * throttling holds a ring of fence slots and releases them at context
  * teardown through screen->fence_reference, without null-checking it.
  */
