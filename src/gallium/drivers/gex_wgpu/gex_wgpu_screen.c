@@ -31161,22 +31161,28 @@ gex_wgpu_compute_storage_blocks(const struct gex_wgpu_compute_state *compute)
    return blocks;
 }
 
+static unsigned gex_wgpu_count_packed_bindings(const struct gex_wgpu_context *ctx,
+                                               const struct gex_wgpu_compute_state *compute);
+
 static unsigned
-gex_wgpu_compute_storage_buffers(const struct gex_wgpu_compute_state *compute)
+gex_wgpu_compute_storage_buffers(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_compute_state *compute)
 {
    return gex_wgpu_compute_storage_blocks(compute) + compute->buftex_count +
-          compute->images.packed_count + util_bitcount(compute->dyn_packed);
+          gex_wgpu_count_packed_bindings(ctx, compute);
 }
 
 /* Whether the device takes this dispatch's buffers, with dyn_packed as it is.
- * A packed image is a storage buffer, and all of them share a uniform one. */
+ * A packed image is a storage buffer, or shares that of another one, and all of
+ * them share a uniform one. */
 static bool
-gex_wgpu_compute_buffers_fit(const struct gex_wgpu_screen *screen,
+gex_wgpu_compute_buffers_fit(const struct gex_wgpu_context *ctx,
                              const struct gex_wgpu_compute_state *compute)
 {
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const unsigned blocks = gex_wgpu_compute_storage_blocks(compute);
    const unsigned uniform = compute->binding_count - blocks + 1;
-   return gex_wgpu_storage_room(screen, gex_wgpu_compute_storage_buffers(compute)) >= 0 &&
+   return gex_wgpu_storage_room(screen, gex_wgpu_compute_storage_buffers(ctx, compute)) >= 0 &&
           uniform <= screen->max_uniform_buffers;
 }
 
@@ -31196,10 +31202,11 @@ gex_wgpu_choose_packed_uses(const struct gex_wgpu_context *ctx,
       if (!gex_wgpu_store_belongs_in_buffer(ctx, &compute->images, i))
          continue;
       compute->dyn_packed |= (uint16_t)1u << i;
-      if (!gex_wgpu_compute_buffers_fit(screen, compute))
+      if (!gex_wgpu_compute_buffers_fit(ctx, compute))
          compute->dyn_packed &= ~((uint16_t)1u << i);
    }
-   const int room = gex_wgpu_storage_room(screen, gex_wgpu_compute_storage_buffers(compute));
+   const int room =
+      gex_wgpu_storage_room(screen, gex_wgpu_compute_storage_buffers(ctx, compute));
    compute->buffer_fetches = gex_wgpu_compute_buffer_fetches(ctx, compute, MAX2(room, 0));
 }
 
@@ -31344,6 +31351,41 @@ gex_wgpu_share_packed_bindings(const struct gex_wgpu_context *ctx,
          first = MIN2(first, j);
       }
    }
+}
+
+/* The shader's own packed images, then those of dyn_packed. */
+static void
+gex_wgpu_collect_packed_bindings(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_compute_state *compute,
+                                 struct gex_wgpu_packed_bindings *packed)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   packed->count = images->packed_count;
+   for (unsigned i = 0; i < images->packed_count; ++i) {
+      packed->slots[i] = images->packed_slots[i];
+      packed->formats[i] = images->packed_formats[i];
+      packed->writes[i] = images->packed_write[i];
+   }
+   u_foreach_bit(i, compute->dyn_packed) {
+      packed->slots[packed->count] = images->slots[i];
+      packed->formats[packed->count] = gex_wgpu_buffer_store_format(ctx, images, i);
+      packed->writes[packed->count++] = true;
+   }
+   gex_wgpu_share_packed_bindings(ctx, packed);
+}
+
+static unsigned
+gex_wgpu_count_packed_bindings(const struct gex_wgpu_context *ctx,
+                               const struct gex_wgpu_compute_state *compute)
+{
+   if (!compute->images.packed_count && !compute->dyn_packed)
+      return 0;
+   struct gex_wgpu_packed_bindings packed;
+   gex_wgpu_collect_packed_bindings(ctx, compute, &packed);
+   unsigned bindings = 0;
+   for (unsigned i = 0; i < packed.count; ++i)
+      bindings += packed.bind_slots[i] == packed.slots[i];
+   return bindings;
 }
 
 static bool
@@ -32014,27 +32056,9 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
 
    /* Packed images -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. Two bindings
     * each. */
-   /* The shader's own packed images, then this dispatch's unformatted ones
-    * (dyn_packed), as one list: they share the header block, whose entry is
-    * emitted once. */
-   struct gex_wgpu_packed_bindings packed = {
-      .count = compute->images.packed_count,
-   };
-   for (unsigned i = 0; i < compute->images.packed_count; ++i) {
-      packed.slots[i] = compute->images.packed_slots[i];
-      packed.formats[i] = compute->images.packed_formats[i];
-      packed.writes[i] = compute->images.packed_write[i];
-   }
-   for (unsigned i = 0; i < compute->images.count; ++i) {
-      if (!(compute->dyn_packed & ((uint16_t)1u << i)))
-         continue;
-      packed.slots[packed.count] = compute->images.slots[i];
-      packed.formats[packed.count] =
-         gex_wgpu_buffer_store_format(ctx, &compute->images, i);
-      packed.writes[packed.count] = true;
-      ++packed.count;
-   }
-   gex_wgpu_share_packed_bindings(ctx, &packed);
+   /* As one list: they share the header block, whose entry is emitted once. */
+   struct gex_wgpu_packed_bindings packed;
+   gex_wgpu_collect_packed_bindings(ctx, compute, &packed);
    WGPUBuffer header = gex_wgpu_packed_image_headers(
       ctx, MESA_SHADER_COMPUTE, packed.count, packed.slots, packed.formats,
       packed.bound);

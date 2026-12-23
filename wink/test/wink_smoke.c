@@ -21928,6 +21928,66 @@ packed_stores_joined(int levels, GLenum format, const char *declaration, const c
    p_glDeleteProgram(program);
 }
 
+/* Atomics on one texture beside a fetch from another, whose buffer has the newest
+ * texels. A store that shares the atomics' binding takes no room from the fetch,
+ * so with it the driver makes the same copies, however many blocks there are. */
+static void
+packed_stores_joined_beside_fetch(const struct packed_store_programs *programs)
+{
+   int most;
+   const GLuint buffer = crowd_blocks(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &most);
+   for (int i = 0; i < most; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffer);
+   for (int blocks = CROWD_FEWEST; blocks <= most; ++blocks) {
+      unsigned copies[2];
+      uint32_t counted[2];
+      for (int joined = 0; joined < 2; ++joined) {
+         char source[2048];
+         int used = snprintf(source, sizeof(source), HALF_COMPUTE HALF_IMAGE "uniform uimage2D counters;\n"
+                             "layout(binding = 0) uniform usampler2DArray words;\n%s",
+                             joined ? "layout(r32ui, binding = 1) writeonly uniform uimage2D other;\n" : "");
+         for (int i = 0; i < blocks; ++i)
+            used += snprintf(source + used, sizeof(source) - used,
+                             "layout(std430, binding = %d) readonly buffer Block%d { uint word%d; };\n", i, i, i);
+         used += snprintf(source + used, sizeof(source) - used,
+                          "void main() { uint sum = texelFetch(words, ivec3(1, 0, 0), 0).r");
+         for (int i = 0; i < blocks; ++i)
+            used += snprintf(source + used, sizeof(source) - used, " + word%d", i);
+         snprintf(source + used, sizeof(source) - used, "; imageAtomicAdd(counters, ivec2(0), sum); %s }\n",
+                  joined ? "imageStore(other, ivec2(1, 1), uvec4(sum));" : "");
+         const GLuint program = view_compute_program(source);
+         struct packed_store_image from, into;
+         packed_store_image_create(&from, 100);
+         packed_store_image_create(&into, 700);
+         packed_store_run(&from, programs->swap, 0, 100, 1, "an atomic before a fetch beside joined images");
+         p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, from.texture);
+         p_glBindImageTexture(0, into.texture, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+         p_glBindImageTexture(1, into.texture, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+         p_glUseProgram(program);
+         const uint64_t before = wink_test_packed_copies();
+         p_glDispatchCompute(1, 1, 1);
+         copies[joined] = (unsigned)(wink_test_packed_copies() - before);
+         p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+         counted[joined] = word_at(into.texture, 0, 0);
+         p_glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+         p_glDeleteTextures(1, &from.texture);
+         p_glDeleteTextures(1, &into.texture);
+         p_glUseProgram(0);
+         p_glDeleteProgram(program);
+      }
+      CHECK(copies[0] == copies[1] && counted[0] == counted[1],
+            "packed stores: joined beside a fetch and %d blocks: %u copies and %u, not %u and %u", blocks, copies[1],
+            counted[1], copies[0], counted[0]);
+      CHECK(blocks != CROWD_FEWEST || counted[1] == 700 + 101 + CROWD_FEWEST,
+            "packed stores: joined beside a fetch and %d blocks: %u", blocks, counted[1]);
+   }
+   for (int i = 0; i < most; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+   p_glDeleteBuffers(1, &buffer);
+}
+
 #ifdef __wasi__
 /* Atomics on one layer beside stores through all of them. One binding can be too
  * small for all the layers, and then the stores go to the texture. */
@@ -22003,6 +22063,7 @@ packed_stores(void)
    packed_stores_shared(&programs, &image);
    packed_stores_by_turns(&programs);
    packed_stores_without_room(&programs);
+   packed_stores_joined_beside_fetch(&programs);
 #ifdef __wasi__
    packed_stores_past_the_binding();
 #endif
