@@ -44225,7 +44225,6 @@ gex_wgpu_gs_write_point_sentinel(struct gex_wgpu_context *ctx,
 enum gex_wgpu_route_choice {
    GEX_WGPU_ROUTE_PULLED,
    GEX_WGPU_ROUTE_UNRESOLVED,        /* not through the multi-draw, indirect and restart splits */
-   GEX_WGPU_ROUTE_FACING_SPLIT,      /* one of two passes with a polygon mode each */
    GEX_WGPU_ROUTE_CULL_DISTANCE,     /* the CPU culls the list */
    GEX_WGPU_ROUTE_LAYERS,            /* the sort takes the layer along */
    GEX_WGPU_ROUTE_DISCARD,
@@ -44255,7 +44254,6 @@ struct gex_wgpu_route_count {
 } gex_wgpu_routes[] = {
    [GEX_WGPU_ROUTE_PULLED] = {"pulled", 0},
    [GEX_WGPU_ROUTE_UNRESOLVED] = {"unresolved", 0},
-   [GEX_WGPU_ROUTE_FACING_SPLIT] = {"facing split", 0},
    [GEX_WGPU_ROUTE_CULL_DISTANCE] = {"cull distance", 0},
    [GEX_WGPU_ROUTE_LAYERS] = {"layers", 0},
    [GEX_WGPU_ROUTE_DISCARD] = {"discard", 0},
@@ -44403,8 +44401,6 @@ gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    const struct gex_wgpu_rasterizer *raster = ctx->rasterizer;
    if (!resolved)
       return GEX_WGPU_ROUTE_UNRESOLVED;
-   if (ctx->facing_split)
-      return GEX_WGPU_ROUTE_FACING_SPLIT;
    if (gs->passthrough->cull_distances)
       return GEX_WGPU_ROUTE_CULL_DISTANCE;
    if (gs->layer_slot >= 0 && ctx->fb_layer_count > 1)
@@ -52561,6 +52557,25 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
 #undef GEX_REPLAY_DECLINE
 }
 
+/* Triangles a geometry shader could have put out and did not are three equal
+ * indices, which only as points would draw something. Returns how many
+ * indices are left. */
+static unsigned
+gex_wgpu_drop_unused_triangles(void *indices, unsigned index_size,
+                               unsigned count)
+{
+   char *const base = indices;
+   unsigned kept = 0;
+   for (unsigned i = 0; i + 3 <= count; i += 3) {
+      const char *triangle = base + (size_t)i * index_size;
+      if (!memcmp(triangle, triangle + index_size, 2 * index_size))
+         continue;
+      memmove(base + (size_t)kept * index_size, triangle, 3 * index_size);
+      kept += 3;
+   }
+   return kept;
+}
+
 static bool
 gex_wgpu_draw_unfilled(struct pipe_context *pipe,
                        const struct pipe_draw_info *info,
@@ -52639,6 +52654,12 @@ gex_wgpu_draw_unfilled(struct pipe_context *pipe,
       generate(start, out_nr, out);
    if (transfer)
       pipe_buffer_unmap(pipe, transfer);
+   if (ctx->gs_rasterizing && out_prim == MESA_PRIM_POINTS)
+      out_nr = gex_wgpu_drop_unused_triangles(out, out_index_size, out_nr);
+   if (!out_nr) {
+      FREE(out);
+      return true;
+   }
 
    struct pipe_draw_info rewritten = *info;
    rewritten.mode = out_prim;
@@ -54013,6 +54034,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * has a flat varying at all -- otherwise there is nothing to get wrong and
     * nothing to pay for. Before the unfilled rewrite and the topology
     * rewrite, both of which come back through here. */
+   /* Polygon mode is for the polygons that are rasterized. With a geometry
+    * shader those are the ones it puts out, whose draw comes back through
+    * here without it (gex_wgpu_gs_draw_slice). */
+   const bool draws_polygons =
+      info && !ctx->gs && u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
    /* A patch draw is excluded, and so is any draw with a tessellation or
     * geometry stage bound.
     *
@@ -54095,10 +54121,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     *
     * This is the last rasterizer state the driver refused: eight programs in
     * the app sweep, every one of them a differing pair. */
-   if (!ctx->failed && info && draws && ctx->rasterizer &&
+   if (!ctx->failed && draws_polygons && draws && ctx->rasterizer &&
        !ctx->facing_split &&
-       ctx->rasterizer->fill_front != ctx->rasterizer->fill_back &&
-       u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) {
+       ctx->rasterizer->fill_front != ctx->rasterizer->fill_back) {
       struct gex_wgpu_rasterizer *const saved = ctx->rasterizer;
       const unsigned cull = saved->cull_face;
       if (!ctx->facing_pass)
@@ -54152,10 +54177,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     *
     * gs_rasterizing is deliberately *not* excluded here: GL does apply
     * polygon mode to a geometry shader's output primitives. */
-   if (!no_unfilled && !ctx->failed && info && draws && num_draws == 1 &&
-       !indirect && ctx->rasterizer && !ctx->line_rewritten &&
-       ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL &&
-       u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) {
+   if (!no_unfilled && !ctx->failed && draws_polygons && draws &&
+       num_draws == 1 && !indirect && ctx->rasterizer &&
+       !ctx->line_rewritten &&
+       ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL) {
       /* Culling has to be applied here rather than left to the rasterizer.
        * WebGPU's cullMode acts only on triangle topology and the rewrite
        * below turns these polygons into lines or points, so the cull would
