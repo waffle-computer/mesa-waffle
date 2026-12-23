@@ -1760,6 +1760,8 @@ struct gex_wgpu_stage_textures {
     * the command buffer with it. The collector already worked this out for
     * the sample type and then threw it away. */
    bool multisampled[GEX_WGPU_MAX_SAMPLERS];
+   /* See gex_wgpu_compares_at_level. */
+   uint32_t level_compared_slots;
    /* Buffer textures, which are not textures here at all: a samplerBuffer is
     * a read-only storage buffer and texelFetch becomes word loads, so it has
     * a binding range of its own and no dimension or sample type. Recorded
@@ -1992,6 +1994,9 @@ static_assert(GEX_WGPU_MAX_BUFFER_TEXTURES == GEX_WGPU_MAX_SAMPLERS,
 /* Big enough that Minecraft, which uploads about two constant buffers per
  * draw, wraps every few dozen frames rather than every few draws. */
 #define GEX_WGPU_CONSTANT_RING_BYTES (8u << 20)
+struct gex_wgpu_ring_range {
+   unsigned begin, end;
+};
 /* The host's window of it; see gex_wgpu_context::constant_staging. */
 #define GEX_WGPU_CONSTANT_STAGING_BYTES (256u << 10)
 #define GEX_WGPU_MAX_BATCHED_DRAWS 1024
@@ -3096,6 +3101,11 @@ struct gex_wgpu_context {
     * See gex_wgpu_set_constant_buffer. */
    struct pipe_resource *constant_ring;
    unsigned constant_ring_offset;
+   /* What constant slots still named when the ring last began again, in
+    * order. Nothing new goes there until it begins again. */
+   struct gex_wgpu_ring_range
+      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS];
+   unsigned constant_held_count;
    /* Where a buffer_subdata into a buffer the pending batch reads is staged
     * until the copy recorded in the batch moves it -- see
     * gex_wgpu_subdata_in_batch. Bump-allocated, and reset at each submit:
@@ -3442,6 +3452,10 @@ struct gex_wgpu_context {
       *stage_samplers[GEX_WGPU_COMPUTE_STAGES][GEX_WGPU_MAX_SAMPLERS];
    struct pipe_sampler_view
       *stage_sampler_views[GEX_WGPU_COMPUTE_STAGES][GEX_WGPU_MAX_SAMPLERS];
+   /* The samplers of each stage as Gallium bound them. The arrays above hold
+    * what the view beside them leaves of these. */
+   struct gex_wgpu_sampler
+      *bound_samplers[MESA_SHADER_STAGES][GEX_WGPU_MAX_SAMPLERS];
 };
 
 /* How one draw expands its points into quads. Kept here rather than beside
@@ -3571,6 +3585,8 @@ struct gex_wgpu_shader {
     * found no input variables, and the caller falls back to the element
     * index. */
    uint8_t vertex_element_location[GEX_WGPU_MAX_VERTEX_ELEMENTS];
+   /* Slots whose lookups have no module without the bound sampler state: the
+    * integer ones, and see gex_wgpu_compares_at_level. */
    uint32_t integer_sampled_slots;
    /* Texture slots whose shader declaration is multisampled. */
    uint32_t multisampled_slots;
@@ -3757,6 +3773,15 @@ struct gex_wgpu_shader {
    struct gex_wgpu_interp_variant *interp_variants;
 };
 
+/* The sampler state and view a module's texture lookups were lowered for. The
+ * swizzle is kept beside it. */
+struct gex_wgpu_sampler_key {
+   struct pipe_sampler_state state;
+   /* GL clamps what a fixed-point depth is compared with. False when no
+    * lookup is lowered that would have to know. */
+   bool unorm_depth;
+};
+
 struct gex_wgpu_interp_variant {
    /* Which clip space this module was built for.
     *
@@ -3798,7 +3823,7 @@ struct gex_wgpu_interp_variant {
     * keys its own variants. */
    uint32_t sampler_mask;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    /* The vertex-element unpack signature this module was built for. A vertex
     * shader compiled for one attribute layout cannot be reused for another:
@@ -3963,7 +3988,7 @@ struct gex_wgpu_shader_variant {
    uint32_t stipple[32];
    struct gex_wgpu_early_test_key early_test;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    struct gex_wgpu_shader_variant *next;
 };
@@ -4144,7 +4169,7 @@ struct gex_wgpu_gs_variant {
     * lowering was built against; bound state, so part of the key. */
    uint8_t buftex_words[GEX_WGPU_MAX_BUFFER_TEXTURES];
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -4273,7 +4298,7 @@ struct gex_wgpu_tcs_variant {
    /* Bound state, so part of the key; see the geometry variant's copy. */
    uint8_t buftex_words[GEX_WGPU_MAX_BUFFER_TEXTURES];
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -4346,7 +4371,7 @@ struct gex_wgpu_tes_variant {
     * is rare. */
    bool texture_specialized;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -4435,7 +4460,7 @@ struct gex_wgpu_varying_variant {
     * every other shader these are unread and the first variant matches. */
    bool texture_specialized;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    /* Texel word counts of the buffer textures this module's texelFetch
@@ -4498,7 +4523,7 @@ struct gex_wgpu_capture_variant {
     * swizzle, and a module built against one state cannot serve another. */
    bool texture_specialized;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    /* The formats this module's packed images were lowered against. Part of
@@ -4571,6 +4596,10 @@ struct gex_wgpu_vertex_elements {
 
 struct gex_wgpu_sampler {
    WGPUSampler sampler;
+   /* Only the lowering of border lookups can serve this state. A unit that
+    * reaches no border keeps the default sampler instead; see
+    * gex_wgpu_resolve_samplers. */
+   bool border_only;
    /* The same sampler with the filters forced to nearest, for a vertex-stage
     * fetch. WebGPU has no filtering sampler in the vertex stage -- there are
     * no derivatives there -- so the layout names the binding non-filtering,
@@ -9113,42 +9142,48 @@ gex_wgpu_sampler_anisotropy(const struct pipe_sampler_state *state)
       ? (uint16_t)MIN2(16u, (unsigned)state->max_anisotropy) : 1;
 }
 
-struct gex_wgpu_border_lowering {
-   bool s;
-   bool t;
-   /* The third axis, which only a 3D texture has: GL's CLAMP_TO_BORDER on a
-    * 2D *array* applies to s and t, while the layer is selected rather than
-    * wrapped and is always clamped to the array's range. */
-   bool r;
-   /* GL_MIRROR_CLAMP_TO_EDGE, per axis. WebGPU has three address modes and
-    * this is not one of them -- but the mode *is* "take the absolute value,
-    * then clamp to edge", so the sampler is a clamp-to-edge one and the
-    * absolute value is taken in the shader. */
-   bool mirror_s;
-   bool mirror_t;
-   bool mirror_r;
-   bool linear;
-   /* A depth-comparison sampler's border is not a colour that replaces the
-    * result: the border *texel* takes part in the comparison like any other,
-    * so what the outside of the texture returns is compare_func(ref, border).
-    * Both are needed here because the comparison is baked into the variant. */
-   bool comparison;
+/* A comparison whose level the shader chooses or shifts. WGSL compares at the
+ * implicit level or at the base level only, and Tint refuses the module, so
+ * the lookup is lowered against the bound sampler like one with a border. A
+ * cube map keeps the refusal: its texels cannot be fetched. */
+static bool
+gex_wgpu_compares_at_level(const nir_tex_instr *tex)
+{
+   if (!tex->is_shadow || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+      return false;
+   if (tex->op == nir_texop_txd || tex->op == nir_texop_txb)
+      return true;
+   const int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+   return tex->op == nir_texop_txl && lod >= 0 &&
+          !nir_scalar_is_zero(nir_scalar_resolved(tex->src[lod].src.ssa, 0));
+}
+
+/* GL_MAX_TEXTURE_LOD_BIAS. */
+#define GEX_WGPU_MAX_LOD_BIAS 2.0f
+
+/* What a texture unit's sampler and view decide about its lookups. */
+struct gex_wgpu_slot_lowering {
+   /* PIPE_TEX_WRAP_*. A 2D array's layer is selected rather than wrapped, so
+    * it has no entry. */
+   uint8_t wrap[3];
+   bool min_linear;
+   bool mag_linear;
+   uint8_t mip_filter;
    uint8_t compare_func;
+   uint8_t max_anisotropy;
+   /* Coordinates and gradients count texels. */
+   bool unnormalized;
+   /* Fixed-point depth: GL clamps the reference to [0, 1] first. */
+   bool unorm_depth;
    bool integer_sampled;
    bool integer_array;
    bool integer_1d;
    bool integer_3d;
    bool integer_cube;
-   uint8_t integer_wrap_s;
-   uint8_t integer_wrap_t;
-   uint8_t integer_wrap_r;
-   uint8_t integer_mip_filter;
-   uint8_t max_anisotropy;
    float lod_bias;
-   float integer_min_lod;
-   float integer_max_lod;
-   uint32_t integer_border[4];
-   float color[4];
+   float min_lod;
+   float max_lod;
+   union pipe_color_union border;
    uint8_t swizzle[4];
 };
 
@@ -9162,7 +9197,7 @@ struct gex_wgpu_texture_lowering {
     * are usually consequences. */
    const char *why;
    bool active[GEX_WGPU_MAX_SAMPLERS];
-   struct gex_wgpu_border_lowering slots[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_slot_lowering slots[GEX_WGPU_MAX_SAMPLERS];
 };
 
 #define gex_tex_lower_fail(table, reason)                                     \
@@ -9173,8 +9208,68 @@ struct gex_wgpu_texture_lowering {
    } while (0)
 
 static bool
-gex_wgpu_slot_sampler_key_matches(const struct pipe_sampler_state *cached_key,
+gex_wgpu_samples_unorm_depth(const struct pipe_sampler_view *view)
+{
+   return util_format_is_depth_or_stencil(view->format) &&
+          util_format_has_depth(util_format_description(view->format)) &&
+          !util_format_is_float(view->format);
+}
+
+static bool
+gex_wgpu_sampler_has_border(const struct pipe_sampler_state *state)
+{
+   return state->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+          state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
+          state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+}
+
+/* Whether a lookup of this view can leave the texture on an axis that has the
+ * border. A cube map has none: WebGPU filters it across its faces. */
+static bool
+gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
+                             const struct pipe_sampler_state *state)
+{
+   const bool s = state->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   const bool t = state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   const bool r = state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   switch (view->target) {
+   case PIPE_TEXTURE_1D:
+   case PIPE_TEXTURE_1D_ARRAY:
+      return s;
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_2D_ARRAY:
+   case PIPE_TEXTURE_RECT:
+      return s || t;
+   case PIPE_TEXTURE_3D:
+      return s || t || r;
+   default:
+      return false;
+   }
+}
+
+/* `lowered` says that the shader has lookups in this slot that are lowered
+ * whatever the sampler state is, and without any: then they take that of the
+ * default sampler. A lookup that keeps WebGPU's own comparison does not depend
+ * on the depth format. */
+static struct gex_wgpu_sampler_key
+gex_wgpu_slot_sampler_key(const struct gex_wgpu_sampler *sampler,
+                          const struct pipe_sampler_view *view, bool lowered)
+{
+   struct gex_wgpu_sampler_key key = {0};
+   if (!view)
+      return key;
+   if (sampler) {
+      key.state = sampler->state;
+      lowered |= gex_wgpu_sampler_has_border(&sampler->state);
+   }
+   key.unorm_depth = lowered && gex_wgpu_samples_unorm_depth(view);
+   return key;
+}
+
+static bool
+gex_wgpu_slot_sampler_key_matches(const struct gex_wgpu_sampler_key *cached_key,
                                   uint32_t cached_present_mask,
+                                  uint32_t lowered_slots,
                                   unsigned slot,
                                   const struct gex_wgpu_sampler *sampler,
                                   const struct pipe_sampler_view *view)
@@ -9183,25 +9278,28 @@ gex_wgpu_slot_sampler_key_matches(const struct pipe_sampler_state *cached_key,
    const bool want_present = view != NULL && sampler != NULL;
    if (cached_present != want_present)
       return false;
-   if (!want_present)
-      return true;
-   return memcmp(cached_key, &sampler->state, sizeof(*cached_key)) == 0;
+   const struct gex_wgpu_sampler_key key =
+      gex_wgpu_slot_sampler_key(sampler, view, lowered_slots & (1u << slot));
+   if (cached_key->unorm_depth != key.unorm_depth)
+      return false;
+   return !want_present ||
+          memcmp(&cached_key->state, &key.state, sizeof(key.state)) == 0;
 }
 
 static void
-gex_wgpu_slot_sampler_key_store(struct pipe_sampler_state *cached_key,
+gex_wgpu_slot_sampler_key_store(struct gex_wgpu_sampler_key *cached_key,
                                 uint32_t *cached_present_mask,
+                                uint32_t lowered_slots,
                                 unsigned slot,
                                 const struct gex_wgpu_sampler *sampler,
                                 const struct pipe_sampler_view *view)
 {
-   if (view && sampler) {
+   if (view && sampler)
       *cached_present_mask |= 1u << slot;
-      *cached_key = sampler->state;
-      return;
-   }
-   *cached_present_mask &= ~(1u << slot);
-   memset(cached_key, 0, sizeof(*cached_key));
+   else
+      *cached_present_mask &= ~(1u << slot);
+   *cached_key = gex_wgpu_slot_sampler_key(sampler, view,
+                                           lowered_slots & (1u << slot));
 }
 
 static uint8_t
@@ -9245,6 +9343,12 @@ gex_wgpu_effective_view_swizzle(const struct pipe_sampler_view *view,
    return requested;
 }
 
+/* An instruction one of the texture-lowering passes below produced, rather
+ * than one the application's shader wrote. It has already had the view
+ * swizzle applied by the pass that made it, so the swizzle pass -- which runs
+ * last, over everything -- must leave it alone or the swizzle lands twice. */
+#define GEX_WGPU_TEX_PASS_LOWERED 1u
+
 static bool
 gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
                                       void *data)
@@ -9269,6 +9373,10 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
    }
    const float bias = table->slots[slot].lod_bias;
    if (bias == 0.0f)
+      return false;
+   /* gex_wgpu_lower_border_query_instr has added it. */
+   if (tex->op == nir_texop_lod &&
+       tex->instr.pass_flags == GEX_WGPU_TEX_PASS_LOWERED)
       return false;
    /* Gallium sampler bias does not affect textureGather. */
    if (tex->op == nir_texop_tg4)
@@ -9329,138 +9437,6 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
  * places, which a probe using four distinct texels catches and one using a
  * constant texture does not.
  */
-/* A depth-comparison gather over a texture clamped to a border.
- *
- * WGSL's textureGatherCompare serves every other shadow gather natively, and
- * this pass leaves those alone -- decomposing them would be a pure loss. What
- * it cannot serve is a border, because each of the four texels in the
- * footprint can fall outside the texture independently, and a border is not a
- * property of the sample as a whole.
- *
- * So the gather becomes four ordinary shadow samples at the four texel
- * centres, in GL's rotation, and each of those is then given its border by
- * gex_wgpu_lower_nearest_border_instr in the usual way -- the same shape the
- * integer gather below uses, and the reason both run before that pass.
- *
- * Shapes this cannot decompose are left as they are rather than refused. An
- * integer gather has no native form at all, so refusing one is the honest
- * answer; a shadow gather does, and declining the draw over a border would
- * cost more than the border is worth. An array shadow gather with a border is
- * the case that falls here, and the border pass could not have served its
- * pieces either.
- */
-/* An instruction one of the texture-lowering passes below produced, rather
- * than one the application's shader wrote. It has already had the view
- * swizzle applied by the pass that made it, so the swizzle pass -- which runs
- * last, over everything -- must leave it alone or the swizzle lands twice. */
-#define GEX_WGPU_TEX_PASS_LOWERED 1u
-
-static bool
-gex_wgpu_lower_shadow_border_gather_instr(nir_builder *b, nir_instr *instr,
-                                          void *data)
-{
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_tg4 || !tex->is_shadow)
-      return false;
-
-   struct gex_wgpu_texture_lowering *table = data;
-   const int texture_src =
-      nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   const int sampler_src =
-      nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   const int ref_src = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
-   if (texture_src < 0 || sampler_src < 0 || coord_src < 0 || ref_src < 0)
-      return false;
-   nir_variable *sampler_var = nir_deref_instr_get_variable(
-      nir_src_as_deref(tex->src[sampler_src].src));
-   const unsigned slot = sampler_var
-      ? sampler_var->data.driver_location : GEX_WGPU_MAX_SAMPLERS;
-   if (slot >= GEX_WGPU_MAX_SAMPLERS || !table->active[slot])
-      return false;
-   const struct gex_wgpu_border_lowering *lower = &table->slots[slot];
-   if (!lower->s && !lower->t)
-      return false;
-   /* The four pieces are *samples*, not fetches -- a depth comparison has no
-    * fetch form -- so they carry the bound sampler's filter with them. At
-    * NEAREST that returns exactly the texel whose centre they name, which is
-    * what a gather must return. At LINEAR it would blend the neighbours in,
-    * and a gather that filters is not a gather. Leave those to the native
-    * textureGatherCompare and lose only the border, which is the smaller
-    * wrong of the two. */
-   if (lower->linear)
-      return false;
-   if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
-       tex->coord_components != 2 ||
-       nir_tex_instr_has_explicit_tg4_offsets(tex))
-      return false;
-
-   b->cursor = nir_before_instr(instr);
-   nir_def *coord = tex->src[coord_src].src.ssa;
-   nir_def *texture_deref = tex->src[texture_src].src.ssa;
-   nir_def *sampler_deref = tex->src[sampler_src].src.ssa;
-   nir_def *ref = tex->src[ref_src].src.ssa;
-
-   nir_tex_instr *txs = nir_tex_instr_create(b->shader, 2);
-   txs->op = nir_texop_txs;
-   txs->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   txs->dest_type = nir_type_int32;
-   txs->texture_index = tex->texture_index;
-   txs->src[0] =
-      nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture_deref);
-   txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
-   nir_def_init(&txs->instr, &txs->def, 2, 32);
-   nir_builder_instr_insert(b, &txs->instr);
-   nir_def *size = nir_i2f32(b, &txs->def);
-
-   /* The lower-left texel of the footprint, in texel space. */
-   nir_def *corner =
-      nir_ffloor(b, nir_fadd_imm(b, nir_fmul(b, coord, size), -0.5f));
-   const int offset_src = nir_tex_instr_src_index(tex, nir_tex_src_offset);
-   if (offset_src >= 0)
-      corner = nir_fadd(b, corner,
-                        nir_i2f32(b, tex->src[offset_src].src.ssa));
-
-   /* GL's rotation, as texel offsets from that corner. */
-   static const float across[4] = {0.0f, 1.0f, 1.0f, 0.0f};
-   static const float up[4] = {1.0f, 1.0f, 0.0f, 0.0f};
-   nir_def *gathered[4];
-   for (unsigned k = 0; k < 4; ++k) {
-      nir_def *centre = nir_fdiv(
-         b, nir_fadd(b, corner,
-                     nir_imm_vec2(b, across[k] + 0.5f, up[k] + 0.5f)),
-         size);
-      /* An explicit level, for the reason the integer gather spells out: an
-       * implicit-LOD sample is illegal outside a fragment shader, and these
-       * gathers happen in a vertex shader. */
-      nir_tex_instr *one = nir_tex_instr_create(b->shader, 5);
-      one->op = nir_texop_txl;
-      one->sampler_dim = GLSL_SAMPLER_DIM_2D;
-      one->is_shadow = true;
-      one->is_new_style_shadow = true;
-      one->coord_components = 2;
-      one->dest_type = nir_type_float32;
-      one->texture_index = tex->texture_index;
-      one->sampler_index = tex->sampler_index;
-      one->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, centre);
-      one->src[1] =
-         nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture_deref);
-      one->src[2] =
-         nir_tex_src_for_ssa(nir_tex_src_sampler_deref, sampler_deref);
-      one->src[3] = nir_tex_src_for_ssa(nir_tex_src_comparator, ref);
-      one->src[4] =
-         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
-      nir_def_init(&one->instr, &one->def, 1, 32);
-      one->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
-      nir_builder_instr_insert(b, &one->instr);
-      gathered[k] = &one->def;
-   }
-   nir_def_replace(&tex->def, nir_vec(b, gathered, 4));
-   return true;
-}
-
 static bool
 gex_wgpu_lower_integer_gather_instr(nir_builder *b, nir_instr *instr,
                                     void *data)
@@ -9587,6 +9563,26 @@ gex_wgpu_lower_integer_gather_instr(nir_builder *b, nir_instr *instr,
    return true;
 }
 
+/* An integer cube map arrives here as one 2D image for each face. A coordinate
+ * on the far edge of a face is one texel outside of it, which is the only
+ * place where a lookup of a cube map gives the border. */
+static nir_def *
+gex_wgpu_cube_face_border(nir_builder *b,
+                          const struct gex_wgpu_slot_lowering *lower,
+                          nir_def *texel, nir_def *size, nir_def *result)
+{
+   nir_def *border = nir_imm_ivec4(b, lower->border.i[0], lower->border.i[1],
+                                   lower->border.i[2], lower->border.i[3]);
+   for (unsigned axis = 0; axis < 2; ++axis) {
+      if (lower->wrap[axis] != PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         continue;
+      nir_def *index = nir_channel(b, texel, axis);
+      nir_def *outside = nir_uge(b, index, nir_channel(b, size, axis));
+      result = nir_bcsel(b, outside, border, result);
+   }
+   return result;
+}
+
 static bool
 gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
                                     void *data)
@@ -9659,7 +9655,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_def *texture_deref = tex->src[texture_src].src.ssa;
    nir_def *coord = tex->src[coord_src].src.ssa;
    b->cursor = nir_after_instr(instr);
-   const struct gex_wgpu_border_lowering *lower = &table->slots[slot];
+   const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
    /* A cube's LOD must be resolved while its coordinates are still a
     * direction. The gradient prepass does that before face projection,
     * including when the currently bound view exposes only one level. */
@@ -9695,7 +9691,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_builder_instr_insert(b, &base_txs->instr);
 
    nir_def *selected_lod = zero_lod;
-   if (lower->integer_mip_filter == PIPE_TEX_MIPFILTER_NEAREST) {
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST) {
       /* Sampler state and swizzles can stay unchanged when GL changes a
        * texture's base/max level. Query the bound view rather than baking
        * its original mip count into a cached module, even for one level. */
@@ -9727,8 +9723,8 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
          lod = nir_flog2(b, rho);
       }
       lod = nir_fadd_imm(b, lod, lower->lod_bias);
-      lod = nir_fmax(b, lod, nir_imm_float(b, lower->integer_min_lod));
-      lod = nir_fmin(b, lod, nir_imm_float(b, lower->integer_max_lod));
+      lod = nir_fmax(b, lod, nir_imm_float(b, lower->min_lod));
+      lod = nir_fmin(b, lod, nir_imm_float(b, lower->max_lod));
       lod = nir_fmax(b, lod, nir_imm_float(b, 0.0f));
       lod = nir_fmin(b, lod, nir_i2f32(b, nir_iadd_imm(b, &levels->def, -1)));
       selected_lod = nir_f2i32(
@@ -9752,9 +9748,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_def *wrapped[3];
    for (unsigned axis = 0; axis < spatial_components; ++axis) {
       nir_def *component = nir_channel(b, coord, axis);
-      const unsigned wrap = axis == 0 ? lower->integer_wrap_s
-                            : axis == 1 ? lower->integer_wrap_t
-                                        : lower->integer_wrap_r;
+      const unsigned wrap = lower->wrap[axis];
       if (wrap == PIPE_TEX_WRAP_REPEAT) {
          wrapped[axis] = nir_ffract(b, component);
       } else if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) {
@@ -9782,9 +9776,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    for (unsigned axis = 0; axis < spatial_components; ++axis) {
       nir_def *index = nir_channel(b, texel, axis);
       nir_def *size = nir_channel(b, &txs->def, axis);
-      const unsigned wrap = axis == 0 ? lower->integer_wrap_s
-                            : axis == 1 ? lower->integer_wrap_t
-                                        : lower->integer_wrap_r;
+      const unsigned wrap = lower->wrap[axis];
       if (wrap == PIPE_TEX_WRAP_REPEAT) {
          index = nir_imod(b, index, size);
       } else if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) {
@@ -9831,30 +9823,10 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
                 tex->def.bit_size);
    fetch->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
    nir_builder_instr_insert(b, &fetch->instr);
-   nir_def *result = &fetch->def;
-   if (lower->integer_wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-       lower->integer_wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-       lower->integer_wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER) {
-      nir_def *outside = nir_imm_false(b);
-      for (unsigned axis = 0; axis < spatial_components; ++axis) {
-         const unsigned wrap = axis == 0 ? lower->integer_wrap_s
-                               : axis == 1 ? lower->integer_wrap_t
-                                           : lower->integer_wrap_r;
-         if (wrap != PIPE_TEX_WRAP_CLAMP_TO_BORDER)
-            continue;
-         nir_def *component = nir_channel(b, unwrapped_texel, axis);
-         outside = nir_ior(
-            b, outside,
-            nir_ior(b, nir_ilt_imm(b, component, 0),
-                    nir_ige(b, component, nir_channel(b, &txs->def, axis))));
-      }
-      nir_def *border = nir_imm_ivec4(
-         b, (int32_t)lower->integer_border[0],
-         (int32_t)lower->integer_border[1],
-         (int32_t)lower->integer_border[2],
-         (int32_t)lower->integer_border[3]);
-      result = nir_bcsel(b, outside, border, result);
-   }
+   nir_def *result = lower->integer_cube
+      ? gex_wgpu_cube_face_border(b, lower, unwrapped_texel, &txs->def,
+                                  &fetch->def)
+      : &fetch->def;
    nir_def *swizzled[4];
    for (unsigned i = 0; i < 4; ++i) {
       const unsigned swizzle = lower->swizzle[i];
@@ -9875,417 +9847,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    return true;
 }
 
-static nir_def *
-gex_wgpu_swizzle_channel(nir_builder *b, nir_def *value, unsigned swizzle)
-{
-   if (swizzle <= PIPE_SWIZZLE_W)
-      return nir_channel(b, value, swizzle);
-   if (swizzle == PIPE_SWIZZLE_0)
-      return nir_imm_float(b, 0.0f);
-   if (swizzle == PIPE_SWIZZLE_1)
-      return nir_imm_float(b, 1.0f);
-   return NULL;
-}
-
-/* Filter each mip footprint before interpolating levels. Scaling a clamped
- * hardware sample by a base-level border weight is incorrect at other levels,
- * and a sampler LOD clamp would also prevent sampling the two exact levels. */
-static nir_def *
-gex_wgpu_mip_border_sample(nir_builder *b, nir_tex_instr *tex,
-                           const struct gex_wgpu_border_lowering *lower,
-                           nir_def *border, unsigned spatial)
-{
-   const int lod_src = nir_tex_instr_src_index(tex, nir_tex_src_lod);
-   const int texture_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-   const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   const int offset_src = nir_tex_instr_src_index(tex, nir_tex_src_offset);
-   if (tex->op != nir_texop_txl || lod_src < 0 || texture_src < 0)
-      return NULL;
-   nir_def *coord = tex->src[coord_src].src.ssa;
-   nir_def *texture = tex->src[texture_src].src.ssa;
-   /* Keep the level count dynamic: variants are shared by views with the
-    * same sampler state, including views exposing different mip ranges. */
-   nir_tex_instr *levels = nir_tex_instr_create(b->shader, 1);
-   levels->op = nir_texop_query_levels;
-   levels->sampler_dim = tex->sampler_dim;
-   levels->is_array = tex->is_array;
-   levels->dest_type = nir_type_int32;
-   levels->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
-   nir_def_init(&levels->instr, &levels->def, 1, 32);
-   nir_builder_instr_insert(b, &levels->instr);
-   nir_def *last_level = nir_iadd_imm(b, &levels->def, -1);
-   nir_def *lod = tex->src[lod_src].src.ssa;
-   lod = nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b, lower->integer_min_lod)),
-                    nir_imm_float(b, lower->integer_max_lod));
-   lod = nir_fmin(b, nir_fmax(b, lod, nir_imm_float(b, 0.0f)),
-                    nir_i2f32(b, last_level));
-   const bool mip_linear = lower->integer_mip_filter == PIPE_TEX_MIPFILTER_LINEAR;
-   nir_def *level0 = nir_f2i32(b, nir_ffloor(b, mip_linear ? lod : nir_fadd_imm(b, lod, 0.5f)));
-   nir_def *level_weight = nir_ffract(b, lod);
-   nir_def *colors[2];
-   for (unsigned m = 0; m < (mip_linear ? 2u : 1u); ++m) {
-      nir_def *level = m ? nir_imin(b, nir_iadd_imm(b, level0, 1),
-                                      last_level) : level0;
-      nir_tex_instr *size = nir_tex_instr_create(b->shader, 2);
-      size->op = nir_texop_txs;
-      size->sampler_dim = tex->sampler_dim;
-      size->is_array = tex->is_array;
-      size->dest_type = nir_type_int32;
-      size->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
-      size->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
-      nir_def_init(&size->instr, &size->def, spatial + tex->is_array, 32);
-      nir_builder_instr_insert(b, &size->instr);
-      nir_def *base[3], *fraction[3];
-      for (unsigned axis = 0; axis < spatial; ++axis) {
-         const unsigned wrap = axis == 0 ? lower->integer_wrap_s
-                               : axis == 1 ? lower->integer_wrap_t : lower->integer_wrap_r;
-         nir_def *component = nir_channel(b, coord, axis);
-         /* Bound the conversion to integer texel indices. Far border
-          * coordinates remain entirely outside, and periodic coordinates
-          * retain their phase without overflowing the signed conversion. */
-         if (wrap == PIPE_TEX_WRAP_REPEAT)
-            component = nir_ffract(b, component);
-         else if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT)
-            component = nir_fmul_imm(b, nir_ffract(b, nir_fmul_imm(b, component, 0.5f)), 2);
-         else
-            component = nir_fmin(b, nir_fmax(b, component,
-               nir_imm_float(b, wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? -1 : 0)),
-               nir_imm_float(b, wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER ? 2 : 1));
-         nir_def *p = nir_fmul(b, component,
-                                 nir_i2f32(b, nir_channel(b, &size->def, axis)));
-         if (lower->linear)
-            p = nir_fadd_imm(b, p, -0.5f);
-         fraction[axis] = nir_ffract(b, p);
-         base[axis] = nir_f2i32(b, nir_ffloor(b, p));
-         if (offset_src >= 0)
-            base[axis] = nir_iadd(b, base[axis],
-                                    nir_channel(b, tex->src[offset_src].src.ssa, axis));
-      }
-      nir_def *color = nir_imm_vec4(b, 0, 0, 0, 0);
-      for (unsigned tap = 0; tap < (lower->linear ? (1u << spatial) : 1u); ++tap) {
-         nir_def *indices[4], *inside = nir_imm_true(b), *weight = nir_imm_float(b, 1);
-         for (unsigned axis = 0; axis < spatial; ++axis) {
-            const unsigned wrap = axis == 0 ? lower->integer_wrap_s
-                                  : axis == 1 ? lower->integer_wrap_t : lower->integer_wrap_r;
-            nir_def *dimension = nir_channel(b, &size->def, axis);
-            const bool upper = (tap >> axis) & 1;
-            nir_def *index = nir_iadd_imm(b, base[axis], upper);
-            if (lower->linear)
-               weight = nir_fmul(b, weight, upper ? fraction[axis]
-                  : nir_fsub(b, nir_imm_float(b, 1), fraction[axis]));
-            if (wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
-               inside = nir_iand(b, inside, nir_iand(b, nir_ige_imm(b, index, 0),
-                                                       nir_ilt(b, index, dimension)));
-            if (wrap == PIPE_TEX_WRAP_REPEAT) {
-               index = nir_imod(b, index, dimension);
-            } else if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) {
-               nir_def *period = nir_imul_imm(b, dimension, 2);
-               index = nir_imod(b, index, period);
-               index = nir_imin(b, index, nir_isub(b, nir_iadd_imm(b, period, -1), index));
-            } else {
-               index = nir_imin(b, nir_imax(b, index, nir_imm_int(b, 0)),
-                                   nir_iadd_imm(b, dimension, -1));
-            }
-            indices[axis] = index;
-         }
-         if (tex->is_array) {
-            nir_def *layer = nir_f2i32(b, nir_ffloor(b,
-               nir_fadd_imm(b, nir_channel(b, coord, spatial), 0.5f)));
-            indices[spatial] = nir_imin(b, nir_imax(b, layer, nir_imm_int(b, 0)),
-               nir_iadd_imm(b, nir_channel(b, &size->def, spatial), -1));
-         }
-         nir_tex_instr *fetch = nir_tex_instr_create(b->shader, 3);
-         fetch->op = nir_texop_txf;
-         fetch->sampler_dim = tex->sampler_dim;
-         fetch->is_array = tex->is_array;
-         fetch->dest_type = nir_type_float32;
-         fetch->coord_components = spatial + tex->is_array;
-         fetch->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
-         fetch->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
-         fetch->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord,
-                                           nir_vec(b, indices, fetch->coord_components));
-         nir_def_init(&fetch->instr, &fetch->def, 4, 32);
-         fetch->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
-         nir_builder_instr_insert(b, &fetch->instr);
-         color = nir_fadd(b, color, nir_fmul(b, nir_bcsel(b, inside, &fetch->def, border), weight));
-      }
-      colors[m] = color;
-   }
-   return mip_linear ? nir_flrp(b, colors[0], colors[1], level_weight) : colors[0];
-}
-
-/* The size of the level that a nearest border lookup reads. Only a comparison
- * gets here with mip levels: gex_wgpu_mip_border_sample has the colors. WGSL's
- * comparison at an explicit level always asks for the first one, and the
- * sampler's LOD range still applies to it. */
-static nir_def *
-gex_wgpu_border_level_size(nir_builder *b, nir_tex_instr *tex,
-                           const struct gex_wgpu_border_lowering *lower,
-                           nir_def *texture)
-{
-   nir_def *level = nir_imm_int(b, 0);
-   if (lower->integer_mip_filter != PIPE_TEX_MIPFILTER_NONE) {
-      nir_def *lod = nir_imm_float(b, 0.0f);
-      if (tex->op == nir_texop_tex)
-         lod = nir_channel(b, nir_build_texture_query(b, tex, nir_texop_lod, 2,
-                                                      nir_type_float32, true, false), 1);
-      lod = nir_fclamp(b, lod, nir_imm_float(b, lower->integer_min_lod),
-                       nir_imm_float(b, lower->integer_max_lod));
-      nir_def *levels = nir_build_texture_query(b, tex, nir_texop_query_levels, 1,
-                                                nir_type_int32, false, false);
-      level = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, lod, 0.5f)));
-      level = nir_iclamp(b, level, nir_imm_int(b, 0), nir_iadd_imm(b, levels, -1));
-   }
-   nir_tex_instr *txs = nir_tex_instr_create(b->shader, 2);
-   txs->op = nir_texop_txs;
-   txs->sampler_dim = tex->sampler_dim;
-   txs->is_array = tex->is_array;
-   txs->dest_type = nir_type_int32;
-   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, texture);
-   txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
-   nir_def_init(&txs->instr, &txs->def, tex->coord_components, 32);
-   nir_builder_instr_insert(b, &txs->instr);
-   return nir_i2f32(b, &txs->def);
-}
-
-static bool
-gex_wgpu_lower_nearest_border_instr(nir_builder *b, nir_instr *instr,
-                                    void *data)
-{
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
-        tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
-       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
-       (tex->sampler_dim == GLSL_SAMPLER_DIM_3D && tex->is_array) ||
-       /* A shadow lookup is handled below, but only in its new-style form,
-        * where the reference is its own source and the result is a scalar.
-        * The old-style one carries the reference inside the coordinate and
-        * returns a vec4; it is converted before this pass, and if one ever
-        * arrives here it keeps the behaviour it had. */
-       (tex->is_shadow && !tex->is_new_style_shadow) ||
-       tex->dest_type != nir_type_float32)
-      return false;
-   /* How many axes are wrapped. A 2D array's layer is not one of them -- it
-    * is selected, not wrapped -- so it is carried through the coordinate and
-    * otherwise ignored here.
-    *
-    * Accepting only non-array 2D was worth seven KHR-GL45.texture_border_clamp
-    * cases, all of the Texture2DArray* and Texture3D* ones, and it declined
-    * them by returning false rather than through gex_tex_lower_fail -- so the
-    * log said nothing at all and the border silently became a clamp to edge.
-    * The arithmetic below was already per-axis and needed no rethinking. */
-   const unsigned spatial =
-      tex->sampler_dim == GLSL_SAMPLER_DIM_3D ? 3u : 2u;
-   const int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   if (coord_index < 0 ||
-       tex->coord_components != spatial + (tex->is_array ? 1u : 0u))
-      return false;
-
-   struct gex_wgpu_texture_lowering *table = data;
-   const int sampler_src =
-      nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   if (sampler_src < 0) {
-      gex_tex_lower_fail(table, "a mirror-clamp sample with no sampler");
-      return false;
-   }
-   nir_variable *sampler_var = nir_deref_instr_get_variable(
-      nir_src_as_deref(tex->src[sampler_src].src));
-   const unsigned sampler_slot = sampler_var
-      ? sampler_var->data.driver_location : GEX_WGPU_MAX_SAMPLERS;
-   if (sampler_slot >= GEX_WGPU_MAX_SAMPLERS ||
-       !table->active[sampler_slot]) {
-      gex_tex_lower_fail(table, "a mirror-clamp sample on a slot with no sampler state");
-      return false;
-   }
-   const struct gex_wgpu_border_lowering *lower =
-      &table->slots[sampler_slot];
-   if (getenv("GEX_WGPU_BORDER_LOG")) {
-      /* Per distinct combination, not once: printing only the first variant
-       * showed s=0 t=0 for a shader that had no border at all and said
-       * nothing about the one that did. */
-      static uint32_t seen[16];
-      static unsigned seen_count;
-      /* The third axis and the shape belong in the key. Without them a
-       * 3D variant and a 2D one on the same slot look identical and only the
-       * first is ever printed, which is the wrong half of the story when the
-       * question is why the third axis did nothing. */
-      const uint32_t key = (uint32_t)lower->s | ((uint32_t)lower->t << 1) |
-                           ((uint32_t)lower->linear << 2) |
-                           (sampler_slot << 3) |
-                           ((uint32_t)(lower->color[2] != 0.0f) << 8) |
-                           ((uint32_t)lower->r << 9) |
-                           ((uint32_t)tex->sampler_dim << 10) |
-                           ((uint32_t)tex->is_array << 14);
-      bool said = false;
-      for (unsigned i = 0; i < seen_count; ++i)
-         if (seen[i] == key) { said = true; break; }
-      if (!said && seen_count < 16) {
-         seen[seen_count++] = key;
-         log_dbg("border lowering slot=%u s=%d t=%d r=%d "
-                 "dim=%d array=%d coords=%u spatial=%u "
-                 "linear=%d colour=%g,%g,%g,%g\n", sampler_slot,
-                 (int)lower->s, (int)lower->t, (int)lower->r,
-                 (int)tex->sampler_dim, (int)tex->is_array,
-                 tex->coord_components, spatial, (int)lower->linear,
-                 lower->color[0], lower->color[1], lower->color[2],
-                 lower->color[3]);
-      }
-   }
-   b->cursor = nir_after_instr(instr);
-   nir_def *coord = tex->src[coord_index].src.ssa;
-   nir_def *border;
-   if (tex->is_shadow) {
-      /* GL compares the reference against the border texel exactly as it does
-       * against a real one, so the value outside the texture is a 0.0/1.0
-       * comparison result and not the border colour. Getting this wrong is
-       * the whole point of the case: a shadow map clamped to a border of 1.0
-       * is how everything outside the map is made lit, and falling back to
-       * clamp-to-edge instead compares against whichever edge texel happened
-       * to be there. */
-      const int ref_index =
-         nir_tex_instr_src_index(tex, nir_tex_src_comparator);
-      if (ref_index < 0) {
-         gex_tex_lower_fail(table, "a shadow border sample with no reference");
-         return false;
-      }
-      nir_def *ref = tex->src[ref_index].src.ssa;
-      nir_def *texel = nir_imm_float(b, lower->color[0]);
-      nir_def *pass;
-      switch (lower->compare_func) {
-      case PIPE_FUNC_NEVER:    pass = nir_imm_false(b); break;
-      case PIPE_FUNC_LESS:     pass = nir_flt(b, ref, texel); break;
-      case PIPE_FUNC_EQUAL:    pass = nir_feq(b, ref, texel); break;
-      case PIPE_FUNC_LEQUAL:   pass = nir_fge(b, texel, ref); break;
-      case PIPE_FUNC_GREATER:  pass = nir_flt(b, texel, ref); break;
-      case PIPE_FUNC_NOTEQUAL: pass = nir_fneu(b, ref, texel); break;
-      case PIPE_FUNC_GEQUAL:   pass = nir_fge(b, ref, texel); break;
-      case PIPE_FUNC_ALWAYS:   pass = nir_imm_true(b); break;
-      default:
-         gex_tex_lower_fail(table, "a shadow border sample with an unknown "
-                                   "comparison function");
-         return false;
-      }
-      border = nir_b2f32(b, pass);
-   } else {
-      border = nir_imm_vec4(b, lower->color[0], lower->color[1],
-                            lower->color[2], lower->color[3]);
-   }
-   const bool bordered = lower->s || lower->t ||
-                         (spatial > 2 && lower->r);
-   nir_def *result = &tex->def;
-   if (bordered && !tex->is_shadow && lower->integer_mip_filter != PIPE_TEX_MIPFILTER_NONE) {
-      result = gex_wgpu_mip_border_sample(b, tex, lower, border, spatial);
-      if (!result) {
-         gex_tex_lower_fail(table, "a mipmapped border lookup without a resolved LOD");
-         return false;
-      }
-   } else if (bordered && lower->linear) {
-      const int texture_index =
-         nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
-      if (texture_index < 0)
-         return false;
-      nir_tex_instr *txs = nir_tex_instr_create(b->shader, 1);
-      txs->op = nir_texop_txs;
-      txs->sampler_dim = tex->sampler_dim;
-      txs->is_array = tex->is_array;
-      txs->dest_type = nir_type_int32;
-      txs->src[0] = nir_tex_src_for_ssa(
-         nir_tex_src_texture_deref, tex->src[texture_index].src.ssa);
-      /* An array's txs reports the layer count as a further component, so it
-       * has to be asked for even though only the spatial ones are used --
-       * asking for fewer than the shape has is what ntv turns into a
-       * mismatched OpImageQuerySize. */
-      nir_def_init(&txs->instr, &txs->def,
-                   spatial + (tex->is_array ? 1 : 0), 32);
-      nir_builder_instr_insert(b, &txs->instr);
-      nir_def *size = nir_i2f32(b, &txs->def);
-      nir_def *inside_weight = nir_imm_float(b, 1.0f);
-      for (unsigned axis = 0; axis < spatial; ++axis) {
-         const bool axis_bordered = axis == 0 ? lower->s
-                                    : axis == 1 ? lower->t : lower->r;
-         if (!axis_bordered)
-            continue;
-         nir_def *c = nir_channel(b, coord, axis);
-         nir_def *dimension = nir_channel(b, size, axis);
-         nir_def *left = nir_ffma(b, c, dimension,
-                                  nir_imm_float(b, 0.5f));
-         nir_def *right = nir_ffma(
-            b, nir_fneg(b, c), dimension,
-            nir_fadd(b, dimension, nir_imm_float(b, 0.5f)));
-         nir_def *axis_weight = nir_fmin(
-            b, nir_fmax(b, nir_fmin(b, left, right),
-                        nir_imm_float(b, 0.0f)),
-            nir_imm_float(b, 1.0f));
-         inside_weight = nir_fmul(b, inside_weight, axis_weight);
-      }
-      result = nir_flrp(b, border, &tex->def, inside_weight);
-   } else if (bordered) {
-      nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
-      nir_def *size = offset
-         ? gex_wgpu_border_level_size(b, tex, lower,
-                                      nir_get_tex_src(tex, nir_tex_src_texture_deref))
-         : NULL;
-      nir_def *outside = nir_imm_false(b);
-         /* `>= 1`, not `> 1`. A nearest sample picks texel
-          * floor(c * size), so the coordinate is outside exactly when that
-          * index leaves [0, size-1] -- and at c == 1.0 it is `size`, one past
-          * the end. Testing `1.0 < c` called that inside and read the clamped
-          * edge texel instead of the border.
-          *
-          * It is not a hypothetical boundary: KHR-GL45.texture_border_clamp
-          * drives the third axis with `index / depth`, so layer 6 of a
-          * depth-6 texture is exactly 1.0, and all four Texture3D* cases
-          * failed on that one coordinate. The *Linear variants passed
-          * throughout, which is the tell -- their weight ramp handles the
-          * boundary continuously and needs no comparison. */
-      for (unsigned axis = 0; axis < spatial; ++axis) {
-         const bool axis_bordered = axis == 0 ? lower->s
-                                    : axis == 1 ? lower->t : lower->r;
-         if (!axis_bordered)
-            continue;
-         nir_def *c = nir_channel(b, coord, axis);
-         nir_def *end = nir_imm_float(b, 1.0f);
-         if (size) {
-            /* GL adds the offset, in texels of that level, before it wraps.
-             * The sample itself has it already. */
-            end = nir_channel(b, size, axis);
-            c = nir_ffma(b, c, end, nir_i2f32(b, nir_channel(b, offset, axis)));
-         }
-         outside = nir_ior(b, outside,
-                           nir_ior(b, nir_flt_imm(b, c, 0.0f),
-                                   nir_fge(b, c, end)));
-      }
-      result = nir_bcsel(b, outside, border, &tex->def);
-   }
-   if (!tex->is_shadow) {
-      nir_def *channels[4];
-      for (unsigned i = 0; i < 4; ++i) {
-         channels[i] = gex_wgpu_swizzle_channel(b, result, lower->swizzle[i]);
-         if (!channels[i])
-            return false;
-      }
-      result = nir_vec4(b, channels[0], channels[1], channels[2], channels[3]);
-   }
-   nir_def_rewrite_uses_after(&tex->def, result);
-   return true;
-}
-
-/* The view swizzle for the texture instructions the border and integer passes
- * do not reach.
- *
- * Those two apply the swizzle themselves, but each only over what it handles:
- * integer sampling of any dimension, and ordinary 2D float sampling. A
- * swizzled 1D, 3D, cube, array or shadow texture -- and a texelFetch of any of
- * them -- fell through both, so the swizzle was silently dropped and the pass
- * reported "no progress", which the caller could not tell from "cannot do it"
- * and latched the context on. st/mesa gives every depth texture a non-identity
- * swizzle, so that was every depth sample: KHR-GL32.texture_repeat_mode lost
- * 97 of its 162 cases to the resulting GL_OUT_OF_MEMORY, which dEQP treats as
- * fatal and which ends the entire run.
- */
+/* A constant that a swizzle names instead of a component. */
 static nir_def *
 gex_wgpu_swizzle_constant(nir_builder *b, const nir_tex_instr *tex,
                           unsigned swizzle)
@@ -10297,6 +9859,632 @@ gex_wgpu_swizzle_constant(nir_builder *b, const nir_tex_instr *tex,
    return is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
 }
 
+/* Lookups that can reach the border.
+ *
+ * WebGPU has no border, and a border belongs to a texel rather than to a
+ * lookup: each texel of a footprint is inside or outside on its own, at the
+ * size of its own level and after the offset. So such a lookup reads the
+ * texels of its footprint one by one, puts the border where GL has it, and
+ * filters them here. Color, integer and depth textures, comparisons and
+ * gathers all take this path, in every stage.
+ *
+ * The steps are those of OpenGL 4.6: the level (8.14.1), the filter and the
+ * levels it reads (8.14.3, 8.15), the texel indices and their wrapping
+ * (8.14.2, table 8.20), the border (8.14.2), the comparison (8.23.1) and the
+ * texture swizzle (15.2.1).
+ *
+ * A comparison at a level of the shader's own choosing takes the same path
+ * with any wrap mode; see gex_wgpu_compares_at_level.
+ *
+ * A cube map is not here. WebGPU always filters it across its faces, which
+ * has no border. An integer cube has become a 2D array by now, and
+ * gex_wgpu_cube_face_border has what little border it has. */
+struct gex_wgpu_border_lookup {
+   nir_tex_instr *tex;
+   const struct gex_wgpu_slot_lowering *lower;
+   unsigned axes;
+   /* What the comparison compares with, or NULL. */
+   nir_def *reference;
+   nir_def *border;
+};
+
+/* The texels one level contributes: base, and base + 1 on every axis. */
+struct gex_wgpu_footprint {
+   nir_def *level;
+   nir_def *size;
+   nir_def *layer;
+   nir_def *base[3];
+   nir_def *fraction[3];
+};
+
+static const struct gex_wgpu_slot_lowering *
+gex_wgpu_sampler_slot(const nir_tex_instr *tex,
+                      const struct gex_wgpu_texture_lowering *table)
+{
+   const int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (sampler < 0 || tex->def.bit_size != 32)
+      return NULL;
+   const nir_variable *var =
+      nir_deref_instr_get_variable(nir_src_as_deref(tex->src[sampler].src));
+   if (!var || var->data.driver_location >= GEX_WGPU_MAX_SAMPLERS ||
+       !table->active[var->data.driver_location])
+      return NULL;
+   return &table->slots[var->data.driver_location];
+}
+
+static const struct gex_wgpu_slot_lowering *
+gex_wgpu_lookup_slot(const nir_tex_instr *tex,
+                     const struct gex_wgpu_texture_lowering *table)
+{
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+       tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
+       tex->op != nir_texop_tg4)
+      return NULL;
+   return gex_wgpu_sampler_slot(tex, table);
+}
+
+static bool
+gex_wgpu_reaches_border(const nir_tex_instr *tex,
+                        const struct gex_wgpu_slot_lowering *lower)
+{
+   if (lower->integer_cube)
+      return false;
+   const unsigned axes = tex->coord_components - tex->is_array;
+   for (unsigned axis = 0; axis < axes; ++axis)
+      if (lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         return true;
+   return false;
+}
+
+static bool
+gex_wgpu_is_border_lookup(const nir_instr *instr, const void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   const nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_1D &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_3D)
+      return false;
+   const struct gex_wgpu_slot_lowering *lower = gex_wgpu_lookup_slot(tex, data);
+   return lower && (gex_wgpu_reaches_border(tex, lower) ||
+                    gex_wgpu_compares_at_level(tex));
+}
+
+static nir_def *
+gex_wgpu_level_size(nir_builder *b, nir_tex_instr *tex, nir_def *level)
+{
+   nir_tex_instr *txs = nir_tex_instr_create(b->shader, 2);
+   txs->op = nir_texop_txs;
+   txs->sampler_dim = tex->sampler_dim;
+   txs->is_array = tex->is_array;
+   txs->dest_type = nir_type_int32;
+   txs->texture_index = tex->texture_index;
+   txs->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_texture_deref,
+      nir_get_tex_src(tex, nir_tex_src_texture_deref));
+   txs->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, level);
+   nir_def_init(&txs->instr, &txs->def, tex->coord_components, 32);
+   nir_builder_instr_insert(b, &txs->instr);
+   return &txs->def;
+}
+
+/* Of the bound view, not a constant: a variant serves every view with the
+ * same sampler state. */
+static nir_def *
+gex_wgpu_last_level(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_tex_instr *levels = nir_tex_instr_create(b->shader, 1);
+   levels->op = nir_texop_query_levels;
+   levels->sampler_dim = tex->sampler_dim;
+   levels->is_array = tex->is_array;
+   levels->dest_type = nir_type_int32;
+   levels->texture_index = tex->texture_index;
+   levels->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_texture_deref,
+      nir_get_tex_src(tex, nir_tex_src_texture_deref));
+   nir_def_init(&levels->instr, &levels->def, 1, 32);
+   nir_builder_instr_insert(b, &levels->instr);
+   return nir_iadd_imm(b, &levels->def, -1);
+}
+
+static nir_def *
+gex_wgpu_wrap_index(nir_builder *b, unsigned wrap, nir_def *index,
+                    nir_def *size)
+{
+   nir_def *last = nir_iadd_imm(b, size, -1);
+   switch (wrap) {
+   case PIPE_TEX_WRAP_REPEAT:
+      return nir_imod(b, index, size);
+   case PIPE_TEX_WRAP_MIRROR_REPEAT: {
+      nir_def *period = nir_imul_imm(b, size, 2);
+      index = nir_imod(b, index, period);
+      return nir_imin(b, index, nir_isub(b, nir_iadd_imm(b, period, -1), index));
+   }
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+      /* mirror(i) is i, or -1 - i below zero. */
+      return nir_imin(b, nir_imax(b, index, nir_inot(b, index)), last);
+   default:
+      return nir_iclamp(b, index, nir_imm_int(b, 0), last);
+   }
+}
+
+/* The position on one axis in texels, small enough to convert to an index.
+ * Dropping whole periods, or the distance to a texture that is far away,
+ * picks the same texels. */
+static nir_def *
+gex_wgpu_texel_position(nir_builder *b, unsigned wrap, nir_def *coord,
+                        nir_def *size)
+{
+   if (wrap == PIPE_TEX_WRAP_REPEAT)
+      return nir_fmul(b, nir_ffract(b, coord), size);
+   if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) {
+      nir_def *period = nir_ffract(b, nir_fmul_imm(b, coord, 0.5f));
+      return nir_fmul(b, nir_fmul_imm(b, period, 2.0f), size);
+   }
+   const float far_away = 0x1p20f;
+   return nir_fclamp(b, nir_fmul(b, coord, size), nir_imm_float(b, -far_away),
+                     nir_imm_float(b, far_away));
+}
+
+static struct gex_wgpu_footprint
+gex_wgpu_border_footprint(nir_builder *b,
+                          const struct gex_wgpu_border_lookup *lookup,
+                          nir_def *coord, nir_def *level, nir_def *linear)
+{
+   nir_tex_instr *tex = lookup->tex;
+   struct gex_wgpu_footprint footprint = {
+      .level = level,
+      .size = gex_wgpu_level_size(b, tex, level),
+   };
+   nir_def *offset = nir_get_tex_src(tex, nir_tex_src_offset);
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   for (unsigned axis = 0; axis < lookup->axes; ++axis) {
+      nir_def *size = nir_i2f32(b, nir_channel(b, footprint.size, axis));
+      nir_def *position = gex_wgpu_texel_position(
+         b, lookup->lower->wrap[axis], nir_channel(b, coord, axis), size);
+      position = nir_fsub(
+         b, position, nir_bcsel(b, linear, nir_imm_float(b, 0.5f), zero));
+      footprint.base[axis] = nir_f2i32(b, nir_ffloor(b, position));
+      footprint.fraction[axis] =
+         nir_bcsel(b, linear, nir_ffract(b, position), zero);
+      if (offset)
+         footprint.base[axis] = nir_iadd(b, footprint.base[axis],
+                                         nir_channel(b, offset, axis));
+   }
+   if (tex->is_array) {
+      nir_def *layer = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(
+         b, nir_channel(b, coord, lookup->axes), 0.5f)));
+      nir_def *layers = nir_channel(b, footprint.size, lookup->axes);
+      footprint.layer = nir_iclamp(b, layer, nir_imm_int(b, 0),
+                                   nir_iadd_imm(b, layers, -1));
+   }
+   return footprint;
+}
+
+/* One texel of a footprint, or the border. Bit n of `corner` asks for the
+ * upper texel on axis n. */
+static nir_def *
+gex_wgpu_border_texel(nir_builder *b,
+                      const struct gex_wgpu_border_lookup *lookup,
+                      const struct gex_wgpu_footprint *footprint,
+                      unsigned corner)
+{
+   nir_tex_instr *tex = lookup->tex;
+   nir_def *indices[4] = {NULL};
+   nir_def *inside = nir_imm_true(b);
+   for (unsigned axis = 0; axis < lookup->axes; ++axis) {
+      const unsigned wrap = lookup->lower->wrap[axis];
+      nir_def *size = nir_channel(b, footprint->size, axis);
+      nir_def *index = nir_iadd_imm(b, footprint->base[axis],
+                                    (corner >> axis) & 1);
+      indices[axis] = gex_wgpu_wrap_index(b, wrap, index, size);
+      if (wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         inside = nir_iand(b, inside, nir_ult(b, index, size));
+   }
+   indices[lookup->axes] = footprint->layer;
+
+   nir_tex_instr *fetch = nir_tex_instr_create(b->shader, 3);
+   fetch->op = nir_texop_txf;
+   fetch->sampler_dim = tex->sampler_dim;
+   fetch->is_array = tex->is_array;
+   /* Not a comparison: it says that the texture is a depth one. */
+   fetch->is_shadow = tex->is_shadow;
+   fetch->coord_components = tex->coord_components;
+   fetch->dest_type = tex->dest_type;
+   fetch->texture_index = tex->texture_index;
+   fetch->sampler_index = tex->sampler_index;
+   fetch->src[0] = nir_tex_src_for_ssa(
+      nir_tex_src_texture_deref,
+      nir_get_tex_src(tex, nir_tex_src_texture_deref));
+   fetch->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, footprint->level);
+   fetch->src[2] = nir_tex_src_for_ssa(
+      nir_tex_src_coord, nir_vec(b, indices, tex->coord_components));
+   nir_def_init(&fetch->instr, &fetch->def, 4, 32);
+   fetch->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
+   nir_builder_instr_insert(b, &fetch->instr);
+
+   if (!lookup->reference)
+      return nir_bcsel(b, inside, &fetch->def, lookup->border);
+   /* The border is compared like a stored depth, before any weight. */
+   nir_def *depth = nir_bcsel(b, inside, nir_channel(b, &fetch->def, 0),
+                              nir_channel(b, lookup->border, 0));
+   return nir_b2f32(b, nir_compare_func(
+      b, (enum compare_func)lookup->lower->compare_func, lookup->reference,
+      depth));
+}
+
+/* The value of one level: a texel, or the weighted sum of a footprint. */
+static nir_def *
+gex_wgpu_border_level(nir_builder *b,
+                      const struct gex_wgpu_border_lookup *lookup,
+                      nir_def *coord, nir_def *level, nir_def *linear)
+{
+   const struct gex_wgpu_footprint footprint =
+      gex_wgpu_border_footprint(b, lookup, coord, level, linear);
+   if (!lookup->lower->min_linear && !lookup->lower->mag_linear)
+      return gex_wgpu_border_texel(b, lookup, &footprint, 0);
+
+   nir_def *zero = nir_imm_float(b, 0.0f);
+   nir_def *sum = NULL;
+   for (unsigned corner = 0; corner < 1u << lookup->axes; ++corner) {
+      nir_def *weight = nir_imm_float(b, 1.0f);
+      for (unsigned axis = 0; axis < lookup->axes; ++axis) {
+         nir_def *upper = footprint.fraction[axis];
+         const bool is_upper = (corner >> axis) & 1;
+         weight = nir_fmul(b, weight, is_upper
+            ? upper : nir_fsub_imm(b, 1.0f, upper));
+      }
+      nir_def *texel = gex_wgpu_border_texel(b, lookup, &footprint, corner);
+      /* A texel without weight takes no part, also when it is infinite. */
+      nir_def *part = nir_bcsel(b, nir_flt(b, zero, weight),
+                                nir_fmul(b, texel, weight), zero);
+      sum = sum ? nir_fadd(b, sum, part) : part;
+   }
+   return sum;
+}
+
+/* `lod` is NULL when the sampler makes nothing depend on it. */
+static nir_def *
+gex_wgpu_border_filter(nir_builder *b,
+                       const struct gex_wgpu_border_lookup *lookup,
+                       nir_def *coord, nir_def *lod)
+{
+   const struct gex_wgpu_slot_lowering *lower = lookup->lower;
+   nir_def *linear = nir_imm_bool(b, lower->min_linear);
+   if (lower->min_linear != lower->mag_linear)
+      linear = nir_ixor(b, linear, nir_fge(b, nir_imm_float(b, 0.0f), lod));
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NONE)
+      return gex_wgpu_border_level(b, lookup, coord, nir_imm_int(b, 0), linear);
+
+   nir_def *last = gex_wgpu_last_level(b, lookup->tex);
+   lod = nir_fclamp(b, lod, nir_imm_float(b, 0.0f), nir_i2f32(b, last));
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST) {
+      nir_def *level = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, lod, 0.5f)));
+      return gex_wgpu_border_level(b, lookup, coord, level, linear);
+   }
+   nir_def *level = nir_f2i32(b, nir_ffloor(b, lod));
+   nir_def *next = nir_imin(b, nir_iadd_imm(b, level, 1), last);
+   return nir_flrp(b, gex_wgpu_border_level(b, lookup, coord, level, linear),
+                   gex_wgpu_border_level(b, lookup, coord, next, linear),
+                   nir_ffract(b, lod));
+}
+
+/* Keep squared lengths finite for extreme gradients, and the logarithm of a
+ * length too. Even the largest texture reaches its final mip far below this
+ * limit. */
+static nir_def *
+gex_wgpu_gradient_length(nir_builder *b, nir_def *size, nir_def *gradient)
+{
+   nir_def *v = nir_fmin(b, nir_fabs(b, nir_fmul(b, size, gradient)),
+                         nir_imm_float(b, 0x1p63f));
+   return nir_fmax(b, nir_fsqrt(b, nir_fdot(b, v, v)),
+                   nir_imm_float(b, 0x1p-63f));
+}
+
+/* Grow the kernel by symmetric pairs. The two new outer taps start at
+ * zero weight, so crossing an integer aspect ratio cannot add a stripe.
+ * Odd limits keep a center tap. A square footprint needs just one tap. */
+static nir_def *
+gex_wgpu_border_tap_count(nir_builder *b, nir_def *ratio, unsigned limit)
+{
+   nir_def *unused = nir_fsub(b, nir_imm_float(b, limit), ratio);
+   nir_def *pairs = nir_f2u32(b, nir_fmul_imm(b, unused, 0.5f));
+   nir_def *n = nir_isub(b, nir_imm_int(b, limit), nir_imul_imm(b, pairs, 2));
+   n = nir_bcsel(b, nir_fge(b, nir_imm_float(b, 1), ratio), nir_imm_int(b, 1), n);
+   return nir_umin(b, nir_umax(b, n, nir_imm_int(b, 1)), nir_imm_int(b, limit));
+}
+
+static nir_def *
+gex_wgpu_clamp_lod(nir_builder *b, const struct gex_wgpu_slot_lowering *lower,
+                   nir_def *lod)
+{
+   return nir_fclamp(b, lod, nir_imm_float(b, lower->min_lod),
+                     nir_imm_float(b, lower->max_lod));
+}
+
+/* Use the longer derivative for the axis of the footprint. A tap spans
+ * the shorter dimension, at least one texel and at least the major length
+ * divided by the sampler limit. As the axes approach equal length the
+ * outer tap centers converge to the original coordinate. */
+static nir_def *
+gex_wgpu_border_anisotropic(nir_builder *b,
+                            const struct gex_wgpu_border_lookup *lookup,
+                            nir_def *uv, nir_def *size,
+                            nir_def *const gradients[2])
+{
+   const unsigned limit = lookup->lower->max_anisotropy;
+   nir_def *lx = gex_wgpu_gradient_length(b, size, gradients[0]);
+   nir_def *ly = gex_wgpu_gradient_length(b, size, gradients[1]);
+   nir_def *one = nir_imm_float(b, 1);
+   nir_def *major = nir_fmax(b, one, nir_fmax(b, lx, ly));
+   nir_def *minor = nir_fmax(b, one, nir_fmin(b, lx, ly));
+   nir_def *ratio = nir_fmin(b, nir_fdiv(b, major, minor), nir_imm_float(b, limit));
+   nir_def *lod = gex_wgpu_clamp_lod(
+      b, lookup->lower, nir_flog2(b, nir_fdiv(b, major, ratio)));
+   nir_def *taps = gex_wgpu_border_tap_count(b, ratio, limit);
+   nir_def *center = nir_fmul_imm(b, nir_u2f32(b, nir_iadd_imm(b, taps, -1)), 0.5f);
+   nir_def *radius = nir_fmul_imm(b, nir_fsub(b, ratio, one), 0.5f);
+   nir_def *axis = nir_bcsel(b, nir_fge(b, lx, ly), gradients[0], gradients[1]);
+   nir_def *delta = nir_fdiv(b, axis, ratio);
+
+   nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "border_index");
+   nir_variable *sum = nir_local_variable_create(b->impl, glsl_vec4_type(), "border_sum");
+   nir_store_var(b, i, nir_imm_int(b, 0), 1);
+   nir_store_var(b, sum, nir_imm_vec4(b, 0, 0, 0, 0), 0xf);
+   nir_push_loop(b);
+   nir_def *index = nir_load_var(b, i);
+   nir_push_if(b, nir_uge(b, index, taps));
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_def *d = nir_fsub(b, nir_u2f32(b, index), center);
+   nir_def *offset = nir_fclamp(b, d, nir_fneg(b, radius), radius);
+   nir_def *p = nir_fadd(b, uv, nir_fmul(b, offset, delta));
+   nir_def *color = gex_wgpu_border_filter(b, lookup, p, lod);
+   nir_def *weight = nir_fsat(b, nir_fsub(b, nir_fadd(b, one, radius), nir_fabs(b, d)));
+   nir_def *weighted = nir_fmul(b, color, nir_fdiv(b, weight, ratio));
+   nir_store_var(b, sum, nir_fadd(b, nir_load_var(b, sum), weighted), 0xf);
+   nir_store_var(b, i, nir_iadd_imm(b, index, 1), 1);
+   nir_pop_loop(b, NULL);
+   return nir_load_var(b, sum);
+}
+
+static float
+gex_wgpu_limit_bias(float bias)
+{
+   return CLAMP(bias, -GEX_WGPU_MAX_LOD_BIAS, GEX_WGPU_MAX_LOD_BIAS);
+}
+
+/* The bias of the sampler and of the shader together (equation 8.8). GL
+ * limits the sum, not its parts. */
+static nir_def *
+gex_wgpu_border_bias(nir_builder *b, nir_tex_instr *tex,
+                     const struct gex_wgpu_slot_lowering *lower)
+{
+   nir_def *bias = nir_get_tex_src(tex, nir_tex_src_bias);
+   if (!bias)
+      return nir_imm_float(b, gex_wgpu_limit_bias(lower->lod_bias));
+   return nir_fclamp(b, nir_fadd_imm(b, bias, lower->lod_bias),
+                     nir_imm_float(b, -GEX_WGPU_MAX_LOD_BIAS),
+                     nir_imm_float(b, GEX_WGPU_MAX_LOD_BIAS));
+}
+
+/* The level, or the place between two, that a lookup at `lod` reads. */
+static nir_def *
+gex_wgpu_queried_level(nir_builder *b, nir_tex_instr *tex,
+                       const struct gex_wgpu_slot_lowering *lower, nir_def *lod)
+{
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NONE)
+      return nir_imm_float(b, 0.0f);
+   nir_def *level = nir_fclamp(b, gex_wgpu_clamp_lod(b, lower, lod),
+                               nir_imm_float(b, 0.0f),
+                               nir_i2f32(b, gex_wgpu_last_level(b, tex)));
+   return lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST
+      ? nir_ffloor(b, nir_fadd_imm(b, level, 0.5f)) : level;
+}
+
+/* textureQueryLod on a unit with a border. A query takes no array layer, so
+ * all its coordinates wrap. */
+static bool
+gex_wgpu_is_border_query(const nir_tex_instr *tex,
+                         const struct gex_wgpu_slot_lowering *lower)
+{
+   if (tex->op != nir_texop_lod || lower->integer_cube)
+      return false;
+   for (unsigned axis = 0; axis < tex->coord_components; ++axis)
+      if (lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         return true;
+   return false;
+}
+
+/* The level of such a query is computed from the derivatives of its coordinate
+ * later on (gex_wgpu_lower_query_lod_instr). So no pass may wrap the
+ * coordinate, and what the sampler does to the level goes here: y is the level
+ * with the bias, x the one that is read. */
+static bool
+gex_wgpu_lower_border_query_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const struct gex_wgpu_slot_lowering *lower = gex_wgpu_sampler_slot(tex, data);
+   if (!lower || lower->lod_bias == 0.0f || !gex_wgpu_is_border_query(tex, lower))
+      return false;
+
+   tex->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
+   b->cursor = nir_after_instr(instr);
+   nir_def *lod = nir_fadd_imm(b, nir_channel(b, &tex->def, 1),
+                               gex_wgpu_limit_bias(lower->lod_bias));
+   nir_def_rewrite_uses_after(
+      &tex->def, nir_vec2(b, gex_wgpu_queried_level(b, tex, lower, lod), lod));
+   return true;
+}
+
+/* The gradients of a lookup that takes its level from them, with the bias
+ * applied: it scales them by exp2(bias). False for an explicit level, and
+ * outside the fragment stage, where there are none. */
+static bool
+gex_wgpu_border_gradients(nir_builder *b,
+                          const struct gex_wgpu_border_lookup *lookup,
+                          nir_def *size, nir_def *gradients[2])
+{
+   nir_tex_instr *tex = lookup->tex;
+   if (tex->op == nir_texop_txd) {
+      gradients[0] = nir_get_tex_src(tex, nir_tex_src_ddx);
+      gradients[1] = nir_get_tex_src(tex, nir_tex_src_ddy);
+   } else if (tex->op != nir_texop_txl &&
+              b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_def *coord = nir_trim_vector(
+         b, nir_get_tex_src(tex, nir_tex_src_coord), lookup->axes);
+      gradients[0] = nir_ddx(b, coord);
+      gradients[1] = nir_ddy(b, coord);
+   } else {
+      return false;
+   }
+   /* The coordinates of a rectangle texture are normalized by now, the
+    * application's gradients are not. */
+   const bool in_texels = tex->op == nir_texop_txd &&
+                          lookup->lower->unnormalized;
+   nir_def *scale = nir_fexp2(b, gex_wgpu_border_bias(b, tex, lookup->lower));
+   for (unsigned i = 0; i < 2; ++i) {
+      gradients[i] = nir_fmul(b, gradients[i], scale);
+      if (in_texels)
+         gradients[i] = nir_fdiv(b, gradients[i], size);
+   }
+   return true;
+}
+
+/* A gather reads the four texels of a linear filter at the base level, in
+ * GL's order: i0j1, i1j1, i1j0, i0j0. */
+static nir_def *
+gex_wgpu_border_gather(nir_builder *b,
+                       const struct gex_wgpu_border_lookup *lookup,
+                       nir_def *coord)
+{
+   static const uint8_t corners[4] = {2, 3, 1, 0};
+   nir_tex_instr *tex = lookup->tex;
+   const unsigned component = lookup->lower->swizzle[tex->component];
+   if (component > PIPE_SWIZZLE_W)
+      return nir_replicate(b, gex_wgpu_swizzle_constant(b, tex, component), 4);
+
+   const struct gex_wgpu_footprint footprint = gex_wgpu_border_footprint(
+      b, lookup, coord, nir_imm_int(b, 0), nir_imm_true(b));
+   nir_def *gathered[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *texel = gex_wgpu_border_texel(b, lookup, &footprint, corners[i]);
+      gathered[i] = nir_channel(b, texel, lookup->reference ? 0 : component);
+   }
+   return nir_vec(b, gathered, 4);
+}
+
+/* The filtered value as the shader sees it. */
+static nir_def *
+gex_wgpu_border_result(nir_builder *b,
+                       const struct gex_wgpu_border_lookup *lookup,
+                       nir_def *value)
+{
+   nir_tex_instr *tex = lookup->tex;
+   if (lookup->reference)
+      value = nir_replicate(b, value, 4);
+   nir_def *channels[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      const unsigned swizzle = lookup->lower->swizzle[i];
+      channels[i] = swizzle <= PIPE_SWIZZLE_W
+         ? nir_channel(b, value, swizzle)
+         : gex_wgpu_swizzle_constant(b, tex, swizzle);
+   }
+   return nir_vec(b, channels, tex->def.num_components);
+}
+
+static nir_def *
+gex_wgpu_lower_border_lookup(nir_builder *b, nir_instr *instr, void *data)
+{
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   const struct gex_wgpu_slot_lowering *lower = gex_wgpu_lookup_slot(tex, data);
+   struct gex_wgpu_border_lookup lookup = {
+      .tex = tex,
+      .lower = lower,
+      .axes = tex->coord_components - tex->is_array,
+      .reference = nir_get_tex_src(tex, nir_tex_src_comparator),
+      .border = nir_imm_ivec4(b, lower->border.i[0], lower->border.i[1],
+                              lower->border.i[2], lower->border.i[3]),
+   };
+   if (lookup.reference && lower->unorm_depth) {
+      lookup.reference = nir_fsat(b, lookup.reference);
+      lookup.border = nir_fsat(b, lookup.border);
+   }
+   nir_def *coord = nir_get_tex_src(tex, nir_tex_src_coord);
+   if (tex->op == nir_texop_tg4)
+      return gex_wgpu_border_gather(b, &lookup, coord);
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NONE &&
+       lower->min_linear == lower->mag_linear)
+      return gex_wgpu_border_result(
+         b, &lookup, gex_wgpu_border_filter(b, &lookup, coord, NULL));
+
+   nir_def *size = nir_i2f32(b, nir_trim_vector(
+      b, gex_wgpu_level_size(b, tex, nir_imm_int(b, 0)), lookup.axes));
+   nir_def *gradients[2];
+   nir_def *lod;
+   if (gex_wgpu_border_gradients(b, &lookup, size, gradients)) {
+      if (lower->max_anisotropy > 1 && !lookup.reference &&
+          tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array)
+         return gex_wgpu_border_result(b, &lookup, gex_wgpu_border_anisotropic(
+            b, &lookup, coord, size, gradients));
+      lod = nir_flog2(b, nir_fmax(
+         b, gex_wgpu_gradient_length(b, size, gradients[0]),
+         gex_wgpu_gradient_length(b, size, gradients[1])));
+   } else {
+      lod = nir_get_tex_src(tex, nir_tex_src_lod);
+      lod = nir_fadd(b, lod ? lod : nir_imm_float(b, 0.0f),
+                     gex_wgpu_border_bias(b, tex, lower));
+   }
+   lod = gex_wgpu_clamp_lod(b, lower, lod);
+   return gex_wgpu_border_result(
+      b, &lookup, gex_wgpu_border_filter(b, &lookup, coord, lod));
+}
+
+/* The view swizzle of an ordinary float lookup without a border. */
+static bool
+gex_wgpu_lower_sample_swizzle_instr(nir_builder *b, nir_instr *instr,
+                                    void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
+        tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
+        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
+       tex->is_shadow || tex->dest_type != nir_type_float32)
+      return false;
+   struct gex_wgpu_texture_lowering *table = data;
+   const int sampler_src =
+      nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (sampler_src < 0) {
+      gex_tex_lower_fail(table, "a float sample with no sampler");
+      return false;
+   }
+   nir_variable *sampler_var = nir_deref_instr_get_variable(
+      nir_src_as_deref(tex->src[sampler_src].src));
+   const unsigned slot = sampler_var
+      ? sampler_var->data.driver_location : GEX_WGPU_MAX_SAMPLERS;
+   if (slot >= GEX_WGPU_MAX_SAMPLERS || !table->active[slot]) {
+      gex_tex_lower_fail(table, "a float sample on a slot with no sampler state");
+      return false;
+   }
+   b->cursor = nir_after_instr(instr);
+   nir_def *channels[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      const unsigned swizzle = table->slots[slot].swizzle[i];
+      if (swizzle > PIPE_SWIZZLE_1)
+         return false;
+      channels[i] = swizzle <= PIPE_SWIZZLE_W
+         ? nir_channel(b, &tex->def, swizzle)
+         : gex_wgpu_swizzle_constant(b, tex, swizzle);
+   }
+   nir_def_rewrite_uses_after(&tex->def, nir_vec(b, channels, 4));
+   return true;
+}
 
 static bool gex_wgpu_is_location_varying(int location);
 
@@ -11276,6 +11464,19 @@ gex_wgpu_shader_sample_type_for_slot(const struct gex_wgpu_shader *shader,
    return -1;
 }
 
+/* The view swizzle for the texture instructions the border and integer passes
+ * do not reach.
+ *
+ * Those two apply the swizzle themselves, but each only over what it handles:
+ * integer sampling of any dimension, and ordinary 2D float sampling. A
+ * swizzled 1D, 3D, cube, array or shadow texture -- and a texelFetch of any of
+ * them -- fell through both, so the swizzle was silently dropped and the pass
+ * reported "no progress", which the caller could not tell from "cannot do it"
+ * and latched the context on. st/mesa gives every depth texture a non-identity
+ * swizzle, so that was every depth sample: KHR-GL32.texture_repeat_mode lost
+ * 97 of its 162 cases to the resulting GL_OUT_OF_MEMORY, which dEQP treats as
+ * fatal and which ends the entire run.
+ */
 static bool
 gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -11302,7 +11503,7 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
                                   : GEX_WGPU_MAX_SAMPLERS;
    if (slot >= GEX_WGPU_MAX_SAMPLERS || !table->active[slot])
       return false;
-   const struct gex_wgpu_border_lowering *lower = &table->slots[slot];
+   const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
    /* The integer pass owns the instructions it *rewrote*, and marks them: it
     * applies the swizzle itself, so doing it again here would apply it twice.
     *
@@ -11315,7 +11516,7 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
     * whole integer half on the two multisample targets. */
    if (instr->pass_flags & GEX_WGPU_TEX_PASS_LOWERED)
       return false;
-   /* The nearest-border pass owns ordinary 2D float sampling; its guard is
+   /* The sample swizzle pass owns ordinary 2D float sampling; its guard is
     * repeated here rather than shared because it is the definition of what
     * this pass must not touch, and a divergence would double-swizzle. */
    if ((tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
@@ -11362,11 +11563,11 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
     * it, so the shader compile hung, the GL device stopped answering, and the
     * guest sat in its ioctl until the runtime gave up thirty seconds later.
     *
-    * The sibling pass above (nearest-border) already does it this way for the
+    * The sample swizzle pass above already does it this way for the
     * same reason. The tg4 path a few lines up may keep nir_def_replace: its
     * replacement is an immediate and never reads tex->def.
     *
-    * Reached only by the cases the nearest-border pass excludes -- texelFetch
+    * Reached only by the cases the sample swizzle pass excludes -- texelFetch
     * most of all -- which is why an R8 texture read with texelFetch wedged
     * while ordinary sampling of the same texture was fine. */
    nir_def_rewrite_uses_after(&tex->def,
@@ -11412,11 +11613,9 @@ gex_wgpu_lower_mirror_clamp_instr(nir_builder *b, nir_instr *instr, void *data)
    struct gex_wgpu_texture_lowering *table = data;
    if (slot >= GEX_WGPU_MAX_SAMPLERS || !table->active[slot])
       return false;
-   const struct gex_wgpu_border_lowering *lower = &table->slots[slot];
-   if (!lower->mirror_s && !lower->mirror_t && !lower->mirror_r)
-      return false;
+   const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
    const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   if (coord_src < 0)
+   if (coord_src < 0 || gex_wgpu_is_border_query(tex, lower))
       return false;
    nir_def *coord = tex->src[coord_src].src.ssa;
    const unsigned components = coord->num_components;
@@ -11424,8 +11623,9 @@ gex_wgpu_lower_mirror_clamp_instr(nir_builder *b, nir_instr *instr, void *data)
     * last component of an array sample is left alone. */
    const unsigned wrapped = tex->is_array && components > 1
       ? components - 1 : components;
-   const bool mirror[3] = {lower->mirror_s, lower->mirror_t,
-                           lower->mirror_r};
+   bool mirror[3];
+   for (unsigned i = 0; i < 3; ++i)
+      mirror[i] = lower->wrap[i] == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
    bool any = false;
    for (unsigned i = 0; i < wrapped && i < 3; ++i)
       any |= mirror[i];
@@ -11451,9 +11651,7 @@ gex_wgpu_lower_mirror_clamp_instr(nir_builder *b, nir_instr *instr, void *data)
  * else fails the whole lowering, so `textureGrad`/`textureGradOffset` on a
  * usampler/isampler took eight KHR-GL33.texture_swizzle smoke cases with it.
  * An integer texture is never filtered, so the gradient only ever chooses a
- * mip level -- exactly what nir_lower_tex's txd lowering computes. This first
- * pass selects integers only; state-dependent color border lookups resolve
- * their gradients later. */
+ * mip level -- exactly what nir_lower_tex's txd lowering computes. */
 static bool
 gex_wgpu_lower_integer_txd(const nir_tex_instr *tex, const void *data)
 {
@@ -11462,138 +11660,9 @@ gex_wgpu_lower_integer_txd(const nir_tex_instr *tex, const void *data)
    return base == nir_type_uint || base == nir_type_int;
 }
 
-static bool
-gex_wgpu_mip_border_tex(const nir_tex_instr *tex, const void *data)
-{
-   if (tex->is_shadow || tex->dest_type != nir_type_float32 ||
-       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && tex->sampler_dim != GLSL_SAMPLER_DIM_3D))
-      return false;
-   const int source = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   if (source < 0)
-      return false;
-   const nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[source].src));
-   const struct gex_wgpu_texture_lowering *table = data;
-   if (!var || var->data.driver_location >= GEX_WGPU_MAX_SAMPLERS ||
-       !table->active[var->data.driver_location])
-      return false;
-   const struct gex_wgpu_border_lowering *lower = &table->slots[var->data.driver_location];
-   return (lower->s || lower->t || lower->r) && lower->integer_mip_filter != PIPE_TEX_MIPFILTER_NONE;
-}
-
-static unsigned
-gex_wgpu_border_anisotropy(const nir_tex_instr *tex,
-                           const struct gex_wgpu_texture_lowering *table)
-{
-   const int src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   const nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(tex->src[src].src));
-   return table->slots[var->data.driver_location].max_anisotropy;
-}
-
-static bool
-gex_wgpu_aniso_border_tex(const nir_instr *instr, const void *data)
-{
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   const nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_txd || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
-       tex->is_array || tex->coord_components != 2 || tex->def.num_components != 4 ||
-       nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0 ||
-       !gex_wgpu_mip_border_tex(tex, data))
-      return false;
-
-   return gex_wgpu_border_anisotropy(tex, data) > 1;
-}
-
-/* Feed each tap to the ordinary per-mip border filter. Sampling with a
- * hardware sampler here would clamp the footprint to edge, and plain
- * depth views can have only a nearest sampler bound. */
-static nir_def *
-gex_wgpu_border_tap(nir_builder *b, nir_tex_instr *tex, nir_def *uv, nir_def *lod)
-{
-   nir_tex_instr *tap = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
-   nir_builder_instr_insert(b, &tap->instr);
-   nir_tex_instr_remove_src(tap, nir_tex_instr_src_index(tap, nir_tex_src_ddx));
-   nir_tex_instr_remove_src(tap, nir_tex_instr_src_index(tap, nir_tex_src_ddy));
-   tap->op = nir_texop_txl;
-   nir_tex_instr_add_src(tap, nir_tex_src_lod, lod);
-   nir_src_rewrite(&tap->src[nir_tex_instr_src_index(tap, nir_tex_src_coord)].src, uv);
-   return &tap->def;
-}
-
-/* Keep squared lengths finite for extreme gradients. Even the largest
- * texture reaches its final mip far below this limit. */
-static nir_def *
-gex_wgpu_gradient_length(nir_builder *b, nir_def *size, nir_def *gradient)
-{
-   nir_def *v = nir_fmin(b, nir_fabs(b, nir_fmul(b, size, gradient)),
-                         nir_imm_float(b, 0x1p63f));
-   return nir_fsqrt(b, nir_fdot(b, v, v));
-}
-
-/* Grow the kernel by symmetric pairs. The two new outer taps start at
- * zero weight, so crossing an integer aspect ratio cannot add a stripe.
- * Odd limits keep a center tap. A square footprint needs just one tap. */
-static nir_def *
-gex_wgpu_border_tap_count(nir_builder *b, nir_def *ratio, unsigned limit)
-{
-   nir_def *unused = nir_fsub(b, nir_imm_float(b, limit), ratio);
-   nir_def *pairs = nir_f2u32(b, nir_fmul_imm(b, unused, 0.5f));
-   nir_def *n = nir_isub(b, nir_imm_int(b, limit), nir_imul_imm(b, pairs, 2));
-   n = nir_bcsel(b, nir_fge(b, nir_imm_float(b, 1), ratio), nir_imm_int(b, 1), n);
-   return nir_umin(b, nir_umax(b, n, nir_imm_int(b, 1)), nir_imm_int(b, limit));
-}
-
-/* Use the longer derivative for the axis of the footprint. A tap spans
- * the shorter dimension, at least one texel and at least the major length
- * divided by the sampler limit. As the axes approach equal length the
- * outer tap centers converge to the original coordinate. */
-static nir_def *
-gex_wgpu_aniso_border(nir_builder *b, nir_instr *instr, void *data)
-{
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   const unsigned limit = gex_wgpu_border_anisotropy(tex, data);
-   nir_def *size = nir_i2f32(b, nir_get_texture_size(b, tex));
-   nir_def *uv = nir_get_tex_src(tex, nir_tex_src_coord);
-   nir_def *dx = nir_get_tex_src(tex, nir_tex_src_ddx);
-   nir_def *dy = nir_get_tex_src(tex, nir_tex_src_ddy);
-   nir_def *lx = gex_wgpu_gradient_length(b, size, dx);
-   nir_def *ly = gex_wgpu_gradient_length(b, size, dy);
-   nir_def *one = nir_imm_float(b, 1);
-   nir_def *major = nir_fmax(b, one, nir_fmax(b, lx, ly));
-   nir_def *minor = nir_fmax(b, one, nir_fmin(b, lx, ly));
-   nir_def *ratio = nir_fmin(b, nir_fdiv(b, major, minor), nir_imm_float(b, limit));
-   nir_def *lod = nir_flog2(b, nir_fdiv(b, major, ratio));
-   nir_def *taps = gex_wgpu_border_tap_count(b, ratio, limit);
-   nir_def *center = nir_fmul_imm(b, nir_u2f32(b, nir_iadd_imm(b, taps, -1)), 0.5f);
-   nir_def *radius = nir_fmul_imm(b, nir_fsub(b, ratio, one), 0.5f);
-   nir_def *axis = nir_bcsel(b, nir_fge(b, lx, ly), dx, dy);
-   nir_def *delta = nir_fdiv(b, axis, ratio);
-
-   nir_variable *i = nir_local_variable_create(b->impl, glsl_uint_type(), "border_index");
-   nir_variable *sum = nir_local_variable_create(b->impl, glsl_vec4_type(), "border_sum");
-   nir_store_var(b, i, nir_imm_int(b, 0), 1);
-   nir_store_var(b, sum, nir_imm_vec4(b, 0, 0, 0, 0), 0xf);
-   nir_push_loop(b);
-   nir_def *index = nir_load_var(b, i);
-   nir_push_if(b, nir_uge(b, index, taps));
-   nir_jump(b, nir_jump_break);
-   nir_pop_if(b, NULL);
-   nir_def *d = nir_fsub(b, nir_u2f32(b, index), center);
-   nir_def *offset = nir_fclamp(b, d, nir_fneg(b, radius), radius);
-   nir_def *p = nir_fadd(b, uv, nir_fmul(b, offset, delta));
-   nir_def *color = gex_wgpu_border_tap(b, tex, p, lod);
-   nir_def *weight = nir_fsat(b, nir_fsub(b, nir_fadd(b, one, radius), nir_fabs(b, d)));
-   nir_def *weighted = nir_fmul(b, color, nir_fdiv(b, weight, ratio));
-   nir_store_var(b, sum, nir_fadd(b, nir_load_var(b, sum), weighted), 0xf);
-   nir_store_var(b, i, nir_iadd_imm(b, index, 1), 1);
-   nir_pop_loop(b, NULL);
-   return nir_load_var(b, sum);
-}
-
 /* Resolve implicit derivatives before cube directions become face UVs.
  * Mesa's lower_txd computes LOD in the original sampler's coordinate space,
- * including the cube projection. A bias scales the gradients by exp2(bias).
- * With a lowering table, resolve color border lookups for per-mip filtering. */
+ * including the cube projection. A bias scales the gradients by exp2(bias). */
 static bool
 gex_wgpu_sample_gradients(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -11601,8 +11670,7 @@ gex_wgpu_sample_gradients(nir_builder *b, nir_instr *instr, void *data)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    const nir_alu_type base = nir_alu_type_get_base_type(tex->dest_type);
-   if ((data ? !gex_wgpu_mip_border_tex(tex, data) :
-                (base != nir_type_uint && base != nir_type_int)) ||
+   if ((base != nir_type_uint && base != nir_type_int) ||
        (tex->op != nir_texop_tex && tex->op != nir_texop_txb))
       return false;
    const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -11615,7 +11683,15 @@ gex_wgpu_sample_gradients(nir_builder *b, nir_instr *instr, void *data)
    nir_def *dx = nir_ddx(b, coord), *dy = nir_ddy(b, coord);
    const int bias_src = nir_tex_instr_src_index(tex, nir_tex_src_bias);
    if (bias_src >= 0) {
-      nir_def *scale = nir_fexp2(b, tex->src[bias_src].src.ssa);
+      nir_def *bias = tex->src[bias_src].src.ssa;
+      const struct gex_wgpu_slot_lowering *lower =
+         gex_wgpu_lookup_slot(tex, data);
+      /* The border lowering finds no bias of the shader any more and adds the
+       * sampler's alone, so take just that out of the limited sum. */
+      if (lower && gex_wgpu_reaches_border(tex, lower))
+         bias = nir_fadd_imm(b, gex_wgpu_border_bias(b, tex, lower),
+                             -gex_wgpu_limit_bias(lower->lod_bias));
+      nir_def *scale = nir_fexp2(b, bias);
       dx = nir_fmul(b, dx, scale);
       dy = nir_fmul(b, dy, scale);
       nir_tex_instr_remove_src(tex, bias_src);
@@ -12135,6 +12211,35 @@ gex_wgpu_integer_wrap_supported(unsigned wrap)
           wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
 }
 
+static unsigned
+gex_wgpu_wrapped_axes(enum pipe_texture_target target)
+{
+   switch (target) {
+   case PIPE_TEXTURE_1D:
+   case PIPE_TEXTURE_1D_ARRAY:
+      return 1;
+   case PIPE_TEXTURE_3D:
+      return 3;
+   default:
+      return 2;
+   }
+}
+
+/* A lookup with a border wraps every axis itself, so it takes any mode. */
+static bool
+gex_wgpu_integer_wraps_supported(const struct pipe_sampler_state *state,
+                                 enum pipe_texture_target target)
+{
+   const unsigned wraps[3] = {state->wrap_s, state->wrap_t, state->wrap_r};
+   const unsigned axes = gex_wgpu_wrapped_axes(target);
+   for (unsigned axis = 0; axis < axes; ++axis)
+      if (wraps[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         return true;
+   return gex_wgpu_integer_wrap_supported(state->wrap_s) &&
+          gex_wgpu_integer_wrap_supported(state->wrap_t) &&
+          gex_wgpu_integer_wrap_supported(state->wrap_r);
+}
+
 static bool
 gex_wgpu_integer_target_supported(enum pipe_texture_target target)
 {
@@ -12158,13 +12263,9 @@ gex_wgpu_integer_sampler_supported(const struct pipe_sampler_state *state,
    if (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
        state->min_mip_filter != PIPE_TEX_MIPFILTER_NEAREST)
       return false;
-   if (!gex_wgpu_integer_wrap_supported(state->wrap_s) ||
-       !gex_wgpu_integer_wrap_supported(state->wrap_t) ||
-       !gex_wgpu_integer_wrap_supported(state->wrap_r))
+   const bool uses_border = gex_wgpu_sampler_has_border(state);
+   if (!gex_wgpu_integer_wraps_supported(state, view->target))
       return false;
-   const bool uses_border = state->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-                            state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-                            state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
    /* Mesa st_atom_sampler.c skips setting border_color_is_integer whenever
     * IsBorderColorNonZero is false (GL default {0,0,0,0} or explicit zero).
     * All-zero bits are identical for integer and float borders. */
@@ -12185,7 +12286,15 @@ gex_wgpu_init_default_texture_slot(struct gex_wgpu_texture_lowering *table,
                                    const struct pipe_sampler_view *view)
 {
    table->active[slot] = true;
-   table->slots[slot] = (struct gex_wgpu_border_lowering){0};
+   /* What gex_wgpu_default_sampler sets, for a lookup that is lowered. */
+   table->slots[slot] = (struct gex_wgpu_slot_lowering) {
+      .wrap = {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               PIPE_TEX_WRAP_CLAMP_TO_EDGE},
+      .mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+      .compare_func = PIPE_FUNC_LEQUAL,
+      .unorm_depth = view && gex_wgpu_samples_unorm_depth(view),
+      .max_lod = PIPE_MAX_TEXTURE_LEVELS,
+   };
    for (unsigned channel = 0; channel < 4; ++channel)
       table->slots[slot].swizzle[channel] =
          gex_wgpu_effective_view_swizzle(view, channel);
@@ -12200,6 +12309,20 @@ gex_wgpu_report_texture_lowering_refused(const char *why)
    said = true;
    log_wrn("texture lowering refused (%s)\n",
            why ? why : "unknown");
+}
+
+static bool
+gex_wgpu_add_shadow_slot(UNUSED nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   uint32_t *slots = data;
+   const int source = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (!tex->is_shadow || source < 0)
+      return false;
+   const nir_variable *var =
+      nir_deref_instr_get_variable(nir_src_as_deref(tex->src[source].src));
+   if (var && var->data.driver_location < GEX_WGPU_MAX_SAMPLERS)
+      *slots |= 1u << var->data.driver_location;
+   return false;
 }
 
 static bool
@@ -12225,13 +12348,9 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       .lower_tg4_offsets = true,
    };
    bool progress = false;
-   /* Integer sampling becomes texelFetch, which has no projector operand.
-    * Divide first so implicit gradients describe the projected coordinates;
-    * explicit gradients already describe that space in GLSL. */
-   NIR_PASS(progress, nir, nir_lower_tex, &projector_options);
-   NIR_PASS(progress, nir, nir_shader_instructions_pass,
-            gex_wgpu_sample_gradients, nir_metadata_control_flow, NULL);
-   NIR_PASS(progress, nir, nir_lower_tex, &rect_options);
+   uint32_t shadow_slots = 0;
+   nir_shader_tex_pass(nir, gex_wgpu_add_shadow_slot, nir_metadata_all,
+                       &shadow_slots);
    bool has_integer_cube = false;
    for (unsigned i = 0; i < texture_count; ++i) {
       const unsigned slot = texture_slots[i];
@@ -12250,7 +12369,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       }
       const struct pipe_sampler_state *state = &samplers[slot]->state;
       const bool integer_sampled =
-         integer_sampled_slots & (1u << slot);
+         integer_sampled_slots & ~shadow_slots & (1u << slot);
       has_integer_cube |= integer_sampled &&
          (view->target == PIPE_TEXTURE_CUBE ||
           view->target == PIPE_TEXTURE_CUBE_ARRAY);
@@ -12260,17 +12379,15 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
          return false;
       }
       table.active[slot] = true;
-      table.slots[slot] = (struct gex_wgpu_border_lowering) {
-         .s = state->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER,
-         .t = state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER,
-         .r = state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER &&
-              view->target == PIPE_TEXTURE_3D,
-         .mirror_s = state->wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE,
-         .mirror_t = state->wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE,
-         .mirror_r = state->wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE,
-         .linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR,
-         .comparison = state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE,
+      table.slots[slot] = (struct gex_wgpu_slot_lowering) {
+         .wrap = {state->wrap_s, state->wrap_t, state->wrap_r},
+         .min_linear = state->min_img_filter == PIPE_TEX_FILTER_LINEAR,
+         .mag_linear = state->mag_img_filter == PIPE_TEX_FILTER_LINEAR,
+         .mip_filter = state->min_mip_filter,
          .compare_func = state->compare_func,
+         .max_anisotropy = gex_wgpu_sampler_anisotropy(state),
+         .unnormalized = state->unnormalized_coords,
+         .unorm_depth = gex_wgpu_samples_unorm_depth(view),
          .integer_sampled = integer_sampled,
          .integer_array = view->target == PIPE_TEXTURE_1D_ARRAY ||
                           view->target == PIPE_TEXTURE_2D_ARRAY ||
@@ -12281,20 +12398,10 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
          .integer_3d = view->target == PIPE_TEXTURE_3D,
          .integer_cube = view->target == PIPE_TEXTURE_CUBE ||
                          view->target == PIPE_TEXTURE_CUBE_ARRAY,
-         .integer_wrap_s = state->wrap_s,
-         .integer_wrap_t = state->wrap_t,
-         .integer_wrap_r = state->wrap_r,
-         .integer_mip_filter = state->min_mip_filter,
-         .max_anisotropy = gex_wgpu_sampler_anisotropy(state),
          .lod_bias = state->lod_bias,
-         .integer_min_lod = state->min_lod,
-         .integer_max_lod = state->max_lod,
-         .integer_border = {state->border_color.ui[0],
-                            state->border_color.ui[1],
-                            state->border_color.ui[2],
-                            state->border_color.ui[3]},
-         .color = {state->border_color.f[0], state->border_color.f[1],
-                   state->border_color.f[2], state->border_color.f[3]},
+         .min_lod = state->min_lod,
+         .max_lod = state->max_lod,
+         .border = state->border_color,
          .swizzle = {
             gex_wgpu_effective_view_swizzle(view, 0),
             gex_wgpu_effective_view_swizzle(view, 1),
@@ -12303,6 +12410,13 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
          },
       };
    }
+   /* Integer sampling becomes texelFetch, which has no projector operand.
+    * Divide first so implicit gradients describe the projected coordinates;
+    * explicit gradients already describe that space in GLSL. */
+   NIR_PASS(progress, nir, nir_lower_tex, &projector_options);
+   NIR_PASS(progress, nir, nir_shader_instructions_pass,
+            gex_wgpu_sample_gradients, nir_metadata_control_flow, &table);
+   NIR_PASS(progress, nir, nir_lower_tex, &rect_options);
    progress |= has_integer_cube &&
       dxil_nir_lower_int_cubemaps(nir, true);
    /* Cleared before anything below marks one: GEX_WGPU_TEX_PASS_LOWERED is
@@ -12310,10 +12424,13 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
     * the application wrote, and a stale flag from an earlier pass would make
     * it skip a texel that still needs its swizzle. */
    nir_shader_clear_pass_flags(nir);
+   /* First, so that no pass below sees a lookup with a border. */
+   if (nir_shader_lower_instructions(nir, gex_wgpu_is_border_lookup,
+                                     gex_wgpu_lower_border_lookup, &table)) {
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      progress = true;
+   }
    /* Before the sample pass, whose ordinary input is what this produces. */
-   progress |= nir_shader_instructions_pass(
-      nir, gex_wgpu_lower_shadow_border_gather_instr,
-      nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_integer_gather_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
@@ -12321,27 +12438,16 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       nir, gex_wgpu_lower_integer_sample_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
+      nir, gex_wgpu_lower_border_query_instr,
+      nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
+   progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_sampler_lod_bias_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
-   /* State bias is already part of implicit/bias lookups. Explicit gradients
-    * bypass it. Resolve their LOD before filtering border texels per mip. */
-   NIR_PASS(progress, nir, nir_shader_instructions_pass,
-            gex_wgpu_sample_gradients, nir_metadata_control_flow, &table);
-   if (nir_shader_lower_instructions(nir, gex_wgpu_aniso_border_tex,
-                                     gex_wgpu_aniso_border, &table)) {
-      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
-      progress = true;
-   }
-   const nir_lower_tex_options border_options = {
-      .lower_txd_cb = gex_wgpu_mip_border_tex,
-      .lower_txd_data = &table,
-   };
-   NIR_PASS(progress, nir, nir_lower_tex, &border_options);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_mirror_clamp_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
-      nir, gex_wgpu_lower_nearest_border_instr,
+      nir, gex_wgpu_lower_sample_swizzle_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_view_swizzle_instr,
@@ -16679,7 +16785,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
                descriptors_valid = false;
             if (sampler_src >= 0 &&
                 (nir_alu_type_get_base_type(tex->dest_type) == nir_type_uint ||
-                 nir_alu_type_get_base_type(tex->dest_type) == nir_type_int))
+                 nir_alu_type_get_base_type(tex->dest_type) == nir_type_int ||
+                 gex_wgpu_compares_at_level(tex)))
                shader->integer_sampled_slots |= 1u << texture_slot;
          }
       }
@@ -18754,7 +18861,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          }
          if (view->target == PIPE_TEXTURE_RECT &&
              (sampler->state.min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
-              sampler->state.lod_bias != 0.0f ||
+              (sampler->state.lod_bias != 0.0f &&
+               !gex_wgpu_view_reaches_border(view, &sampler->state)) ||
               (sampler->state.wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
                sampler->state.wrap_s != PIPE_TEX_WRAP_CLAMP_TO_BORDER) ||
               (sampler->state.wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
@@ -18898,7 +19006,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
                     &cached->sampler_keys[slot], cached->sampler_present_mask,
-                    slot, ctx->samplers[slot], view) &&
+                    fs->integer_sampled_slots, slot, ctx->samplers[slot],
+                    view) &&
                  memcmp(cached->swizzles[slot], swizzle, sizeof(swizzle)) == 0;
       }
       if (match)
@@ -19145,7 +19254,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          continue;
       const struct pipe_sampler_view *view = ctx->sampler_views[slot];
       gex_wgpu_slot_sampler_key_store(&cached->sampler_keys[slot],
-                                      &cached->sampler_present_mask, slot,
+                                      &cached->sampler_present_mask,
+                                      fs->integer_sampled_slots, slot,
                                       ctx->samplers[slot], view);
       for (unsigned channel = 0; channel < 4; ++channel)
          cached->swizzles[slot][channel] =
@@ -21011,51 +21121,104 @@ gex_wgpu_ring_put(struct gex_wgpu_context *ctx, unsigned offset,
    return true;
 }
 
+static bool
+gex_wgpu_ring_create(struct gex_wgpu_context *ctx)
+{
+   if (ctx->constant_ring)
+      return true;
+   struct pipe_screen *screen = ctx->base.screen;
+   struct pipe_resource templ = {0};
+   templ.target = PIPE_BUFFER;
+   templ.format = PIPE_FORMAT_R8_UNORM;
+   templ.width0 = GEX_WGPU_CONSTANT_RING_BYTES;
+   templ.height0 = 1;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+   /* Both binds, because the ring backs a read-only storage binding as well
+    * as the uniform ones. */
+   templ.bind = PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
+   ctx->constant_ring = screen->resource_create(screen, &templ);
+   return ctx->constant_ring != NULL;
+}
+
+/* Notes what the constant slots name in the ring. An application sets a
+ * uniform once and draws with it for as long as it likes, so a slot can be
+ * older than everything else in there. */
+static void
+gex_wgpu_ring_hold_bound(struct gex_wgpu_context *ctx)
+{
+   ctx->constant_held_count = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->constant_held); ++i) {
+      const struct pipe_constant_buffer *slot =
+         &ctx->constant_buffers[i / GEX_WGPU_MAX_CONSTANT_BUFFERS]
+                               [i % GEX_WGPU_MAX_CONSTANT_BUFFERS];
+      if (slot->buffer != ctx->constant_ring)
+         continue;
+      unsigned at = ctx->constant_held_count++;
+      for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
+         ctx->constant_held[at] = ctx->constant_held[at - 1];
+      ctx->constant_held[at] = (struct gex_wgpu_ring_range){
+         slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
+   }
+}
+
+/* The first place from `offset` on where `bytes` fit between what is held.
+ * It can be past the ring's end. The 256-byte alignment is WebGPU's
+ * guaranteed minUniformBufferOffsetAlignment, which is also its
+ * storage-buffer one: a dynamic offset must be a multiple of it whichever
+ * binding type is used. */
+static unsigned
+gex_wgpu_ring_fit(const struct gex_wgpu_context *ctx, unsigned offset,
+                  unsigned bytes)
+{
+   offset = ALIGN_POT(offset, 256u);
+   for (unsigned i = 0; i < ctx->constant_held_count; ++i) {
+      const struct gex_wgpu_ring_range *held = &ctx->constant_held[i];
+      if (offset < held->end && held->begin < offset + bytes)
+         offset = ALIGN_POT(held->end, 256u);
+   }
+   return offset;
+}
+
+/* Copies `bytes` into the constant ring and returns the dynamic offset they
+ * landed at, or ~0u on failure. */
+static unsigned
+gex_wgpu_ring_stage(struct gex_wgpu_context *ctx, const void *data,
+                    unsigned bytes)
+{
+   if (bytes > GEX_WGPU_CONSTANT_RING_BYTES || !gex_wgpu_ring_create(ctx))
+      return ~0u;
+   unsigned offset = gex_wgpu_ring_fit(ctx, ctx->constant_ring_offset, bytes);
+   if (offset + bytes > GEX_WGPU_CONSTANT_RING_BYTES) {
+      /* Beginning again reuses bytes earlier draws may still be waiting to
+       * read, so everything recorded so far has to be on the queue before
+       * the write that overwrites them. */
+      gex_wgpu_submit_pending(ctx);
+      gex_wgpu_flush_constant_ring(ctx);
+      gex_wgpu_ring_hold_bound(ctx);
+      offset = gex_wgpu_ring_fit(ctx, 0, bytes);
+      if (offset + bytes > GEX_WGPU_CONSTANT_RING_BYTES)
+         return ~0u;
+   }
+   /* One upload is one run of bytes, so it must not span what was skipped. */
+   if (offset != ALIGN_POT(ctx->constant_ring_offset, 256u))
+      gex_wgpu_flush_constant_ring(ctx);
+   ctx->constant_ring_offset = offset + bytes;
+   return gex_wgpu_ring_put(ctx, offset, data, bytes) ? offset : ~0u;
+}
+
 /* Put a few words in the constant ring and return the dynamic offset they
  * landed at, or ~0u on failure.
  *
  * Same mechanism as set_constant_buffer's user-buffer path and for the same
  * reason: the *binding* has to be one stable buffer or every draw builds a
  * new bind group, so the values ride in the ring and only the dynamic offset
- * changes. ARB_shader_draw_parameters is the caller.
- *
- * The 256-byte alignment is WebGPU's guaranteed
- * minUniformBufferOffsetAlignment, which is also its storage-buffer one --
- * a dynamic offset must be a multiple of it whichever binding type is used. */
+ * changes. ARB_shader_draw_parameters is the caller. */
 static unsigned
 gex_wgpu_stage_ring_words(struct gex_wgpu_context *ctx, const uint32_t *words,
                           unsigned count)
 {
-   struct pipe_context *pipe = &ctx->base;
-   const unsigned bytes = count * 4;
-   if (bytes > GEX_WGPU_CONSTANT_RING_BYTES)
-      return ~0u;
-   if (!ctx->constant_ring) {
-      struct pipe_resource templ = {0};
-      templ.target = PIPE_BUFFER;
-      templ.format = PIPE_FORMAT_R8_UNORM;
-      templ.width0 = GEX_WGPU_CONSTANT_RING_BYTES;
-      templ.height0 = 1;
-      templ.depth0 = 1;
-      templ.array_size = 1;
-      /* Both binds, because the ring now backs a read-only storage binding
-       * as well as the uniform ones. */
-      templ.bind = PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
-      ctx->constant_ring = pipe->screen->resource_create(pipe->screen, &templ);
-      if (!ctx->constant_ring)
-         return ~0u;
-   }
-   unsigned offset = ALIGN_POT(ctx->constant_ring_offset, 256u);
-   if (offset + bytes > GEX_WGPU_CONSTANT_RING_BYTES) {
-      /* Wrapping reuses bytes earlier draws may still be reading. */
-      gex_wgpu_submit_pending(ctx);
-      gex_wgpu_flush_constant_ring(ctx);
-      offset = 0;
-   }
-   ctx->constant_ring_offset = offset + bytes;
-   if (!gex_wgpu_ring_put(ctx, offset, words, bytes))
-      return ~0u;
-   return offset;
+   return gex_wgpu_ring_stage(ctx, words, count * 4);
 }
 
 #define GEX_WGPU_SHARED_BATCH_BIT (1u << 31)
@@ -21350,40 +21513,11 @@ gex_wgpu_set_constant_buffer(struct pipe_context *pipe,
        * It also makes the binding *stable*, which is what lets anything
        * downstream cache on it: a new buffer every draw is a new bind group
        * every draw. */
-      if (buffer->buffer_size > GEX_WGPU_CONSTANT_RING_BYTES) {
-         gex_fail(ctx);
-         return;
-      }
-      if (!ctx->constant_ring) {
-         struct pipe_resource templ = {0};
-         templ.target = PIPE_BUFFER;
-         templ.format = PIPE_FORMAT_R8_UNORM;
-         templ.width0 = GEX_WGPU_CONSTANT_RING_BYTES;
-         templ.height0 = 1;
-         templ.depth0 = 1;
-         templ.array_size = 1;
-         templ.bind = PIPE_BIND_CONSTANT_BUFFER;
-         ctx->constant_ring = pipe->screen->resource_create(pipe->screen,
-                                                            &templ);
-         if (!ctx->constant_ring) {
-            gex_fail(ctx);
-            return;
-         }
-      }
-      /* WebGPU's guaranteed minUniformBufferOffsetAlignment, which is what a
-       * dynamic offset has to be a multiple of. */
-      unsigned offset = ALIGN_POT(ctx->constant_ring_offset, 256u);
-      if (offset + buffer->buffer_size > GEX_WGPU_CONSTANT_RING_BYTES) {
-         /* Wrapping reuses bytes earlier draws may still be waiting to read,
-          * so everything recorded so far has to be on the queue before the
-          * write that overwrites them. */
-         gex_wgpu_submit_pending(ctx);
-         gex_wgpu_flush_constant_ring(ctx);
-         offset = 0;
-      }
-      ctx->constant_ring_offset = offset + buffer->buffer_size;
-      if (!gex_wgpu_ring_put(ctx, offset, buffer->user_buffer,
-                             buffer->buffer_size)) {
+      /* What the slot named is replaced, so the ring need not keep it. */
+      util_copy_constant_buffer(&ctx->constant_buffers[shader][index], NULL);
+      const unsigned offset = gex_wgpu_ring_stage(ctx, buffer->user_buffer,
+                                                  buffer->buffer_size);
+      if (offset == ~0u) {
          gex_fail(ctx);
          return;
       }
@@ -25178,14 +25312,39 @@ gex_wgpu_sampler_refused(const struct pipe_sampler_state *state,
    return NULL;
 }
 
+/* Sampler states that only the lowering of border lookups can serve. The LOD
+ * settings are valid in GL, but a WebGPU sampler takes no such range, and the
+ * lookups that keep one take no such bias. The filters are fine without a
+ * border; there the default sampler has served them so far, and still does. */
+static bool
+gex_wgpu_needs_border_lowering(const struct pipe_sampler_state *state)
+{
+   if (state->min_lod < 0.0f || state->max_lod < state->min_lod ||
+       state->lod_bias < -15.0f || state->lod_bias > 15.0f)
+      return true;
+   if (!gex_wgpu_sampler_has_border(state))
+      return false;
+   return state->min_img_filter != state->mag_img_filter ||
+          (state->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR &&
+           (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE ||
+            state->border_color_is_integer));
+}
+
 static void *
 gex_wgpu_create_sampler_state(struct pipe_context *pipe,
-                              const struct pipe_sampler_state *state)
+                              const struct pipe_sampler_state *requested)
 {
    GEX_ENTRY_TIMER();
-   const bool border = state->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-                       state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
-                       state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   const bool border_only = gex_wgpu_needs_border_lowering(requested);
+   if (border_only && !gex_wgpu_sampler_has_border(requested))
+      return gex_wgpu_sampler_refused(requested, "lod range or lod bias");
+   /* Mesa raises a negative GL_TEXTURE_MIN_LOD to zero and passes the maximum
+    * as it is. A level below zero reads the base level and magnifies, like
+    * zero, so the range may end there; WebGPU takes no other. */
+   struct pipe_sampler_state ranged = *requested;
+   ranged.min_lod = MAX2(ranged.min_lod, 0.0f);
+   ranged.max_lod = MAX2(ranged.max_lod, ranged.min_lod);
+   const struct pipe_sampler_state *state = &ranged;
    const bool comparison =
       state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
    if ((state->min_img_filter != PIPE_TEX_FILTER_NEAREST &&
@@ -25226,30 +25385,19 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
        (state->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
         state->min_mip_filter != PIPE_TEX_MIPFILTER_NEAREST &&
         state->min_mip_filter != PIPE_TEX_MIPFILTER_LINEAR) ||
-       state->min_lod < 0.0f || state->max_lod < state->min_lod ||
-       !isfinite(state->lod_bias) || state->lod_bias < -15.0f ||
-       state->lod_bias > 15.0f)
-      return gex_wgpu_sampler_refused(state, "filter, wrap or lod range");
+       !isfinite(state->lod_bias))
+      return gex_wgpu_sampler_refused(state, "filter, wrap or lod bias");
    if (state->compare_mode != PIPE_TEX_COMPARE_NONE && !comparison)
       return gex_wgpu_sampler_refused(state, "compare mode");
    if (comparison && (state->compare_func < PIPE_FUNC_NEVER ||
                       state->compare_func > PIPE_FUNC_ALWAYS))
       return gex_wgpu_sampler_refused(state, "compare function");
-   /* Border filtering needs matching spatial filters. Color lookups can
-    * interpolate mip footprints in software; comparison and integer samplers
-    * retain their previous mip-filter restrictions. */
-   if (border && (state->min_img_filter != state->mag_img_filter ||
-                  (state->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR &&
-                   (comparison || state->border_color_is_integer)) ||
-                  (!state->border_color_is_integer &&
-                   (!isfinite(state->border_color.f[0]) ||
-                    !isfinite(state->border_color.f[1]) ||
-                    !isfinite(state->border_color.f[2]) ||
-                    !isfinite(state->border_color.f[3])))))
-      return gex_wgpu_sampler_refused(state,
-                                      "clamp-to-border with mismatched "
-                                      "filters, unsupported comparison/integer mip filtering or a "
-                                      "non-finite border colour");
+   if (gex_wgpu_sampler_has_border(state) && !state->border_color_is_integer &&
+       (!isfinite(state->border_color.f[0]) ||
+        !isfinite(state->border_color.f[1]) ||
+        !isfinite(state->border_color.f[2]) ||
+        !isfinite(state->border_color.f[3])))
+      return gex_wgpu_sampler_refused(state, "a non-finite border colour");
    struct pipe_sampler_state supported = {0};
    supported.wrap_s = state->wrap_s;
    supported.wrap_t = state->wrap_t;
@@ -25387,7 +25535,35 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    sampler->flipped_comparison =
       wgpuDeviceCreateSampler(gex_screen(pipe->screen)->device, &desc);
    sampler->state = *state;
+   sampler->border_only = border_only;
    return sampler;
+}
+
+/* Fill the samplers a stage draws with from the ones that are bound. Called
+ * when either side of the pair changes. */
+static void
+gex_wgpu_resolve_samplers(struct gex_wgpu_context *ctx,
+                          mesa_shader_stage shader, unsigned start_slot,
+                          unsigned count)
+{
+   const int stage = gex_wgpu_compute_stage_index(shader);
+   struct gex_wgpu_sampler **samplers = stage >= 0
+      ? ctx->stage_samplers[stage]
+      : shader == MESA_SHADER_VERTEX ? ctx->vertex_samplers
+      : shader == MESA_SHADER_COMPUTE ? ctx->compute_samplers : ctx->samplers;
+   struct pipe_sampler_view **views = stage >= 0
+      ? ctx->stage_sampler_views[stage]
+      : shader == MESA_SHADER_VERTEX ? ctx->vertex_sampler_views
+      : shader == MESA_SHADER_COMPUTE ? ctx->compute_sampler_views
+                                      : ctx->sampler_views;
+   for (unsigned slot = start_slot; slot < start_slot + count; ++slot) {
+      struct gex_wgpu_sampler *bound = ctx->bound_samplers[shader][slot];
+      const bool served = bound &&
+         (!bound->border_only ||
+          (views[slot] &&
+           gex_wgpu_view_reaches_border(views[slot], &bound->state)));
+      samplers[slot] = served ? bound : NULL;
+   }
 }
 
 static void
@@ -25419,18 +25595,14 @@ gex_wgpu_bind_sampler_states(struct pipe_context *pipe,
       }
       return;
    }
-   struct gex_wgpu_sampler **slots = compute_stage >= 0
-      ? ctx->stage_samplers[compute_stage]
-      : shader == MESA_SHADER_VERTEX
-      ? ctx->vertex_samplers
-      : shader == MESA_SHADER_COMPUTE ? ctx->compute_samplers
-                                      : ctx->samplers;
+   struct gex_wgpu_sampler **slots = ctx->bound_samplers[shader];
 
    /* A null array means "unbind this range", which is how Gallium spells it. */
    for (unsigned i = 0; i < num_samplers; ++i)
       slots[start_slot + i] = samplers ? samplers[i] : NULL;
    if (!num_samplers && !samplers)
       slots[start_slot] = NULL;
+   gex_wgpu_resolve_samplers(ctx, shader, start_slot, MAX2(num_samplers, 1));
 }
 
 static void
@@ -25495,6 +25667,8 @@ gex_wgpu_set_sampler_views(struct pipe_context *pipe,
       pipe_sampler_view_reference(&slots[start_slot + i], views[i]);
    for (unsigned i = 0; i < unbind_num_trailing_slots; ++i)
       pipe_sampler_view_reference(&slots[start_slot + num_views + i], NULL);
+   gex_wgpu_resolve_samplers(ctx, shader, start_slot,
+                             num_views + unbind_num_trailing_slots);
 }
 
 #ifndef __wasi__
@@ -28670,6 +28844,8 @@ gex_wgpu_collect_stage_textures(nir_shader *nir,
                *why = "a texture instruction with no slot";
                return false;
             }
+            if (gex_wgpu_compares_at_level(tex))
+               out->level_compared_slots |= 1u << slot;
             if (tex->is_shadow)
                shadow_slots |= 1u << slot;
             else if (nir_alu_type_get_base_type(tex->dest_type) ==
@@ -29014,7 +29190,7 @@ struct gex_wgpu_compute_variant {
    /* One packed image in slot zero leaves the same slots as none. */
    uint16_t dyn_packed;
    uint32_t sampler_present_mask;
-   struct pipe_sampler_state sampler_keys[GEX_WGPU_MAX_SAMPLERS];
+   struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
@@ -29325,6 +29501,10 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
                nir_src_as_deref(tex->src[at_src].src));
             if (!var)
                continue;
+            if (gex_wgpu_compares_at_level(tex) &&
+                var->data.driver_location < GEX_WGPU_MAX_SAMPLERS)
+               compute->integer_sampled_slots |=
+                  1u << var->data.driver_location;
             for (unsigned i = 0; i < compute->texture_count; ++i)
                if (compute->texture_slots[i] == var->data.driver_location)
                   compute->texture_sample_types[i] =
@@ -29856,7 +30036,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
                     &cached->sampler_keys[slot], cached->sampler_present_mask,
-                    slot, ctx->compute_samplers[slot], view) &&
+                    compute->integer_sampled_slots, slot,
+                    ctx->compute_samplers[slot], view) &&
                  memcmp(cached->swizzles[slot], swizzle,
                         sizeof(swizzle)) == 0 &&
                  cached->targets[slot] == (view ? view->target : 0xffu) &&
@@ -29969,7 +30150,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       const unsigned slot = compute->texture_slots[i];
       const struct pipe_sampler_view *view = ctx->compute_sampler_views[slot];
       gex_wgpu_slot_sampler_key_store(&cached->sampler_keys[slot],
-                                      &cached->sampler_present_mask, slot,
+                                      &cached->sampler_present_mask,
+                                      compute->integer_sampled_slots, slot,
                                       ctx->compute_samplers[slot], view);
       for (unsigned channel = 0; channel < 4; ++channel)
          cached->swizzles[slot][channel] =
@@ -34512,7 +34694,8 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
          };
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
-                    &v->sampler_keys[slot], v->sampler_present_mask, slot,
+                    &v->sampler_keys[slot], v->sampler_present_mask,
+                    vs->integer_sampled_slots, slot,
                     ctx->vertex_samplers[slot], view) &&
                  memcmp(v->swizzles[slot], swizzle, sizeof(swizzle)) == 0 &&
                  v->targets[slot] == (view ? view->target : 0xffu);
@@ -34750,7 +34933,8 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
          const struct pipe_sampler_view *view =
             ctx->vertex_sampler_views[slot];
          gex_wgpu_slot_sampler_key_store(&variant->sampler_keys[slot],
-                                         &variant->sampler_present_mask, slot,
+                                         &variant->sampler_present_mask,
+                                         vs->integer_sampled_slots, slot,
                                          ctx->vertex_samplers[slot], view);
          for (unsigned channel = 0; channel < 4; ++channel)
             variant->swizzles[slot][channel] =
@@ -34997,7 +35181,8 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
          };
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
-                    &v->sampler_keys[slot], v->sampler_present_mask, slot,
+                    &v->sampler_keys[slot], v->sampler_present_mask,
+                    vs->integer_sampled_slots, slot,
                     ctx->vertex_samplers[slot], view) &&
                  memcmp(v->swizzles[slot], swizzle, sizeof(swizzle)) == 0 &&
                  v->targets[slot] == (view ? view->target : 0xffu);
@@ -35269,7 +35454,8 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
          const struct pipe_sampler_view *view =
             ctx->vertex_sampler_views[slot];
          gex_wgpu_slot_sampler_key_store(&variant->sampler_keys[slot],
-                                         &variant->sampler_present_mask, slot,
+                                         &variant->sampler_present_mask,
+                                         vs->integer_sampled_slots, slot,
                                          ctx->vertex_samplers[slot], view);
          for (unsigned channel = 0; channel < 4; ++channel)
             variant->swizzles[slot][channel] =
@@ -36822,10 +37008,11 @@ gex_wgpu_gs_build_module(struct pipe_context *pipe, struct gex_wgpu_gs *gs,
  */
 static bool
 gex_wgpu_texture_keys_match(unsigned count, const uint8_t *slots,
+                            uint32_t lowered_slots,
                             struct gex_wgpu_sampler *const *samplers,
                             struct pipe_sampler_view *const *views,
                             uint32_t sampler_present_mask,
-                            const struct pipe_sampler_state *sampler_keys,
+                            const struct gex_wgpu_sampler_key *sampler_keys,
                             const uint8_t (*swizzles)[4],
                             const uint8_t *targets,
                             const uint8_t *first_level,
@@ -36841,8 +37028,8 @@ gex_wgpu_texture_keys_match(unsigned count, const uint8_t *slots,
          gex_wgpu_effective_view_swizzle(view, 3),
       };
       if (!gex_wgpu_slot_sampler_key_matches(
-             &sampler_keys[slot], sampler_present_mask, slot, samplers[slot],
-             view))
+             &sampler_keys[slot], sampler_present_mask, lowered_slots, slot,
+             samplers[slot], view))
          return false;
       if (memcmp(swizzles[slot], swizzle, sizeof(swizzle)) != 0 ||
           targets[slot] != (view ? (uint8_t)view->target : 0xffu) ||
@@ -36856,10 +37043,11 @@ gex_wgpu_texture_keys_match(unsigned count, const uint8_t *slots,
 
 static void
 gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
+                           uint32_t lowered_slots,
                            struct gex_wgpu_sampler *const *samplers,
                            struct pipe_sampler_view *const *views,
                            uint32_t *sampler_present_mask,
-                           struct pipe_sampler_state *sampler_keys,
+                           struct gex_wgpu_sampler_key *sampler_keys,
                            uint8_t (*swizzles)[4], uint8_t *targets,
                            uint8_t *first_level, uint8_t *last_level)
 {
@@ -36867,8 +37055,8 @@ gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
       const unsigned slot = slots[i];
       const struct pipe_sampler_view *view = views[slot];
       gex_wgpu_slot_sampler_key_store(&sampler_keys[slot],
-                                      sampler_present_mask, slot,
-                                      samplers[slot], view);
+                                      sampler_present_mask, lowered_slots,
+                                      slot, samplers[slot], view);
       for (unsigned channel = 0; channel < 4; ++channel)
          swizzles[slot][channel] =
             gex_wgpu_effective_view_swizzle(view, channel);
@@ -36909,7 +37097,8 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
       if (memcmp(cached->buftex_words, want_buftex, sizeof(want_buftex)) != 0)
          continue;
       if (gex_wgpu_texture_keys_match(
-             gs->textures.count, gs->textures.slots, samplers, views,
+             gs->textures.count, gs->textures.slots,
+             gs->integer_sampled_slots, samplers, views,
              cached->sampler_present_mask, cached->sampler_keys,
              cached->swizzles, cached->targets, cached->first_level,
              cached->last_level))
@@ -36957,6 +37146,7 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
       return NULL;
    }
    gex_wgpu_texture_keys_fill(gs->textures.count, gs->textures.slots,
+                              gs->integer_sampled_slots,
                               samplers, views, &cached->sampler_present_mask,
                               cached->sampler_keys, cached->swizzles,
                               cached->targets, cached->first_level,
@@ -37587,7 +37777,8 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
           v->texture_specialized == key_textures &&
           (!key_textures ||
            gex_wgpu_texture_keys_match(
-              tes->textures.count, tes->textures.slots, samplers, views,
+              tes->textures.count, tes->textures.slots,
+              tes->integer_sampled_slots, samplers, views,
               v->sampler_present_mask, v->sampler_keys, v->swizzles,
               v->targets, v->first_level, v->last_level)))
          return v;
@@ -37639,6 +37830,7 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
    memcpy(variant->buftex_words, want_buftex, sizeof(variant->buftex_words));
    if (key_textures)
       gex_wgpu_texture_keys_fill(tes->textures.count, tes->textures.slots,
+                                 tes->integer_sampled_slots,
                                  samplers, views,
                                  &variant->sampler_present_mask,
                                  variant->sampler_keys, variant->swizzles,
@@ -37758,6 +37950,7 @@ gex_wgpu_create_tcs_state(struct pipe_context *pipe,
       /* Derived rather than collected, exactly as the geometry stage does it:
        * the sample type already says which slots are integer, and
        * gex_wgpu_lower_texture_variant wants a mask. */
+      tcs->integer_sampled_slots = tcs->textures.level_compared_slots;
       for (unsigned i = 0; i < tcs->textures.count; ++i)
          if (tcs->textures.sample_types[i] == WGPUTextureSampleType_Uint ||
              tcs->textures.sample_types[i] == WGPUTextureSampleType_Sint)
@@ -37912,7 +38105,8 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
       if (memcmp(cached->buftex_words, want_buftex, sizeof(want_buftex)) != 0)
          continue;
       if (gex_wgpu_texture_keys_match(
-             tcs->textures.count, tcs->textures.slots, samplers, views,
+             tcs->textures.count, tcs->textures.slots,
+             tcs->integer_sampled_slots, samplers, views,
              cached->sampler_present_mask, cached->sampler_keys,
              cached->swizzles, cached->targets, cached->first_level,
              cached->last_level))
@@ -37954,6 +38148,7 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
       return NULL;
    }
    gex_wgpu_texture_keys_fill(tcs->textures.count, tcs->textures.slots,
+                              tcs->integer_sampled_slots,
                               samplers, views, &cached->sampler_present_mask,
                               cached->sampler_keys, cached->swizzles,
                               cached->targets, cached->first_level,
@@ -38050,6 +38245,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
       /* Derived rather than collected, exactly as the geometry stage does it:
        * the sample type already says which slots are integer, and
        * gex_wgpu_lower_texture_variant wants a mask. */
+      tes->integer_sampled_slots = tes->textures.level_compared_slots;
       for (unsigned i = 0; i < tes->textures.count; ++i)
          if (tes->textures.sample_types[i] == WGPUTextureSampleType_Uint ||
              tes->textures.sample_types[i] == WGPUTextureSampleType_Sint)
@@ -38444,6 +38640,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
       }
       /* Derived rather than collected: the sample type already says which
        * slots are integer, and gex_wgpu_lower_texture_variant wants a mask. */
+      gs->integer_sampled_slots = gs->textures.level_compared_slots;
       for (unsigned i = 0; i < gs->textures.count; ++i)
          if (gs->textures.sample_types[i] == WGPUTextureSampleType_Uint ||
              gs->textures.sample_types[i] == WGPUTextureSampleType_Sint)
@@ -39791,6 +39988,11 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
                ? gex_wgpu_sampler_nonfiltering(sampler)
                : gex_wgpu_sampler_matching(sampler, group->sampler_type[at]))
          : NULL;
+      /* A comparison in the shader has no use for the sampler, only the
+       * layout does. The variant holds the same default. */
+      if (!sampler && (textures->level_compared_slots & (1u << slot)))
+         group->sampler[at] = gex_wgpu_default_sampler(
+            gex_screen(pipe->screen), group->sampler_type[at]);
       if (!group->sampler[at]) {
          if (GEX_GETENV_ONCE("GEX_WGPU_STAGE_TEXTURE_LOG"))
             log_wrn("stage sampler %u has no state\n", slot);
@@ -44328,7 +44530,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
           * this loop, and every slot compared before this one. */
          match = match &&
                  gex_wgpu_slot_sampler_key_matches(
-                    &v->sampler_keys[slot], v->sampler_present_mask, slot,
+                    &v->sampler_keys[slot], v->sampler_present_mask,
+                    vs->integer_sampled_slots, slot,
                     ctx->vertex_samplers[slot], view) &&
                  memcmp(v->swizzles[slot], swizzle, sizeof(swizzle)) == 0;
       }
@@ -44370,7 +44573,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
          if (!(sampler_mask & (UINT64_C(1) << slot)))
             continue;
          gex_wgpu_slot_sampler_key_store(&variant->sampler_keys[slot],
-                                         &variant->sampler_present_mask, slot,
+                                         &variant->sampler_present_mask,
+                                         vs->integer_sampled_slots, slot,
                                          ctx->vertex_samplers[slot],
                                          ctx->vertex_sampler_views[slot]);
          for (unsigned channel = 0; channel < 4; ++channel)
@@ -58203,7 +58407,7 @@ gex_wgpu_init_caps(struct gex_wgpu_screen *screen)
    /* GL requires GL_MAX_TEXTURE_LOD_BIAS to be at least 2.0. Leaving it zero
     * reports a value the specification forbids, and the shader variant that
     * applies a sampler's lod_bias already handles a non-zero one. */
-   caps->max_texture_lod_bias = 2.0f;
+   caps->max_texture_lod_bias = GEX_WGPU_MAX_LOD_BIAS;
    caps->max_geometry_output_vertices = 256;
    caps->max_geometry_total_output_components = 1024;
    /* GL 4.0 requires GL_MAX_VERTEX_STREAMS to be at least 4, and st clamps an
