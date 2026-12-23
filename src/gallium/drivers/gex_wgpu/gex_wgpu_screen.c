@@ -4950,6 +4950,8 @@ struct gex_wgpu_query {
     * zero that is actually true of it, rather than not answered at all. */
    unsigned index;
    bool active;
+   /* What a pass counted for this query could not be read. */
+   bool lost;
    uint64_t result;
    /* TIME_ELAPSED only: CPU nanoseconds at begin_query. */
    uint64_t start;
@@ -29159,6 +29161,10 @@ gex_wgpu_counts_samples(const struct gex_wgpu_context *ctx)
           ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0];
 }
 
+/* Whether the next counts are not read. Only wink_smoke defines it, and in any
+ * other program the linker makes its address null. */
+extern bool wink_test_refuse_counts(void) __attribute__((weak));
+
 /* Reads the counts of the first `used` slots. This stalls: it submits a resolve
  * and waits for the map. */
 static bool
@@ -29167,6 +29173,8 @@ gex_wgpu_occlusion_read(struct gex_wgpu_context *ctx, unsigned used,
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    gex_wgpu_submit_pending_named(ctx, __func__, true);
+   if (wink_test_refuse_counts && wink_test_refuse_counts())
+      return false;
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    if (!encoder)
@@ -29195,21 +29203,28 @@ gex_wgpu_occlusion_read(struct gex_wgpu_context *ctx, unsigned used,
 
 /* Adds what every pass has counted since the last time to its query, and frees
  * the slots. If the counts cannot be read they are lost. */
-static bool
+static void
 gex_wgpu_occlusion_collect(struct gex_wgpu_context *ctx)
 {
    const unsigned used = ctx->occlusion_used;
    uint64_t counts[GEX_WGPU_OCCLUSION_SLOTS];
    if (!used)
-      return true;
+      return;
    const bool read = gex_wgpu_occlusion_read(ctx, used, counts);
    for (unsigned i = 0; i < used; ++i) {
-      if (read && ctx->occlusion_owner[i])
-         ctx->occlusion_owner[i]->result += counts[i];
+      struct gex_wgpu_query *query = ctx->occlusion_owner[i];
       ctx->occlusion_owner[i] = NULL;
+      if (query && read)
+         query->result += counts[i];
+      else if (query)
+         query->lost = true;
    }
    ctx->occlusion_used = 0;
-   return read;
+   static bool said;
+   if (!read && !said) {
+      said = true;
+      log_wrn("the samples of a query could not be read; it says that some passed\n");
+   }
 }
 
 static bool
@@ -29256,6 +29271,7 @@ gex_wgpu_begin_query(struct pipe_context *pipe, struct pipe_query *q)
    }
    query->active = true;
    query->result = 0;
+   query->lost = false;
    if (slot == GEX_WGPU_QUERY_OCCLUSION)
       gex_wgpu_occlusion_forget(ctx, query);
    ctx->active_queries[slot][query->index] = query;
@@ -29337,12 +29353,15 @@ gex_wgpu_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
       return true;
    }
 
-   if (!gex_wgpu_occlusion_collect(ctx))
-      return false;
+   gex_wgpu_occlusion_collect(ctx);
+   /* Asked again, a lost count is still lost, and an application that hides what
+    * no sample of passed must not hide this. */
+   const uint64_t samples =
+      query->lost ? MAX2(query->result, 1) : query->result;
    if (query->type == PIPE_QUERY_OCCLUSION_COUNTER)
-      result->u64 = query->result;
+      result->u64 = samples;
    else
-      result->b = query->result != 0;
+      result->b = samples != 0;
    (void)wait;
    return true;
 }
@@ -40044,6 +40063,19 @@ gex_wgpu_dispatch_grid_2d(uint32_t workgroups, uint32_t max_dim,
    return true;
 }
 
+/* The divisor of an attribute for a shader that fetches it itself. A buffer
+ * that is expanded for this draw already has a record for every instance. */
+static unsigned
+gex_wgpu_fetched_divisor(const struct gex_wgpu_context *ctx,
+                         const struct pipe_vertex_element *ve)
+{
+   const unsigned b = ve->vertex_buffer_index;
+   const bool expanded = ctx->divisor_expansion_active &&
+      b < GEX_WGPU_MAX_BOUND_VERTEX_BUFFERS && ctx->divisor_expanded[b] &&
+      ctx->vertex_buffers[b] == ctx->divisor_expanded[b];
+   return expanded ? 1 : ve->instance_divisor;
+}
+
 static bool
 gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
                           const struct pipe_draw_info *info,
@@ -40167,7 +40199,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
           * the format cannot supply; see gex_wgpu_capture_layout::doubles. */
          layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
             ? ctx->vs->double_inputs[i] : 0;
-         layout.divisor[i] = ve->instance_divisor;
+         layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
       }
       /* Attributes of one buffer through one binding: dEQP's feedback cases
        * give each attribute its own slot of the same buffer, and eight of
@@ -43265,7 +43297,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
           * the format cannot supply; see gex_wgpu_capture_layout::doubles. */
          layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
             ? ctx->vs->double_inputs[i] : 0;
-         layout.divisor[i] = ve->instance_divisor;
+         layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
       }
    }
 
@@ -45108,7 +45140,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
          layout.format[i] = ve->src_format;
          layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
             ? ctx->vs->double_inputs[i] : 0;
-         layout.divisor[i] = ve->instance_divisor;
+         layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
       }
    }
    const bool vs_replay = ctx->vs->raster_invalid && ctx->vs->replay_nir;
@@ -45204,11 +45236,11 @@ gex_wgpu_expand_instance_divisors(struct gex_wgpu_context *ctx,
       if (!divisor[b] || !stride[b] || b >= ctx->vertex_buffer_count ||
           !ctx->vertex_buffers[b])
          continue;
-      /* Records for instances 0..start+count, so the base-instance fold in
-       * the bind path -- offset += start_instance * stride -- keeps working
-       * unchanged against the de-interleaved buffer. */
-      const uint64_t records =
-         (uint64_t)info->start_instance + info->instance_count;
+      /* Records up to the last instance, so the base-instance fold in the bind
+       * path -- offset += start_instance * stride -- keeps working unchanged
+       * against the de-interleaved buffer. Nothing reads those before it. */
+      const uint64_t first = info->start_instance;
+      const uint64_t records = first + info->instance_count;
       const uint64_t bytes = records * stride[b];
       if (bytes > (64u << 20)) {
          static bool said;
@@ -45221,7 +45253,8 @@ gex_wgpu_expand_instance_divisors(struct gex_wgpu_context *ctx,
       }
       struct pipe_transfer *transfer = NULL;
       const uint32_t base = ctx->vertex_buffer_offsets[b];
-      const uint64_t source_records = records / divisor[b] + 1;
+      const uint64_t source_records =
+         first + (info->instance_count - 1) / divisor[b] + 1;
       const uint64_t source_bytes = source_records * stride[b];
       const uint64_t available = ctx->vertex_buffers[b]->width0 > base
          ? ctx->vertex_buffers[b]->width0 - base : 0;
@@ -45238,8 +45271,9 @@ gex_wgpu_expand_instance_divisors(struct gex_wgpu_context *ctx,
          pipe_buffer_unmap(&ctx->base, transfer);
          continue;
       }
-      for (uint64_t i = 0; i < records; ++i) {
-         const uint64_t from = (i / divisor[b]) * stride[b];
+      memset(expanded, 0, (size_t)(first * stride[b]));
+      for (uint64_t i = first; i < records; ++i) {
+         const uint64_t from = (first + (i - first) / divisor[b]) * stride[b];
          if (from + stride[b] <= readable)
             memcpy(expanded + i * stride[b], source + from, stride[b]);
          else
@@ -45739,7 +45773,7 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
           * the format cannot supply; see gex_wgpu_capture_layout::doubles. */
          layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
             ? ctx->vs->double_inputs[i] : 0;
-         layout.divisor[i] = ve->instance_divisor;
+         layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
       }
    }
    struct gex_wgpu_varying_variant *vs_variant =
@@ -51696,7 +51730,7 @@ gex_wgpu_capture_positions(struct gex_wgpu_context *ctx, unsigned first,
           * the format cannot supply; see gex_wgpu_capture_layout::doubles. */
          layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
             ? ctx->vs->double_inputs[i] : 0;
-         layout.divisor[i] = ve->instance_divisor;
+         layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
       }
    }
    struct gex_wgpu_varying_variant *variant =
@@ -52668,7 +52702,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
       layout.format[i] = ve->src_format;
       layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
          ? ctx->vs->double_inputs[i] : 0;
-      layout.divisor[i] = ve->instance_divisor;
+      layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
    }
    struct gex_wgpu_varying_variant *variant =
       gex_wgpu_varying_variant_get(ctx, ctx->vs, &layout, &varyings, false);
@@ -52946,7 +52980,7 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
       layout.format[i] = ve->src_format;
       layout.doubles[i] = (ctx->vs && i < GEX_WGPU_MAX_VERTEX_ELEMENTS)
          ? ctx->vs->double_inputs[i] : 0;
-      layout.divisor[i] = ve->instance_divisor;
+      layout.divisor[i] = gex_wgpu_fetched_divisor(ctx, ve);
    }
    struct gex_wgpu_varying_variant *variant =
       gex_wgpu_varying_variant_get(ctx, ctx->vs, &layout, &varyings, true);
