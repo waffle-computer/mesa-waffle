@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __wasi__
+#include <unistd.h>
+#endif
 
 #include "wink.h"
 
@@ -66,6 +69,21 @@ note(const char *fmt, ...)
    X(void, GetSynciv, (GLsync, GLenum, GLsizei, GLsizei *, GLint *))             \
    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                           \
    X(void, ViewportArrayv, (GLuint, GLsizei, const GLfloat *))                   \
+   X(GLuint, CreateShaderProgramv, (GLenum, GLsizei, const GLchar *const *))     \
+   X(void, GenProgramPipelines, (GLsizei, GLuint *))                             \
+   X(void, DeleteProgramPipelines, (GLsizei, const GLuint *))                    \
+   X(void, BindProgramPipeline, (GLuint))                                        \
+   X(void, UseProgramStages, (GLuint, GLbitfield, GLuint))                       \
+   X(void, ViewportIndexedf, (GLuint, GLfloat, GLfloat, GLfloat, GLfloat))       \
+   X(void, ScissorArrayv, (GLuint, GLsizei, const GLint *))                      \
+   X(void, DepthRange, (GLdouble, GLdouble))                                     \
+   X(void, DepthRangeArrayv, (GLuint, GLsizei, const GLdouble *))                \
+   X(void, DepthRangeIndexed, (GLuint, GLdouble, GLdouble))                      \
+   X(void, ClipControl, (GLenum, GLenum))                                        \
+   X(void, ProvokingVertex, (GLenum))                                            \
+   X(void, PolygonMode, (GLenum, GLenum))                                        \
+   X(void, CullFace, (GLenum))                                                   \
+   X(void, LogicOp, (GLenum))                                                    \
    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(void, ClearDepth, (GLdouble))                                               \
    X(void, ClearStencil, (GLint))                                                \
@@ -123,11 +141,13 @@ note(const char *fmt, ...)
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
    X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLint)) \
+   X(void, PrimitiveRestartIndex, (GLuint))                                  \
    X(void, BindVertexBuffer, (GLuint, GLuint, GLintptr, GLsizei))                \
    X(void, VertexAttribFormat, (GLuint, GLint, GLenum, GLboolean, GLuint))       \
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
    X(void, Enable, (GLenum))                                                   \
    X(void, Disable, (GLenum))                                                  \
+   X(void, ClearDepth, (GLclampd))                                               \
    X(void, CopyImageSubData, (GLuint, GLenum, GLint, GLint, GLint, GLint,        \
                               GLuint, GLenum, GLint, GLint, GLint, GLint,        \
                               GLsizei, GLsizei, GLsizei))                        \
@@ -191,6 +211,7 @@ note(const char *fmt, ...)
    X(void, VertexPointer, (GLint, GLenum, GLsizei, const void *))                \
    X(void, ColorPointer, (GLint, GLenum, GLsizei, const void *))                 \
    X(void, BlendFunc, (GLenum, GLenum))                                          \
+   X(void, BlendColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                        \
    X(void, GenQueries, (GLsizei, GLuint *))                                  \
    X(void, DeleteQueries, (GLsizei, const GLuint *))                         \
@@ -205,7 +226,6 @@ note(const char *fmt, ...)
    X(void, ClearBufferSubData, (GLenum, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, const void *)) \
    X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                       \
    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))               \
-   X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                        \
    X(void, BindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))      \
    X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar *))                     \
    X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))                        \
@@ -214,6 +234,9 @@ note(const char *fmt, ...)
    X(void, EndTransformFeedback, (void))                                         \
    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
+   X(void, ClearBufferiv, (GLenum, GLint, const GLint *))                        \
+   X(void, GetInternalformativ, (GLenum, GLenum, GLenum, GLsizei, GLint *))      \
+   X(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                      \
    X(void, DisableVertexAttribArray, (GLuint))                                   \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))         \
    X(void, ClearTexSubImage, (GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
@@ -2573,6 +2596,469 @@ view_target_after_draw(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+extern uint64_t wink_test_written_serial(uint32_t texture);
+
+#ifdef __wasi__
+extern int64_t gex_wgpu_test_live_pipelines(void);
+
+/* Which of the next conversions the driver gets no pass for, the lowest bit
+ * being the next one. */
+static uint64_t refused_conversions;
+
+bool wink_test_refuse_conversion(void);
+bool
+wink_test_refuse_conversion(void)
+{
+   const bool refused = refused_conversions & 1;
+   refused_conversions >>= 1;
+   return refused;
+}
+
+/* The driver converts a view between a 16-bit normalized format and another in
+ * a pass of its own, one or two for each level, and WebGPU can refuse each. */
+struct converted_view {
+   const char *name;
+   GLenum stored, format, type, view;
+   const char *channels; /* the two with the words' high bytes */
+   int scale, passes;
+};
+
+enum { CONVERTED_LEVELS = 2, CONVERTED_OLD = 0, CONVERTED_NEW };
+
+/* The high bytes of the two words, by state and level. */
+static const uint8_t converted_high[][CONVERTED_LEVELS][2] = {
+   [CONVERTED_OLD] = {{0x10, 0x20}, {0x30, 0x40}},
+   [CONVERTED_NEW] = {{0x60, 0x18}, {0x08, 0x50}},
+};
+
+static void
+converted_view_upload(const struct converted_view *v, const GLuint textures[2], int state)
+{
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   for (int level = 0; level < CONVERTED_LEVELS; ++level) {
+      const uint8_t *high = converted_high[state][level];
+      uint8_t bytes[16];
+      for (int i = 0; i < 16; ++i)
+         bytes[i] = i % 2 ? high[i / 2 % 2] : 0;
+      p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, 2 >> level, 2 >> level, v->format, v->type, bytes);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+}
+
+/* Draws both levels of the bound view while WebGPU refuses the passes in the
+ * mask, and compares with the texels of `state`. */
+static void
+converted_view_shows(const struct converted_view *v, uint64_t refused, int state, const char *when)
+{
+   refused_conversions = refused;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   CHECK(!refused_conversions, "%s %s: no conversion was asked for", v->name, when);
+   refused_conversions = 0;
+   uint8_t px[4] = {0};
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   int want[4], wrong = 0;
+   for (int i = 0; i < 4; ++i) {
+      want[i] = converted_high[state][i / 2][i % 2] * v->scale;
+      wrong += abs(px[i] - want[i]) > 2;
+   }
+   CHECK(!wrong, "%s %s (passes %llx): %02x,%02x and %02x,%02x, wanted %02x,%02x and %02x,%02x", v->name, when,
+         (unsigned long long)refused, px[0], px[1], px[2], px[3], want[0], want[1], want[2], want[3]);
+}
+
+/* Without one of its passes the view keeps all its last texels. The next draw
+ * has to show the new ones, although nothing was written in between. */
+static void
+converted_view_refused(const struct converted_view *v, int pass)
+{
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, CONVERTED_LEVELS, v->stored, 2, 2);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], v->view, 0, CONVERTED_LEVELS, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   converted_view_upload(v, textures, CONVERTED_OLD);
+   converted_view_shows(v, 0, CONVERTED_OLD, "at first");
+   converted_view_upload(v, textures, CONVERTED_NEW);
+   converted_view_shows(v, 1ull << pass, CONVERTED_OLD, "without a pass");
+   converted_view_shows(v, 0, CONVERTED_NEW, "after that");
+   p_glDeleteTextures(2, textures);
+}
+
+static void
+norm16_views_refused(void)
+{
+   static const struct converted_view views[] = {
+      {"rgba8 as rg16", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16, "rg", 1, 1},
+      {"rg16 as rgba8", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RGBA8, "ga", 1, 1},
+      {"rg16 as rg16_snorm", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RG16_SNORM, "rg", 2, 2},
+   };
+   GLuint vao, target, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, 1, 1);
+   for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); ++i) {
+      const struct converted_view *v = &views[i];
+      char fs[256];
+      snprintf(fs, sizeof(fs), "#version 430 core\nuniform sampler2D tex; out vec4 color;\n"
+               "void main() { color=vec4(texelFetch(tex,ivec2(0),0).%s,texelFetch(tex,ivec2(0),1).%s); }\n",
+               v->channels, v->channels);
+      const GLuint program = link_program("#version 430 core\n"
+         "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+         "gl_Position=vec4(p*2.0-1.0,0,1); }\n", fs, v->name);
+      p_glUseProgram(program);
+      for (int pass = 0; pass < CONVERTED_LEVELS * v->passes; ++pass)
+         converted_view_refused(v, pass);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "refused views: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* What is written to stderr goes to a pipe until told_count puts it back and
+ * counts a text in it. */
+static int told_stderr = -1, told_log = -1;
+
+static void
+told_start(void)
+{
+   int ends[2];
+   fflush(stderr);
+   told_stderr = dup(STDERR_FILENO);
+   const bool ready = told_stderr >= 0 && !pipe(ends);
+   CHECK(ready, "stderr could not be taken");
+   if (!ready)
+      return;
+   dup2(ends[1], STDERR_FILENO);
+   close(ends[1]);
+   told_log = ends[0];
+}
+
+static unsigned
+told_count(const char *text)
+{
+   static char log[1 << 14];
+   size_t length = 0;
+   fflush(stderr);
+   dup2(told_stderr, STDERR_FILENO);
+   close(told_stderr);
+   for (ssize_t got = 1; got > 0 && length < sizeof(log) - 1; length += got) {
+      got = read(told_log, log + length, sizeof(log) - 1 - length);
+      if (got < 0)
+         break;
+   }
+   close(told_log);
+   log[length] = 0;
+   fputs(log, stderr);
+   unsigned count = 0;
+   for (const char *at = log; (at = strstr(at, text)); ++at)
+      ++count;
+   return count;
+}
+
+/* A program that stores to the first texel of the view in one of its stages. */
+struct storing_stage {
+   GLenum stage;
+   const char *name, *layout, *body;
+};
+
+#define STORING_TRIANGLE "gl_Position=vec4(vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0,0,1);"
+#define STORING_VERTEX 0
+#define STORING_FRAGMENT 1
+static const struct storing_stage storing_stages[] = {
+   [STORING_VERTEX] = {GL_VERTEX_SHADER, "vertex", "", STORING_TRIANGLE},
+   [STORING_FRAGMENT] = {GL_FRAGMENT_SHADER, "fragment", "out vec4 color;", "color=vec4(0,1,0,1);"},
+   {GL_TESS_CONTROL_SHADER, "tessellation control", "layout(vertices=3) out;",
+    "gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position; gl_TessLevelInner[0]=1.0;"
+    "gl_TessLevelOuter[0]=1.0; gl_TessLevelOuter[1]=1.0; gl_TessLevelOuter[2]=1.0;"},
+   {GL_TESS_EVALUATION_SHADER, "tessellation evaluation", "layout(triangles) in;",
+    "gl_Position=gl_in[0].gl_Position*gl_TessCoord.x+gl_in[1].gl_Position*gl_TessCoord.y"
+    "+gl_in[2].gl_Position*gl_TessCoord.z;"},
+   {GL_GEOMETRY_SHADER, "geometry", "layout(triangles) in; layout(triangle_strip,max_vertices=3) out;",
+    "for (int i=0;i<3;++i) { gl_Position=gl_in[i].gl_Position; EmitVertex(); } EndPrimitive();"},
+   {GL_COMPUTE_SHADER, "compute", "layout(local_size_x=1) in;", ""},
+};
+
+static bool
+storing_program_has(GLenum stage, GLenum storing)
+{
+   if (stage == storing)
+      return true;
+   if (storing == GL_COMPUTE_SHADER)
+      return false;
+   if (stage == GL_VERTEX_SHADER || stage == GL_FRAGMENT_SHADER)
+      return true;
+   return (stage == GL_TESS_CONTROL_SHADER && storing == GL_TESS_EVALUATION_SHADER) ||
+          (stage == GL_TESS_EVALUATION_SHADER && storing == GL_TESS_CONTROL_SHADER);
+}
+
+static GLuint
+storing_program(const struct storing_stage *storing, const char *image, const char *use)
+{
+   const GLuint program = p_glCreateProgram();
+   for (size_t i = 0; i < sizeof(storing_stages) / sizeof(storing_stages[0]); ++i) {
+      const struct storing_stage *s = &storing_stages[i];
+      if (!storing_program_has(s->stage, storing->stage))
+         continue;
+      char source[700];
+      snprintf(source, sizeof(source), "#version 430 core\n%s\n%s\nvoid main() { %s %s }\n", s->layout,
+               s == storing ? image : "", s->body, s == storing ? use : "");
+      const GLuint shader = compile(s->stage, source);
+      p_glAttachShader(program, shader);
+      p_glDeleteShader(shader);
+   }
+   p_glLinkProgram(program);
+   GLint linked = 0;
+   p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+   CHECK(linked, "the %s program did not link", storing->name);
+   return program;
+}
+
+static void
+storing_work(const struct storing_stage *storing)
+{
+   if (storing->stage == GL_COMPUTE_SHADER) {
+      p_glDispatchCompute(1, 1, 1);
+      return;
+   }
+   const bool patches = storing->stage == GL_TESS_CONTROL_SHADER || storing->stage == GL_TESS_EVALUATION_SHADER;
+   p_glDrawArrays(patches ? GL_PATCHES : GL_TRIANGLES, 0, 3);
+}
+
+/* A view that is converted, bound as image 0. */
+static void
+storing_view(GLuint textures[2], GLenum access)
+{
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16UI, 2, 1);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16, 0, 1, 0, 1);
+   p_glBindImageTexture(0, textures[1], 0, GL_FALSE, 0, access, GL_RGBA16);
+}
+
+/* A store over new texels while WebGPU refuses the passes in the mask. It is
+ * lost without one of its two, and the second texel keeps what it has either
+ * way. Returns how many writes of the texture the driver counted. */
+static uint64_t
+converted_store(const struct storing_stage *storing, GLuint texture, uint64_t refused, unsigned base, const char *when)
+{
+   uint16_t want[8], got[8] = {0};
+   for (int i = 0; i < 8; ++i)
+      want[i] = (uint16_t)(base + i);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, want);
+   const uint64_t serial = wink_test_written_serial(texture);
+   refused_conversions = refused;
+   storing_work(storing);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, got);
+   CHECK(!refused_conversions, "a %s store %s: no conversion was asked for", storing->name, when);
+   refused_conversions = 0;
+   const uint64_t writes = wink_test_written_serial(texture) - serial;
+   if (!refused)
+      memcpy(want, (uint16_t[4]){65535, 0, 65535, 0}, 4 * sizeof(want[0]));
+   CHECK(!memcmp(got, want, sizeof(got)),
+         "a %s store %s (passes %llx): %u,%u,%u,%u and %u,%u,%u,%u, wanted %u,%u,%u,%u and %u,%u,%u,%u",
+         storing->name, when, (unsigned long long)refused, got[0], got[1], got[2], got[3], got[4], got[5], got[6],
+         got[7], want[0], want[1], want[2], want[3], want[4], want[5], want[6], want[7]);
+   return writes;
+}
+
+/* A draw that has nothing to do with the refused work. */
+static void
+plain_draw_shows(GLuint plain, const char *after)
+{
+   p_glUseProgram(plain);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4] = {0};
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(near(px, 0, 255, 0), "a draw after a refused %s store: %u,%u,%u", after, px[0], px[1], px[2]);
+}
+
+#define LOST_STORE "an image store is lost"
+
+/* Returns how often the driver said that a store is lost. */
+static unsigned
+converted_stores_refused(const struct storing_stage *storing, GLuint plain)
+{
+   const GLuint program = storing_program(storing, "layout(rgba16,binding=0) uniform writeonly image2D image;",
+                                          "imageStore(image,ivec2(0),vec4(1,0,1,0));");
+   GLuint textures[2];
+   p_glUseProgram(program);
+   storing_view(textures, GL_WRITE_ONLY);
+   converted_store(storing, textures[0], 0, 1000, "at first");
+   const uint64_t begun = converted_store(storing, textures[0], 1, 2000, "that is not begun");
+   CHECK(!begun, "a %s store that is not begun: its texture was written", storing->name);
+   plain_draw_shows(plain, storing->name);
+   p_glUseProgram(program);
+   const uint64_t copied = converted_store(storing, textures[0], 0, 3000, "after that");
+   told_start();
+   const uint64_t kept = converted_store(storing, textures[0], 2, 4000, "that is not finished");
+   const unsigned told = told_count(LOST_STORE);
+   /* The copy back to the texture is a write of its own. */
+   CHECK(kept < copied, "a %s store that is not finished: its texels were copied all the same", storing->name);
+   plain_draw_shows(plain, storing->name);
+   p_glUseProgram(program);
+   converted_store(storing, textures[0], 0, 5000, "at last");
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   return told;
+}
+
+/* A draw whose image is refused gives back the render pipeline it made. The
+ * cache keeps one of the first draw. With GEX_WGPU_NO_PIPELINE_CACHE in the
+ * environment every draw makes its own. */
+static void
+refused_draws_keep_no_pipeline(const struct storing_stage *reading, const char *image, GLenum access, const char *use)
+{
+   const GLuint program = storing_program(reading, image, use);
+   GLuint textures[2];
+   p_glUseProgram(program);
+   storing_view(textures, access);
+   int64_t first = 0;
+   for (int draw = 0; draw < 4; ++draw) {
+      refused_conversions = 1;
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      CHECK(!refused_conversions, "a refused %s image: no conversion was asked for", reading->name);
+      if (!draw)
+         first = gex_wgpu_test_live_pipelines();
+   }
+   refused_conversions = 0;
+   CHECK(gex_wgpu_test_live_pipelines() == first, "three draws with a refused %s image kept %lld pipelines",
+         reading->name, (long long)(gex_wgpu_test_live_pipelines() - first));
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* Two captures into one feedback buffer by a vertex shader that also stores.
+ * One whose image is refused records nothing, and the next starts where it
+ * would have. The room is in triangles. */
+static void
+feedback_after_refused_capture(uint64_t refused, int room, const float want[6], GLuint recorded, bool overflow)
+{
+   const char *const varying = "value";
+   const GLuint program = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER, "#version 430 core\n"
+      "layout(rgba16,binding=0) uniform writeonly image2D image; out float value;\n"
+      "void main() { value=float(gl_VertexID+1); gl_Position=vec4(0,0,0,1);"
+      " if (gl_VertexID==0) imageStore(image,ivec2(0),vec4(1)); }\n");
+   p_glAttachShader(program, shader);
+   p_glDeleteShader(shader);
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   p_glUseProgram(program);
+   GLuint textures[2], buffer, queries[2], results[2] = {99, 99};
+   storing_view(textures, GL_WRITE_ONLY);
+   float got[6] = {0};
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_STATIC_DRAW);
+   p_glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer, 0, room * 3 * (GLsizeiptr)sizeof(float));
+   static const GLenum targets[2] = {GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, GL_TRANSFORM_FEEDBACK_OVERFLOW};
+   p_glGenQueries(2, queries);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   for (int i = 0; i < 2; ++i)
+      p_glBeginQuery(targets[i], queries[i]);
+   p_glBeginTransformFeedback(GL_TRIANGLES);
+   refused_conversions = refused;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   CHECK(!refused_conversions, "feedback beside a refused store: no conversion was asked for");
+   refused_conversions = 0;
+   p_glDrawArrays(GL_TRIANGLES, 3, 3);
+   p_glEndTransformFeedback();
+   for (int i = 0; i < 2; ++i) {
+      p_glEndQuery(targets[i]);
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &results[i]);
+   }
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+   CHECK(!memcmp(got, want, sizeof(got)) && results[0] == recorded && !!results[1] == overflow,
+         "feedback of two draws, passes %llx refused in the first, room for %d: %g,%g,%g,%g,%g,%g, %u written, "
+         "overflow %u, wanted %g,%g,%g,%g,%g,%g, %u, %d",
+         (unsigned long long)refused, room, got[0], got[1], got[2], got[3], got[4], got[5], results[0], results[1],
+         want[0], want[1], want[2], want[3], want[4], want[5], recorded, overflow);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+static void
+feedback_after_refused_captures(void)
+{
+   enum { NONE = 0, FIRST_PASS = 1, SECOND_PASS = 2 };
+   static const float both[6] = {1, 2, 3, 4, 5, 6}, first[6] = {1, 2, 3}, second[6] = {4, 5, 6};
+   if (!offers_gl(46))
+      return;
+   feedback_after_refused_capture(NONE, 2, both, 2, false);
+   feedback_after_refused_capture(NONE, 1, first, 1, true);
+   feedback_after_refused_capture(FIRST_PASS, 2, second, 1, false);
+   feedback_after_refused_capture(FIRST_PASS, 1, second, 1, false);
+   /* The store is lost after the capture ran. */
+   feedback_after_refused_capture(SECOND_PASS, 2, both, 2, false);
+}
+
+static void
+norm16_stores_refused(void)
+{
+   void (*const patch_parameter)(GLenum, GLint) =
+      (void (*)(GLenum, GLint))wink_get_proc_address("glPatchParameteri");
+   GLuint vao, target, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, 1, 1);
+   p_glClearColor(1, 0, 0, 1);
+   patch_parameter(GL_PATCH_VERTICES, 3);
+   const GLuint plain = storing_program(&storing_stages[STORING_FRAGMENT], "", "");
+   static unsigned told;
+   for (size_t i = 0; i < sizeof(storing_stages) / sizeof(storing_stages[0]); ++i)
+      told += converted_stores_refused(&storing_stages[i], plain);
+   CHECK(told == 1, "the driver said %u times that a store is lost", told);
+   refused_draws_keep_no_pipeline(&storing_stages[STORING_FRAGMENT],
+                                  "layout(rgba16,binding=0) uniform writeonly image2D image;", GL_WRITE_ONLY,
+                                  "imageStore(image,ivec2(0),vec4(1));");
+   refused_draws_keep_no_pipeline(&storing_stages[STORING_VERTEX],
+                                  "layout(rgba16,binding=0) uniform readonly image2D image;", GL_READ_ONLY,
+                                  "gl_Position.z=imageLoad(image,ivec2(0)).x*0.5;");
+   feedback_after_refused_captures();
+   plain_draw_shows(plain, "vertex or fragment");
+   p_glClearColor(0, 0, 0, 0);
+   p_glUseProgram(0);
+   p_glDeleteProgram(plain);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "refused stores: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+#endif
+
 /* A float texture, drawn into through a view of another format class and then
  * read as itself, with a barrier and nothing else in between: by an image load
  * and a texel fetch in a dispatch and in the next draw to the view, by a copy
@@ -3398,12 +3884,8 @@ r11g11b10_image_alias(void)
 }
 
 static GLuint
-link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
-                const char *label)
+link_gs_shaders(GLuint v, GLuint g, GLuint f, const char *label)
 {
-   GLuint v = compile(GL_VERTEX_SHADER, vs_src);
-   GLuint g = compile(GL_GEOMETRY_SHADER, gs_src);
-   GLuint f = compile(GL_FRAGMENT_SHADER, fs_src);
    GLuint p = p_glCreateProgram();
    p_glAttachShader(p, v);
    p_glAttachShader(p, g);
@@ -3421,6 +3903,15 @@ link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
    p_glDeleteShader(g);
    p_glDeleteShader(f);
    return p;
+}
+
+static GLuint
+link_gs_program(const char *vs_src, const char *gs_src, const char *fs_src,
+                const char *label)
+{
+   return link_gs_shaders(compile(GL_VERTEX_SHADER, vs_src),
+                          compile(GL_GEOMETRY_SHADER, gs_src),
+                          compile(GL_FRAGMENT_SHADER, fs_src), label);
 }
 
 static GLuint
@@ -5131,7 +5622,10 @@ early_fragment_tests(void)
 }
 
 extern uint64_t gex_wgpu_view_conversions;
-extern uint64_t wink_test_written_serial(uint32_t texture);
+extern uint64_t gex_wgpu_doomed_bytes;
+#ifdef __wasi__
+extern uint64_t wink_test_refused_creations;
+#endif
 
 static void
 store_without_rasterization(void)
@@ -6503,13 +6997,86 @@ shared_persistent_map(wink_context *original, wink_surface *surface)
    wink_context_destroy(other);
 }
 
-/* Read layer 1 while the other context has a draw to layer 0 pending.
- * This converts both layers but never samples the one being written until
- * its writer finishes. The next sample must see the submitted draw. */
+/* How the other context writes layer 0. The store goes through an image that is
+ * packed into a buffer, in a draw to a target of its own that needs a scratch. */
+enum other_write { OTHER_DRAW, OTHER_COPY, OTHER_STORE, OTHER_WRITES };
+
+/* What a turn of view_follows_other_context makes in the other context. */
+struct other_writer {
+   GLuint vao, fbo, source, target, image;
+};
+
 static void
-view_follows_other_context(wink_context *original, wink_surface *surface)
+other_context_writes(struct other_writer *w, enum other_write how, GLuint program,
+                     GLuint array, float value, const char *label)
 {
-   const char *label = "view follows another context";
+   float texels[16];
+   for (unsigned i = 0; i < 16; ++i)
+      texels[i] = value;
+   *w = (struct other_writer){0};
+   p_glGenTextures(1, &w->source);
+   p_glBindTexture(GL_TEXTURE_2D, w->source);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 4, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RED, GL_FLOAT, texels);
+   if (how == OTHER_STORE) {
+      p_glGenTextures(1, &w->target);
+      p_glTextureView(w->target, GL_TEXTURE_2D, w->source, GL_R32UI, 0, 1, 0, 1);
+      p_glGenTextures(1, &w->image);
+      p_glTextureView(w->image, GL_TEXTURE_2D_ARRAY, array, GL_RG16, 0, 1, 0, 2);
+      p_glBindImageTexture(0, w->image, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RG16);
+   }
+   /* So that only the write is pending. */
+   p_glFinish();
+   p_glGenVertexArrays(1, &w->vao);
+   p_glBindVertexArray(w->vao);
+   p_glGenFramebuffers(1, &w->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, w->fbo);
+   if (how == OTHER_STORE)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, w->target, 0);
+   else
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, array, 0, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "%s: framebuffer incomplete", label);
+   p_glViewport(0, 0, 4, 4);
+   p_glUseProgram(program);
+   p_glUniform4f(p_glGetUniformLocation(program, "value"), value, 0, 0, 0);
+   if (how == OTHER_COPY) {
+      p_glCopyImageSubData(w->source, GL_TEXTURE_2D, 0, 0, 0, 0, array,
+                           GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1);
+      return;
+   }
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   if (how == OTHER_STORE)
+      p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+}
+
+static void
+other_context_finishes(struct other_writer *w, enum other_write how, const char *label)
+{
+   p_glFinish();
+   CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &w->fbo);
+   p_glDeleteVertexArrays(1, &w->vao);
+   if (how == OTHER_STORE) {
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+      p_glDeleteTextures(1, &w->image);
+      p_glDeleteTextures(1, &w->target);
+   }
+   p_glDeleteTextures(1, &w->source);
+}
+
+/* Read layer 1 while the other context has a write to layer 0 pending.
+ * This converts both layers but never samples the one being written until
+ * its writer finishes. The next sample must see what was submitted. */
+static void
+view_follows_other_context(wink_context *original, wink_surface *surface, enum other_write how)
+{
+   static const char *const labels[OTHER_WRITES] = {
+      "view follows another context", "view follows another context's copy",
+      "view follows another context's store",
+   };
+   const char *label = labels[how];
    wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
    if (!other)
       return;
@@ -6518,13 +7085,19 @@ view_follows_other_context(wink_context *original, wink_surface *surface)
       "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
    const char *write = "#version 150 core\n"
       "uniform vec4 value; out vec4 color; void main() { color=value; }\n";
+   const char *store = "#version 430 core\n"
+      "layout(rg16,binding=0) writeonly uniform image2D stored;\n"
+      "uniform vec4 value; out uvec4 color;\n"
+      "void main() { color=uvec4(1);\n"
+      "imageStore(stored,ivec2(1),vec4(unpackUnorm2x16(floatBitsToUint(value.x)),0,1)); }\n";
    const char *show = "#version 150 core\n"
       "uniform sampler2DArray tex; uniform int layer; out vec4 color;\n"
       "void main() { color=vec4(texelFetch(tex,ivec3(1,1,layer),0).ba,0,1); }\n";
    GLuint vao, textures[2];
    p_glGenVertexArrays(1, &vao);
    p_glBindVertexArray(vao);
-   const GLuint shown = link_program(vs, show, label), writer = link_program(vs, write, label);
+   const GLuint shown = link_program(vs, show, label);
+   const GLuint writer = link_program(vs, how == OTHER_STORE ? store : write, label);
    p_glGenTextures(2, textures);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
    p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 4, 4, 2);
@@ -6538,20 +7111,10 @@ view_follows_other_context(wink_context *original, wink_surface *surface)
    p_glViewport(0, 0, W, H);
    p_glFinish();
    for (int turn = 0; turn < 4; ++turn) {
-      GLuint fbo, other_vao;
+      struct other_writer w;
       wink_make_current(other, surface, surface);
-      p_glGenVertexArrays(1, &other_vao);
-      p_glBindVertexArray(other_vao);
-      p_glGenFramebuffers(1, &fbo);
-      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[0], 0, 0);
-      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
-            "%s: framebuffer incomplete", label);
-      p_glViewport(0, 0, 4, 4);
-      p_glUseProgram(writer);
       /* 0x3f800000 or 0x40000000. */
-      p_glUniform4f(p_glGetUniformLocation(writer, "value"), turn & 1 ? 2 : 1, 0, 0, 0);
-      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      other_context_writes(&w, how, writer, textures[0], turn & 1 ? 2 : 1, label);
       wink_make_current(original, surface, surface);
       p_glUniform1i(layer, 1);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -6560,11 +7123,7 @@ view_follows_other_context(wink_context *original, wink_surface *surface)
       CHECK(near(px, 128, 63, 0), "%s: untouched layer reads %u,%u", label, px[0], px[1]);
 
       wink_make_current(other, surface, surface);
-      p_glFinish();
-      CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
-      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      p_glDeleteFramebuffers(1, &fbo);
-      p_glDeleteVertexArrays(1, &other_vao);
+      other_context_finishes(&w, how, label);
       wink_make_current(original, surface, surface);
       p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
       p_glUniform1i(layer, 0);
@@ -7709,6 +8268,2132 @@ buffer_read_sources(void)
    p_glDeleteProgram(prog);
    p_glDeleteShader(shader);
    p_glDeleteBuffers(3, buffers);
+}
+
+/* The indices of a geometry shader's draw, written in every way an application
+ * can write them. Pixel p shows the vertices that primitive p was given, so a
+ * single wrong index shows. The driver assembles a table of them: it copies a
+ * plain list of 32-bit indices on the GPU, and reads any other on the CPU,
+ * which makes the frame wait for a buffer the GPU wrote. The picture cannot
+ * tell the two apart, so its counters have to. */
+extern uint64_t gex_wgpu_gs_tables_built, gex_wgpu_gs_tables_copied;
+extern uint64_t gex_wgpu_staged_in_batch;
+
+enum {
+   GS_INDICES_W = 128,
+   GS_INDICES_H = 256,
+   GS_INDICES_PRIMS = GS_INDICES_W * GS_INDICES_H,
+   GS_INDICES_COUNT = GS_INDICES_PRIMS * 3,
+   /* The shader's outputs fill the driver's buffers at 13,107 primitives: two
+    * full slices, and a short one. Each has its table. */
+   GS_INDICES_SLICES = 3,
+   GS_INDICES_FEW = 500,
+   GS_INDICES_FEW_COUNT = GS_INDICES_FEW * 3,
+   GS_INDICES_FEW_BYTES = GS_INDICES_FEW_COUNT * 4,
+   GS_INDICES_BYTES = GS_INDICES_COUNT * 4,
+};
+/* Index i of round r: another order of all the vertices each round. */
+#define GS_INDICES_WORD "(uint(i) * 7919u + uint(r) * 1000u) % COUNT"
+
+/* How the driver took the draws whose geometry shader writes gl_ViewportIndex,
+ * by name, up to one without. */
+struct gex_wgpu_route_count {
+   const char *name;
+   uint64_t draws;
+};
+extern struct gex_wgpu_route_count gex_wgpu_routes[];
+enum { GS_ROUTES = 32 };
+static const char GS_PULLED[] = "pulled", GS_SORTED[] = "occlusion";
+static uint64_t gs_routes_before[GS_ROUTES];
+
+static void
+gs_routes_begin(void)
+{
+   p_glFinish();
+   for (unsigned i = 0; i < GS_ROUTES && gex_wgpu_routes[i].name; ++i)
+      gs_routes_before[i] = gex_wgpu_routes[i].draws;
+}
+
+/* `reason` happened to `draws` draws since, and no other. */
+static void
+gs_routes_expect(const char *label, const char *reason, unsigned draws)
+{
+   bool known = false;
+   p_glFinish();
+   for (unsigned i = 0; i < GS_ROUTES && gex_wgpu_routes[i].name; ++i) {
+      const bool wanted = !strcmp(gex_wgpu_routes[i].name, reason);
+      const unsigned happened = (unsigned)(gex_wgpu_routes[i].draws - gs_routes_before[i]);
+      known |= wanted;
+      CHECK(happened == (wanted ? draws : 0), "gs routes, %s: %u draws \"%s\", wanted %u \"%s\"",
+            label, happened, gex_wgpu_routes[i].name, draws, reason);
+   }
+   CHECK(known, "gs routes, %s: no reason \"%s\"", label, reason);
+}
+
+struct gs_indices {
+   GLuint prog, vao, vertices, indices, fbo, color;
+   GLint first_pixel;
+   bool refused;                      /* the context copies nothing */
+   uint32_t words[GS_INDICES_COUNT];
+   uint32_t want[GS_INDICES_COUNT];   /* by primitive, for the next check */
+   uint32_t pixels[GS_INDICES_PRIMS][4];
+   uint64_t copied, built, readbacks; /* the driver's, as the case began */
+};
+
+static const uint32_t *
+gs_indices_words(struct gs_indices *t, uint32_t round)
+{
+   for (uint32_t i = 0; i < GS_INDICES_COUNT; ++i)
+      t->words[i] = (i * 7919u + round * 1000u) % GS_INDICES_COUNT;
+   memcpy(t->want, t->words, sizeof(t->want));
+   return t->words;
+}
+
+/* The driver may run on another thread, which has counted once it is idle. */
+static void
+gs_indices_begin(struct gs_indices *t)
+{
+   static const GLuint none[4] = {0};
+   p_glClearBufferuiv(GL_COLOR, 0, none);
+   p_glFinish();
+   t->copied = gex_wgpu_gs_tables_copied;
+   t->built = gex_wgpu_gs_tables_built;
+   t->readbacks = gex_wgpu_readbacks;
+}
+
+static void
+gs_indices_draw(const struct gs_indices *t, unsigned first_pixel, unsigned prims,
+                GLintptr first_index)
+{
+   p_glUniform1i(t->first_pixel, (GLint)first_pixel);
+   p_glDrawElements(GL_TRIANGLES, (GLsizei)prims * 3, GL_UNSIGNED_INT,
+                    (const void *)(first_index * (GLintptr)sizeof(uint32_t)));
+}
+
+static void
+gs_indices_check_tables(struct gs_indices *t, const char *label, unsigned copied, unsigned built)
+{
+   p_glFinish();
+   const unsigned were_copied = (unsigned)(gex_wgpu_gs_tables_copied - t->copied);
+   const unsigned were_built = (unsigned)(gex_wgpu_gs_tables_built - t->built);
+   const int read = (int)(gex_wgpu_readbacks - t->readbacks);
+   CHECK(were_copied == copied && were_built == built,
+         "gs indices, %s: %u tables copied and %u built, wanted %u and %u", label, were_copied,
+         were_built, copied, built);
+   /* A table is built from what the CPU has, or reads back. */
+   CHECK(built || !read, "gs indices, %s: %d more buffers read back than expected", label, read);
+}
+
+static void
+gs_indices_check_pixels(struct gs_indices *t, const char *label, unsigned prims)
+{
+   p_glReadPixels(0, 0, GS_INDICES_W, GS_INDICES_H, GL_RGBA_INTEGER, GL_UNSIGNED_INT, t->pixels);
+   unsigned wrong = 0, at = 0;
+   for (unsigned p = 0; p < prims; ++p) {
+      const uint32_t *want = t->want + p * 3, *got = t->pixels[p];
+      const bool same = got[3] && got[0] == want[0] && got[1] == want[1] && got[2] == want[2];
+      if (!same && !wrong++)
+         at = p;
+   }
+   CHECK(!wrong, "gs indices, %s: %u of %u primitives wrong, the first %u: %u,%u,%u, wanted %u,%u,%u",
+         label, wrong, prims, at, t->pixels[at][0], t->pixels[at][1], t->pixels[at][2],
+         t->want[at * 3], t->want[at * 3 + 1], t->want[at * 3 + 2]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs indices, %s: context failed", label);
+}
+
+/* `tables` were copied, unless the context refuses to. */
+static void
+gs_indices_copied(struct gs_indices *t, const char *label, unsigned prims, unsigned tables)
+{
+   gs_indices_check_tables(t, label, t->refused ? 0 : tables, t->refused ? tables : 0);
+   gs_indices_check_pixels(t, label, prims);
+}
+
+static void
+gs_indices_built(struct gs_indices *t, const char *label, unsigned prims)
+{
+   gs_indices_check_tables(t, label, 0, 1);
+   gs_indices_check_pixels(t, label, prims);
+}
+
+/* `head` is the version and what else has to come first. */
+static GLuint
+gs_indices_compile(GLenum type, const char *head, const char *body)
+{
+   char source[2048];
+   snprintf(source, sizeof(source), "%s"
+            "const uint COUNT = %uu; const int WIDTH = %d, HEIGHT = %d;\n%s",
+            head, GS_INDICES_COUNT, GS_INDICES_W, GS_INDICES_H, body);
+   return compile(type, source);
+}
+
+/* `input` is the primitive, and the stores are what the stages also do. */
+static GLuint
+gs_indices_program(const char *head, const char *input, const char *vs_store, const char *gs_store)
+{
+   char vs[1024], gs[2048];
+   snprintf(vs, sizeof(vs),
+            "in uint number; flat out uint id;\n"
+            "void main() { id = number; gl_Position = vec4(0, 0, 0, 1); %s }\n", vs_store);
+   snprintf(gs, sizeof(gs),
+            "layout(%s) in; layout(points, max_vertices=16) out;\n"
+            "flat in uint id[]; flat out uvec4 ids; flat out uvec4 pad[8]; uniform int first_pixel;\n"
+            "void main() {\n"
+            "  int pixel = first_pixel + gl_PrimitiveIDIn;\n"
+            "  ids = uvec4(id[0], id[1], id[2], 1);\n"
+            "  for (int i = 0; i < 8; ++i) pad[i] = ids * uint(i + 2);\n"
+            "  vec2 at = vec2(pixel %% WIDTH, pixel / WIDTH) + 0.5;\n"
+            "  gl_Position = vec4(at * 2.0 / vec2(WIDTH, HEIGHT) - 1.0, 0, 1); gl_PointSize = 1.0; %s\n"
+            "  EmitVertex(); EndPrimitive();\n"
+            "}\n", input, gs_store);
+   return link_gs_shaders(gs_indices_compile(GL_VERTEX_SHADER, head, vs),
+      gs_indices_compile(GL_GEOMETRY_SHADER, head, gs), compile(GL_FRAGMENT_SHADER,
+      "#version 150\nflat in uvec4 ids; flat in uvec4 pad[8]; out uvec4 color;\n"
+      "void main() {\n"
+      "  bool whole = true;\n"
+      "  for (int i = 0; i < 8; ++i) whole = whole && pad[i] == ids * uint(i + 2);\n"
+      "  color = whole ? ids : uvec4(0);\n"
+      "}\n"), "gs indices");
+}
+
+static void
+gs_indices_use(struct gs_indices *t, GLuint prog)
+{
+   p_glUseProgram(prog);
+   t->first_pixel = p_glGetUniformLocation(prog, "first_pixel");
+   const GLint number = p_glGetAttribLocation(prog, "number");
+   CHECK(number >= 0, "gs indices: no vertex number");
+   p_glBindBuffer(GL_ARRAY_BUFFER, t->vertices);
+   p_glEnableVertexAttribArray((GLuint)number);
+   p_glVertexAttribIPointer((GLuint)number, 1, GL_UNSIGNED_INT, 0, NULL);
+}
+
+static struct gs_indices *
+gs_indices_new(void)
+{
+   struct gs_indices *t = calloc(1, sizeof(*t));
+   CHECK(t, "gs indices: allocation");
+   if (!t)
+      return NULL;
+   p_glGenVertexArrays(1, &t->vao);
+   p_glBindVertexArray(t->vao);
+   p_glGenBuffers(1, &t->vertices);
+   p_glBindBuffer(GL_ARRAY_BUFFER, t->vertices);
+   for (uint32_t i = 0; i < GS_INDICES_COUNT; ++i)
+      t->words[i] = i;
+   p_glBufferData(GL_ARRAY_BUFFER, GS_INDICES_BYTES, t->words, GL_STATIC_DRAW);
+   p_glGenBuffers(1, &t->indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   p_glGenTextures(1, &t->color);
+   p_glBindTexture(GL_TEXTURE_2D, t->color);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32UI, GS_INDICES_W, GS_INDICES_H, 0,
+                  GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &t->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->color, 0);
+   p_glViewport(0, 0, GS_INDICES_W, GS_INDICES_H);
+   t->prog = gs_indices_program("#version 150\n", "triangles", "", "");
+   gs_indices_use(t, t->prog);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE &&
+         p_glGetError() == GL_NO_ERROR, "gs indices: setup");
+   return t;
+}
+
+static void
+gs_indices_free(struct gs_indices *t)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &t->fbo);
+   p_glDeleteTextures(1, &t->color);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &t->vao);
+   p_glDeleteBuffers(1, &t->vertices);
+   p_glDeleteBuffers(1, &t->indices);
+   p_glUseProgram(0);
+   p_glDeleteProgram(t->prog);
+   p_glViewport(0, 0, W, H);
+   free(t);
+}
+
+/* Every slice, of indices from the CPU, from transform feedback and from a
+ * compute shader. */
+static void
+gs_indices_by_writer(struct gs_indices *t)
+{
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES, gs_indices_words(t, 0), GL_DYNAMIC_DRAW);
+   gs_indices_begin(t);
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   gs_indices_copied(t, "from the CPU", GS_INDICES_PRIMS, GS_INDICES_SLICES);
+
+   const char *varying = "word";
+   const GLuint feedback = p_glCreateProgram(), shader = gs_indices_compile(GL_VERTEX_SHADER, "#version 150\n",
+      "flat out uint word;\n"
+      "void main() { int i = gl_VertexID, r = 1; word = " GS_INDICES_WORD "; gl_Position = vec4(0); }\n");
+   p_glAttachShader(feedback, shader);
+   p_glTransformFeedbackVaryings(feedback, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(feedback);
+   p_glDeleteShader(shader);
+   gs_indices_words(t, 1);
+   gs_indices_begin(t);
+   p_glUseProgram(feedback);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, t->indices);
+   p_glBeginTransformFeedback(GL_POINTS);
+   p_glDrawArrays(GL_POINTS, 0, GS_INDICES_COUNT);
+   p_glEndTransformFeedback();
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glUseProgram(t->prog);
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   gs_indices_copied(t, "from transform feedback", GS_INDICES_PRIMS, GS_INDICES_SLICES);
+   p_glDeleteProgram(feedback);
+
+   if (!offers_shader_images())
+      return;
+   const GLuint compute = p_glCreateProgram(), kernel = gs_indices_compile(GL_COMPUTE_SHADER, "#version 430 core\n",
+      "layout(local_size_x=64) in;\n"
+      "layout(std430, binding=0) buffer Data { uint words[]; };\n"
+      "void main() { uint i = gl_GlobalInvocationID.x, r = 2; words[i] = " GS_INDICES_WORD "; }\n");
+   p_glAttachShader(compute, kernel);
+   p_glLinkProgram(compute);
+   p_glDeleteShader(kernel);
+   gs_indices_words(t, 2);
+   gs_indices_begin(t);
+   p_glUseProgram(compute);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->indices);
+   p_glDispatchCompute(GS_INDICES_COUNT / 64, 1, 1);
+   p_glMemoryBarrier(GL_ELEMENT_ARRAY_BARRIER_BIT);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glUseProgram(t->prog);
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   gs_indices_copied(t, "from a compute shader", GS_INDICES_PRIMS, GS_INDICES_SLICES);
+   p_glDeleteProgram(compute);
+}
+
+/* Two draws with a write between them, each of what the buffer held then. */
+static void
+gs_indices_between_draws(struct gs_indices *t)
+{
+   uint32_t after[GS_INDICES_FEW_COUNT];
+   memcpy(after, gs_indices_words(t, 4), sizeof(after));
+   GLuint source;
+   p_glGenBuffers(1, &source);
+   p_glBindBuffer(GL_COPY_READ_BUFFER, source);
+   p_glBufferData(GL_COPY_READ_BUFFER, sizeof(after), after, GL_STATIC_DRAW);
+   for (unsigned copy = 0; copy < 2; ++copy) {
+      p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(after), gs_indices_words(t, 3));
+      memcpy(t->want + GS_INDICES_FEW_COUNT, after, sizeof(after));
+      gs_indices_begin(t);
+      gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+      if (copy)
+         p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_ELEMENT_ARRAY_BUFFER, 0, 0, sizeof(after));
+      else
+         p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, sizeof(after), after);
+      gs_indices_draw(t, GS_INDICES_FEW, GS_INDICES_FEW, 0);
+      gs_indices_copied(t, copy ? "copied over between draws" : "updated between draws",
+                        GS_INDICES_FEW * 2, 2);
+   }
+   p_glDeleteBuffers(1, &source);
+}
+
+/* A draw still recorded reads the old indices, so the update is recorded
+ * behind it (gex_wgpu_subdata_in_batch), and the table's copy behind that. */
+static void
+gs_indices_staged(struct gs_indices *t)
+{
+   const GLuint plain = link_program(
+      "#version 150\nvoid main() { gl_Position = vec4(2, 2, 2, 1); }\n",
+      "#version 150\nout uvec4 color; void main() { color = uvec4(0); }\n", "gs indices, staged");
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_FEW_BYTES, gs_indices_words(t, 5));
+   gs_indices_begin(t);
+   const uint64_t staged = gex_wgpu_staged_in_batch;
+   p_glUseProgram(plain);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_INT, NULL);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_FEW_BYTES, gs_indices_words(t, 6));
+   p_glUseProgram(t->prog);
+   gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+   gs_indices_copied(t, "staged into the batch", GS_INDICES_FEW, 1);
+   CHECK(gex_wgpu_staged_in_batch > staged, "gs indices: the update was not staged");
+   p_glDeleteProgram(plain);
+}
+
+/* Written through a coherent mapping that stays, and through one that says
+ * what it wrote. */
+static void
+gs_indices_mapped(struct gs_indices *t, bool coherent)
+{
+   const char *label = coherent ? "through a coherent mapping" : "through a flushed mapping";
+   const GLbitfield flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT |
+                            (coherent ? GL_MAP_COHERENT_BIT : 0);
+   GLuint buffer = map_storage(GS_INDICES_FEW_BYTES, flags);
+   uint32_t *mapped = p_glMapBufferRange(GL_COPY_READ_BUFFER, 0, GS_INDICES_FEW_BYTES,
+                                         flags | (coherent ? 0 : GL_MAP_FLUSH_EXPLICIT_BIT));
+   CHECK(mapped, "gs indices, %s: map", label);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+   for (uint32_t round = 7; mapped && round < 9; ++round) {
+      gs_indices_begin(t);
+      memcpy(mapped, gs_indices_words(t, round), GS_INDICES_FEW_BYTES);
+      if (!coherent)
+         p_glFlushMappedBufferRange(GL_COPY_READ_BUFFER, 0, GS_INDICES_FEW_BYTES);
+      gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+      gs_indices_copied(t, label, GS_INDICES_FEW, 1);
+   }
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   p_glDeleteBuffers(1, &buffer);
+}
+
+/* Vertices, then indices, in one buffer. The first index drawn is not the
+ * buffer's first word, nor the first of its indices. */
+static void
+gs_indices_with_vertices(struct gs_indices *t)
+{
+   enum { SKIPPED = 30 };
+   GLuint both;
+   p_glGenBuffers(1, &both);
+   p_glBindBuffer(GL_ARRAY_BUFFER, both);
+   p_glBufferData(GL_ARRAY_BUFFER, GS_INDICES_BYTES * 2, NULL, GL_STATIC_DRAW);
+   p_glBufferSubData(GL_ARRAY_BUFFER, GS_INDICES_BYTES, GS_INDICES_BYTES, gs_indices_words(t, 9));
+   p_glBindBuffer(GL_COPY_READ_BUFFER, t->vertices);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_ARRAY_BUFFER, 0, 0, GS_INDICES_BYTES);
+   const GLuint number = (GLuint)p_glGetAttribLocation(t->prog, "number");
+   p_glVertexAttribIPointer(number, 1, GL_UNSIGNED_INT, 0, NULL);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, both);
+   memmove(t->want, t->want + SKIPPED, GS_INDICES_FEW_BYTES);
+   gs_indices_begin(t);
+   gs_indices_draw(t, 0, GS_INDICES_FEW, GS_INDICES_COUNT + SKIPPED);
+   gs_indices_copied(t, "in one buffer with the vertices", GS_INDICES_FEW, 1);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   gs_indices_use(t, t->prog);
+   p_glDeleteBuffers(1, &both);
+}
+
+/* Two indices more than whole triangles take, which end the buffer. */
+static void
+gs_indices_with_tail(struct gs_indices *t)
+{
+   enum { TAIL = 2 };
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_FEW_BYTES + TAIL * 4,
+                  gs_indices_words(t, 16), GL_STATIC_DRAW);
+   p_glUniform1i(t->first_pixel, 0);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT + TAIL, GL_UNSIGNED_INT, NULL);
+   gs_indices_copied(t, "with an unfinished triangle", GS_INDICES_FEW, 1);
+   CHECK(!t->pixels[GS_INDICES_FEW][3], "gs indices: an unfinished triangle was drawn");
+}
+
+/* Another context's copy into the indices: recorded and not flushed, into a
+ * buffer the GPU wrote and into one whose bytes the CPU knows; and published
+ * with a fence. */
+enum gs_indices_other { GS_OTHER_PENDING, GS_OTHER_PENDING_KNOWN, GS_OTHER_FENCED, GS_OTHERS };
+
+static void
+gs_indices_by_other_context(struct gs_indices *t, wink_context *original, wink_surface *surface)
+{
+   static const char *const labels[GS_OTHERS] = {
+      "from another context", "from another context, known", "from another context, fenced"};
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "gs indices");
+   if (!other)
+      return;
+   GLuint source, known;
+   p_glGenBuffers(1, &source);
+   p_glGenBuffers(1, &known);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, known);
+   p_glBufferData(GL_COPY_WRITE_BUFFER, GS_INDICES_FEW_BYTES, gs_indices_words(t, 10), GL_STATIC_DRAW);
+   for (unsigned i = 0; i < GS_OTHERS; ++i) {
+      const GLuint indices = i == GS_OTHER_PENDING_KNOWN ? known : t->indices;
+      GLsync fence = NULL;
+      p_glBindBuffer(GL_COPY_READ_BUFFER, source);
+      p_glBufferData(GL_COPY_READ_BUFFER, GS_INDICES_FEW_BYTES, gs_indices_words(t, 11 + i), GL_STATIC_DRAW);
+      gs_indices_begin(t);
+      wink_make_current(other, surface, surface);
+      p_glBindBuffer(GL_COPY_READ_BUFFER, source);
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, indices);
+      p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, GS_INDICES_FEW_BYTES);
+      if (i == GS_OTHER_FENCED) {
+         fence = p_glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         p_glFlush();
+      }
+      wink_make_current(original, surface, surface);
+      if (fence) {
+         p_glWaitSync(fence, 0, GL_TIMEOUT_IGNORED);
+         p_glDeleteSync(fence);
+      }
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+      gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+      gs_indices_copied(t, labels[i], GS_INDICES_FEW, 1);
+   }
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, t->indices);
+   p_glDeleteBuffers(1, &source);
+   p_glDeleteBuffers(1, &known);
+   wink_context_destroy(other);
+}
+
+/* Draws whose table is not a copy of the index buffer. */
+static void
+gs_indices_assembled(struct gs_indices *t)
+{
+   enum { BIAS = 40 };
+   /* Twice what the draw takes, so that as many whole words are there too. */
+   uint16_t halves[GS_INDICES_FEW_COUNT * 2];
+   for (unsigned i = 0; i < GS_INDICES_FEW_COUNT * 2; ++i)
+      t->want[i] = halves[i] = (uint16_t)(i * 7919u);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(halves), halves, GL_STATIC_DRAW);
+   p_glUniform1i(t->first_pixel, 0);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_SHORT, NULL);
+   gs_indices_built(t, "16 bits wide", GS_INDICES_FEW);
+
+   for (unsigned i = 0; i < GS_INDICES_FEW_COUNT; ++i) {
+      t->words[i] = (i * 7919u) % (GS_INDICES_COUNT - BIAS);
+      t->want[i] = t->words[i] + BIAS;
+   }
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_FEW_BYTES, t->words, GL_STATIC_DRAW);
+   gs_indices_begin(t);
+   p_glDrawElementsBaseVertex(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_INT, NULL, BIAS);
+   gs_indices_built(t, "with a base vertex", GS_INDICES_FEW);
+
+   for (unsigned p = 0; p < GS_INDICES_FEW; ++p) {
+      const unsigned odd = p & 1;   /* swaps the first two, and keeps the winding */
+      t->want[p * 3] = t->words[p + odd];
+      t->want[p * 3 + 1] = t->words[p + 1 - odd];
+      t->want[p * 3 + 2] = t->words[p + 2];
+   }
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLE_STRIP, GS_INDICES_FEW + 2, GL_UNSIGNED_INT, NULL);
+   gs_indices_built(t, "of a strip", GS_INDICES_FEW);
+
+   /* A list, but the driver takes this mode before it splits a draw. */
+   enum { LINES = GS_INDICES_FEW_COUNT / 4 };
+   const GLuint adjacency = gs_indices_program("#version 150\n", "lines_adjacency", "", "");
+   gs_indices_use(t, adjacency);
+   for (unsigned p = 0; p < LINES; ++p)
+      memcpy(t->want + p * 3, t->words + p * 4, 3 * sizeof(uint32_t));
+   p_glUniform1i(t->first_pixel, 0);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_LINES_ADJACENCY, LINES * 4, GL_UNSIGNED_INT, NULL);
+   gs_indices_built(t, "of lines with adjacency", LINES);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(adjacency);
+}
+
+/* A shader of the draw adds to the buffer the draw takes its indices from,
+ * behind them, so a pass that runs twice shows. The geometry shader does in
+ * every slice. A vertex shader's stores run ahead of the draw, in a pass that
+ * reads the indices back. */
+static void
+gs_indices_beside_stores(struct gs_indices *t, GLenum stage)
+{
+   const bool by_vertex = stage == GL_VERTEX_SHADER;
+   const char *label = by_vertex ? "beside a vertex shader's stores" : "beside a geometry shader's stores";
+   GLint blocks = 0;
+   p_glGetIntegerv(by_vertex ? GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS : GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS,
+                   &blocks);
+   if (!blocks) {
+      note("gs indices, %s: no storage blocks", label);
+      return;
+   }
+   const GLuint prog = gs_indices_program(
+      "#version 430\nlayout(std430, binding=0) buffer Data { uint words[]; };\n", "triangles",
+      by_vertex ? "words[COUNT + number] += number * 3u + 1u;" : "",
+      by_vertex ? "" : "words[COUNT + uint(gl_PrimitiveIDIn)] += id[0] * 3u + 1u;");
+   memset(t->words, 0, sizeof(t->words));
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES * 2, NULL, GL_DYNAMIC_DRAW);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES, GS_INDICES_BYTES, t->words);
+   p_glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_BYTES, gs_indices_words(t, 14));
+   gs_indices_use(t, prog);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, t->indices);
+   gs_indices_begin(t);
+   t->readbacks += by_vertex;
+   gs_indices_draw(t, 0, GS_INDICES_PRIMS, 0);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   gs_indices_copied(t, label, GS_INDICES_PRIMS, GS_INDICES_SLICES);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, GS_INDICES_BYTES, t->words);
+   CHECK(!memcmp(t->words, t->want, sizeof(t->want)), "gs indices, %s: the indices changed", label);
+   p_glGetBufferSubData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_BYTES, GS_INDICES_BYTES, t->words);
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < (by_vertex ? GS_INDICES_COUNT : GS_INDICES_PRIMS); ++i)
+      wrong += t->words[i] != (by_vertex ? i : t->want[i * 3]) * 3u + 1u;
+   CHECK(!wrong, "gs indices, %s: %u stores wrong", label, wrong);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* What the geometry shader emits goes to transform feedback as well, once. */
+static void
+gs_indices_with_feedback(struct gs_indices *t)
+{
+   enum { ROOM = GS_INDICES_FEW * 2, UNTOUCHED = 0x55555555 };
+   const char *varying = "ids";
+   uint32_t records[ROOM][4];
+   GLuint buffer, queries[2], counts[2] = {0};
+   static const GLenum counted[2] = {GL_PRIMITIVES_GENERATED, GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN};
+   const GLuint prog = gs_indices_program("#version 150\n", "triangles", "", "");
+   p_glTransformFeedbackVaryings(prog, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(prog);
+   gs_indices_use(t, prog);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, GS_INDICES_FEW_BYTES, gs_indices_words(t, 17), GL_STATIC_DRAW);
+   memset(records, UNTOUCHED & 0xff, sizeof(records));
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(records), records, GL_STATIC_DRAW);
+   p_glGenQueries(2, queries);
+   gs_indices_begin(t);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glBeginQuery(counted[i], queries[i]);
+   p_glBeginTransformFeedback(GL_POINTS);
+   gs_indices_draw(t, 0, GS_INDICES_FEW, 0);
+   p_glEndTransformFeedback();
+   for (unsigned i = 0; i < 2; ++i)
+      p_glEndQuery(counted[i]);
+   /* The driver reads the count of what was emitted. */
+   t->readbacks = gex_wgpu_readbacks;
+   gs_indices_copied(t, "with feedback", GS_INDICES_FEW, 1);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &counts[i]);
+   CHECK(counts[0] == GS_INDICES_FEW && counts[1] == GS_INDICES_FEW,
+         "gs indices, with feedback: %u primitives and %u recorded, wanted %u", counts[0], counts[1],
+         GS_INDICES_FEW);
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(records), records);
+   unsigned wrong = 0;
+   for (unsigned p = 0; p < ROOM; ++p) {
+      const uint32_t *ids = t->want + p * 3;
+      const uint32_t recorded[4] = {ids[0], ids[1], ids[2], 1};
+      const uint32_t untouched[4] = {UNTOUCHED, UNTOUCHED, UNTOUCHED, UNTOUCHED};
+      wrong += memcmp(records[p], p < GS_INDICES_FEW ? recorded : untouched, sizeof(untouched)) != 0;
+   }
+   CHECK(!wrong, "gs indices, with feedback: %u records wrong", wrong);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteQueries(2, queries);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* Two instances of two lines with a restart between them, past the first
+ * index: a table for what comes before the restart, and one for the rest. */
+static void
+gs_indices_instanced(struct gs_indices *t)
+{
+   static const uint32_t indices[] = {9, 2, 3, UINT32_MAX, 4, 5};
+   static const uint32_t want[] = {2, 3, 0, 4, 5, 0, 2, 3, 1, 4, 5, 1};
+   const GLuint prog = link_gs_shaders(
+      gs_indices_compile(GL_VERTEX_SHADER, "#version 150\n",
+         "in uint number; flat out uvec2 id;\n"
+         "void main() { id = uvec2(number, gl_InstanceID); gl_Position = vec4(0, 0, 0, 1); }\n"),
+      gs_indices_compile(GL_GEOMETRY_SHADER, "#version 150\n",
+         "layout(lines) in; layout(points, max_vertices=1) out;\n"
+         "flat in uvec2 id[]; flat out uvec4 ids;\n"
+         "void main() {\n"
+         "  ids = uvec4(id[0].x, id[1].x, id[0].y, id[0].y == id[1].y);\n"
+         "  vec2 at = vec2(int(id[0].y) * 2 + gl_PrimitiveIDIn, 0) + 0.5;\n"
+         "  gl_Position = vec4(at * 2.0 / vec2(WIDTH, HEIGHT) - 1.0, 0, 1); gl_PointSize = 1.0;\n"
+         "  EmitVertex(); EndPrimitive();\n"
+         "}\n"),
+      compile(GL_FRAGMENT_SHADER,
+         "#version 150\nflat in uvec4 ids; out uvec4 color; void main() { color = ids; }\n"),
+      "gs indices, instanced");
+   gs_indices_use(t, prog);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   memcpy(t->want, want, sizeof(want));
+   p_glEnable(GL_PRIMITIVE_RESTART);
+   p_glPrimitiveRestartIndex(UINT32_MAX);
+   gs_indices_begin(t);
+   p_glDrawElementsInstanced(GL_LINES, 5, GL_UNSIGNED_INT, (const void *)sizeof(uint32_t), 2);
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   gs_indices_copied(t, "of two instances with a restart", 4, 2);
+   gs_indices_use(t, t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A target whose view reads its bytes as another format is drawn through a
+ * scratch texture, which every submit copies over it. A draw that emits
+ * nothing submits nothing, so an upload before it has to survive it. With an
+ * ordinary target the same draw copies its table. */
+static void
+gs_indices_scratch_target(void)
+{
+   enum { SIDE = 4, TEXELS = SIDE * SIDE };
+   static const uint32_t indices[2] = {0, 1};
+   uint32_t white[TEXELS], got[TEXELS];
+   memset(white, 0xff, sizeof(white));
+   const GLuint prog = link_gs_program(
+      "#version 150\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 410\nlayout(points) in; layout(triangle_strip, max_vertices=3) out; flat in int id[];\n"
+      "void main() {\n"
+      "  if (id[0] == 0) return;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_ViewportIndex = 0;\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1); EmitVertex();\n"
+      "  }\n"
+      "  EndPrimitive();\n"
+      "}\n",
+      "#version 150\nout vec4 color; void main() { color = vec4(0); }\n", "gs indices, scratch");
+   GLuint vao, ebo, textures[2], fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &ebo);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(prog);
+   for (unsigned scratch = 0; scratch < 2; ++scratch) {
+      const char *label = scratch ? "scratch target" : "ordinary target";
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, scratch ? GL_R32UI : GL_RGBA8, SIDE, SIDE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8, 0, 1, 0, 1);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      p_glDrawArrays(GL_POINTS, 1, 1);
+      p_glFinish();
+      const GLenum format = scratch ? GL_RED_INTEGER : GL_RGBA;
+      const GLenum type = scratch ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, white);
+      const uint64_t copied = gex_wgpu_gs_tables_copied, built = gex_wgpu_gs_tables_built;
+      p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, NULL);
+      p_glFinish();
+      const unsigned were_copied = (unsigned)(gex_wgpu_gs_tables_copied - copied);
+      const unsigned were_built = (unsigned)(gex_wgpu_gs_tables_built - built);
+      CHECK(were_copied == !scratch && were_built == scratch,
+            "gs indices, %s: %u tables copied and %u built", label, were_copied, were_built);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!memcmp(got, white, sizeof(got)), "gs indices, %s: an empty draw left 0x%08x", label, got[0]);
+      p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, (const void *)sizeof(uint32_t));
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!got[0] && !got[TEXELS - 1], "gs indices, %s: a draw left 0x%08x", label, got[0]);
+
+      /* Nor does a draw without indices, which has no table. */
+      gs_routes_begin();
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, white);
+      p_glDrawArrays(GL_POINTS, 0, 1);
+      gs_routes_expect(label, scratch ? "scratch" : GS_PULLED, 1);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!memcmp(got, white, sizeof(got)), "gs routes, %s: an empty draw left 0x%08x", label, got[0]);
+      p_glDrawArrays(GL_POINTS, 1, 1);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
+      CHECK(!got[0] && !got[TEXELS - 1], "gs routes, %s: a draw left 0x%08x", label, got[0]);
+      CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs indices, %s: context failed", label);
+      p_glDeleteTextures(2, textures);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &ebo);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glViewport(0, 0, W, H);
+}
+
+/* A context that never copies inside a batch: the driver builds the tables. */
+static void
+gs_indices_refused(wink_context *original, wink_surface *surface)
+{
+   wink_setenv("GEX_WGPU_NO_COPY_INBATCH", "1");
+   wink_context *other = shared_context_flags(original, 0, "gs indices, refused");
+   wink_setenv("GEX_WGPU_NO_COPY_INBATCH", NULL);
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   struct gs_indices *t = gs_indices_new();
+   if (t) {
+      t->refused = true;
+      gs_indices_by_writer(t);
+      gs_indices_with_vertices(t);
+      gs_indices_with_tail(t);
+      gs_indices_instanced(t);
+      gs_indices_with_feedback(t);
+      if (offers_shader_images())
+         gs_indices_beside_stores(t, GL_GEOMETRY_SHADER);
+      gs_indices_free(t);
+   }
+   wink_make_current(original, surface, surface);
+   wink_context_destroy(other);
+}
+
+static void
+gs_indices(wink_context *ctx, wink_surface *surface)
+{
+   struct gs_indices *t = gs_indices_new();
+   if (!t)
+      return;
+   gs_indices_by_writer(t);
+   gs_indices_between_draws(t);
+   gs_indices_staged(t);
+   gs_indices_mapped(t, true);
+   gs_indices_mapped(t, false);
+   gs_indices_with_vertices(t);
+   /* While the GPU wrote the indices last. */
+   gs_indices_by_other_context(t, ctx, surface);
+   gs_indices_with_tail(t);
+   gs_indices_instanced(t);
+   gs_indices_with_feedback(t);
+   gs_indices_assembled(t);
+   if (offers_shader_images()) {
+      gs_indices_beside_stores(t, GL_VERTEX_SHADER);
+      gs_indices_beside_stores(t, GL_GEOMETRY_SHADER);
+   }
+   gs_indices_free(t);
+   if (offers_shader_images())
+      gs_indices_scratch_target();
+   gs_indices_refused(ctx, surface);
+}
+
+/* A geometry shader sends each triangle to one of sixteen viewports. The
+ * driver has two ways to do that, and both have to paint the same picture: the
+ * vertex shader picks each viewport's triangles out of the list, or the CPU
+ * reads the list back and sorts it. An occlusion query makes it sort. */
+enum {
+   GS_VIEWPORTS = 16,
+   GS_VIEWPORTS_SIDE = 256,
+   GS_VIEWPORTS_TEXELS = GS_VIEWPORTS_SIDE * GS_VIEWPORTS_SIDE,
+   GS_VIEWPORTS_POINTS = 600,
+};
+struct gs_viewports_point {
+   float box[4];
+   GLuint viewport, corners;
+};
+
+struct gs_viewports {
+   GLuint prog, vao, points, fbo, color, depth;
+   uint32_t pixels[2][GS_VIEWPORTS_TEXELS];
+};
+
+/* What a program does besides. */
+struct gs_viewports_source {
+   const char *gs_declares, *gs_corner, *fs_declares, *fs_color, *fs_begin, *fs_end;
+};
+
+struct gs_viewports_text {
+   const char *vs;
+   char gs[3072], fs[2048];
+};
+
+static void
+gs_viewports_write(struct gs_viewports_text *text, const char *input, struct gs_viewports_source s)
+{
+   text->vs = "#version 450 core\n"
+      "layout(location=0) in vec4 box; layout(location=1) in uvec2 what;\n"
+      "out gl_PerVertex { vec4 gl_Position; }; out vec4 sides; flat out uvec2 plan;\n"
+      "void main() { sides = box; plan = what; gl_Position = vec4(0, 0, 0, 1); }\n";
+   snprintf(text->gs, sizeof(text->gs), "#version 450 core\n"
+            "layout(%s) in; layout(triangle_strip, max_vertices=6) out;\n"
+            "in vec4 sides[]; flat in uvec2 plan[]; flat out vec4 tone; out vec4 ramp;\n%s\n"
+            "void corner(int i, uint viewport) {\n"
+            "  vec2 at = mix(sides[0].xy, sides[0].zw, vec2(i & 1, i >> 1));\n"
+            "  gl_Position = vec4(at, 0.3 * float(i) - 0.4, 1) * (1.0 + 0.25 * float(i));\n"
+            "  tone = 0.5 * vec4(i == 0, i == 1, i == 2, 1) +\n"
+            "         0.5 * fract(float(gl_PrimitiveIDIn) * vec4(0.37, 0.61, 0.83, 0.29));\n"
+            "  ramp = vec4(at * 0.5 + 0.5, 0.25 * float(i), 0.3 * float(i));\n"
+            "  gl_ViewportIndex = int(viewport);\n  %s\n  EmitVertex();\n"
+            "}\n"
+            "void main() {\n"
+            "  for (int i = 0; i < int(plan[0].y); ++i) corner(i, plan[0].x);\n"
+            "  EndPrimitive();\n"
+            "  for (int i = 0; plan[0].y == 3u && i < 3; ++i) corner(3 - i, plan[0].x + 5u);\n"
+            "  EndPrimitive();\n"
+            "}\n", input, s.gs_declares ? s.gs_declares : "", s.gs_corner ? s.gs_corner : "");
+   snprintf(text->fs, sizeof(text->fs), "#version 450 core\n%s\n"
+            "flat in vec4 tone; in vec4 ramp; layout(location=0) %s vec4 color;\n"
+            "void main() {\n  %s\n"
+            "  vec3 c = tone.rgb * (0.5 + 0.5 * ramp.rgb);\n"
+            "  if (!gl_FrontFacing) c = c.gbr;\n"
+            "  color = vec4(c + 0.2 * fract(gl_FragCoord.xyz / vec3(16, 16, 1)), 0.25 + 0.5 * ramp.a);\n  %s\n"
+            "}\n", s.fs_declares ? s.fs_declares : "",
+            s.fs_color ? s.fs_color : "out", s.fs_begin ? s.fs_begin : "",
+            s.fs_end ? s.fs_end : "");
+}
+
+static GLuint
+gs_viewports_program(const char *input, struct gs_viewports_source s)
+{
+   struct gs_viewports_text text;
+   gs_viewports_write(&text, input, s);
+   return link_gs_program(text.vs, text.gs, text.fs, "gs viewports");
+}
+
+/* Of a hundred points, ten emit nothing, ten a line's corners, which make no
+ * triangle, twenty one triangle here and one elsewhere, and the rest a box. */
+static GLuint
+gs_viewports_corners(float share)
+{
+   if (share < 0.1f)
+      return 0;
+   if (share < 0.2f)
+      return 2;
+   return share < 0.4f ? 3 : 4;
+}
+
+/* Boxes of every size. Most draw two triangles, some one here and one in
+ * another viewport, some nothing, and some name a viewport there is not. */
+static void
+gs_viewports_scatter(int only)
+{
+   struct gs_viewports_point points[GS_VIEWPORTS_POINTS];
+   uint32_t seed = 7;
+   for (unsigned i = 0; i < GS_VIEWPORTS_POINTS; ++i) {
+      float next[6];
+      for (unsigned k = 0; k < 6; ++k) {
+         seed = seed * 1664525u + 1013904223u;
+         next[k] = (float)(seed >> 8) / 16777216.0f;
+      }
+      const float x = next[0] * 2 - 1, y = next[1] * 2 - 1;
+      points[i] = (struct gs_viewports_point){
+         {x, y, x + next[2] - 0.5f, y + next[3] - 0.5f},
+         only < 0 ? (GLuint)(next[4] * (GS_VIEWPORTS + 2)) : (GLuint)only,
+         gs_viewports_corners(next[5])};
+   }
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(points), points, GL_STATIC_DRAW);
+}
+
+/* Each of another shape, inside the target, over its neighbours. */
+static void
+gs_viewports_place(void)
+{
+   GLfloat rects[GS_VIEWPORTS][4];
+   for (unsigned v = 0; v < GS_VIEWPORTS; ++v) {
+      const GLfloat rect[4] = {(GLfloat)(v % 4 * 56), (GLfloat)(v / 4 * 56),
+                               40.0f + 3 * v, 88.0f - 3 * v};
+      memcpy(rects[v], rect, sizeof(rect));
+   }
+   p_glViewportArrayv(0, GS_VIEWPORTS, rects[0]);
+}
+
+static struct gs_viewports *
+gs_viewports_new(void)
+{
+   struct gs_viewports *t = calloc(1, sizeof(*t));
+   CHECK(t != NULL, "gs viewports: no memory");
+   if (!t)
+      return NULL;
+   t->prog = gs_viewports_program("points", (struct gs_viewports_source){0});
+   p_glGenVertexArrays(1, &t->vao);
+   p_glBindVertexArray(t->vao);
+   p_glGenBuffers(1, &t->points);
+   p_glBindBuffer(GL_ARRAY_BUFFER, t->points);
+   gs_viewports_scatter(-1);
+   p_glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, sizeof(struct gs_viewports_point), NULL);
+   p_glVertexAttribIPointer(1, 2, GL_UNSIGNED_INT, sizeof(struct gs_viewports_point),
+                            (const void *)offsetof(struct gs_viewports_point, viewport));
+   p_glEnableVertexAttribArray(0);
+   p_glEnableVertexAttribArray(1);
+   p_glGenTextures(1, &t->color);
+   p_glBindTexture(GL_TEXTURE_2D, t->color);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   p_glGenTextures(1, &t->depth);
+   p_glBindTexture(GL_TEXTURE_2D, t->depth);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH24_STENCIL8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glGenFramebuffers(1, &t->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->color, 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, t->depth, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "gs viewports: framebuffer incomplete");
+   p_glClearColor(0, 0, 0, 0);
+   gs_viewports_place();
+   p_glUseProgram(t->prog);
+   return t;
+}
+
+static void
+gs_viewports_free(struct gs_viewports *t)
+{
+   p_glUseProgram(0);
+   p_glDeleteProgram(t->prog);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &t->vao);
+   p_glBindBuffer(GL_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &t->points);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &t->fbo);
+   p_glDeleteTextures(1, &t->color);
+   p_glDeleteTextures(1, &t->depth);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "gs viewports: context failed");
+   free(t);
+}
+
+static void
+gs_viewports_begin(void)
+{
+   const GLboolean scissored = p_glIsEnabled(GL_SCISSOR_TEST);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   if (scissored)
+      p_glEnable(GL_SCISSOR_TEST);
+   gs_routes_begin();
+}
+
+static void
+gs_viewports_read(uint32_t *pixels)
+{
+   p_glReadPixels(0, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+static void
+gs_viewports_same(struct gs_viewports *t, const char *label)
+{
+   unsigned different = 0, painted = 0, at = 0;
+   for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i) {
+      painted += t->pixels[1][i] != 0;
+      if (t->pixels[0][i] != t->pixels[1][i] && !different++)
+         at = i;
+   }
+   CHECK(!different, "gs viewports, %s: %u pixels differ, the first at %u,%u: 0x%08x, sorted 0x%08x",
+         label, different, at % GS_VIEWPORTS_SIDE, at / GS_VIEWPORTS_SIDE, t->pixels[0][at],
+         t->pixels[1][at]);
+   CHECK(painted > 1000, "gs viewports, %s: only %u pixels painted", label, painted);
+}
+
+/* Draws both ways into the bound framebuffer and compares. */
+static void
+gs_viewports_compare(struct gs_viewports *t, const char *label)
+{
+   GLuint query;
+   p_glGenQueries(1, &query);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 1);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_same(t, label);
+   p_glDeleteQueries(1, &query);
+}
+
+/* The colour a flat input takes depends on which corner is the first one. Both
+ * conventions in turn, with every pipeline built already the second time. */
+static void
+gs_viewports_provoking(struct gs_viewports *t)
+{
+   static const GLenum conventions[] = {GL_LAST_VERTEX_CONVENTION, GL_FIRST_VERTEX_CONVENTION};
+   const GLuint prog = link_gs_program("#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "flat out vec4 tone;\n"
+      "void main() {\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+      "    tone = vec4(i == 0, i == 1, i == 2, 1); gl_ViewportIndex = 3; EmitVertex();\n"
+      "  }\n"
+      "  EndPrimitive();\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, corners");
+   const GLuint plain = link_program("#version 450 core\nflat out vec4 tone;\n"
+      "void main() {\n"
+      "  gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2) * 2.0 - 1.0, 0, 1);\n"
+      "  tone = vec4(gl_VertexID == 0, gl_VertexID == 1, gl_VertexID == 2, 1);\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, plain corners");
+   GLuint query;
+   p_glGenQueries(1, &query);
+   for (unsigned i = 0; i < 8; ++i) {
+      const bool first = i & 1, sorted = i & 2;
+      uint8_t px[4];
+      p_glProvokingVertex(conventions[first]);
+      p_glUseProgram(prog);
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, 1);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect("corners", sorted ? GS_SORTED : GS_PULLED, 1);
+      p_glReadPixels(190, 20, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(near(px, first ? 255 : 0, 0, first ? 0 : 255),
+            "gs viewports, corners: %s convention, %s: %u,%u,%u", first ? "first" : "last",
+            sorted ? "sorted" : "pulled", px[0], px[1], px[2]);
+      /* The draw after it has its own corners turned. */
+      p_glUseProgram(plain);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(near(px, first ? 255 : 0, 0, first ? 0 : 255),
+            "gs viewports, corners: a plain draw in the %s convention: %u,%u,%u",
+            first ? "first" : "last", px[0], px[1], px[2]);
+   }
+   p_glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+   p_glDeleteQueries(1, &query);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+   p_glDeleteProgram(plain);
+}
+
+static void
+gs_viewports_scissors(struct gs_viewports *t)
+{
+   GLint boxes[GS_VIEWPORTS][4];
+   for (int v = 0; v < GS_VIEWPORTS; ++v) {
+      /* Some cut their viewport, some reach past the target, some are empty. */
+      const GLint box[4] = {v % 4 * 56 + 7, v / 4 * 56 + 5, v % 5 == 1 ? 0 : 30 + 2 * v, v % 3 ? 40 : 400};
+      memcpy(boxes[v], box, sizeof(box));
+   }
+   p_glScissorArrayv(0, GS_VIEWPORTS, boxes[0]);
+   p_glEnable(GL_SCISSOR_TEST);
+   gs_viewports_compare(t, "scissors");
+   p_glDisable(GL_SCISSOR_TEST);
+}
+
+static void
+gs_viewports_depths(struct gs_viewports *t)
+{
+   GLdouble ranges[GS_VIEWPORTS][2];
+   for (int v = 0; v < GS_VIEWPORTS; ++v) {
+      ranges[v][0] = v % 4 * 0.1;
+      ranges[v][1] = v == 9 ? 0.1 : 1.0 - v * 0.03;
+   }
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LEQUAL);
+   p_glDepthRangeArrayv(0, GS_VIEWPORTS, ranges[0]);
+   gs_viewports_compare(t, "depth ranges");
+   p_glClipControl(GL_LOWER_LEFT, GL_ZERO_TO_ONE);
+   gs_viewports_compare(t, "depth from zero to one");
+   p_glClipControl(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+   gs_viewports_compare(t, "from the upper left");
+   p_glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthRange(0, 1);
+}
+
+/* The state is just past what the vertex shader can serve. */
+static void
+gs_viewports_refuses(const char *reason)
+{
+   gs_viewports_begin();
+   p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect(reason, reason, 1);
+}
+
+static void
+gs_viewports_faces(struct gs_viewports *t)
+{
+   p_glEnable(GL_CULL_FACE);
+   gs_viewports_compare(t, "without back faces");
+   p_glCullFace(GL_FRONT);
+   gs_viewports_compare(t, "without front faces");
+   p_glCullFace(GL_FRONT_AND_BACK);
+   gs_viewports_refuses("culled");
+   p_glCullFace(GL_BACK);
+   p_glDisable(GL_CULL_FACE);
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+   gs_viewports_refuses("unfilled");
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_EQUAL, 0, 0xff);
+   p_glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR);
+   p_glStencilOpSeparate(GL_BACK, GL_KEEP, GL_KEEP, GL_KEEP);
+   gs_viewports_compare(t, "stencil operations by face");
+   p_glStencilFuncSeparate(GL_BACK, GL_EQUAL, 0, 0x7f);
+   gs_viewports_refuses("stencil faces");
+   p_glStencilFunc(GL_ALWAYS, 0, ~0u);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glDisable(GL_STENCIL_TEST);
+}
+
+static void
+gs_viewports_targets(struct gs_viewports *t)
+{
+   p_glEnable(GL_BLEND);
+   p_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   gs_viewports_compare(t, "blending");
+   p_glDisable(GL_BLEND);
+   p_glEnable(GL_COLOR_LOGIC_OP);
+   gs_viewports_compare(t, "logic operation copy");
+   p_glLogicOp(GL_XOR);
+   gs_viewports_refuses("logic op");
+   p_glLogicOp(GL_COPY);
+   p_glDisable(GL_COLOR_LOGIC_OP);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   gs_viewports_refuses("discard");
+   p_glDisable(GL_RASTERIZER_DISCARD);
+
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE, GL_TRUE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, texture, 0);
+   GLuint query;
+   p_glGenQueries(1, &query);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_ANY_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS);
+      if (sorted)
+         p_glEndQuery(GL_ANY_SAMPLES_PASSED);
+      gs_routes_expect("four samples", sorted ? GS_SORTED : GS_PULLED, 1);
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+      p_glBlitFramebuffer(0, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE, 0, 0, GS_VIEWPORTS_SIDE,
+                          GS_VIEWPORTS_SIDE, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+      gs_viewports_read(t->pixels[sorted]);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   }
+   gs_viewports_same(t, "four samples");
+   p_glDeleteQueries(1, &query);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+}
+
+/* A viewport the shader never picks counts as well: only the GPU knows. */
+static void
+gs_viewports_rects(struct gs_viewports *t)
+{
+   gs_viewports_scatter(15);
+   gs_viewports_compare(t, "only the last viewport");
+   gs_viewports_scatter(2);
+   p_glViewportIndexedf(15, 0, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   gs_viewports_compare(t, "a viewport of the target's size");
+   p_glViewportIndexedf(15, 1, 0, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   gs_viewports_refuses("viewport outside");
+   p_glViewportIndexedf(15, -40, 0, 0, GS_VIEWPORTS_SIDE);
+   gs_viewports_compare(t, "an empty viewport outside");
+   gs_viewports_place();
+   p_glDepthRangeIndexed(15, 0.5, 0.5);
+   gs_viewports_compare(t, "a depth range of nothing");
+   p_glDepthRangeIndexed(15, 0.5, 0.4);
+   gs_viewports_refuses("depth reversed");
+   p_glDepthRange(0, 1);
+   gs_viewports_scatter(-1);
+}
+
+static void
+gs_viewports_with(struct gs_viewports *t, struct gs_viewports_source source, const char *label,
+                  const char *reason)
+{
+   const GLuint prog = gs_viewports_program("points", source);
+   p_glUseProgram(prog);
+   if (reason)
+      gs_viewports_refuses(reason);
+   else
+      gs_viewports_compare(t, label);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* The stages in a program each, which keeps an input that none of them writes. */
+static void
+gs_viewports_separate(struct gs_viewports *t, struct gs_viewports_source source, const char *reason)
+{
+   static const GLenum types[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+   static const GLbitfield bits[3] = {GL_VERTEX_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_FRAGMENT_SHADER_BIT};
+   struct gs_viewports_text text;
+   gs_viewports_write(&text, "points", source);
+   const char *const sources[3] = {text.vs, text.gs, text.fs};
+   GLuint pipeline, programs[3];
+   p_glGenProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < 3; ++i) {
+      GLint linked = 0;
+      programs[i] = p_glCreateShaderProgramv(types[i], 1, &sources[i]);
+      p_glGetProgramiv(programs[i], GL_LINK_STATUS, &linked);
+      CHECK(linked, "gs viewports, separate stages: stage %u", i);
+      p_glUseProgramStages(pipeline, bits[i], programs[i]);
+   }
+   p_glUseProgram(0);
+   p_glBindProgramPipeline(pipeline);
+   gs_viewports_refuses(reason);
+   p_glBindProgramPipeline(0);
+   p_glDeleteProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < 3; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glUseProgram(t->prog);
+}
+
+static void
+gs_viewports_shaders(struct gs_viewports *t)
+{
+   p_glEnable(GL_CLIP_DISTANCE0);
+   p_glEnable(GL_CLIP_DISTANCE0 + 5);
+   gs_viewports_with(t, (struct gs_viewports_source){
+      .gs_declares = "out float gl_ClipDistance[6];",
+      .gs_corner = "for (int d = 0; d < 6; ++d) gl_ClipDistance[d] = d < 5 ? 0.6 - at.x : at.y + 0.5;"},
+      "clip distances", NULL);
+   p_glDisable(GL_CLIP_DISTANCE0);
+   p_glDisable(GL_CLIP_DISTANCE0 + 5);
+   gs_viewports_with(t, (struct gs_viewports_source){
+      .gs_declares = "out float gl_CullDistance[1];", .gs_corner = "gl_CullDistance[0] = at.x;"},
+      NULL, "cull distance");
+   /* The corner the geometry shader emitted first decides, in both conventions. */
+   const struct gs_viewports_source corners = {
+      .gs_corner = "gl_ViewportIndex = int(viewport) + i & 15;"};
+   gs_viewports_with(t, corners, "a viewport for each corner", NULL);
+   p_glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+   gs_viewports_with(t, corners, "a viewport for each corner, first convention", NULL);
+   p_glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+   gs_viewports_with(t, (struct gs_viewports_source){.gs_corner = "gl_Layer = 1;"},
+                     "a layer without layers", NULL);
+   gs_viewports_with(t, (struct gs_viewports_source){.gs_corner = "gl_PrimitiveID = gl_PrimitiveIDIn;"},
+                     "a primitive number nobody reads", NULL);
+   const struct gs_viewports_source number = {
+      .gs_corner = "gl_PrimitiveID = gl_PrimitiveIDIn;",
+      .fs_end = "color.r += float(gl_PrimitiveID & 7) / 16.0;"};
+   gs_viewports_with(t, number, "a primitive number", NULL);
+   gs_viewports_separate(t, (struct gs_viewports_source){.fs_end = number.fs_end}, "primitive id");
+
+   GLuint other;
+   p_glGenTextures(1, &other);
+   p_glBindTexture(GL_TEXTURE_2D, other);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, GS_VIEWPORTS_SIDE, GS_VIEWPORTS_SIDE);
+   const struct gs_viewports_source samples = {
+      .fs_declares = "layout(binding=0) uniform sampler2D picture;",
+      .fs_end = "color += texelFetch(picture, ivec2(gl_FragCoord.xy), 0);"};
+   gs_viewports_with(t, samples, "a texture that is no target", NULL);
+   p_glBindTexture(GL_TEXTURE_2D, t->color);
+   gs_viewports_with(t, samples, NULL, "sampled target");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &other);
+
+   struct gs_viewports_source fetches = {
+      .fs_declares = "#extension GL_EXT_shader_framebuffer_fetch : require", .fs_color = "inout"};
+   gs_viewports_with(t, fetches, "a target nobody fetches", NULL);
+   fetches.fs_begin = "vec4 before = color;";
+   fetches.fs_end = "color += 0.5 * before;";
+   gs_viewports_with(t, fetches, NULL, "fetch");
+
+   /* The stores count what the depth test let through. */
+   GLuint counter;
+   const uint32_t zero = 0;
+   p_glGenBuffers(1, &counter);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counter);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_STATIC_DRAW);
+   const struct gs_viewports_source early = {
+      .fs_declares = "layout(early_fragment_tests) in;\n"
+                     "layout(std430, binding=0) buffer Data { uint passed; };",
+      .fs_end = "atomicAdd(passed, 1u);"};
+   gs_viewports_with(t, early, "early tests without a test", NULL);
+   p_glEnable(GL_DEPTH_TEST);
+   gs_viewports_with(t, early, NULL, "early tests");
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDeleteBuffers(1, &counter);
+}
+
+/* A pass keeps its viewport from one draw to the next, and a plain draw takes
+ * viewport 0. */
+static void
+gs_viewports_between(struct gs_viewports *t, const char *label)
+{
+   const GLuint plain = link_program(
+      "#version 450 core\nuniform int at;\n"
+      "void main() { vec2 p = vec2(gl_VertexID & 1, gl_VertexID >> 1);\n"
+      "  gl_Position = vec4((p + vec2(at % 16, at / 16)) / vec2(8, 16) - 1.0, 0, 1); }\n",
+      "#version 450 core\nuniform int at; out vec4 color;\n"
+      "void main() { color = vec4(at & 7, at >> 3 & 7, at >> 6, 7) / 7.0; }\n", "gs viewports, plain");
+   GLuint query;
+   p_glGenQueries(1, &query);
+   const GLint at = p_glGetUniformLocation(plain, "at");
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      for (int i = 0; i < 260; ++i) {
+         p_glUseProgram(plain);
+         p_glUniform1i(at, i & 255);
+         p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+         if (i % 86 != 85)
+            continue;
+         p_glUseProgram(t->prog);
+         p_glDrawArrays(GL_POINTS, i, 40);
+      }
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 3);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_same(t, label);
+   p_glDeleteProgram(plain);
+   p_glDeleteQueries(1, &query);
+}
+
+/* The other ways to call for a draw. */
+static void
+gs_viewports_draws(struct gs_viewports *t)
+{
+   uint32_t order[GS_VIEWPORTS_POINTS * 2];
+   for (unsigned i = 0; i < GS_VIEWPORTS_POINTS * 2; ++i)
+      order[i] = i * 7 % GS_VIEWPORTS_POINTS;
+   GLuint indices, query;
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(order), order, GL_STATIC_DRAW);
+   p_glGenQueries(1, &query);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawElementsInstanced(GL_POINTS, 300, GL_UNSIGNED_INT, (const void *)400, 3);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect("indexed instances", sorted ? GS_SORTED : GS_PULLED, 1);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_same(t, "indexed instances");
+   p_glDeleteQueries(1, &query);
+
+   gs_viewports_between(t, "between plain draws");
+   p_glViewportIndexedf(0, 0, 0, 0, 0);
+   gs_viewports_between(t, "between plain draws that show nothing");
+   gs_viewports_place();
+
+   /* Adjacency reaches the geometry shader before a draw is split up. */
+   const GLuint adjacent = gs_viewports_program("lines_adjacency", (struct gs_viewports_source){0});
+   p_glUseProgram(adjacent);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_LINES_ADJACENCY, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect("unresolved", "unresolved", 1);
+   const GLuint lines = gs_viewports_program("lines", (struct gs_viewports_source){0});
+   p_glUseProgram(lines);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_LINE_STRIP, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect("a strip of lines", GS_PULLED, 1);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(adjacent);
+   p_glDeleteProgram(lines);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &indices);
+}
+
+/* The passes ahead of the choice run once, whichever way the triangles go:
+ * the stores, the feedback and the count of the primitives. */
+static void
+gs_viewports_feedback(struct gs_viewports *t)
+{
+   static const char *const varying = "place";
+   enum { VERTICES = GS_VIEWPORTS_POINTS * 12, STRIDE = 16 };
+   const uint32_t zero = 0;
+   const GLuint prog = gs_viewports_program("points", (struct gs_viewports_source){
+      .gs_declares = "layout(std430, binding=0) buffer Data { uint emitted; }; out vec4 place;",
+      .gs_corner = "atomicAdd(emitted, 1u); place = vec4(at, i, viewport);"});
+   p_glTransformFeedbackVaryings(prog, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(prog);
+   GLuint buffers[2], queries[2];
+   uint32_t emitted[2];
+   GLuint generated[2];
+   uint8_t *places[2] = {malloc(VERTICES * STRIDE), malloc(VERTICES * STRIDE)};
+   p_glGenBuffers(2, buffers);
+   p_glGenQueries(2, queries);
+   p_glUseProgram(prog);
+   for (unsigned sorted = 0; places[0] && places[1] && sorted < 2; ++sorted) {
+      memset(places[sorted], 0xcd, VERTICES * STRIDE);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[0]);
+      p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_STATIC_DRAW);
+      p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1]);
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, VERTICES * STRIDE, places[sorted], GL_STATIC_READ);
+      gs_viewports_begin();
+      p_glBeginQuery(GL_PRIMITIVES_GENERATED, queries[0]);
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, queries[1]);
+      p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArrays(GL_POINTS, 0, GS_VIEWPORTS_POINTS / 2);
+      p_glDrawArrays(GL_POINTS, GS_VIEWPORTS_POINTS / 2, GS_VIEWPORTS_POINTS / 2);
+      p_glEndTransformFeedback();
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      p_glEndQuery(GL_PRIMITIVES_GENERATED);
+      gs_routes_expect("feedback", sorted ? GS_SORTED : GS_PULLED, 2);
+      p_glGetQueryObjectuiv(queries[0], GL_QUERY_RESULT, &generated[sorted]);
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, VERTICES * STRIDE, places[sorted]);
+      p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(uint32_t), &emitted[sorted]);
+      /* A plain draw after it finds the state as it was. */
+      p_glUseProgram(t->prog);
+      p_glDrawArrays(GL_POINTS, 0, 20);
+      p_glUseProgram(prog);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   /* What the points ask for, as gs_viewports_scatter makes them. */
+   unsigned corners = 0, triangles = 0;
+   struct gs_viewports_point points[GS_VIEWPORTS_POINTS];
+   p_glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(points), points);
+   for (unsigned i = 0; i < GS_VIEWPORTS_POINTS; ++i) {
+      const unsigned c = points[i].corners;
+      corners += c == 3 ? 6 : c;
+      triangles += c == 0 || c == 2 ? 0 : 2;
+   }
+   for (unsigned sorted = 0; sorted < 2; ++sorted)
+      CHECK(emitted[sorted] == corners && generated[sorted] == triangles,
+            "gs viewports, feedback, %s: %u corners and %u triangles, wanted %u and %u",
+            sorted ? "sorted" : "pulled", emitted[sorted], generated[sorted], corners, triangles);
+   CHECK(places[0] && places[1] && !memcmp(places[0], places[1], VERTICES * STRIDE),
+         "gs viewports, feedback: other vertices");
+   gs_viewports_same(t, "feedback");
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(2, buffers);
+   free(places[0]);
+   free(places[1]);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A draw too long for one geometry pass. Its second half shows nothing, or its
+ * first, and what the fragment shader stored has to survive that. */
+static void
+gs_viewports_slices(struct gs_viewports *t)
+{
+   enum { COUNT = 16384, SIDE = GS_VIEWPORTS_SIDE };
+   static uint16_t stored[2][GS_VIEWPORTS_TEXELS];
+   const GLuint prog = link_gs_program(
+      "#version 450 core\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=32) out;\n"
+      "flat in int id[]; flat out vec4 tone[8]; uniform int half_shown;\n"
+      "void main() {\n"
+      "  if ((id[0] >= 8192) != (half_shown == 1) || id[0] % 32 != 5) return;\n"
+      "  uvec2 at = uvec2(id[0] * 7, id[0] * 13) >> 5u & 63u;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4((vec2(at) + vec2(i & 1, i >> 1) * 9.0) / 32.0 - 1.0, 0, 1);\n"
+      "    for (int k = 0; k < 8; ++k) tone[k] = vec4(at, k, 63) / 63.0;\n"
+      "    gl_ViewportIndex = id[0] / 32 & 15; EmitVertex();\n"
+      "  }\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone[8]; out vec4 color; layout(rg8, binding=0) uniform image2D marks;\n"
+      "void main() {\n"
+      "  color = vec4(tone[7].xyz, 1) + tone[0] * 0.1;\n"
+      "  ivec2 at = ivec2(gl_FragCoord.xy);\n"
+      "  imageStore(marks, at, max(imageLoad(marks, at), vec4(1, 0.5, 0, 0)));\n"
+      "}\n",
+      "gs viewports, slices");
+   GLuint image, query;
+   p_glGenQueries(1, &query);
+   p_glGenTextures(1, &image);
+   p_glBindTexture(GL_TEXTURE_2D, image);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG8, SIDE, SIDE);
+   p_glBindImageTexture(0, image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG8);
+   p_glUseProgram(prog);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   for (int shown = 0; shown < 2; ++shown) {
+      const char *label = shown ? "the second slice shows" : "the first slice shows";
+      p_glUniform1i(p_glGetUniformLocation(prog, "half_shown"), shown);
+      for (unsigned sorted = 0; sorted < 2; ++sorted) {
+         memset(stored[sorted], 0x37, sizeof(stored[sorted]));
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, GL_RG, GL_UNSIGNED_BYTE, stored[sorted]);
+         gs_viewports_begin();
+         if (sorted)
+            p_glBeginQuery(GL_SAMPLES_PASSED, query);
+         p_glDrawArrays(GL_POINTS, 0, COUNT);
+         if (sorted)
+            p_glEndQuery(GL_SAMPLES_PASSED);
+         gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 1);
+         gs_viewports_read(t->pixels[sorted]);
+         p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_UNSIGNED_BYTE, stored[sorted]);
+      }
+      gs_viewports_same(t, label);
+      unsigned kept = 0, wrong = 0;
+      for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i) {
+         kept += stored[0][i] == 0x3737;
+         wrong += (stored[0][i] == 0x3737) != !t->pixels[0][i];
+      }
+      CHECK(kept && !wrong, "gs viewports, %s: %u stores do not match the pixels, %u kept", label,
+            wrong, kept);
+      CHECK(!memcmp(stored[0], stored[1], sizeof(stored[0])), "gs viewports, %s: other stores", label);
+   }
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &image);
+   p_glDeleteQueries(1, &query);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* The pixels both ways, against what they have to be. */
+static void
+gs_viewports_exactly(struct gs_viewports *t, const char *label, const uint32_t *want, int slack)
+{
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      const uint8_t *got = (const uint8_t *)t->pixels[sorted], *wanted = (const uint8_t *)want;
+      unsigned wrong = 0, at = 0;
+      for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS * 4; ++i)
+         if (abs(got[i] - wanted[i]) > slack && !wrong++)
+            at = i / 4;
+      CHECK(!wrong, "gs viewports, %s, %s: %u bytes wrong, the first at %u,%u: 0x%08x, wanted 0x%08x",
+            label, sorted ? "sorted" : "pulled", wrong, at % GS_VIEWPORTS_SIDE,
+            at / GS_VIEWPORTS_SIDE, t->pixels[sorted][at], want[at]);
+   }
+}
+
+/* Two triangles in the same place in each of two viewports, and the viewports
+ * overlap. Each has a channel of its own and hides half of what lies below, so
+ * the four shares tell the order, and a lost triangle leaves its channel empty. */
+static void
+gs_viewports_order(struct gs_viewports *t)
+{
+   static uint32_t want[GS_VIEWPORTS_TEXELS];
+   static const char label[] = "triangles over each other";
+   const GLuint prog = link_gs_program(
+      "#version 450 core\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "flat in int id[]; flat out vec4 tone;\n"
+      "void main() {\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+      "    tone = vec4(equal(ivec4(id[0]), ivec4(0, 1, 2, 3)));\n"
+      "    gl_ViewportIndex = id[0] >> 1; EmitVertex();\n"
+      "  }\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, order");
+   for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i) {
+      const unsigned x = i % GS_VIEWPORTS_SIDE, y = i / GS_VIEWPORTS_SIDE;
+      const bool first = x < 128, second = x >= 64 && x < 192;
+      if (y >= 64 || (!first && !second))
+         want[i] = 0;
+      else if (!second)
+         want[i] = 0x00008040;
+      else
+         want[i] = first ? 0x80402010 : 0x80400000;
+   }
+   GLuint query;
+   p_glGenQueries(1, &query);
+   p_glUseProgram(prog);
+   p_glViewportIndexedf(0, 0, 0, 128, 64);
+   p_glViewportIndexedf(1, 64, 0, 128, 64);
+   p_glEnable(GL_BLEND);
+   p_glBlendColor(0, 0, 0, 0.5f);
+   p_glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, 4);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 1);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_exactly(t, label, want, 2);
+   p_glDisable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ZERO);
+   gs_viewports_place();
+   p_glDeleteQueries(1, &query);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A triangle for each pixel of the target, which it adds its own number to. A
+ * triangle that is lost, moved or drawn twice leaves another number there. */
+struct gs_viewports_count {
+   const char *label;
+   GLsizei points, instances;
+   GLsizei restart;                    /* before this index, or none */
+   bool indexed;
+};
+
+static void
+gs_viewports_draw_count(const struct gs_viewports_count *c)
+{
+   if (!c->indexed) {
+      p_glDrawArraysInstanced(GL_POINTS, 0, c->points, c->instances);
+      return;
+   }
+   uint32_t order[4096 + 1];
+   GLsizei count = 0;
+   for (GLsizei i = 0; i < c->points; ++i) {
+      if (c->restart && i == c->restart)
+         order[count++] = UINT32_MAX;
+      order[count++] = i * 7 % c->points;
+   }
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, count * sizeof(order[0]), order, GL_STATIC_DRAW);
+   if (c->restart)
+      p_glEnable(GL_PRIMITIVE_RESTART);
+   p_glPrimitiveRestartIndex(UINT32_MAX);
+   p_glDrawElementsInstanced(GL_POINTS, count, GL_UNSIGNED_INT, NULL, c->instances);
+   p_glDisable(GL_PRIMITIVE_RESTART);
+}
+
+static void
+gs_viewports_each(struct gs_viewports *t)
+{
+   static const struct gs_viewports_count counts[] = {
+      {"a pixel each", GS_VIEWPORTS_TEXELS, 1},
+      {"a pixel each, instances", 4096, 16},
+      {"a pixel each, instances of one point", 1, GS_VIEWPORTS_TEXELS},
+      {"a pixel each, indexed instances", 4096, 16, .indexed = true},
+      {"a pixel each, instances with a restart", 4096, 16, .indexed = true, .restart = 1000},
+   };
+   enum { CELL = GS_VIEWPORTS_SIDE / 4 };
+   static uint32_t want[GS_VIEWPORTS_TEXELS];
+   const GLuint prog = link_gs_program(
+      "#version 450 core\nuniform int points; flat out int id;\n"
+      "void main() { id = gl_InstanceID * points + gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "flat in int id[]; flat out vec4 tone;\n"
+      "void main() {\n"
+      "  vec2 pixel = vec2(id[0] >> 4 & 63, id[0] >> 10) + 0.1;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4((pixel + vec2(i & 1, i >> 1) * 1.2) / 32.0 - 1.0, 0, 1);\n"
+      "    tone = unpackUnorm4x8(uint(id[0]) + 1u);\n"
+      "    gl_ViewportIndex = id[0] & 15; EmitVertex();\n"
+      "  }\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, a pixel each");
+   for (unsigned v = 0; v < GS_VIEWPORTS; ++v)
+      p_glViewportIndexedf(v, v % 4 * CELL, v / 4 * CELL, CELL, CELL);
+   for (unsigned id = 0; id < GS_VIEWPORTS_TEXELS; ++id) {
+      const unsigned v = id % GS_VIEWPORTS, cell = id / GS_VIEWPORTS;
+      const unsigned x = v % 4 * CELL + cell % CELL, y = v / 4 * CELL + cell / CELL;
+      want[y * GS_VIEWPORTS_SIDE + x] = id + 1;
+   }
+   GLuint indices, query;
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glGenQueries(1, &query);
+   p_glUseProgram(prog);
+   p_glEnable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ONE);
+   for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+      const struct gs_viewports_count *c = &counts[i];
+      p_glUniform1i(p_glGetUniformLocation(prog, "points"), c->points);
+      for (unsigned sorted = 0; sorted < 2; ++sorted) {
+         gs_viewports_begin();
+         if (sorted)
+            p_glBeginQuery(GL_SAMPLES_PASSED, query);
+         gs_viewports_draw_count(c);
+         if (sorted)
+            p_glEndQuery(GL_SAMPLES_PASSED);
+         gs_routes_expect(c->label, sorted ? GS_SORTED : GS_PULLED, c->restart ? 2 : 1);
+         gs_viewports_read(t->pixels[sorted]);
+      }
+      gs_viewports_exactly(t, c->label, want, 0);
+   }
+   p_glDisable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ZERO);
+   gs_viewports_place();
+   p_glDeleteQueries(1, &query);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &indices);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A draw that shows nothing writes nothing: not to the target, and not to an
+ * image its fragment shader would have stored to. One that shows writes the
+ * texels it stores to and no others. The driver keeps an image in one of three
+ * ways, and copies two of them back whole after the pass. */
+struct gs_viewports_image {
+   const char *label;
+   GLenum texture, image;
+   const char *declares, *stores;      /* the fragment shader's */
+};
+
+/* How the bytes of a texture are moved. */
+static GLenum
+gs_viewports_channels(GLenum texture)
+{
+   if (texture == GL_RG8)
+      return GL_RG;
+   return texture == GL_R32F || texture == GL_R16 ? GL_RED : GL_RGBA;
+}
+
+static GLenum
+gs_viewports_component(GLenum texture)
+{
+   if (texture == GL_R16)
+      return GL_UNSIGNED_SHORT;
+   return texture == GL_R32F ? GL_FLOAT : GL_UNSIGNED_BYTE;
+}
+
+static unsigned
+gs_viewports_texel_bytes(GLenum texture)
+{
+   return texture == GL_RG8 || texture == GL_R16 ? 2 : 4;
+}
+
+enum { GS_UNSEEN_SIDE = 4, GS_UNSEEN_BYTES = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * 4 };
+
+/* The bytes of the image that are not what its even and odd columns hold. */
+static unsigned
+gs_viewports_image_wrong(GLenum texture, uint8_t even, uint8_t odd)
+{
+   const unsigned texel = gs_viewports_texel_bytes(texture), size = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * texel;
+   uint8_t want[GS_UNSEEN_BYTES], got[GS_UNSEEN_BYTES];
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < size; ++i) {
+      want[i] = i / texel % 2 ? odd : even;
+      /* A read that writes nothing has to show. */
+      got[i] = (uint8_t)~want[i];
+   }
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, gs_viewports_channels(texture), gs_viewports_component(texture), got);
+   for (unsigned i = 0; i < size; ++i)
+      wrong += got[i] != want[i];
+   return wrong;
+}
+
+static void
+gs_viewports_image_upload(GLenum texture)
+{
+   uint8_t upload[GS_UNSEEN_BYTES];
+   memset(upload, 0x37, sizeof(upload));
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE,
+                     gs_viewports_channels(texture), gs_viewports_component(texture), upload);
+}
+
+/* One point becomes a triangle over the viewport in the first uniform, or
+ * nothing if that is negative. */
+static GLuint
+gs_viewports_image_program(const struct gs_viewports_image *image)
+{
+   char fs[700];
+   snprintf(fs, sizeof(fs), "#version 450 core\n%s\nout vec4 color;\n"
+            "layout(location=1) uniform int skipped;\n"
+            "void main() {\n"
+            "  ivec2 at = ivec2(gl_FragCoord.xy) & 3;\n"
+            "  if ((at.x & skipped) == 0) %s\n"
+            "  color = vec4(1);\n"
+            "}\n",
+            image->declares, image->stores);
+   return link_gs_program(
+      "#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "layout(location=0) uniform int viewport;\n"
+      "void main() {\n"
+      "  if (viewport < 0) return;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+      "    gl_ViewportIndex = viewport; EmitVertex();\n"
+      "  }\n"
+      "}\n", fs, image->label);
+}
+
+static void
+gs_viewports_unseen_draw(struct gs_viewports *t, const struct gs_viewports_image *image,
+                         const char *how, GLint viewport)
+{
+   gs_viewports_image_upload(image->texture);
+   gs_viewports_begin();
+   p_glUniform1i(0, viewport);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   gs_routes_expect(image->label, GS_PULLED, 1);
+   gs_viewports_read(t->pixels[0]);
+   const unsigned wrong = gs_viewports_image_wrong(image->texture, 0x37, 0x37);
+   unsigned painted = 0;
+   for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i)
+      painted += t->pixels[0][i] != 0x80808080;
+   CHECK(!wrong, "gs viewports, %s, %s: %u bytes of the image changed", image->label, how, wrong);
+   CHECK(!painted, "gs viewports, %s, %s: %u pixels changed", image->label, how, painted);
+}
+
+static void
+gs_viewports_unseen(struct gs_viewports *t)
+{
+   static const struct gs_viewports_image images[] = {
+      {"stores to a packed image", GL_RG8, GL_RG8, "layout(rg8, binding=0) writeonly uniform image2D marks;",
+       "imageStore(marks, at, vec4(1));"},
+      {"reads a packed image as well", GL_RG8, GL_RG8, "layout(rg8, binding=0) uniform image2D marks;",
+       "imageStore(marks, at, imageLoad(marks, at) + vec4(1));"},
+      {"stores to an image", GL_RGBA8, GL_RGBA8, "layout(rgba8, binding=0) writeonly uniform image2D marks;",
+       "imageStore(marks, at, vec4(1));"},
+      {"stores to an image of another format", GL_R32F, GL_R32UI,
+       "layout(r32ui, binding=0) writeonly uniform uimage2D marks;",
+       "imageStore(marks, at, uvec4(0x40404040u));"},
+   };
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   p_glClearColor(0.502f, 0.502f, 0.502f, 0.502f);
+   for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
+      const struct gs_viewports_image *image = &images[i];
+      const uint8_t stored = image->texture == GL_R32F ? 0x40 : 0xff;
+      const GLuint prog = gs_viewports_image_program(image);
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, image->texture, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE);
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_READ_WRITE, image->image);
+      p_glUseProgram(prog);
+      p_glViewportIndexedf(3, 0, 0, 0, 0);
+      /* The second time the driver has a used buffer for the image. */
+      for (unsigned round = 0; round < 2; ++round) {
+         gs_viewports_unseen_draw(t, image, "nothing emitted", -1);
+         gs_viewports_unseen_draw(t, image, "an empty viewport", 3);
+         p_glUniform1i(0, 2);
+         p_glDrawArrays(GL_POINTS, 0, 1);
+         CHECK(!gs_viewports_image_wrong(image->texture, stored, stored),
+               "gs viewports, %s: a draw that shows stored nothing", image->label);
+         gs_viewports_image_upload(image->texture);
+         p_glUniform1i(1, 1);
+         p_glDrawArrays(GL_POINTS, 0, 1);
+         p_glUniform1i(1, 0);
+         const unsigned wrong = gs_viewports_image_wrong(image->texture, stored, 0x37);
+         CHECK(!wrong, "gs viewports, %s: %u bytes wrong after storing to the even columns", image->label, wrong);
+      }
+      p_glDeleteTextures(1, &texture);
+      p_glUseProgram(t->prog);
+      p_glDeleteProgram(prog);
+   }
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   p_glClearColor(0, 0, 0, 0);
+   gs_viewports_place();
+}
+
+#ifdef __wasi__
+/* A draw with two images, views of textures in another format. The driver
+ * converts both before the pass and both again after it. */
+struct gs_viewports_refusal {
+   const char *how;
+   uint64_t passes;                    /* WebGPU refuses, the lowest bit first */
+   bool copied[2];                     /* back to the texture */
+};
+
+static void
+gs_viewports_refused_draw(const struct gs_viewports_image *image, const struct gs_viewports_refusal *refusal,
+                          const GLuint textures[2], GLint viewport)
+{
+   uint64_t serials[2];
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      gs_viewports_image_upload(image->texture);
+      serials[i] = wink_test_written_serial(textures[i]);
+   }
+   gs_viewports_begin();
+   p_glUniform1i(0, viewport);
+   refused_conversions = refusal->passes;
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   gs_routes_expect(image->label, GS_PULLED, 1);
+   CHECK(!refused_conversions, "gs viewports, %s, %s: not all conversions were asked for", image->label, refusal->how);
+   refused_conversions = 0;
+   for (int i = 0; i < 2; ++i) {
+      const bool copied = wink_test_written_serial(textures[i]) != serials[i];
+      CHECK(copied == refusal->copied[i], "gs viewports, %s, %s, viewport %d: image %d was%s copied back",
+            image->label, refusal->how, viewport, i, copied ? "" : " not");
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      const uint8_t want = copied && viewport >= 0 ? 0xff : 0x37;
+      const unsigned wrong = gs_viewports_image_wrong(image->texture, want, want);
+      CHECK(!wrong, "gs viewports, %s, %s, viewport %d: %u bytes of image %d are not %02x",
+            image->label, refusal->how, viewport, wrong, i, want);
+   }
+}
+
+/* Without a conversion before the pass the draw is lost, and without one after
+ * it what the draw stored to that image. The rest goes on: the other image,
+ * the texels both had, and the draws that follow. */
+static void
+gs_viewports_refused(struct gs_viewports *t)
+{
+   static const struct gs_viewports_image images[] = {
+      {"stores to two converted images", GL_R16, GL_RG8,
+       "layout(rg8, binding=0) writeonly uniform image2D marks;"
+       " layout(rg8, binding=1) writeonly uniform image2D others;",
+       "{ imageStore(marks, at, vec4(1)); imageStore(others, at, vec4(1)); }"},
+      {"reads two converted images as well", GL_R16, GL_RG8,
+       "layout(rg8, binding=0) uniform image2D marks; layout(rg8, binding=1) uniform image2D others;",
+       "{ imageStore(marks, at, imageLoad(marks, at) + vec4(1));"
+       " imageStore(others, at, imageLoad(others, at) + vec4(1)); }"},
+   };
+   static const struct gs_viewports_refusal refusals[] = {
+      {"nothing refused", 0, {true, true}},
+      {"the first not loaded", 1, {false, false}},
+      {"the second not loaded", 2, {false, false}},
+      {"the first not copied back", 4, {false, true}},
+      {"the second not copied back", 8, {true, false}},
+      {"neither copied back", 12, {false, false}},
+   };
+   const GLuint plain = storing_program(&storing_stages[STORING_FRAGMENT], "", "");
+   for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
+      const struct gs_viewports_image *image = &images[i];
+      const GLuint prog = gs_viewports_image_program(image);
+      GLuint textures[2], views[2];
+      p_glGenTextures(2, textures);
+      p_glGenTextures(2, views);
+      for (unsigned n = 0; n < 2; ++n) {
+         p_glBindTexture(GL_TEXTURE_2D, textures[n]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, image->texture, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE);
+         p_glTextureView(views[n], GL_TEXTURE_2D, textures[n], image->image, 0, 1, 0, 1);
+         p_glBindImageTexture(n, views[n], 0, GL_FALSE, 0, GL_READ_WRITE, image->image);
+      }
+      /* Nothing emitted, and then a triangle. */
+      for (unsigned n = 0; n < 2 * sizeof(refusals) / sizeof(refusals[0]); ++n) {
+         p_glUseProgram(prog);
+         gs_viewports_refused_draw(image, &refusals[n / 2], textures, n % 2 ? 2 : -1);
+         plain_draw_shows(plain, "routed");
+      }
+      p_glDeleteTextures(2, views);
+      p_glDeleteTextures(2, textures);
+      p_glUseProgram(t->prog);
+      p_glDeleteProgram(prog);
+   }
+   p_glDeleteProgram(plain);
+}
+#endif
+
+/* A polygon mode for each face takes a pass for each. Only a compatibility
+ * context has it, and the primitives have to be triangles already. */
+static void
+gs_viewports_polygon_modes(void)
+{
+   struct gs_viewports *t = gs_viewports_new();
+   if (!t)
+      return;
+   const GLuint prog = gs_viewports_program("triangles", (struct gs_viewports_source){0});
+   p_glUseProgram(prog);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_TRIANGLES, 0, GS_VIEWPORTS_POINTS);
+   gs_routes_expect("both faces filled", GS_PULLED, 1);
+   p_glPolygonMode(GL_BACK, GL_LINE);
+   gs_viewports_begin();
+   p_glDrawArrays(GL_TRIANGLES, 0, GS_VIEWPORTS_POINTS);
+   /* The pass for the lines never gets here: it makes lines of the triangles
+    * the geometry shader asks for, and the driver declines them. */
+   gs_routes_expect("back faces as lines", "facing split", 1);
+   p_glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+   gs_viewports_free(t);
+}
+
+static void
+gs_viewports(void)
+{
+   struct gs_viewports *t = gs_viewports_new();
+   if (!t)
+      return;
+   gs_viewports_compare(t, "all viewports");
+   gs_viewports_provoking(t);
+   gs_viewports_rects(t);
+   gs_viewports_scissors(t);
+   gs_viewports_depths(t);
+   gs_viewports_faces(t);
+   gs_viewports_targets(t);
+   gs_viewports_shaders(t);
+   gs_viewports_draws(t);
+   gs_viewports_feedback(t);
+   gs_viewports_slices(t);
+   gs_viewports_order(t);
+   gs_viewports_each(t);
+   gs_viewports_unseen(t);
+#ifdef __wasi__
+   gs_viewports_refused(t);
+#endif
+   gs_viewports_free(t);
+}
+
+/* Indices in client memory, which only a compatibility context draws from. */
+static void
+gs_client_indices(void)
+{
+   struct gs_indices *t = gs_indices_new();
+   if (!t)
+      return;
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   gs_indices_words(t, 15);
+   gs_indices_begin(t);
+   p_glDrawElements(GL_TRIANGLES, GS_INDICES_FEW_COUNT, GL_UNSIGNED_INT, t->words);
+   gs_indices_built(t, "in client memory", GS_INDICES_FEW);
+   gs_indices_free(t);
+}
+
+/* Texture copies and blits among clears, uploads and each other, with nothing
+ * read until the end: each has to see what was written before it and nothing
+ * written after. Then a depth texture, copied and sampled through a blit. */
+extern uint64_t gex_wgpu_copies_in_batch;
+
+static void
+batched_copies(void)
+{
+   enum { N = 16, COUNT = 7 };
+   GLuint tex[COUNT], fbo[COUNT], depth[2], depth_fbo[2];
+   p_glGenTextures(COUNT, tex);
+   p_glGenFramebuffers(COUNT, fbo);
+   for (int i = 0; i < COUNT; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, tex[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, N, N, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+   }
+   p_glFinish();
+   const uint64_t before = gex_wgpu_copies_in_batch;
+#define FILL(i, r, g, b)                                                     \
+   (p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]), p_glClearColor(r, g, b, 1), \
+    p_glClear(GL_COLOR_BUFFER_BIT))
+#define COPY(from, to)                                                       \
+   p_glCopyImageSubData(tex[from], GL_TEXTURE_2D, 0, 0, 0, 0, tex[to],       \
+                        GL_TEXTURE_2D, 0, 0, 0, 0, N, N, 1)
+#define BLIT(from, to, x1)                                                   \
+   (p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[from]),                     \
+    p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[to]),                       \
+    p_glBlitFramebuffer(0, 0, x1, N, 0, 0, N, N, GL_COLOR_BUFFER_BIT, GL_NEAREST))
+   FILL(0, 1, 0, 0);
+   COPY(0, 1);                   /* 1 red */
+   FILL(0, 0, 1, 0);
+   BLIT(0, 2, N);                /* 2 green */
+   BLIT(1, 3, N / 2);            /* 3 red, scaled */
+   uint8_t blue[N * N * 4];
+   for (int i = 0; i < N * N; ++i)
+      memcpy(blue + i * 4, (const uint8_t[4]){0, 0, 255, 255}, 4);
+   p_glBindTexture(GL_TEXTURE_2D, tex[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, N, N, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+   COPY(0, 4);                   /* 4 blue */
+   COPY(3, 5);                   /* 5 red */
+   FILL(1, 1, 1, 0);
+   FILL(3, 1, 1, 0);
+   COPY(4, 6);
+   COPY(5, 6);                   /* 6 red, over blue */
+   const uint64_t batched = gex_wgpu_copies_in_batch - before;
+   static const int want[COUNT][3] = {
+      {0, 0, 255}, {255, 255, 0}, {0, 255, 0}, {255, 255, 0},
+      {0, 0, 255}, {255, 0, 0}, {255, 0, 0},
+   };
+   for (int i = 0; i < COUNT; ++i) {
+      uint8_t px[4];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+      read_center(px, N, N);
+      CHECK(near(px, want[i][0], want[i][1], want[i][2]),
+            "batched copies: texture %d is %u,%u,%u", i, px[0], px[1], px[2]);
+   }
+   /* A remote context may not have run them until the reads above. */
+   p_glFinish();
+   CHECK(batched || gex_wgpu_copies_in_batch > before, "batched copies: none was");
+#undef FILL
+#undef COPY
+#undef BLIT
+
+   p_glGenTextures(2, depth);
+   p_glGenFramebuffers(2, depth_fbo);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, depth[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, N, N, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, depth_fbo[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth[i], 0);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, depth_fbo[0]);
+   p_glClearDepth(0.25);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glCopyImageSubData(depth[0], GL_TEXTURE_2D, 0, 0, 0, 0, depth[1],
+                        GL_TEXTURE_2D, 0, 0, 0, 0, N, N, 1);
+   p_glClearDepth(1.0);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, depth_fbo[1]);
+   float z = 0;
+   p_glReadPixels(N / 2, N / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+   CHECK(fabsf(z - 0.25f) < 0.001f, "batched copies: depth %f", z);
+
+   GLenum err = p_glGetError();
+   CHECK(err == GL_NO_ERROR, "batched copies: GL error 0x%x", err);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteFramebuffers(COUNT, fbo);
+   p_glDeleteFramebuffers(2, depth_fbo);
+   p_glDeleteTextures(COUNT, tex);
+   p_glDeleteTextures(2, depth);
 }
 
 /* GL's provoking vertex is the last of a triangle and WGSL's the first: the
@@ -9963,6 +12648,7 @@ fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
       char fetched[512] = "";
       if (strstr(body, "fetched()"))
          snprintf(fetched, sizeof(fetched), "#extension GL_ARB_gpu_shader5 : enable\n"
+                  "#extension GL_ARB_texture_cube_map_array : enable\n"
                   "#extension GL_ARB_texture_gather : enable\n"
                   "#extension GL_ARB_texture_query_lod : enable\nuniform %s tex; uniform ivec4 p;"
                   "vec4 fetched(){return vec4(%s);}", c->sampler, c->fetch);
@@ -10277,14 +12963,20 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
 #define BORDER_DEPTH(depth, call)                                              \
    {.sampler = "sampler2DShadow", .target = GL_TEXTURE_2D, .format = depth, .fetch = call}
 #define BORDER_EDGE {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
+#define CUBE_GATHER                                                            \
+   BORDER_WHOLE(CUBE_MAP, "isamplerCube",                                      \
+                "p.w==1?textureGather(tex,vec3(p.xyz),1):p.w==2?textureGather(tex,vec3(p.xyz),2):"  \
+                "p.w==3?textureGather(tex,vec3(p.xyz),3):textureGather(tex,vec3(p.xyz))"),  \
+   GL_NEAREST, GL_NEAREST
 
 static const struct border_case {
    const char *name;
    struct fetch_case source;
    GLenum min, mag, wrap[3];
-   /* Coordinates in eighths and the level in halves. */
+   /* Coordinates in eighths and the level in halves, or the component of a
+    * gather from a cube. */
    int count;
-   struct { int p[4]; float want[4]; } points[3];
+   struct { int p[4]; float want[4]; } points[6];
    bool swizzled;   /* to alpha, one, red, green */
    bool one_level;
 } border_cases[] = {
@@ -10322,6 +13014,15 @@ static const struct border_case {
    {"swizzled array", BORDER_COLOR(2D_ARRAY, "sampler2DArray", "textureLod(tex,vec3(vec2(p.xy)/8.0,1.0),0.0)"),
     GL_LINEAR, GL_LINEAR, BORDER_EDGE,
     2, {{{0, 4}, {6, 1, 267.5f, 4}}, {{4, 4}, {4, 1, 24.5f, 2}}}, .swizzled = true},
+   {"no border, swizzled", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0)"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    1, {{{5, 3}, {4, 1, 7, 2}}}, .swizzled = true},
+   {"no border, swizzled array", BORDER_COLOR(2D_ARRAY, "sampler2DArray", "textureLod(tex,vec3(vec2(p.xy)/8.0,1.0),0.0)"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    1, {{{5, 3}, {4, 1, 23, 2}}}, .swizzled = true},
+   {"no border, swizzled 3d", BORDER_COLOR(3D, "sampler3D", "textureLod(tex,vec3(p.xyz)/8.0,0.0)"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    1, {{{5, 3, 3}, {4, 1, 23, 2}}}, .swizzled = true},
    {"gradients", BORDER_COLOR(2D, "sampler2D", "textureGrad(tex,vec2(p.xy)/8.0,vec2(0.5,0),vec2(0)).rrrr"),
     GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, BORDER_EDGE, 1, {{{0, 4}, BORDER_ALL(289.5f)}}},
    {"gather", BORDER_COLOR(2D, "sampler2D", "textureGather(tex,vec2(p.xy)/8.0)"),
@@ -10355,6 +13056,44 @@ static const struct border_case {
      "textureGrad(tex,vec3(vec2(p.xy)/8.0,0.9),vec2(float(p.w)/4.0,0),vec2(0))"),
     GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
     2, {{{4, 4, 0, 1}, BORDER_ALL(0)}, {{4, 4, 0, 4}, BORDER_ALL(1)}}},
+   /* GL_NEAREST reads the base level at any level of detail. */
+   {"no border, integer without mips", BORDER_WHOLE(2D, "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,float(p.w)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
+    3, {{{4, 4, 0, 0}, BORDER_ALL(11)}, {{4, 4, 0, 2}, BORDER_ALL(11)}, {{4, 4, 0, 4}, BORDER_ALL(11)}}},
+   {"no border, integer with mips", BORDER_WHOLE(2D, "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,float(p.w)/2.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
+    3, {{{4, 4, 0, 0}, BORDER_ALL(11)}, {{4, 4, 0, 2}, BORDER_ALL(70)}, {{4, 4, 0, 4}, BORDER_ALL(129)}}},
+   {"no border, integer rectangle", BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}},
+   {"integer rectangle", BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, BORDER_EDGE, 2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(512)}}},
+   /* The faces are the layers: +X, then -Z. */
+   {"no border, integer cube", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),float(p.w)/2.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    3, {{{8, -1, -1, 0}, BORDER_ALL(11)}, {{1, 1, -8, 0}, BORDER_ALL(86)}, {{8, -1, -1, 2}, BORDER_ALL(70)}}},
+   /* The layer is rounded and clamped to the two cubes before the face is added. */
+   {"no border, integer cube array", BORDER_WHOLE(CUBE_MAP_ARRAY, "isamplerCubeArray", "textureLod(tex,vec4(p.xyz,float(p.w)/10.0),0.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    5, {{{8, -1, -1, 4}, BORDER_ALL(11)}, {{1, 1, -8, 6}, BORDER_ALL(182)}, {{8, -1, -1, 14}, BORDER_ALL(107)},
+        {{1, 1, -8, -10}, BORDER_ALL(86)}, {{8, -1, -1, 90}, BORDER_ALL(107)}}},
+   {"no border, integer cube gather that repeats a face", CUBE_GATHER, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
+    3, {{{8, -1, 7}, {12, 9, 5, 8}}, {{8, 7, -1}, {2, 3, 15, 14}}, {{-7, -1, -8}, {92, 89, 85, 88}}}},
+   {"integer cube gather", CUBE_GATHER, {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER},
+    6, {{{8, -1, 7}, {512, 9, 5, 512}}, {{8, 7, -1}, {2, 3, 512, 512}}, {{-7, -1, -8}, {92, 512, 512, 88}},
+        {{8, -1, 7, 1}, {6, 2, 2, 6}}, {{8, 7, -1, 2}, {3, 3, 7, 7}}, {{-7, -1, -8, 3}, {4, 8, 8, 4}}}},
+};
+
+/* A gather of a cube map with seamless filtering turned off, on and off again.
+ * Turned off, it stays on its face. Turned on, it takes two of the texels from
+ * the next one, because each point lies beside an edge. */
+#define CUBE_COMPONENTS                                                        \
+   {{8, -1, 7, 1}, BORDER_ALL(2)}, {{8, 7, -1, 2}, BORDER_ALL(3)}, {{-7, -1, -8, 3}, BORDER_ALL(4)}
+static const struct border_case cube_edges[] = {
+   {"no border, integer cube gather on one face", CUBE_GATHER, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    6, {{{8, -1, 7}, {9, 9, 5, 5}}, {{8, 7, -1}, {2, 3, 3, 2}}, {{-7, -1, -8}, {92, 92, 88, 88}}, CUBE_COMPONENTS}},
+   {"no border, integer cube gather over an edge", CUBE_GATHER, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    6, {{{8, -1, 7}, {76, 9, 5, 72}}, {{8, 7, -1}, {2, 3, 40, 44}}, {{-7, -1, -8}, {92, 25, 21, 88}}, CUBE_COMPONENTS}},
 };
 
 static void
@@ -10362,9 +13101,10 @@ border_level(const struct fetch_case *source, int level)
 {
    const GLenum target = source->target;
    const int size = 4 >> level;
-   float texels[64][4], depths[64];
-   GLint integers[64][4];
-   for (int i = 0; i < 64; ++i) {
+   enum { FACES = 6, CUBES = 2, TEXELS = CUBES * FACES * 16 };
+   float texels[TEXELS][4], depths[TEXELS];
+   GLint integers[TEXELS][4];
+   for (int i = 0; i < TEXELS; ++i) {
       const int x = i % size, y = i / size % size, z = i / (size * size);
       const float texel[] = {1 + x + 4 * y + 16 * z + 64 * level, 2, 3, 4};
       memcpy(texels[i], texel, sizeof(texel));
@@ -10387,6 +13127,12 @@ border_level(const struct fetch_case *source, int level)
    else if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY)
       p_glTexImage3D(target, level, source->format, size, size, target == GL_TEXTURE_3D ? size : 4, 0,
                      layout, type, pixels);
+   else if (target == GL_TEXTURE_CUBE_MAP_ARRAY)
+      p_glTexImage3D(target, level, source->format, size, size, CUBES * FACES, 0, layout, type, pixels);
+   else if (target == GL_TEXTURE_CUBE_MAP)
+      for (int face = 0; face < FACES; ++face)
+         p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, source->format, size, size, 0, layout, type,
+                        integers[face * size * size]);
    else
       p_glTexImage2D(target, level, source->format, size, target == GL_TEXTURE_1D_ARRAY ? 4 : size, 0,
                      layout, type, pixels);
@@ -10425,23 +13171,25 @@ border_texture(const struct border_case *c)
    return name;
 }
 
-static void
-border_from_stage(const struct fetch_stage *stage, const struct border_case *c, GLuint target)
+static GLuint
+border_program(const struct fetch_stage *stage, const struct border_case *c, struct fetch_case *points)
 {
-   const GLuint texture = border_texture(c);
-   struct fetch_case points = c->source;
+   *points = c->source;
    for (int i = 0; i < c->count; ++i)
-      memcpy(points.points[i].p, c->points[i].p, sizeof(points.points[i].p));
-   points.points[c->count].id = FETCH_LAST;
-   points.name = c->name;
-   const GLuint prog = fetch_program(stage, &points);
+      memcpy(points->points[i].p, c->points[i].p, sizeof(points->points[i].p));
+   points->points[c->count].id = FETCH_LAST;
+   points->name = c->name;
+   return fetch_program(stage, points);
+}
+
+static void
+border_draw(const struct fetch_stage *stage, const struct border_case *c, const struct fetch_case *points, GLuint prog)
+{
    float got[FETCH_POINTS][4];
-   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
-   p_glUseProgram(prog);
    if (stage->mode)
-      fetch_draw_points(&points, prog, stage->mode, got);
+      fetch_draw_points(points, prog, stage->mode, got);
    else
-      fetch_dispatch_points(&points, prog, got);
+      fetch_dispatch_points(points, prog, got);
    for (int i = 0; i < c->count; ++i) {
       const float *want = c->points[i].want;
       bool same = true;
@@ -10450,11 +13198,44 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
       CHECK(same, "border %s, %s, point %d: %g,%g,%g,%g instead of %g,%g,%g,%g", c->name, stage->name, i,
             got[i][0], got[i][1], got[i][2], got[i][3], want[0], want[1], want[2], want[3]);
    }
+}
+
+static void
+border_finish(const struct fetch_stage *stage, const struct border_case *c, GLuint prog, GLuint texture)
+{
    p_glUseProgram(0);
    p_glDeleteProgram(prog);
    p_glDeleteTextures(1, &texture);
    const GLenum error = p_glGetError();
    CHECK(error == GL_NO_ERROR, "border %s, %s: GL error 0x%x", c->name, stage->name, error);
+}
+
+static void
+border_from_stage(const struct fetch_stage *stage, const struct border_case *c, GLuint target)
+{
+   const GLuint texture = border_texture(c);
+   struct fetch_case points;
+   const GLuint prog = border_program(stage, c, &points);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   border_draw(stage, c, &points, prog);
+   border_finish(stage, c, prog, texture);
+}
+
+static void
+cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
+{
+   const GLuint texture = border_texture(&cube_edges[0]);
+   struct fetch_case points;
+   const GLuint prog = border_program(stage, &cube_edges[0], &points);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   border_draw(stage, &cube_edges[0], &points, prog);
+   p_glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+   border_draw(stage, &cube_edges[1], &points, prog);
+   p_glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+   border_draw(stage, &cube_edges[0], &points, prog);
+   border_finish(stage, &cube_edges[0], prog, texture);
 }
 
 /* One program draws with each of these settings in turn and then, linked again,
@@ -10483,12 +13264,27 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
 #define TURNS_BIASES                                                           \
    {{0, 0, -1000, 1000, {512, 129}}, {0, 3, -1000, 1000, {129, 129}}, {0, -3, -1000, 1000, {512, 65}}, \
     {0, 16, -1000, 1000, {129, 129}}, {0, -16, -1000, 1000, {512, 1}}}
+/* The four texels of a gather, two digits each, or the texel of a lookup. Only
+ * the lookup follows the bias and the range. */
+#define TURNS_GATHER(dimensions, sampler, at)                                  \
+   BORDER_WHOLE(dimensions, sampler,                                           \
+                "p.w==1?textureLod(tex," at ",0.0).rrrr:"                      \
+                "ivec4(dot(vec4(textureGather(tex," at ")),vec4(1,100,10000,1000000)))")
+#define TURNS_GATHERED 6071110
+#define TURNS_GATHERS                                                          \
+   {{0, 0, -1000, 1000, {TURNS_GATHERED, 11}}, {0, 0, 1, 1000, {TURNS_GATHERED, 70}},  \
+    {0, 1, -1000, 1000, {TURNS_GATHERED, 70}}}
+#define TURNS_CUBE_GATHERS                                                     \
+   {{0, 0, -1000, 1000, {TURNS_GATHERED, 11}}, {0, 0, 1, 1000, {TURNS_GATHERED, 70}},  \
+    {0, 1, -1000, 1000, {TURNS_GATHERED, 70}}, {0, 1, -1000, 1000, {TURNS_GATHERED, 70}, true},  \
+    {0, 0, 1, 1000, {TURNS_GATHERED, 70}, true}, {0, 0, -1000, 1000, {TURNS_GATHERED, 11}, true}}
 
 static const struct turns_case {
    struct border_case base;
    struct turn {
       GLenum format;   /* 0 for that of the case */
       float bias, min_lod, max_lod, want[2];
+      bool seamless;
    } turns[6];
    bool fragment_only;
 } turns_cases[] = {
@@ -10510,6 +13306,15 @@ static const struct turns_case {
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
    {{"two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+   {{"no border, integer gathers and a level range", TURNS_GATHER(2D, "isampler2D", "vec2(p.xy)/8.0"), TURNS_NEAREST,
+     TURNS_EDGE, 2, {{{4, 4, 0, 0}}, {{4, 4, 0, 1}}}}, TURNS_GATHERS},
+   {{"integer gathers and a level range", TURNS_GATHER(2D, "isampler2D", "vec2(p.xy)/8.0"), TURNS_NEAREST,
+     BORDER_EDGE, 2, {{{4, 4, 0, 0}}, {{4, 4, 0, 1}}}}, TURNS_GATHERS},
+   {{"no border, integer cube gathers and a level range", TURNS_GATHER(CUBE_MAP, "isamplerCube", "vec3(p.xyz)"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 0}}, {{8, -1, -1, 1}}}}, TURNS_CUBE_GATHERS},
+   {{"no border, integer cube array gathers and a level range",
+     TURNS_GATHER(CUBE_MAP_ARRAY, "isamplerCubeArray", "vec4(p.xyz,0)"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 0}}, {{8, -1, -1, 1}}}}, TURNS_CUBE_GATHERS},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
     * a nearest one without bias. That is no answer in general, but it is the
     * right one here. The geometry and tessellation stages fail instead. */
@@ -10559,10 +13364,13 @@ turns_draw(const struct fetch_stage *stage, const struct turns_case *c, const st
       memcpy(one.source.points[i].p, one.points[i].p, sizeof(one.points[i].p));
    one.source.points[one.count].id = FETCH_LAST;
    float got[FETCH_POINTS][4];
+   if (turn->seamless)
+      p_glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
    if (stage->mode)
       fetch_draw_points(&one.source, prog, stage->mode, got);
    else
       fetch_dispatch_points(&one.source, prog, got);
+   p_glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
    for (int i = 0; i < one.count; ++i)
       CHECK(turn->want[i] == TURNS_ANY || got[i][0] == turn->want[i],
             "border %s, %s, %s, turn %d, point %d: %g instead of %g", one.name, stage->name, order,
@@ -10650,6 +13458,7 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
       offset_from_stage(stage, &offset_cases[i], context, target);
    for (unsigned i = 0; i < FETCH_COUNT(border_cases); ++i)
       border_from_stage(stage, &border_cases[i], target);
+   cube_edges_from_stage(stage, target);
    for (unsigned i = 0; i < FETCH_COUNT(turns_cases); ++i)
       if (stage == fetch_stages || !turns_cases[i].fragment_only)
          turns_from_stage(stage, &turns_cases[i], target);
@@ -10657,6 +13466,44 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
       border_sampler_object(target);
    if (stage->mode)
       sampled_after_refused_draw(stage, context, target);
+}
+
+/* A 1D array keeps every level it was given, in any order. Its first level is
+ * 7 texels wide, which cannot be guessed from the levels above. */
+static void
+array_levels(bool smallest_first, GLuint target)
+{
+   enum { WIDTH = 7, LAYERS = 3, LEVELS = 3 };
+   static const struct fetch_case c = {
+      "levels of a 1d array", "sampler1DArray", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_1D_ARRAY, GL_R32F, FETCH_WHOLE, 0,
+      {{{0}, 1}, {{6, 2}, 23}, {{0, 0, 0, 1}, 65}, {{2, 1, 0, 1}, 75}, {{0, 0, 0, 2}, 129}, {{0, 2, 0, 2}, 145}, FETCH_END}};
+   const char *order = smallest_first ? "smallest first" : "largest first";
+   GLuint texture;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(c.target, texture);
+   for (int i = 0; i < LEVELS; ++i) {
+      const int level = smallest_first ? LEVELS - 1 - i : i, width = WIDTH >> level;
+      float texels[WIDTH * LAYERS];
+      for (int at = 0; at < width * LAYERS; ++at)
+         texels[at] = 1 + at % width + 8 * (at / width) + 64 * level;
+      p_glTexImage2D(c.target, level, c.format, width, LAYERS, 0, GL_RED, GL_FLOAT, texels);
+   }
+   p_glTexParameteri(c.target, GL_TEXTURE_MAX_LEVEL, LEVELS - 1);
+   p_glTexParameteri(c.target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(c.target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   const GLuint prog = fetch_program(&fetch_stages[0], &c);
+   float got[FETCH_POINTS][4];
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   fetch_draw_points(&c, prog, fetch_stages[0].mode, got);
+   for (unsigned i = 0; c.points[i].id != FETCH_LAST; ++i)
+      CHECK(got[i][0] == c.points[i].id, "%s, %s, point %u: %g instead of %d", c.name, order, i, got[i][0],
+            c.points[i].id);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteTextures(1, &texture);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c.name, order, error);
 }
 
 static void
@@ -10677,6 +13524,8 @@ texel_fetch_bounds(const char *context)
    p_glGenFramebuffers(1, &fbo);
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   array_levels(false, fbo);
+   array_levels(true, fbo);
    for (unsigned i = 0; i < FETCH_COUNT(fetch_stages); ++i) {
       if (!all && fetch_stages[i].mode != GL_TRIANGLES)
          continue;
@@ -10811,16 +13660,29 @@ pipeline_run_dispatch(GLuint buffer)
 }
 
 static GLuint
-pipeline_link_geometry(const char *sum)
+pipeline_link_geometry_as(const char *sum, const char *version, const char *select)
 {
    char source[768];
-   snprintf(source, sizeof(source), "#version 150 core\nlayout(points) in;\n"
+   snprintf(source, sizeof(source), "#version %s core\nlayout(points) in;\n"
             "layout(triangle_strip,max_vertices=3) out;\nflat out float value;\n%s"
-            "void main() { for (int i=0;i<3;++i) { value=sum();\n"
-            "gl_Position=vec4(vec2((i<<1)&2,i&2)*2.0-1.0,0,1); EmitVertex(); } EndPrimitive(); }\n", sum);
+            "void main() { for (int i=0;i<3;++i) { value=sum(); %s\n"
+            "gl_Position=vec4(vec2((i<<1)&2,i&2)*2.0-1.0,0,1); EmitVertex(); } EndPrimitive(); }\n", version, sum, select);
    return link_gs_program("#version 150 core\nvoid main() { gl_Position=vec4(0,0,0,1); }\n", source,
                           "#version 150 core\nflat in float value; out vec4 color;\n"
                           "void main() { color=vec4(value/255.0,0,0,1); }\n", "pipelines of a geometry stage");
+}
+
+static GLuint
+pipeline_link_geometry(const char *sum)
+{
+   return pipeline_link_geometry_as(sum, "150", "");
+}
+
+/* Another compute pass then finds the viewports in use. */
+static GLuint
+pipeline_link_viewports(const char *sum)
+{
+   return pipeline_link_geometry_as(sum, "410", "gl_ViewportIndex=1;");
 }
 
 static float
@@ -10831,6 +13693,20 @@ pipeline_run_geometry(GLuint buffer)
    p_glViewport(0, 0, W, H);
    p_glClear(GL_COLOR_BUFFER_BIT);
    p_glDrawArrays(GL_POINTS, 0, 1);
+   read_center(px, W, H);
+   return px[0];
+}
+
+static float
+pipeline_run_viewports(GLuint buffer)
+{
+   (void)buffer;
+   uint8_t px[4];
+   p_glViewport(0, 0, W, H);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glViewportIndexedf(0, 0, 0, 1, 1);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   p_glViewport(0, 0, W, H);
    read_center(px, W, H);
    return px[0];
 }
@@ -10874,6 +13750,7 @@ static const struct pipeline_path {
 } pipeline_paths[] = {
    {"dispatch", 43, pipeline_link_dispatch, pipeline_run_dispatch, "4"},
    {"geometry", 32, pipeline_link_geometry, pipeline_run_geometry, NULL},
+   {"geometry with two viewports", 41, pipeline_link_viewports, pipeline_run_viewports, NULL},
    {"transform feedback", 32, pipeline_link_feedback, pipeline_run_feedback, "5"},
 };
 
@@ -12709,6 +15586,1149 @@ partial_store_context(const char *label, wink_surface *surface)
    wink_context_destroy(ctx);
 }
 
+/* What writes a texel between two draws in scratch_target_writes. */
+enum scratch_writer {
+   WRITER_NONE,
+   WRITER_DISPATCH,
+   WRITER_UPLOAD,
+   WRITER_DRAW,       /* through a framebuffer of the texture's own format */
+   WRITER_COPY_AFTER, /* a dispatch, and then a batch that draws nothing */
+   WRITER_COUNT,
+};
+
+enum { SCRATCH_TEXELS = 4, SCRATCH_LAYERS = 3 };
+
+struct scratch_programs {
+   GLuint view_draw, own_draw, store;
+};
+
+static void
+scratch_draw(GLuint program, float value, int texel)
+{
+   p_glUseProgram(program);
+   p_glUniform1f(p_glGetUniformLocation(program, "value"), value);
+   p_glScissor(texel, 0, 1, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static void
+scratch_store(GLuint program, GLuint texture, float value, int texel, int layer)
+{
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   p_glUseProgram(program);
+   p_glUniform1f(p_glGetUniformLocation(program, "value"), value);
+   p_glUniform1i(p_glGetUniformLocation(program, "texel"), texel);
+   p_glBindImageTexture(0, texture, 0, GL_FALSE, layer, GL_WRITE_ONLY, GL_R32F);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+}
+
+static void
+scratch_write(enum scratch_writer writer, const struct scratch_programs *programs,
+              GLuint texture, const GLuint fbos[2], const GLuint buffers[2])
+{
+   const float value = 20.0f;
+   switch (writer) {
+   case WRITER_DISPATCH:
+   case WRITER_COPY_AFTER:
+      scratch_store(programs->store, texture, value, 1, 0);
+      break;
+   case WRITER_UPLOAD:
+      p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 1, 0, 0, 1, 1, 1, GL_RED, GL_FLOAT, &value);
+      break;
+   case WRITER_DRAW:
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      scratch_draw(programs->own_draw, value, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+      break;
+   default:
+      break;
+   }
+   if (writer != WRITER_COPY_AFTER)
+      return;
+   p_glBindBuffer(GL_COPY_READ_BUFFER, buffers[0]);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[1]);
+   p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, 16);
+   p_glFlush();
+}
+
+/* A target whose view names another format class is drawn through a second
+ * texture. Whatever else writes the texture between two draws has to survive
+ * the second one, and so has every layer that a pass drew. */
+static void
+scratch_target_writes(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *uint_fs = "#version 430 core\n"
+      "uniform float value;\n"
+      "layout(location=0) out uvec4 first; layout(location=1) out uvec4 second;\n"
+      "void main() { first=uvec4(floatBitsToUint(value));"
+      "second=uvec4(floatBitsToUint(value+1.0)); }\n";
+   const char *norm_fs = "#version 430 core\n"
+      "uniform float value;\n"
+      "layout(location=0) out vec4 first; layout(location=1) out vec4 second;\n"
+      "void main() { first=vec4(unpackUnorm2x16(floatBitsToUint(value)),0,1);"
+      "second=vec4(unpackUnorm2x16(floatBitsToUint(value+1.0)),0,1); }\n";
+   const char *own_fs = "#version 430 core\n"
+      "uniform float value; out vec4 color; void main() { color=vec4(value); }\n";
+   const char *store_cs = "#version 430 core\n"
+      "layout(local_size_x=1) in; uniform float value; uniform int texel;\n"
+      "layout(r32f,binding=0) writeonly uniform image2D image;\n"
+      "void main() { imageStore(image,ivec2(texel,0),vec4(value)); }\n";
+   static const char *const writers[WRITER_COUNT] = {
+      "nothing", "a dispatch", "an upload", "a draw", "a dispatch and a copy",
+   };
+   static const struct {
+      const char *name;
+      GLenum format;
+   } views[] = {{"r32ui", GL_R32UI}, {"rg16", GL_RG16}};
+   static const float start[SCRATCH_LAYERS][SCRATCH_TEXELS] = {
+      {1, 2, 3, 4}, {5, 6, 7, 8}, {9, 10, 11, 12},
+   };
+   GLuint vao, fbos[2], buffers[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(2, fbos);
+   p_glGenBuffers(2, buffers);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffers[i]);
+      p_glBufferData(GL_COPY_WRITE_BUFFER, 16, NULL, GL_DYNAMIC_DRAW);
+   }
+   struct scratch_programs programs = {
+      .own_draw = link_program(vs, own_fs, "scratch target: own format"),
+      .store = view_compute_program(store_cs),
+   };
+   p_glViewport(0, 0, SCRATCH_TEXELS, 1);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (unsigned c = 0; c < sizeof(views) / sizeof(views[0]); ++c) {
+      programs.view_draw = link_program(vs, views[c].format == GL_R32UI ? uint_fs : norm_fs,
+                                        "scratch target: view");
+      for (enum scratch_writer writer = WRITER_NONE; writer < WRITER_COUNT; ++writer) {
+         GLuint textures[2];
+         p_glGenTextures(2, textures);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+         p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, SCRATCH_TEXELS, 1, SCRATCH_LAYERS);
+         p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, SCRATCH_TEXELS, 1, SCRATCH_LAYERS,
+                           GL_RED, GL_FLOAT, start);
+         p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], views[c].format,
+                         0, 1, 0, SCRATCH_LAYERS);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[0], 0, 0);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, 0);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, textures[1], 0, 1);
+         p_glDrawBuffers(2, (const GLenum[2]){GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+         CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+               "scratch target: %s incomplete", views[c].name);
+         p_glFinish();
+         scratch_draw(programs.view_draw, 30.0f, 0);
+         scratch_write(writer, &programs, textures[0], fbos, buffers);
+         const bool drawn_after = writer != WRITER_COPY_AFTER;
+         if (drawn_after)
+            scratch_draw(programs.view_draw, 40.0f, 2);
+         p_glFlush();
+         if (writer == WRITER_NONE)
+            scratch_draw(programs.view_draw, 50.0f, 3);
+         float want[SCRATCH_LAYERS][SCRATCH_TEXELS];
+         memcpy(want, start, sizeof(want));
+         for (int layer = 0; layer < 2; ++layer) {
+            want[layer][0] = 30.0f + layer;
+            if (drawn_after)
+               want[layer][2] = 40.0f + layer;
+            if (writer == WRITER_NONE)
+               want[layer][3] = 50.0f + layer;
+         }
+         if (writer != WRITER_NONE)
+            want[0][1] = 20.0f;
+         float got[SCRATCH_LAYERS][SCRATCH_TEXELS] = {{0}};
+         p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
+         for (int layer = 0; layer < SCRATCH_LAYERS; ++layer)
+            CHECK(!memcmp(got[layer], want[layer], sizeof(want[layer])),
+                  "scratch target: %s, %s between: layer %d reads %g,%g,%g,%g, wanted %g,%g,%g,%g",
+                  views[c].name, writers[writer], layer,
+                  got[layer][0], got[layer][1], got[layer][2], got[layer][3],
+                  want[layer][0], want[layer][1], want[layer][2], want[layer][3]);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+         p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+         p_glDeleteTextures(2, textures);
+      }
+      p_glDeleteProgram(programs.view_draw);
+   }
+   p_glViewport(0, 0, W, H);
+   p_glDisable(GL_SCISSOR_TEST);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteProgram(programs.own_draw);
+   p_glDeleteProgram(programs.store);
+   p_glDeleteBuffers(2, buffers);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* Copies into such a target and past it, while it is bound and nothing draws:
+ * neither may bring back what was drawn to it before. */
+static void
+scratch_target_copies(void)
+{
+   enum { SOURCE, TARGET, BYSTANDER, VIEW, COUNT };
+   static const char *const names[COUNT] = {"source", "target", "bystander"};
+   const float one = 1.0f, zero = 0.0f;
+   GLuint vao, fbo, textures[COUNT];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(COUNT, textures);
+   for (int i = SOURCE; i < VIEW; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 1, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_FLOAT, i == SOURCE ? &one : &zero);
+   }
+   p_glTextureView(textures[VIEW], GL_TEXTURE_2D, textures[TARGET], GL_RG16, 0, 1, 0, 1);
+   const GLuint program = link_program(
+      "#version 150 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0); }\n", "scratch target copies");
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[VIEW], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "scratch target copies: incomplete");
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glFinish();
+   for (int i = TARGET; i <= BYSTANDER; ++i)
+      p_glCopyImageSubData(textures[SOURCE], GL_TEXTURE_2D, 0, 0, 0, 0, textures[i],
+                           GL_TEXTURE_2D, 0, 0, 0, 0, 1, 1, 1);
+   p_glFinish();
+   for (int i = TARGET; i <= BYSTANDER; ++i) {
+      float got = -1.0f;
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, &got);
+      CHECK(got == one, "scratch target copies: the %s holds %g, wanted 1", names[i], got);
+   }
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target copies: context failed");
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(COUNT, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A geometry shader that sends one triangle to each layer of such a target. */
+static void
+scratch_target_layers(void)
+{
+   const char *vs = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *gs = "#version 430 core\n"
+      "layout(triangles) in; layout(triangle_strip,max_vertices=9) out;\n"
+      "flat out uint bits;\n"
+      "void main() { for (int l=0; l<3; ++l) { for (int v=0; v<3; ++v) {\n"
+      "gl_Layer=l; bits=floatBitsToUint(float(l+1)*100.0);\n"
+      "gl_Position=gl_in[v].gl_Position; EmitVertex(); } EndPrimitive(); } }\n";
+   const char *fs = "#version 430 core\n"
+      "flat in uint bits; out uvec4 color; void main() { color=uvec4(bits); }\n";
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, SCRATCH_TEXELS, 1, SCRATCH_LAYERS);
+   p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], GL_R32UI, 0, 1, 0, SCRATCH_LAYERS);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "scratch target layers: incomplete");
+   const GLuint prog = link_gs_program(vs, gs, fs, "scratch target layers");
+   p_glUseProgram(prog);
+   p_glViewport(0, 0, SCRATCH_TEXELS, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   float got[SCRATCH_LAYERS][SCRATCH_TEXELS] = {{0}};
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
+   for (int layer = 0; layer < SCRATCH_LAYERS; ++layer)
+      CHECK(got[layer][1] == 100.0f * (layer + 1), "scratch target layers: layer %d reads %g, wanted %g",
+            layer, got[layer][1], 100.0f * (layer + 1));
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target layers: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A value for a clear of an R32F target through an integer view that no clear
+ * of the texture itself can leave: as a float it is a denormal. */
+#define SCRATCH_ONLY_BITS 7u
+#define SCRATCH_ONLY_FLOAT 0x7p-149f
+
+/* Every texel of the bound framebuffer's R32UI or RG16 target. */
+static void
+scratch_clear_to(GLenum format, GLuint bits)
+{
+   if (format == GL_R32UI)
+      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){bits});
+   else
+      p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){(bits & 0xffff) / 65535.0f, (bits >> 16) / 65535.0f});
+}
+
+/* Two mips of a texture take turns in its one scratch texture: under draws, and
+ * under a draw and a clear. With `other`, that context draws the first mip and
+ * does not submit it until the second is done. */
+static void
+scratch_target_mips(wink_context *original, wink_context *other, wink_surface *surface, bool clear)
+{
+   static const float start[2][SCRATCH_TEXELS] = {{1, 2, 3, 4}, {5, 6}};
+   const char *label = clear ? "with a clear" : "of one context";
+   if (other)
+      label = "of two contexts";
+   wink_context *const drawers[2] = {other ? other : original, original};
+   GLuint textures[2], vaos[2], fbos[2];
+   const GLuint prog = link_program(
+      "#version 150 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 430 core\nuniform float value; out uvec4 color;\n"
+      "void main() { color=uvec4(floatBitsToUint(value)); }\n", "scratch target mips");
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 2, GL_R32F, SCRATCH_TEXELS, 2);
+   for (int level = 0; level < 2; ++level)
+      p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, SCRATCH_TEXELS >> level, 1, GL_RED, GL_FLOAT, start[level]);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 2, 0, 1);
+   p_glFinish();
+   for (int level = 0; level < 2; ++level) {
+      wink_make_current(drawers[level], surface, surface);
+      p_glGenVertexArrays(1, &vaos[level]);
+      p_glGenFramebuffers(1, &fbos[level]);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[level]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], level);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "scratch target mips %s: incomplete", label);
+   }
+   for (int turn = 0; turn < 4; ++turn) {
+      const int level = turn % 2;
+      wink_make_current(drawers[level], surface, surface);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[level]);
+      p_glBindVertexArray(vaos[level]);
+      p_glViewport(0, 0, SCRATCH_TEXELS >> level, 1);
+      p_glEnable(GL_SCISSOR_TEST);
+      if (clear && level) {
+         p_glDisable(GL_SCISSOR_TEST);
+         scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+         continue;
+      }
+      scratch_draw(prog, 30.0f + turn, turn / 2);
+   }
+   if (other) {
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      wink_make_current(original, surface, surface);
+   }
+   const float want[2][SCRATCH_TEXELS] = {
+      {30, 32, 3, 4}, {clear ? SCRATCH_ONLY_FLOAT : 31, clear ? SCRATCH_ONLY_FLOAT : 33},
+   };
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   for (int level = 0; level < 2; ++level) {
+      float got[2 * SCRATCH_TEXELS] = {0};
+      p_glGetTexImage(GL_TEXTURE_2D, level, GL_RED, GL_FLOAT, got);
+      CHECK(!memcmp(got, want[level], (SCRATCH_TEXELS >> level) * sizeof(got[0])),
+            "scratch target mips %s: level %d reads %g,%g,%g,%g, wanted %g,%g,%g,%g", label, level,
+            got[0], got[1], got[2], got[3], want[level][0], want[level][1], want[level][2], want[level][3]);
+   }
+   for (int level = 0; level < 2; ++level) {
+      wink_make_current(drawers[level], surface, surface);
+      p_glDisable(GL_SCISSOR_TEST);
+      p_glViewport(0, 0, W, H);
+      p_glUseProgram(0);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glBindVertexArray(0);
+      p_glDeleteFramebuffers(1, &fbos[level]);
+      p_glDeleteVertexArrays(1, &vaos[level]);
+      CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target mips %s: context failed", label);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(prog);
+}
+
+/* Two targets of 4x4 texels that have nothing to do with a scratch. One is drawn
+ * right before the case, the other right after, so that all go in one batch.
+ * With `first` the case starts its batch instead. */
+struct bystanders {
+   GLuint program, textures[2], fbos[2];
+};
+
+static void
+bystander_draw(const struct bystanders *others, int which)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, others->fbos[which]);
+   p_glViewport(0, 0, 4, 4);
+   p_glUseProgram(others->program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+static const char scratch_quad_vs[] = "#version 150 core\n"
+   "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+
+static void
+bystanders_begin(struct bystanders *others, bool first)
+{
+   others->program = link_program(scratch_quad_vs,
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0,1,0,1); }\n", "scratch bystanders");
+   p_glGenTextures(2, others->textures);
+   p_glGenFramebuffers(2, others->fbos);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, others->textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, others->fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, others->textures[i], 0);
+      p_glClearColor(0, 0, 0, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+   }
+   p_glFinish();
+   bystander_draw(others, 0);
+   if (first)
+      p_glFinish();
+}
+
+static void
+bystanders_end(struct bystanders *others, const char *name)
+{
+   bystander_draw(others, 1);
+   p_glFinish();
+   for (int i = 0; i < 2; ++i) {
+      GLubyte got[4] = {0};
+      p_glBindFramebuffer(GL_FRAMEBUFFER, others->fbos[i]);
+      p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      CHECK(got[1] == 255, "%s: the draw %s it is lost", name, i ? "after" : "before");
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(others->program);
+   p_glDeleteFramebuffers(2, others->fbos);
+   p_glDeleteTextures(2, others->textures);
+}
+
+/* Two layers of one texture as two targets of different formats: each needs a
+ * scratch of its own, for as long as the pass that draws them. `image` has the
+ * draw read a packed image, which submits a batch while the draw is set up. */
+static void
+scratch_target_formats(GLenum second, bool image, bool clear, bool first)
+{
+   static const float start[2] = {5, 6};
+   const float white[3] = {1, 1, 1};
+   const bool norm = second == GL_RG16;
+   char name[96], fs[800];
+   const char *how = image ? "drawn with an image" : "drawn";
+   snprintf(name, sizeof(name), "scratch targets r32ui and %s, %s%s", norm ? "rg16" : "r32f",
+            clear ? "cleared" : how, first ? " first" : "");
+   snprintf(fs, sizeof(fs), "#version 430 core\n%s"
+            "layout(location=0) out uvec4 first; layout(location=1) out vec4 second;\n"
+            "void main() { float v=value(); first=uvec4(floatBitsToUint(v)); second=%s; }\n",
+            image ? "layout(r11f_g11f_b10f,binding=0) readonly uniform image2D packed_image;\n"
+                    "float value() { return imageLoad(packed_image,ivec2(0)).r; }\n"
+                  : "float value() { return 1.0; }\n",
+            norm ? "vec4(unpackUnorm2x16(floatBitsToUint(v)),0,1)" : "vec4(v)");
+   GLuint vao, fbo, read, textures[3];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &read);
+   p_glBindTexture(GL_TEXTURE_2D, read);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R11F_G11F_B10F, 1, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGB, GL_FLOAT, white);
+   p_glGenTextures(3, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 1, 1, 2);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 2, GL_RED, GL_FLOAT, start);
+   p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], GL_R32UI, 0, 1, 0, 2);
+   p_glTextureView(textures[2], GL_TEXTURE_2D_ARRAY, textures[0], second, 0, 1, 0, 2);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (int i = 0; i < 2; ++i)
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, textures[1 + i], 0, i);
+   p_glDrawBuffers(2, (const GLenum[2]){GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+   const GLuint program = link_program(scratch_quad_vs, fs, name);
+   struct bystanders others;
+   bystanders_begin(&others, first);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(program);
+   p_glBindImageTexture(0, read, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R11F_G11F_B10F);
+   const float want[2] = {clear ? SCRATCH_ONLY_FLOAT : 1, clear && norm ? SCRATCH_ONLY_FLOAT : 1};
+   if (clear) {
+      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){SCRATCH_ONLY_BITS});
+      p_glClearBufferfv(GL_COLOR, 1, (const GLfloat[4]){norm ? SCRATCH_ONLY_BITS / 65535.0f : 1});
+   } else {
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   bystanders_end(&others, name);
+   float got[2] = {0};
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
+   CHECK(got[0] == want[0] && got[1] == want[1], "%s: the layers hold %g and %g, wanted %g and %g", name,
+         got[0], got[1], want[0], want[1]);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &read);
+   p_glDeleteTextures(3, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* One texture in more formats at once than it keeps scratches for. */
+static void
+scratch_target_many(void)
+{
+   static const struct {
+      GLenum format;
+      const char *type, *one;
+   } views[] = {
+      {GL_R32UI, "uvec4", "uvec4(0x3f800000u)"}, {GL_R32I, "ivec4", "ivec4(0x3f800000)"},
+      {GL_RG16UI, "uvec4", "uvec4(0,0x3f80,0,0)"}, {GL_RG16I, "ivec4", "ivec4(0,0x3f80,0,0)"},
+      {GL_RG16F, "vec4", "vec4(unpackHalf2x16(0x3f800000u),0,1)"},
+      {GL_RG16, "vec4", "vec4(unpackUnorm2x16(0x3f800000u),0,1)"},
+   };
+   enum { VIEWS = sizeof(views) / sizeof(views[0]) };
+   GLuint vao, fbo, parent, textures[VIEWS];
+   GLenum attachments[VIEWS];
+   char fs[1200] = "#version 430 core\n", writes[600] = "";
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &parent);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, parent);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 1, 1, VIEWS);
+   p_glGenTextures(VIEWS, textures);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (int i = 0; i < VIEWS; ++i) {
+      attachments[i] = GL_COLOR_ATTACHMENT0 + i;
+      p_glTextureView(textures[i], GL_TEXTURE_2D_ARRAY, parent, views[i].format, 0, 1, 0, VIEWS);
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, attachments[i], textures[i], 0, i);
+      snprintf(fs + strlen(fs), sizeof(fs) - strlen(fs), "layout(location=%d) out %s c%d;\n", i, views[i].type, i);
+      snprintf(writes + strlen(writes), sizeof(writes) - strlen(writes), "c%d=%s;", i, views[i].one);
+   }
+   snprintf(fs + strlen(fs), sizeof(fs) - strlen(fs), "void main() { %s }\n", writes);
+   p_glDrawBuffers(VIEWS, attachments);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "many scratch formats: incomplete");
+   const GLuint program = link_program(scratch_quad_vs, fs, "many scratch formats");
+   struct bystanders others;
+   bystanders_begin(&others, true);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   bystanders_end(&others, "many scratch formats");
+   float got[VIEWS] = {0};
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, parent);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
+   for (int i = 0; i < VIEWS; ++i)
+      CHECK(got[i] == 1, "many scratch formats: layer %d holds %g, wanted 1", i, got[i]);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "many scratch formats: context failed");
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(VIEWS, textures);
+   p_glDeleteTextures(1, &parent);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* No scratch can stand in for a multisampled target. Drawing to one may do
+ * nothing, but must not take other draws with it. Clearing it to zero needs none. */
+static void
+scratch_target_multisampled(bool clear)
+{
+   const char *name = clear ? "multisampled view cleared" : "multisampled view drawn";
+   enum { TARGET, VIEW, RESOLVED, COUNT };
+   GLuint vao, fbos[COUNT], textures[COUNT];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(COUNT, textures);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, textures[TARGET]);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 4, 4, GL_TRUE);
+   p_glTextureView(textures[VIEW], GL_TEXTURE_2D_MULTISAMPLE, textures[TARGET], GL_RG16F, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[RESOLVED]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+   p_glGenFramebuffers(COUNT, fbos);
+   for (int i = 0; i < COUNT; ++i) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               i == RESOLVED ? GL_TEXTURE_2D : GL_TEXTURE_2D_MULTISAMPLE, textures[i], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[TARGET]);
+   p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){1, 1, 1, 1});
+   const GLuint program = link_program(scratch_quad_vs,
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0); }\n", name);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[VIEW]);
+   p_glUseProgram(program);
+   if (clear)
+      p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){0});
+   else
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   bystanders_end(&others, name);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[TARGET]);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[RESOLVED]);
+   p_glBlitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   GLubyte got[4] = {0};
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[RESOLVED]);
+   p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+   CHECK((got[0] == 0 || (got[0] == 255 && !clear)) && got[1] == got[0] && got[2] == got[0] && got[3] == got[0],
+         "%s: the texture holds %d,%d,%d,%d%s", name, got[0], got[1], got[2], got[3],
+         clear ? ", wanted zeros" : ", neither its old texels nor the new ones");
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(COUNT, fbos);
+   p_glDeleteTextures(COUNT, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A target whose texels go through the scratch's buffers in more than one
+ * step. The rows at both edges are not drawn, and have to come back. */
+static void
+scratch_target_large(void)
+{
+   enum { WIDTH = 4096, HEIGHT = 1100, EDGE = 7, WORDS = 4 * WIDTH, DRAWN = 0x3c3c };
+   uint16_t *texels = malloc((size_t)WORDS * HEIGHT * sizeof(*texels));
+   CHECK(texels, "large scratch target: no memory");
+   if (!texels)
+      return;
+   for (int i = 0; i < WORDS * HEIGHT; ++i)
+      texels[i] = (uint16_t)(i % 509);
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16UI, WIDTH, HEIGHT);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, WIDTH, HEIGHT, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, texels);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16, 0, 1, 0, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "large scratch target: incomplete");
+   const GLuint program = link_program(scratch_quad_vs,
+      "#version 150 core\nout vec4 color; void main() { color=vec4(15420.0/65535.0); }\n",
+      "large scratch target");
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, WIDTH, HEIGHT);
+   p_glUseProgram(program);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, EDGE, WIDTH, HEIGHT - 2 * EDGE);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glDisable(GL_SCISSOR_TEST);
+   bystanders_end(&others, "large scratch target");
+   memset(texels, 0xff, (size_t)WORDS * HEIGHT * sizeof(*texels));
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, texels);
+   int wrong = 0, first = -1;
+   for (int i = 0; i < WORDS * HEIGHT; ++i) {
+      const int row = i / WORDS;
+      const bool drawn = row >= EDGE && row < HEIGHT - EDGE;
+      if (texels[i] == (drawn ? DRAWN : i % 509))
+         continue;
+      if (!wrong++)
+         first = row;
+   }
+   CHECK(!wrong, "large scratch target: %d words wrong, the first in row %d", wrong, first);
+   free(texels);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "large scratch target: context failed");
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* Clears through an R32UI view leave their bits in textures of other formats,
+ * whether the texture can be cleared to them itself or not. Without memory for
+ * a scratch, those that can still do, and the others leave the texture alone. */
+static void
+scratch_clear_bits(void)
+{
+   enum { SIZE = 4, TEXELS = SIZE * SIZE };
+   static const struct {
+      GLenum format;
+      const char *name;
+      bool zeroed; /* certainly a render target, so it can be cleared to zero */
+   } parents[] = {
+      {GL_R32F, "r32f", true}, {GL_R32I, "r32i", true}, {GL_RG16F, "rg16f", true},
+      {GL_RG16UI, "rg16ui", true}, {GL_RG16I, "rg16i", true}, {GL_RGBA8, "rgba8", true},
+      {GL_SRGB8_ALPHA8, "srgb8_alpha8", true}, {GL_RGBA8UI, "rgba8ui", true}, {GL_RGBA8I, "rgba8i", true},
+      {GL_RGB10_A2, "rgb10_a2", true}, {GL_RGB10_A2UI, "rgb10_a2ui", true},
+      {GL_RGBA8_SNORM, "rgba8_snorm", false}, {GL_R11F_G11F_B10F, "r11f_g11f_b10f", false},
+   };
+   static const GLuint words[] = {
+      0, 1, SCRATCH_ONLY_BITS, 0x3f800000, 0x80000000, 0xffffffff, 0x12345678, 0x7fc00000, 0x00ff00ff, 0x80ff0100,
+   };
+   const GLuint before = 0x40a00000;
+   GLuint old[TEXELS];
+   for (int i = 0; i < TEXELS; ++i)
+      old[i] = before;
+   GLuint fbo;
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (size_t p = 0; p < sizeof(parents) / sizeof(parents[0]); ++p) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, parents[p].format, SIZE, SIZE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 1, 0, 1);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "cleared bits, %s: incomplete", parents[p].name);
+      enum { WORDS = sizeof(words) / sizeof(words[0]) };
+      for (int w = 0; w < 2 * WORDS; ++w) {
+         const GLuint word = words[w % WORDS];
+         const bool refused = w < WORDS; /* first, while there is no scratch to keep */
+         const bool own = (word == 0 && parents[p].zeroed) || parents[p].format == GL_R32I ||
+                          (parents[p].format == GL_R32F && word == 0x3f800000);
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIZE, SIZE, GL_RED_INTEGER, GL_UNSIGNED_INT, old);
+#ifdef __wasi__
+         wink_test_refused_creations = refused ? ~0ull : 0;
+#endif
+         scratch_clear_to(GL_R32UI, word);
+#ifdef __wasi__
+         wink_test_refused_creations = 0;
+#endif
+         GLuint got[TEXELS] = {0};
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+         int wrong = 0;
+         for (int i = 0; i < TEXELS; ++i)
+            wrong += got[i] != word && !(refused && !own && got[i] == before && got[0] == before);
+         CHECK(!wrong, "cleared bits, %s to %08x%s: %d texels wrong, the first holds %08x", parents[p].name, word,
+               refused ? " without a scratch" : "", wrong, got[0]);
+      }
+      p_glDeleteTextures(2, textures);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "cleared bits: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+}
+
+/* Whether each channel of two texels is the same or the next value up or down. */
+static bool
+scratch_neighbours(const int bits[4], GLuint a, GLuint b)
+{
+   for (int c = 0; c < 4; a >>= bits[c], b >>= bits[c], ++c) {
+      const GLuint mask = (1u << bits[c]) - 1;
+      if (abs((int)(a & mask) - (int)(b & mask)) > 1)
+         return false;
+   }
+   return true;
+}
+
+/* A clear through a float or normalized view of an R32UI texture leaves what a
+ * draw through it leaves, up to the rounding: GL allows either neighbour. It
+ * needs no memory. The draw is a scissored clear. */
+static void
+scratch_clear_rounds(void)
+{
+   enum { SIZE = 4, LEFT = 0, RIGHT = 3 };
+   static const struct {
+      GLenum format;
+      const char *name;
+      int bits[4];
+   } views[] = {
+      {GL_RGBA8, "rgba8", {8, 8, 8, 8}}, {GL_SRGB8_ALPHA8, "srgb8_alpha8", {8, 8, 8, 8}},
+      {GL_RGBA8_SNORM, "rgba8_snorm", {8, 8, 8, 8}}, {GL_RGB10_A2, "rgb10_a2", {10, 10, 10, 2}},
+      {GL_R11F_G11F_B10F, "r11f_g11f_b10f", {11, 11, 10}}, {GL_RG16F, "rg16f", {16, 16}},
+      {GL_RG16, "rg16", {16, 16}}, {GL_RG16_SNORM, "rg16_snorm", {16, 16}},
+   };
+   static const GLfloat values[][4] = {
+      {0, 0, 0, 0}, {1, 1, 1, 1}, {0.7f, 0.1f, 0.7f, 0.1f}, {0.3f, 0.5f, 0.3f, 0.5f},
+      {0.9f, 1 / 3.0f, 0.9f, 1 / 3.0f}, {0.2f, 0.45f, 0.2f, 0.45f},
+   };
+   GLuint fbo;
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glEnable(GL_FRAMEBUFFER_SRGB);
+   for (size_t v = 0; v < sizeof(views) / sizeof(views[0]); ++v) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, SIZE, SIZE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], views[v].format, 0, 1, 0, 1);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "rounded clear, %s: incomplete", views[v].name);
+      for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+#ifdef __wasi__
+         wink_test_refused_creations = ~0ull;
+#endif
+         p_glClearBufferfv(GL_COLOR, 0, values[i]);
+#ifdef __wasi__
+         wink_test_refused_creations = 0;
+#endif
+         p_glEnable(GL_SCISSOR_TEST);
+         p_glScissor(SIZE / 2, 0, SIZE / 2, SIZE);
+         p_glClearBufferfv(GL_COLOR, 0, values[i]);
+         p_glDisable(GL_SCISSOR_TEST);
+         GLuint got[SIZE * SIZE] = {0};
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+         CHECK(scratch_neighbours(views[v].bits, got[LEFT], got[RIGHT]) && !got[LEFT] == !i && !got[RIGHT] == !i,
+               "rounded clear, %s to %g,%g: a clear leaves %08x and a draw %08x", views[v].name, values[i][0],
+               values[i][1], got[LEFT], got[RIGHT]);
+      }
+      p_glDeleteTextures(2, textures);
+   }
+   p_glDisable(GL_FRAMEBUFFER_SRGB);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "rounded clear: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+}
+
+#ifdef __wasi__
+/* A texture of R32F, and two targets that see it in other formats. */
+struct refused_scratch {
+   GLuint vao, program, textures[3], fbos[2];
+};
+
+static void
+refused_scratch_begin(struct refused_scratch *r, GLenum format)
+{
+   enum { SIZE = 16 };
+   static float start[SIZE * SIZE];
+   for (int i = 0; i < SIZE * SIZE; ++i)
+      start[i] = 5;
+   const bool norm = format == GL_RG16;
+   const GLenum views[2] = {format, GL_R32I};
+   p_glGenVertexArrays(1, &r->vao);
+   p_glBindVertexArray(r->vao);
+   r->program = link_program(scratch_quad_vs,
+      norm ? "#version 430 core\nout vec4 color; void main() { color=vec4(unpackUnorm2x16(0x3f800000u),0,1); }\n"
+           : "#version 430 core\nout uvec4 color; void main() { color=uvec4(0x3f800000u); }\n", "refused scratch");
+   p_glGenTextures(3, r->textures);
+   p_glBindTexture(GL_TEXTURE_2D, r->textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, SIZE, SIZE);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIZE, SIZE, GL_RED, GL_FLOAT, start);
+   p_glGenFramebuffers(2, r->fbos);
+   for (int i = 0; i < 2; ++i) {
+      p_glTextureView(r->textures[1 + i], GL_TEXTURE_2D, r->textures[0], views[i], 0, 1, 0, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, r->fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->textures[1 + i], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "refused scratch: incomplete");
+   }
+   p_glViewport(0, 0, SIZE, SIZE);
+   p_glFinish();
+}
+
+static void
+refused_scratch_holds(const struct refused_scratch *r, float want, const char *name)
+{
+   float got[16 * 16] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, r->textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+   CHECK(got[0] == want && got[255] == want, "%s: the texture holds %g and %g, wanted %g", name, got[0], got[255], want);
+}
+
+static void
+refused_scratch_end(struct refused_scratch *r, const char *name)
+{
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glDeleteProgram(r->program);
+   p_glDeleteFramebuffers(2, r->fbos);
+   p_glDeleteTextures(3, r->textures);
+   p_glDeleteVertexArrays(1, &r->vao);
+}
+
+/* WebGPU refuses the `nth` object of the first scratch, but hands one out. That
+ * scratch must not come back once the texture was a target in another format
+ * meanwhile. With `settled`, the error is known before anything else is drawn. */
+static void
+scratch_target_refused(GLenum format, unsigned nth, bool clear, bool settled)
+{
+   char name[96];
+   snprintf(name, sizeof(name), "%s scratch, object %u refused, %s%s", format == GL_RG16 ? "rg16" : "r32ui", nth,
+            clear ? "cleared" : "drawn", settled ? " later" : "");
+   struct refused_scratch r;
+   refused_scratch_begin(&r, format);
+   struct bystanders others;
+   if (!settled)
+      bystanders_begin(&others, false);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   wink_test_refused_creations = 1ull << nth;
+   scratch_clear_to(format, SCRATCH_ONLY_BITS);
+   /* A device that stores 16-bit channels as they are converts nothing. */
+   CHECK(!wink_test_refused_creations || nth >= 2, "%s: the scratch has no such object", name);
+   wink_test_refused_creations = 0;
+   if (settled)
+      refused_scratch_holds(&r, SCRATCH_ONLY_FLOAT, name);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[1]);
+   p_glClearBufferiv(GL_COLOR, 0, (const GLint[4]){-5});
+   if (settled) {
+      p_glFinish();
+      bystanders_begin(&others, false);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   p_glViewport(0, 0, 16, 16);
+   if (clear) {
+      scratch_clear_to(format, SCRATCH_ONLY_BITS);
+   } else {
+      p_glUseProgram(r.program);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   bystanders_end(&others, name);
+   refused_scratch_holds(&r, clear ? SCRATCH_ONLY_FLOAT : 1, name);
+   refused_scratch_end(&r, name);
+}
+
+/* Formats that can be views of each other. The last two have an alpha, which
+ * the driver can't tell from the one it adds to GL_RGB16F and GL_RGB32F. */
+static const struct clear_family {
+   const char *name;
+   GLenum bits, numbers; /* the views that are cleared: unsigned integers, and floats or normalized */
+   GLenum layout;
+   int channels, bytes; /* bytes of a channel */
+   GLenum parents[9];
+} clear_families[] = {
+   {"rgb8", GL_RGB8UI, GL_RGB8, GL_RGB_INTEGER, 3, 1, {GL_RGB8, GL_SRGB8, GL_RGB8_SNORM, GL_RGB8UI, GL_RGB8I}},
+   {"rgb16", GL_RGB16UI, GL_RGB16F, GL_RGB_INTEGER, 3, 2, {GL_RGB16F, GL_RGB16, GL_RGB16_SNORM, GL_RGB16UI, GL_RGB16I}},
+   {"rgb32", GL_RGB32UI, GL_RGB32F, GL_RGB_INTEGER, 3, 4, {GL_RGB32F, GL_RGB32UI, GL_RGB32I}},
+   {"r8", GL_R8UI, GL_R8, GL_RED_INTEGER, 1, 1, {GL_R8, GL_R8_SNORM, GL_R8UI, GL_R8I}},
+   {"r16", GL_R16UI, GL_R16F, GL_RED_INTEGER, 1, 2,
+    {GL_R16F, GL_R16, GL_R16_SNORM, GL_R16UI, GL_R16I, GL_RG8, GL_RG8_SNORM, GL_RG8UI, GL_RG8I}},
+   {"r32", GL_R32UI, GL_R32F, GL_RED_INTEGER, 1, 4,
+    {GL_R32F, GL_R32UI, GL_R32I, GL_RG16F, GL_RG16, GL_RG16_SNORM, GL_RG16UI, GL_RG16I, GL_R11F_G11F_B10F}},
+   {"rg32", GL_RG32UI, GL_RG32F, GL_RG_INTEGER, 2, 4, {GL_RG32F, GL_RG32UI, GL_RG32I}},
+   {"rgba16", GL_RGBA16UI, GL_RGBA16F, GL_RGBA_INTEGER, 4, 2, {GL_RGBA16F}},
+   {"rgba32", GL_RGBA32UI, GL_RGBA32F, GL_RGBA_INTEGER, 4, 4, {GL_RGBA32F}},
+};
+
+static void
+clear_to_numbers(GLenum format, const GLfloat value[4])
+{
+   GLint type = 0;
+   p_glGetInternalformativ(GL_TEXTURE_2D, format, GL_INTERNALFORMAT_RED_TYPE, 1, &type);
+   if (type == GL_UNSIGNED_INT)
+      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){value[0], value[1], value[2], value[3]});
+   else if (type == GL_INT)
+      p_glClearBufferiv(GL_COLOR, 0, (const GLint[4]){value[0], value[1], value[2], value[3]});
+   else
+      p_glClearBufferfv(GL_COLOR, 0, value);
+}
+
+/* These can be stored with 32-bit channels, and then they are no targets in
+ * another format, with a scratch or without. */
+static bool
+may_be_stored_wider(GLenum format)
+{
+   return format == GL_R16 || format == GL_RG16 || format == GL_RGB16 ||
+          format == GL_R16_SNORM || format == GL_RG16_SNORM || format == GL_RGB16_SNORM;
+}
+
+/* One clear through a view, without memory for a scratch and with it, and one
+ * of the texture itself to the same numbers, which is all there was without a
+ * scratch before. Where those numbers have the right bits, the clear must not
+ * need the memory. Elsewhere it may leave the texture alone. */
+static bool
+scratch_clear_refused(const struct clear_family *f, GLenum parent, GLenum format, const GLfloat value[4])
+{
+   /* In this order, because a scratch that was made is kept. */
+   enum { WITHOUT, WITH, ITSELF, WAYS, SIZE = 4, WORDS = SIZE * SIZE * 4 };
+   GLuint textures[3], fbos[2], old[WORDS], got[WAYS][WORDS] = {{0}};
+   /* The upload has the view's own type. Mesa converts any other to the
+    * texture's format instead of the view's. */
+   static const GLenum types[] = {[1] = GL_UNSIGNED_BYTE, [2] = GL_UNSIGNED_SHORT, [4] = GL_UNSIGNED_INT};
+   GLubyte upload[sizeof(old)];
+   for (int i = 0; i < WORDS; ++i) {
+      old[i] = 0x40;
+      memcpy(upload + i * f->bytes, &old[i], f->bytes);
+   }
+   p_glGenTextures(3, textures);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, parent, SIZE, SIZE);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], format, 0, 1, 0, 1);
+   p_glTextureView(textures[2], GL_TEXTURE_2D, textures[0], f->bits, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   bool complete = true;
+   for (int i = 0; i < 2; ++i) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+      complete &= p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+   }
+   for (int way = 0; complete && way < WAYS; ++way) {
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIZE, SIZE, f->layout, types[f->bytes], upload);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[way != ITSELF]);
+      wink_test_refused_creations = way == WITHOUT ? ~0ull : 0;
+      clear_to_numbers(way == ITSELF ? parent : format, value);
+      wink_test_refused_creations = 0;
+      p_glGetTexImage(GL_TEXTURE_2D, 0, f->layout, GL_UNSIGNED_INT, got[way]);
+   }
+   const int channels = SIZE * SIZE * f->channels;
+   bool cleared = format != f->bits || may_be_stored_wider(parent);
+   for (int i = 0; complete && !cleared && got[WITH][i] == (GLuint)value[i % f->channels]; ++i)
+      cleared = i == channels - 1;
+   CHECK(cleared || !complete, "%s 0x%04x cleared through 0x%04x to %g,%g,%g,%g with a scratch: %x,%x,%x,%x", f->name,
+         parent, format, value[0], value[1], value[2], value[3], got[WITH][0], got[WITH][1], got[WITH][2],
+         got[WITH][3]);
+   const size_t bytes = channels * sizeof(GLuint);
+   const bool numbers_right = !memcmp(got[ITSELF], got[WITH], bytes);
+   const bool as_before = !memcmp(got[WITHOUT], old, bytes) || !memcmp(got[WITHOUT], got[ITSELF], bytes);
+   CHECK(!memcmp(got[WITHOUT], got[WITH], bytes) || (as_before && !numbers_right),
+         "%s 0x%04x cleared through 0x%04x to %g,%g,%g,%g: %x,%x,%x without a scratch and %x,%x,%x with one",
+         f->name, parent, format, value[0], value[1], value[2], value[3], got[WITHOUT][0], got[WITHOUT][1],
+         got[WITHOUT][2], got[WITH][0], got[WITH][1], got[WITH][2]);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(3, textures);
+   return complete;
+}
+
+static void
+scratch_clears_refused(const struct clear_family *f)
+{
+   static const GLfloat values[][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}, {0.5f, 5, 7, 0}};
+   enum { PAIRS = 2 * sizeof(f->parents) / sizeof(f->parents[0]), VALUES = sizeof(values) / sizeof(values[0]) };
+   p_glEnable(GL_FRAMEBUFFER_SRGB);
+   for (int pair = 0; pair < PAIRS && f->parents[pair / 2]; ++pair) {
+      const GLenum parent = f->parents[pair / 2], format = pair & 1 ? f->numbers : f->bits;
+      bool complete = true;
+      for (int v = 0; complete && v < VALUES; ++v)
+         complete = scratch_clear_refused(f, parent, format, values[v]);
+      if (!complete)
+         note("skipped, not a render target on this device: %s 0x%04x cleared through 0x%04x", f->name, parent, format);
+   }
+   p_glDisable(GL_FRAMEBUFFER_SRGB);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s cleared without a scratch: context failed", f->name);
+}
+
+/* Attempts that fail leave nothing behind, not even while another context has a
+ * batch open that is older than they are. */
+static void
+scratch_target_refused_often(wink_context *original, wink_surface *surface)
+{
+   const char *const name = "scratches refused often";
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, name);
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   struct refused_scratch r;
+   refused_scratch_begin(&r, GL_R32UI);
+   wink_make_current(other, surface, surface);
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   wink_make_current(original, surface, surface);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   /* Two attempts for each clear, and each gets a buffer and no texture. */
+   wink_test_refused_creations = 0xaaaaaaaaaaaaaaaaull;
+   scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+   /* Only from here: the first one also lets go of what the context still held. */
+   const uint64_t kept = gex_wgpu_doomed_bytes;
+   for (int i = 1; i < 16; ++i)
+      scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+   CHECK(!wink_test_refused_creations, "%s: %llx is left to refuse", name,
+         (unsigned long long)wink_test_refused_creations);
+   wink_test_refused_creations = 0;
+   CHECK(gex_wgpu_doomed_bytes == kept, "%s: %llu bytes wait to be destroyed, and %llu did before", name,
+         (unsigned long long)gex_wgpu_doomed_bytes, (unsigned long long)kept);
+   refused_scratch_holds(&r, 5, name);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+   refused_scratch_holds(&r, SCRATCH_ONLY_FLOAT, name);
+   wink_make_current(other, surface, surface);
+   bystanders_end(&others, name);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   wink_make_current(original, surface, surface);
+   refused_scratch_end(&r, name);
+   wink_context_destroy(other);
+}
+#endif
+
+/* What cannot use the scratch that the texture already has. */
+static void
+scratch_target_batches(void)
+{
+   for (int variant = 0; variant < 4; ++variant) {
+      const GLenum second = variant & 1 ? GL_RG16 : GL_R32F;
+      const bool first = variant & 2;
+      scratch_target_formats(second, false, false, first);
+      scratch_target_formats(second, true, false, first);
+      scratch_target_formats(second, false, true, first);
+   }
+   scratch_target_many();
+   scratch_target_multisampled(false);
+   scratch_target_multisampled(true);
+   scratch_target_large();
+   scratch_clear_bits();
+   scratch_clear_rounds();
+#ifdef __wasi__
+   for (size_t f = 0; f < sizeof(clear_families) / sizeof(clear_families[0]); ++f)
+      scratch_clears_refused(&clear_families[f]);
+   for (int variant = 0; variant < 4; ++variant) {
+      for (unsigned nth = 0; nth < 2; ++nth)
+         scratch_target_refused(GL_R32UI, nth, variant & 1, variant & 2);
+      for (unsigned nth = 0; nth < 4; ++nth)
+         scratch_target_refused(GL_RG16, nth, variant & 1, variant & 2);
+   }
+#endif
+}
+
+static void
+scratch_target_replaced(wink_context *original, wink_surface *surface)
+{
+   scratch_target_mips(original, NULL, surface, false);
+   scratch_target_mips(original, NULL, surface, true);
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "scratch target mips");
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   scratch_target_mips(original, other, surface, false);
+   wink_context_destroy(other);
+#ifdef __wasi__
+   scratch_target_refused_often(original, surface);
+#endif
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -12831,7 +16851,10 @@ exercise(const char *label, int api, wink_surface *surface)
 
    if (api == WINK_API_OPENGL_COMPAT) {
       rewritten_flat_indices(true);
+      gs_client_indices();
       run_from_gl(43, broadcast_color_targets, "broadcast color");
+      if (offers_shader_images())
+         gs_viewports_polygon_modes();
    }
 
    if (api == WINK_API_OPENGL_CORE) {
@@ -12861,14 +16884,24 @@ exercise(const char *label, int api, wink_surface *surface)
          norm16_view_open_stores();
          snorm16_view_loads();
          norm16_open_store_backings();
+         scratch_target_writes();
+         scratch_target_copies();
+         scratch_target_layers();
+         scratch_target_replaced(ctx, surface);
+         scratch_target_batches();
          norm16_view_samples();
+#ifdef __wasi__
+         norm16_views_refused();
+         norm16_stores_refused();
+#endif
          large_view_samples();
          /* Both patterns and their doubles are normal floats. The low
           * bytes give the first two channels of each view. */
          view_follows_writes(GL_RGBA8, 0x3e802010, 16, 32);
          view_follows_writes(GL_RG16, 0x20001000, 16, 32);
          multimip_reinterpret_views();
-         view_follows_other_context(ctx, surface);
+         for (enum other_write how = OTHER_DRAW; how < OTHER_WRITES; ++how)
+            view_follows_other_context(ctx, surface, how);
          swizzled_compute();
          compute_sampler_state_lowering();
          packed_image_headers();
@@ -12882,6 +16915,7 @@ exercise(const char *label, int api, wink_surface *surface)
          r11g11b10_image_alias();
          emulated_compute_2d_dispatch();
          gs_routed_strips();
+         gs_viewports();
          gs_chunking_and_oom_guard();
          multimip_image_aliases();
          signed_deref_atomics();
@@ -12893,6 +16927,8 @@ exercise(const char *label, int api, wink_surface *surface)
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
       rewritten_flat_indices(false);
+      gs_indices(ctx, surface);
+      batched_copies();
       run_from_gl(43, shader_barriers, "shader barriers");
 #ifndef __wasi__
       unlimited_frames(surface);

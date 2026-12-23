@@ -300,10 +300,21 @@ Driver switches worth knowing:
   makes its own each time, and with 0 every dispatch does. A larger number counts
   as 4096. So does anything that isn't a whole number, with a warning.
 * `GEX_WGPU_TIMING=1` shows the share of time spent in draws and in present.
-* `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every buffer copy, which
-  is otherwise recorded into it. Texture copies and blits always submit it.
-  `GEX_WGPU_BARRIER_SUBMIT=1` does so at every `glMemoryBarrier` between
-  shaders, which otherwise only ends the render pass.
+* `GEX_WGPU_NO_COPY_INBATCH=1` submits the batch before every copy and blit but
+  the flips of the next switch. Without it, these are recorded into the batch:
+  - blits that are drawn
+  - copies between two buffers, at offsets and sizes that are multiples of four,
+    unless the target is persistently mapped for writing
+  - copies between two textures of the same format, unless one is compressed or
+    multisampled, or is also kept in a second format for a target or an image
+
+  Other copies submit the batch themselves.
+* `GEX_WGPU_NO_FLIP_DRAW=1` copies a blit that only turns the image upside down
+  row by row. Without it, such a blit is drawn into the batch whatever the switch
+  above says, if both textures are plain 2D ones of the same unorm or float
+  format.
+* `GEX_WGPU_BARRIER_SUBMIT=1` submits the batch at every `glMemoryBarrier`
+  between shaders, which otherwise only ends the render pass.
 * `GEX_WGPU_NO_PROVOKING=1` draws flat varyings from the first vertex, as
   WebGPU has them, where GL's are the last's: wrong, but it shows what the
   reordered index buffers cost.
@@ -451,6 +462,13 @@ Desktop GL's skips are extensions wink does not have: subgroups, sparse
 textures, fragment shading rate and mesh shaders. Some of the fp64 builtin
 tests take close to the 60-second limit, because their shaders are software
 doubles.
+
+## Known limits
+
+* **Depth and non-integer color cube maps are always seamless.** WebGPU filters
+  across the faces of a cube map and has no switch for it, so these ignore
+  `GL_TEXTURE_CUBE_MAP_SEAMLESS` and `GL_CLAMP_TO_BORDER`. Integer cube maps are
+  read as 2D arrays and follow both.
 
 ## Symbol checks
 

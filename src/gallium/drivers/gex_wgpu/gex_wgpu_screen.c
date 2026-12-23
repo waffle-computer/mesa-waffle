@@ -585,11 +585,13 @@ gex_wgpu_queue_write(WGPUQueue queue, WGPUBuffer buffer, uint64_t offset,
    (gex_wgpu_coalesce_flush(), wgpuBufferMapAsync(__VA_ARGS__))
 
 #ifdef __wasi__
+#include "wink_mip_centre.h"
 extern bool wink_waffle_map_buffer_read(void *buffer, size_t offset, size_t size,
                                         uint32_t *out_status, char *out_message,
                                         size_t out_message_cap);
 extern bool wink_waffle_oom_seen(void);
 extern void *wink_waffle_create_buffer_checked(void *device, const void *desc);
+extern void *wink_waffle_create_texture_checked(void *device, const void *desc);
 #else
 extern void gex_wgpu_jspi_wait(void);
 extern void gex_wgpu_jspi_signal(void);
@@ -818,6 +820,14 @@ extern void gex_wgpu_jspi_signal(void);
  * edge's own. There is no single record index to look up there. */
 #define GEX_WGPU_PASSTHROUGH_BINDING \
    (GEX_WGPU_PACKED_IMAGE_DATA_FIRST_BINDING + GEX_WGPU_MAX_SHADER_IMAGES)
+/* The triangle list a routed draw pulls its vertices from, see
+ * gex_wgpu_gs_draw_per_viewport. Such a draw has the number of its viewport
+ * above GEX_WGPU_ROUTE_SHIFT in the vertex index, and the place in the list
+ * below. */
+#define GEX_WGPU_ROUTE_LIST_BINDING (GEX_WGPU_PASSTHROUGH_BINDING + 1)
+#define GEX_WGPU_ROUTE_SHIFT 22
+#define GEX_WGPU_DRAW_ARG_BYTES (4 * sizeof(uint32_t))
+#define GEX_WGPU_ROUTE_GROUP 256
 /* Rounded to four so a slot is a whole uvec4: the block is a *uniform* buffer
  * and WGSL gives a uniform array a 16-byte stride, so it is declared as an
  * array of uvec4 and a word is addressed as [w / 4][w % 4]. Both of those are
@@ -1116,7 +1126,7 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
 /* Threshold above which WebGPU buffer creation uses synchronous error scopes
  * to catch GPU OOM before an invalid WGPUBuffer can poison bind groups or
  * command encoders. Once OOM is observed on the device, all sizes are checked. */
-#define GEX_WGPU_CHECKED_BUFFER_BYTES (4u << 20)
+#define GEX_WGPU_CHECKED_BYTES (4u << 20)
 /* Per-buffer cap for chunked geometry-shader scratch allocations so
  * multi-million-primitive draws stay bounded in VRAM and readback staging. */
 #define GEX_WGPU_GS_CHUNK_BYTES (32u << 20)
@@ -2386,6 +2396,7 @@ struct gex_wgpu_screen {
    mtx_t device_lock;
    bool device_lock_needed;
    unsigned context_count;
+   struct WinkMipCentre *mip_centre;
    /* Contexts not yet destroyed (context_count never goes down). */
    unsigned live_contexts;
    /* Every context is driven from one thread (gex_wgpu_screen_one_thread):
@@ -2573,8 +2584,65 @@ struct gex_wgpu_norm16 {
    bool stage_wide;
    /* The unpacked texels are packed again, even those nothing wrote. */
    bool keep_words;
+   /* The buffers are kept and recorded beside other work, so they are checked
+    * however small they are. */
+   bool checked;
    /* Pairs of channels in a row, and rows over every layer. */
    uint32_t width, rows;
+};
+
+/* A render target in another format, for a surface that reinterprets its
+ * texture's format; see gex_wgpu_color_needs_scratch. One level, with a
+ * staging buffer to move the bytes either way. The resource keeps the last few
+ * (GEX_WGPU_RT_SCRATCHES), and everything that draws into one holds a
+ * reference: another format or level of the texture, or another context, can
+ * replace it meanwhile. */
+struct gex_wgpu_rt_scratch {
+   struct pipe_reference reference;
+   WGPUTexture texture;
+   WGPUBuffer staging;
+   enum pipe_format format;
+   unsigned level;
+   /* A layer of the scratch for each layer (or 3D slice) of the level, so
+    * that two layers attached together -- Blender's G-buffer closures, two
+    * layers of one array -- are two attachments rather than one twice. */
+   uint32_t layers;
+   uint32_t width, height, row_bytes;
+   /* The rows the staging buffer holds: the copies go in bands of them. */
+   uint32_t step_rows;
+   /* For a scratch whose texels are not the texture's bytes. */
+   struct gex_wgpu_norm16 norm16;
+};
+
+/* How many a resource keeps. EEVEE draws into one pooled texture through views
+ * of several formats in turn, and making a scratch for each turn costs more
+ * than all of the copies. */
+#define GEX_WGPU_RT_SCRATCHES 4
+
+/* Whether a colour attachment is drawn through a scratch texture. Known before
+ * its pass has an encoder, so that what cannot be done costs one draw or clear
+ * and not everything else that the encoder holds. */
+enum gex_wgpu_scratch_answer {
+   GEX_WGPU_SCRATCH_NOT_NEEDED,
+   GEX_WGPU_SCRATCH_READY,
+   GEX_WGPU_SCRATCH_IMPOSSIBLE,
+};
+
+/* A colour attachment that is drawn through a scratch texture, with references
+ * of its own. All NULL where the texture itself is attached. */
+struct gex_wgpu_scratch_target {
+   struct gex_wgpu_rt_scratch *scratch;
+   struct pipe_resource *resource;
+   unsigned layer;
+};
+
+/* What a pass that is about to begin attaches, held from its selection on:
+ * setting up a draw can submit the batch, or draw something else, and either
+ * may let go of what the caches hold. */
+struct gex_wgpu_pass_targets {
+   struct gex_wgpu_scratch_target scratches[GEX_WGPU_MAX_COLOR_TARGETS];
+   WGPUTextureView views[GEX_WGPU_MAX_COLOR_TARGETS];
+   WGPUTextureView depth_view;
 };
 
 #define GEX_WGPU_MAX_RESOURCE_IMAGE_ALIASES (2 * GEX_WGPU_MAX_SHADER_IMAGES)
@@ -2746,21 +2814,8 @@ struct gex_wgpu_resource {
     * it -- see the StorageBinding note in gex_wgpu_create_sampler_view -- and
     * the descriptor is not readable back from the object. */
    WGPUTextureUsage texture_usage;
-   /* A render target in another format, for a surface that reinterprets this
-    * texture's format; see gex_wgpu_color_needs_scratch. One level of one
-    * layer, with a staging buffer to move the bytes either way. */
-   WGPUTexture rt_scratch;
-   WGPUBuffer rt_scratch_staging;
-   enum pipe_format rt_scratch_format;
-   unsigned rt_scratch_level;
-   /* A layer of the scratch for each layer (or 3D slice) of the level, so
-    * that two layers attached together -- Blender's G-buffer closures, two
-    * layers of one array -- are two attachments rather than one twice. */
-   uint32_t rt_scratch_layers;
-   uint32_t rt_scratch_width, rt_scratch_height, rt_scratch_row_bytes;
-   uint64_t rt_scratch_bytes;
-   /* For a scratch whose texels are not the texture's bytes. */
-   struct gex_wgpu_norm16 rt_scratch_norm16;
+   /* The one used last comes first; NULL after the last. */
+   struct gex_wgpu_rt_scratch *rt_scratches[GEX_WGPU_RT_SCRATCHES];
    /* Per-mip buffers where a packed shader image's texels land before they
     * are copied into this texture -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING.
     * Allocated lazily to last_level + 1 so binding two mips of one texture
@@ -2935,6 +2990,8 @@ struct gex_wgpu_context {
    unsigned color_levels[GEX_WGPU_MAX_COLOR_TARGETS];
    unsigned color_layers[GEX_WGPU_MAX_COLOR_TARGETS];
    unsigned color_count;
+   /* What the open pass draws through scratch textures. */
+   struct gex_wgpu_scratch_target pass_scratches[GEX_WGPU_MAX_COLOR_TARGETS];
    struct pipe_resource *depth;
    /* And for the depth attachment, for the same reason: a cascaded shadow
     * map renders each cascade into one layer of a depth array. */
@@ -2984,6 +3041,9 @@ struct gex_wgpu_context {
    /* Whether this draw is already the de-indexed rewrite, so the rewrite
     * cannot take itself. */
    bool primitive_id_rewritten;
+   /* GEX_WGPU_NO_COPY_INBATCH=1 as the context was made: every copy and blit
+    * submits the batch first. */
+   bool no_copy_in_batch;
    /* Which vertex buffers the de-indexing gather resolved, held apart from
     * point_gather_mask on purpose.
     *
@@ -3449,6 +3509,10 @@ struct gex_wgpu_context {
       shader has baked in already. */
    unsigned records_stride;
    struct pipe_resource *gs_indices;
+   /* The arguments of one indirect draw per viewport, and what else such a
+    * draw needs while it is recorded. */
+   struct pipe_resource *gs_draw_args;
+   const struct gex_wgpu_route *route;
    /* Primitives closed per geometry invocation, and the exclusive prefix sum
     * of those -- the two buffers transform feedback out of a geometry shader
     * needs and rasterization does not. */
@@ -3731,6 +3795,8 @@ struct gex_wgpu_shader {
    /* Whether this is a generated passthrough that reads an emulated stage's
       record buffer; see GEX_WGPU_PASSTHROUGH_BINDING. */
    bool reads_passthrough_records;
+   /* And the triangle list; see GEX_WGPU_ROUTE_LIST_BINDING. */
+   bool reads_route_list;
    /* How many of the merged clip/cull array's components are cull distances.
     * Zero for a shader that writes none, which is almost all of them. */
    uint8_t cull_distances;
@@ -3890,6 +3956,8 @@ struct gex_wgpu_sampler_key {
    /* GL clamps what a fixed-point depth is compared with. False when no
     * lookup is lowered that would have to know. */
    bool unorm_depth;
+   /* gex_wgpu_slot_mip_centre. */
+   float mip_centre;
 };
 
 struct gex_wgpu_interp_variant {
@@ -4391,6 +4459,12 @@ struct gex_wgpu_gs {
     * buffer as a vertex buffer and passes it straight through, and the vertex
     * element state describing that buffer. */
    struct gex_wgpu_shader *passthrough;
+   /* For drawing once per viewport: the passthrough that picks the triangles
+    * of one viewport, as they are and turned so that the last vertex comes
+    * first, and the pass that finds the viewports in use. Built when a draw
+    * needs them. */
+   struct gex_wgpu_shader *pull[2];
+   struct gex_wgpu_dispatch_module *mark_module;
 };
 
 /* The tessellation-control shader, lowered to compute.
@@ -4739,6 +4813,9 @@ struct gex_wgpu_sampler {
     * case this twin serves is one GL leaves undefined, so a filter downgrade
     * cannot be observed as wrong. */
    WGPUSampler flipped_comparison;
+   /* gex_wgpu_sampler_mip_centre. Kept here so that no draw has to ask for
+    * it. A shader variant uses gex_wgpu_slot_mip_centre. */
+   float mip_centre;
    struct pipe_sampler_state state;
 };
 
@@ -8119,15 +8196,30 @@ gex_wgpu_reap(struct gex_wgpu_screen *screen)
    simple_mtx_unlock(&screen->doom_lock);
 }
 
+/* A held write goes before the buffer can be destroyed. */
+static void
+gex_wgpu_coalesce_send_for(WGPUBuffer buffer)
+{
+   for (unsigned i = 0; buffer && i < GEX_WGPU_COALESCE_SLOTS; ++i)
+      if (gex_wgpu_coalesce.slot[i].buffer == buffer)
+         gex_wgpu_coalesce_send(&gex_wgpu_coalesce.slot[i]);
+}
+
+/* Destroys a buffer that no encoder has seen. gex_wgpu_doom would keep it for
+ * as long as any context has an older encoder open. */
+static void
+gex_wgpu_discard_buffer(WGPUBuffer buffer)
+{
+   gex_wgpu_coalesce_send_for(buffer);
+   gex_wgpu_free_buffer(buffer);
+}
+
 static void
 gex_wgpu_doom(struct gex_wgpu_screen *screen, WGPUBuffer buffer, WGPUTexture texture)
 {
    if (!buffer && !texture)
       return;
-   /* A held write goes before the buffer can be destroyed. */
-   for (unsigned i = 0; buffer && i < GEX_WGPU_COALESCE_SLOTS; ++i)
-      if (gex_wgpu_coalesce.slot[i].buffer == buffer)
-         gex_wgpu_coalesce_send(&gex_wgpu_coalesce.slot[i]);
+   gex_wgpu_coalesce_send_for(buffer);
    const uint64_t bytes = (buffer ? wgpuBufferGetSize(buffer) : 0) +
                           (texture ? gex_wgpu_texture_bytes(texture) : 0);
    simple_mtx_lock(&screen->doom_lock);
@@ -8376,13 +8468,17 @@ gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
 
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
-static bool gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx);
 static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
                                          struct pipe_resource *texture);
-static WGPUTexture gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
-                                              struct pipe_resource *resource,
-                                              enum pipe_format format,
-                                              unsigned level);
+static enum gex_wgpu_scratch_answer
+gex_wgpu_scratch_acquire(struct gex_wgpu_context *ctx,
+                         struct gex_wgpu_scratch_target *target,
+                         struct pipe_resource *resource,
+                         enum pipe_format format, unsigned level,
+                         unsigned layer);
+static void gex_wgpu_rt_scratches_drop(struct gex_wgpu_screen *screen,
+                                       struct gex_wgpu_resource *gex);
+static void gex_wgpu_pass_targets_release(struct gex_wgpu_pass_targets *targets);
 static enum gex_wgpu_norm16_mode gex_wgpu_norm16_mode(enum pipe_format format);
 static bool gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
                                  struct gex_wgpu_norm16 *norm16,
@@ -8390,13 +8486,18 @@ static bool gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
                                  uint32_t rows, uint32_t wide_row_bytes);
 static void gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
                                     struct gex_wgpu_norm16 *norm16);
-static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
+static void gex_wgpu_norm16_discard(struct gex_wgpu_norm16 *norm16);
+static bool gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                                     const struct gex_wgpu_norm16 *norm16,
                                     WGPUBuffer wide, WGPUCommandEncoder encoder,
                                     bool pack);
-static void gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
-                                     struct pipe_resource *resource,
-                                     unsigned layer, bool into_scratch);
+static bool gex_wgpu_norm16_grid(struct gex_wgpu_screen *screen,
+                                 const struct gex_wgpu_norm16 *norm16,
+                                 uint32_t grid[3]);
+static bool gex_wgpu_rt_scratch_copy(struct gex_wgpu_screen *screen,
+                                     WGPUCommandEncoder encoder,
+                                     const struct gex_wgpu_scratch_target *target,
+                                     bool into_scratch);
 
 static void gex_wgpu_end_pass(struct gex_wgpu_context *ctx);
 /* For the timing report: what closed each render pass (a write staged into
@@ -8510,6 +8611,65 @@ static void gex_wgpu_release_image_views(WGPUTextureView *views,
  * should have kept a shadow can be told apart. */
 uint64_t gex_wgpu_readbacks;
 
+#ifdef __wasi__
+/* For wink_smoke: which of the next checked creations WebGPU refuses, the
+ * lowest bit being the next one. */
+uint64_t wink_test_refused_creations;
+
+static bool
+gex_wgpu_refused_by_test(void)
+{
+   const bool refused = wink_test_refused_creations & 1;
+   wink_test_refused_creations >>= 1;
+   return refused;
+}
+#endif
+
+/* A buffer that is there, or NULL. WebGPU hands out a buffer where the device
+ * has no memory for one, and says so later, once the batch that uses it is
+ * lost. So this waits for the answer, which costs a turn to the GPU process. */
+static WGPUBuffer
+gex_wgpu_create_checked_buffer(struct gex_wgpu_screen *screen,
+                               const WGPUBufferDescriptor *desc)
+{
+   if (desc->size == 0 ||
+       (screen->max_buffer_size && desc->size > screen->max_buffer_size))
+      return NULL;
+#ifdef __wasi__
+   WGPUBufferDescriptor asked = *desc;
+   if (gex_wgpu_refused_by_test())
+      asked.usage |= WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite;
+   gex_wgpu_coalesce_flush();
+   WGPUBuffer made =
+      (WGPUBuffer)wink_waffle_create_buffer_checked(screen->device, &asked);
+   if (made)
+      ++gex_wgpu_made.buffers;
+   return made;
+#else
+   return wgpuDeviceCreateBuffer(screen->device, desc);
+#endif
+}
+
+/* The same for a texture. */
+static WGPUTexture
+gex_wgpu_create_checked_texture(struct gex_wgpu_screen *screen,
+                                const WGPUTextureDescriptor *desc)
+{
+#ifdef __wasi__
+   WGPUTextureDescriptor asked = *desc;
+   if (gex_wgpu_refused_by_test())
+      asked.sampleCount = 3;
+   gex_wgpu_coalesce_flush();
+   WGPUTexture made =
+      (WGPUTexture)wink_waffle_create_texture_checked(screen->device, &asked);
+   if (made)
+      ++gex_wgpu_made.textures;
+   return made;
+#else
+   return wgpuDeviceCreateTexture(screen->device, desc);
+#endif
+}
+
 /* Allocate a WebGPU buffer while checking device size limits and, for large
  * buffers or once GPU OOM has occurred, verifying OutOfMemory/Validation error
  * scopes so an invalid WGPUBuffer is destroyed immediately rather than cached
@@ -8523,14 +8683,8 @@ gex_wgpu_create_buffer(struct gex_wgpu_screen *screen,
    if (screen->max_buffer_size && desc->size > screen->max_buffer_size)
       return NULL;
 #ifdef __wasi__
-   if (desc->size >= GEX_WGPU_CHECKED_BUFFER_BYTES || wink_waffle_oom_seen()) {
-      gex_wgpu_coalesce_flush();
-      WGPUBuffer made =
-         (WGPUBuffer)wink_waffle_create_buffer_checked(screen->device, desc);
-      if (made)
-         ++gex_wgpu_made.buffers;
-      return made;
-   }
+   if (desc->size >= GEX_WGPU_CHECKED_BYTES || wink_waffle_oom_seen())
+      return gex_wgpu_create_checked_buffer(screen, desc);
 #endif
    return wgpuDeviceCreateBuffer(screen->device, desc);
 }
@@ -9268,6 +9422,30 @@ gex_wgpu_sampler_anisotropy(const struct pipe_sampler_state *state)
       ? (uint16_t)MIN2(16u, (unsigned)state->max_anisotropy) : 1;
 }
 
+/* What to add to the LOD of a sample so that this sampler blends two mip
+ * levels in the middle between them, as GL does: some drivers move that blend
+ * to one side when anisotropy is on (wink_mip_centre.h). The first sampler
+ * that can need it waits for the measurement.
+ *
+ * A comparing sampler gets none. WGSL has no biased comparison, and a shader
+ * that does not compare is served by the nearest twin. */
+static float
+gex_wgpu_sampler_mip_centre(struct gex_wgpu_screen *screen,
+                            const struct pipe_sampler_state *state)
+{
+   const unsigned limit = gex_wgpu_sampler_anisotropy(state);
+   if (limit < 2 || state->min_mip_filter != PIPE_TEX_MIPFILTER_LINEAR ||
+       state->compare_mode != PIPE_TEX_COMPARE_NONE)
+      return 0.0f;
+#ifdef __wasi__
+   return (float)wink_mip_centre_steps(screen->mip_centre, limit) /
+          WINK_MIP_CENTRE_STEPS;
+#else
+   (void)screen;
+   return 0.0f;
+#endif
+}
+
 /* A comparison whose level the shader chooses or shifts. WGSL compares at the
  * implicit level or at the base level only, and Tint refuses the module, so
  * the lookup is lowered against the bound sampler like one with a border. A
@@ -9307,6 +9485,7 @@ struct gex_wgpu_slot_lowering {
    bool integer_3d;
    bool integer_cube;
    float lod_bias;
+   float mip_centre;
    float min_lod;
    float max_lod;
    union pipe_color_union border;
@@ -9373,6 +9552,26 @@ gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
    }
 }
 
+static bool
+gex_wgpu_view_has_mips(const struct pipe_sampler_view *view)
+{
+   return view->target != PIPE_BUFFER &&
+          view->u.tex.last_level > view->u.tex.first_level;
+}
+
+/* The offset a shader applies to this texture. A view with one level has no
+ * blend to move, and an offset would only change the size of the area that
+ * explicit gradients cover. Depth read as colour binds the nearest twin, which
+ * blends no levels (gex_wgpu_depth_as_float). */
+static float
+gex_wgpu_slot_mip_centre(const struct gex_wgpu_sampler *sampler,
+                         const struct pipe_sampler_view *view)
+{
+   return gex_wgpu_view_has_mips(view) &&
+          !util_format_is_depth_or_stencil(view->format)
+      ? sampler->mip_centre : 0.0f;
+}
+
 /* `lowered` says that the shader has lookups in this slot that are lowered
  * whatever the sampler state is, and without any: then they take that of the
  * default sampler. A lookup that keeps WebGPU's own comparison does not depend
@@ -9386,6 +9585,7 @@ gex_wgpu_slot_sampler_key(const struct gex_wgpu_sampler *sampler,
       return key;
    if (sampler) {
       key.state = sampler->state;
+      key.mip_centre = gex_wgpu_slot_mip_centre(sampler, view);
       lowered |= gex_wgpu_sampler_has_border(&sampler->state);
    }
    key.unorm_depth = lowered && gex_wgpu_samples_unorm_depth(view);
@@ -9406,7 +9606,8 @@ gex_wgpu_slot_sampler_key_matches(const struct gex_wgpu_sampler_key *cached_key,
       return false;
    const struct gex_wgpu_sampler_key key =
       gex_wgpu_slot_sampler_key(sampler, view, lowered_slots & (1u << slot));
-   if (cached_key->unorm_depth != key.unorm_depth)
+   if (cached_key->unorm_depth != key.unorm_depth ||
+       cached_key->mip_centre != key.mip_centre)
       return false;
    return !want_present ||
           memcmp(&cached_key->state, &key.state, sizeof(key.state)) == 0;
@@ -9474,6 +9675,50 @@ gex_wgpu_effective_view_swizzle(const struct pipe_sampler_view *view,
  * swizzle applied by the pass that made it, so the swizzle pass -- which runs
  * last, over everything -- must leave it alone or the swizzle lands twice. */
 #define GEX_WGPU_TEX_PASS_LOWERED 1u
+/* One texel of an integer gather, on its way to the integer sample pass. OpenGL
+ * gathers from the base level, whatever the bias and the LOD range are. */
+#define GEX_WGPU_TEX_PASS_GATHERED 2u
+
+/* The largest limit at which a gradient sample is moved. WGSL can only scale
+ * its derivatives, which also shortens the footprint. Compared with native GL
+ * that is closer up to this limit, and further off above it. */
+#define GEX_WGPU_MIP_CENTRE_MAX_GRADIENT_LIMIT 3u
+
+/* gex_wgpu_sampler::mip_centre, for the operations that blend mip levels.
+ * Lookups with a border do not get here: their filter blends in the shader.
+ * A LOD query returns the level GL asks for, not where the hardware blends. */
+static float
+gex_wgpu_tex_mip_centre(const nir_tex_instr *tex,
+                        const struct gex_wgpu_texture_lowering *table,
+                        unsigned slot)
+{
+   const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
+   if (lower->mip_centre == 0.0f || tex->is_shadow)
+      return 0.0f;
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+      return lower->mip_centre;
+   case nir_texop_txd:
+      return lower->max_anisotropy <= GEX_WGPU_MIP_CENTRE_MAX_GRADIENT_LIMIT
+         ? lower->mip_centre : 0.0f;
+   default:
+      return 0.0f;
+   }
+}
+
+static void
+gex_wgpu_scale_gradients(nir_builder *b, nir_tex_instr *tex, float factor)
+{
+   static const nir_tex_src_type gradients[] = {
+      nir_tex_src_ddx, nir_tex_src_ddy,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gradients); ++i) {
+      nir_src *src = &tex->src[nir_tex_instr_src_index(tex, gradients[i])].src;
+      nir_src_rewrite(src, nir_fmul_imm(b, src->ssa, factor));
+   }
+}
 
 static bool
 gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
@@ -9497,8 +9742,9 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
       gex_tex_lower_fail(table, "a LOD-bias slot with no sampler state");
       return false;
    }
-   const float bias = table->slots[slot].lod_bias;
-   if (bias == 0.0f)
+   const float state_bias = table->slots[slot].lod_bias;
+   const float mip_centre = gex_wgpu_tex_mip_centre(tex, table, slot);
+   if (state_bias == 0.0f && mip_centre == 0.0f)
       return false;
    /* gex_wgpu_lower_border_query_instr has added it. */
    if (tex->op == nir_texop_lod &&
@@ -9511,6 +9757,7 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
    if (tex->is_shadow)
       return false;
 
+   const float bias = state_bias + mip_centre;
    b->cursor = nir_before_instr(instr);
    if (tex->op == nir_texop_tex) {
       tex->op = nir_texop_txb;
@@ -9528,8 +9775,9 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
          tex, source, nir_fadd_imm(b, original, bias));
    } else if (tex->op == nir_texop_txd) {
       /* Gallium's explicit-gradient control path does not apply sampler
-       * LOD bias.  Leave both derivatives unchanged. */
-      return true;
+       * LOD bias. */
+      if (mip_centre != 0.0f)
+         gex_wgpu_scale_gradients(b, tex, exp2f(mip_centre));
    } else {
       gex_tex_lower_fail(table, "sampler LOD bias on an unexpected texture op");
       return false;
@@ -9681,7 +9929,7 @@ gex_wgpu_lower_integer_gather_instr(nir_builder *b, nir_instr *instr,
       one->src[3] =
          nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
       nir_def_init(&one->instr, &one->def, 4, tex->def.bit_size);
-      one->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
+      one->instr.pass_flags = GEX_WGPU_TEX_PASS_GATHERED;
       nir_builder_instr_insert(b, &one->instr);
       gathered[k] = nir_channel(b, &one->def, tex->component);
    }
@@ -9817,7 +10065,8 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_builder_instr_insert(b, &base_txs->instr);
 
    nir_def *selected_lod = zero_lod;
-   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST) {
+   const bool gathered = instr->pass_flags & GEX_WGPU_TEX_PASS_GATHERED;
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST && !gathered) {
       /* Sampler state and swizzles can stay unchanged when GL changes a
        * texture's base/max level. Query the bound view rather than baking
        * its original mip count into a cached module, even for one level. */
@@ -10575,49 +10824,6 @@ gex_wgpu_lower_border_lookup(nir_builder *b, nir_instr *instr, void *data)
    lod = gex_wgpu_clamp_lod(b, lower, lod);
    return gex_wgpu_border_result(
       b, &lookup, gex_wgpu_border_filter(b, &lookup, coord, lod));
-}
-
-/* The view swizzle of an ordinary float lookup without a border. */
-static bool
-gex_wgpu_lower_sample_swizzle_instr(nir_builder *b, nir_instr *instr,
-                                    void *data)
-{
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
-        tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
-       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
-       tex->is_shadow || tex->dest_type != nir_type_float32)
-      return false;
-   struct gex_wgpu_texture_lowering *table = data;
-   const int sampler_src =
-      nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   if (sampler_src < 0) {
-      gex_tex_lower_fail(table, "a float sample with no sampler");
-      return false;
-   }
-   nir_variable *sampler_var = nir_deref_instr_get_variable(
-      nir_src_as_deref(tex->src[sampler_src].src));
-   const unsigned slot = sampler_var
-      ? sampler_var->data.driver_location : GEX_WGPU_MAX_SAMPLERS;
-   if (slot >= GEX_WGPU_MAX_SAMPLERS || !table->active[slot]) {
-      gex_tex_lower_fail(table, "a float sample on a slot with no sampler state");
-      return false;
-   }
-   b->cursor = nir_after_instr(instr);
-   nir_def *channels[4];
-   for (unsigned i = 0; i < 4; ++i) {
-      const unsigned swizzle = table->slots[slot].swizzle[i];
-      if (swizzle > PIPE_SWIZZLE_1)
-         return false;
-      channels[i] = swizzle <= PIPE_SWIZZLE_W
-         ? nir_channel(b, &tex->def, swizzle)
-         : gex_wgpu_swizzle_constant(b, tex, swizzle);
-   }
-   nir_def_rewrite_uses_after(&tex->def, nir_vec(b, channels, 4));
-   return true;
 }
 
 static bool gex_wgpu_is_location_varying(int location);
@@ -11601,15 +11807,13 @@ gex_wgpu_shader_sample_type_for_slot(const struct gex_wgpu_shader *shader,
 /* The view swizzle for the texture instructions the border and integer passes
  * do not reach.
  *
- * Those two apply the swizzle themselves, but each only over what it handles:
- * integer sampling of any dimension, and ordinary 2D float sampling. A
- * swizzled 1D, 3D, cube, array or shadow texture -- and a texelFetch of any of
- * them -- fell through both, so the swizzle was silently dropped and the pass
- * reported "no progress", which the caller could not tell from "cannot do it"
- * and latched the context on. st/mesa gives every depth texture a non-identity
- * swizzle, so that was every depth sample: KHR-GL32.texture_repeat_mode lost
- * 97 of its 162 cases to the resulting GL_OUT_OF_MEMORY, which dEQP treats as
- * fatal and which ends the entire run.
+ * Those two apply the swizzle themselves and mark what they wrote. All else
+ * is lowered here and only here: a second pass for some of the lookups once
+ * swizzled those on 2D arrays and 3D textures twice.
+ *
+ * st/mesa gives every depth texture a non-identity swizzle, so this is every
+ * depth sample too. While it was missing, KHR-GL32.texture_repeat_mode lost 97
+ * of its 162 cases.
  */
 static bool
 gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
@@ -11650,16 +11854,6 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
     * whole integer half on the two multisample targets. */
    if (instr->pass_flags & GEX_WGPU_TEX_PASS_LOWERED)
       return false;
-   /* The sample swizzle pass owns ordinary 2D float sampling; its guard is
-    * repeated here rather than shared because it is the definition of what
-    * this pass must not touch, and a divergence would double-swizzle. */
-   if ((tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
-        tex->op == nir_texop_txb || tex->op == nir_texop_txd) &&
-       tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-       !tex->is_shadow && tex->dest_type == nir_type_float32 &&
-       tex->coord_components == 2 &&
-       nir_tex_instr_src_index(tex, nir_tex_src_coord) >= 0)
-      return false;
    if (lower->swizzle[0] == PIPE_SWIZZLE_X &&
        lower->swizzle[1] == PIPE_SWIZZLE_Y &&
        lower->swizzle[2] == PIPE_SWIZZLE_Z &&
@@ -11697,13 +11891,8 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
     * it, so the shader compile hung, the GL device stopped answering, and the
     * guest sat in its ioctl until the runtime gave up thirty seconds later.
     *
-    * The sample swizzle pass above already does it this way for the
-    * same reason. The tg4 path a few lines up may keep nir_def_replace: its
-    * replacement is an immediate and never reads tex->def.
-    *
-    * Reached only by the cases the sample swizzle pass excludes -- texelFetch
-    * most of all -- which is why an R8 texture read with texelFetch wedged
-    * while ordinary sampling of the same texture was fine. */
+    * The tg4 path a few lines up may keep nir_def_replace: its replacement is
+    * an immediate and never reads tex->def. */
    nir_def_rewrite_uses_after(&tex->def,
                               nir_vec4(b, channels[0], channels[1],
                                        channels[2], channels[3]));
@@ -12486,6 +12675,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
    nir_shader_tex_pass(nir, gex_wgpu_add_shadow_slot, nir_metadata_all,
                        &shadow_slots);
    bool has_integer_cube = false;
+   uint32_t one_face_slots = 0;
    for (unsigned i = 0; i < texture_count; ++i) {
       const unsigned slot = texture_slots[i];
       if (slot >= GEX_WGPU_MAX_SAMPLERS)
@@ -12507,6 +12697,8 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       has_integer_cube |= integer_sampled &&
          (view->target == PIPE_TEXTURE_CUBE ||
           view->target == PIPE_TEXTURE_CUBE_ARRAY);
+      if (!state->seamless_cube_map)
+         one_face_slots |= 1u << slot;
       if (integer_sampled && !gex_wgpu_integer_sampler_supported(state, view)) {
          gex_tex_lower_fail(&table, "an unsupported integer sampler state");
          gex_wgpu_report_texture_lowering_refused(table.why);
@@ -12533,6 +12725,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
          .integer_cube = view->target == PIPE_TEXTURE_CUBE ||
                          view->target == PIPE_TEXTURE_CUBE_ARRAY,
          .lod_bias = state->lod_bias,
+         .mip_centre = gex_wgpu_slot_mip_centre(samplers[slot], view),
          .min_lod = state->min_lod,
          .max_lod = state->max_lod,
          .border = state->border_color,
@@ -12552,7 +12745,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
             gex_wgpu_sample_gradients, nir_metadata_control_flow, &table);
    NIR_PASS(progress, nir, nir_lower_tex, &rect_options);
    progress |= has_integer_cube &&
-      dxil_nir_lower_int_cubemaps(nir, true);
+      dxil_nir_lower_int_cubemaps(nir, true, one_face_slots);
    /* Cleared before anything below marks one: GEX_WGPU_TEX_PASS_LOWERED is
     * how the swizzle pass tells an instruction these passes produced from one
     * the application wrote, and a stale flag from an earlier pass would make
@@ -12579,9 +12772,6 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_mirror_clamp_instr,
-      nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
-   progress |= nir_shader_instructions_pass(
-      nir, gex_wgpu_lower_sample_swizzle_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_view_swizzle_instr,
@@ -13670,6 +13860,24 @@ gex_wgpu_dispatch_module_release(struct gex_wgpu_dispatch_module *module)
    FREE(module);
 }
 
+/* Takes `module` over, and releases it if there is no memory. */
+static struct gex_wgpu_dispatch_module *
+gex_wgpu_dispatch_module_create(struct gex_wgpu_screen *screen,
+                                WGPUShaderModule module)
+{
+   if (!module)
+      return NULL;
+   struct gex_wgpu_dispatch_module *dispatch =
+      CALLOC_STRUCT(gex_wgpu_dispatch_module);
+   if (!dispatch) {
+      wgpuShaderModuleRelease(module);
+      return NULL;
+   }
+   dispatch->screen = screen;
+   dispatch->module = module;
+   return dispatch;
+}
+
 /* Compiles a compute shader, and a stage lowered to one. */
 static struct gex_wgpu_dispatch_module *
 gex_wgpu_compile_dispatch(struct pipe_context *pipe, nir_shader *nir,
@@ -13680,14 +13888,9 @@ gex_wgpu_compile_dispatch(struct pipe_context *pipe, nir_shader *nir,
    if (!module)
       return NULL;
    struct gex_wgpu_dispatch_module *dispatch =
-      CALLOC_STRUCT(gex_wgpu_dispatch_module);
-   if (!dispatch) {
-      wgpuShaderModuleRelease(module);
+      gex_wgpu_dispatch_module_create(gex_screen(pipe->screen), module);
+   if (!dispatch)
       *error_out = strdup("out of memory");
-      return NULL;
-   }
-   dispatch->screen = gex_screen(pipe->screen);
-   dispatch->module = module;
    return dispatch;
 }
 
@@ -16430,6 +16633,10 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          shader->reads_passthrough_records = true;
          continue;
       }
+      if (var->data.binding == GEX_WGPU_ROUTE_LIST_BINDING) {
+         shader->reads_route_list = true;
+         continue;
+      }
       if (var->data.binding >= GEX_WGPU_SSBO_FIRST_BINDING) {
          const unsigned ssbo_slot = var->data.driver_location;
          bool seen = false;
@@ -19047,6 +19254,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
             sampler->state.wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
             sampler->state.wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
             sampler->state.lod_bias != 0.0f ||
+            sampler->mip_centre != 0.0f ||
             swizzled;
       }
    }
@@ -22410,6 +22618,15 @@ gex_wgpu_resource_texture(struct pipe_resource *resource)
 }
 
 #if defined(__wasi__) && !MESA_GLTHREAD_REMOTE
+/* Render pipelines made and not released yet, for wink_smoke. */
+int64_t gex_wgpu_test_live_pipelines(void);
+int64_t
+gex_wgpu_test_live_pipelines(void)
+{
+   return gex_wgpu_made.render_pipelines + gex_wgpu_calls[GEX_WGPU_CALL_RenderPipelineAddRef] -
+          gex_wgpu_calls[GEX_WGPU_CALL_RenderPipelineRelease];
+}
+
 /* The single-threaded smoke test queries a specific texture on demand. */
 uint64_t gex_wgpu_test_written_serial(struct pipe_resource *);
 uint64_t
@@ -23027,6 +23244,8 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       }
       if (templ->bind & (PIPE_BIND_STREAM_OUTPUT | PIPE_BIND_SHADER_BUFFER))
          desc.usage |= WGPUBufferUsage_Storage;
+      if (templ->bind & PIPE_BIND_COMMAND_ARGS_BUFFER)
+         desc.usage |= WGPUBufferUsage_Indirect;
       /* A vertex buffer is also read as a storage buffer by the transform
        * feedback compute pass, which has no fixed-function fetch. */
       if (templ->bind & (PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_VERTEX_STATE))
@@ -23379,9 +23598,7 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
     * the hit rate outright, and browser STK lost about a point of frame
     * freshness to this one. */
    gex_wgpu_doom_texture(gscreen, gex->texture);
-   gex_wgpu_doom_texture(gscreen, gex->rt_scratch);
-   gex_wgpu_doom_buffer(gscreen, gex->rt_scratch_staging);
-   gex_wgpu_norm16_release(gscreen, &gex->rt_scratch_norm16);
+   gex_wgpu_rt_scratches_drop(gscreen, gex);
    gex_wgpu_versions_free(gscreen, gex);
    if (gex->gpu_written) {
       GEX_PERSIST_GUARD(gscreen);
@@ -24023,7 +24240,8 @@ gex_wgpu_batch_let_go(struct gex_wgpu_resource *gex, uint32_t bit)
  * only the write. */
 static uint64_t gex_wgpu_renamed_upload_bytes;
 static unsigned long gex_wgpu_renamed, gex_wgpu_renamed_bytes,
-   gex_wgpu_renamed_carried, gex_wgpu_staged_in_batch;
+   gex_wgpu_renamed_carried;
+uint64_t gex_wgpu_staged_in_batch;
 /* Buffer versions made by renames and let go of with their resource, for
  * the timing report: what the renaming holds on to. The first version of a
  * resource is its own buffer, counted as neither. */
@@ -24879,6 +25097,18 @@ gex_wgpu_converted_texel_bytes(enum pipe_format format)
  * in steps, so that they do not grow with the texture. */
 #define GEX_WGPU_REINTERPRET_STEP_BYTES (32u << 20)
 
+/* The same, where the device allows less: a conversion binds the buffer. */
+static uint32_t
+gex_wgpu_step_bytes(const struct gex_wgpu_screen *screen, bool storage)
+{
+   uint32_t bytes = GEX_WGPU_REINTERPRET_STEP_BYTES;
+   if (screen->max_buffer_size)
+      bytes = MIN2(bytes, screen->max_buffer_size);
+   if (storage && screen->max_storage_buffer_size)
+      bytes = MIN2(bytes, screen->max_storage_buffer_size);
+   return bytes;
+}
+
 /* The buffers a reinterpreting view's texels go through. copyTextureToBuffer
  * wants a 256-byte row pitch. */
 static bool
@@ -25603,13 +25833,12 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
     * not change the physical WebGPU sampler descriptor. */
    supported.unnormalized_coords = state->unnormalized_coords;
    /* WebGPU filters across cube face edges unconditionally, so seamless is
-    * what this driver does whatever the bit says. Leaving it out of the
-    * whitelist refused it, and st/mesa sets it for every sampler in a core
-    * profile (st_atom_sampler.c: seamless unless the API is compatibility) --
-    * which is every context this driver hands out in the browser. Minecraft
-    * 26.2's terrain sampler was refused for it, and a refused sampler is
-    * served by the default one, so the refusal is silent and the picture is
-    * wrong. */
+    * what this driver does whatever the bit says. Only the gathers of integer
+    * cubes, which read a 2D array, follow it. st/mesa sets it for every
+    * sampler of an OpenGL ES 3 context, and of any other while the application
+    * has GL_TEXTURE_CUBE_MAP_SEAMLESS on. Minecraft 26.2's terrain sampler was
+    * refused for it, and a refused sampler is served by the default one, so
+    * the refusal is silent and the picture is wrong. */
    supported.seamless_cube_map = state->seamless_cube_map;
    /* reduction_mode is deliberately *not* whitelisted: MIN and MAX are
     * EXT_texture_filter_minmax, which WebGPU has no equivalent for and this
@@ -25719,6 +25948,8 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    sampler->flipped_comparison =
       wgpuDeviceCreateSampler(gex_screen(pipe->screen)->device, &desc);
    sampler->state = *state;
+   sampler->mip_centre =
+      gex_wgpu_sampler_mip_centre(gex_screen(pipe->screen), state);
    sampler->border_only = border_only;
    return sampler;
 }
@@ -27260,6 +27491,20 @@ gex_wgpu_other_writer(struct gex_wgpu_context *ctx,
    return writer;
 }
 
+/* A submit closes its encoder and may also submit an idle context. Find the
+ * next writer afresh, never holding doom_lock across a submit. */
+static void
+gex_wgpu_submit_other_writers(struct gex_wgpu_context *ctx,
+                              struct pipe_resource *resource)
+{
+   if (ctx->failed || !gex_resource(resource)->pending_writes ||
+       gex_screen(ctx->base.screen)->live_contexts <= 1)
+      return;
+   struct gex_wgpu_context *writer;
+   while ((writer = gex_wgpu_other_writer(ctx, resource)))
+      gex_wgpu_submit_pending(writer);
+}
+
 /* CPU-authored buffers can read their shadow. Shader storage, feedback,
  * copies and compute-emulated stages mark gpu_written, so their read maps
  * fetch the device's current contents instead. Aligned write-only maps can
@@ -27318,14 +27563,8 @@ gex_wgpu_buffer_map(struct pipe_context *pipe, struct pipe_resource *resource,
    transfer->base.stride = 0;
    transfer->base.layer_stride = 0;
 
-   /* A submit closes its encoder and may also submit an idle context. Find
-    * the next writer afresh, never holding doom_lock across a submit. */
-   if (!(usage & PIPE_MAP_UNSYNCHRONIZED) && !ctx->failed &&
-       gex->pending_writes && gex_screen(pipe->screen)->live_contexts > 1) {
-      struct gex_wgpu_context *writer;
-      while ((writer = gex_wgpu_other_writer(ctx, resource)))
-         gex_wgpu_submit_pending(writer);
-   }
+   if (!(usage & PIPE_MAP_UNSYNCHRONIZED))
+      gex_wgpu_submit_other_writers(ctx, resource);
 
    /* A buffer the GPU can write is no longer mirrored by the shadow: compute
     * shaders and transform feedback write the WebGPU buffer directly, so a
@@ -27904,7 +28143,7 @@ gex_wgpu_finite_clear(float value)
  * WebGPU takes the number as given and lets it wrap. Both widths come from the
  * format's own description, read through its swizzle so a packed or reversed
  * layout reports the right component. */
-static uint64_t
+static uint32_t
 gex_wgpu_clamp_uint_clear(enum pipe_format format, unsigned component,
                           uint32_t value)
 {
@@ -27913,11 +28152,10 @@ gex_wgpu_clamp_uint_clear(enum pipe_format format, unsigned component,
                                      component);
    if (bits == 0 || bits >= 32)
       return value;
-   const uint64_t hi = (((uint64_t)1 << bits) - 1);
-   return value > hi ? hi : value;
+   return MIN2(value, (1u << bits) - 1);
 }
 
-static int64_t
+static int32_t
 gex_wgpu_clamp_sint_clear(enum pipe_format format, unsigned component,
                           int32_t value)
 {
@@ -27926,8 +28164,155 @@ gex_wgpu_clamp_sint_clear(enum pipe_format format, unsigned component,
                                      component);
    if (bits == 0 || bits >= 32)
       return value;
-   const int64_t hi = ((int64_t)1 << (bits - 1)) - 1;
-   return CLAMP((int64_t)value, -hi - 1, hi);
+   const int32_t hi = (1 << (bits - 1)) - 1;
+   return CLAMP(value, -hi - 1, hi);
+}
+
+/* What a clear of a `format` target to `color` stores, as far as the numbers
+ * go: `color` with each component made one that WebGPU takes.
+ *
+ * Which arm of the union carries the value depends on the target.
+ *
+ * pipe_color_union is a union, and for a pure-integer render target
+ * st/mesa fills `i` or `ui` rather than `f`. Reading `f` unconditionally
+ * reinterpreted the integer's bit pattern as a float: glClearBufferiv with
+ * 1 became the denormal 1.4e-45, which rounds to zero, so every integer
+ * clear produced 0,0,0,0.
+ *
+ * Clamped to what each component can hold, which GL requires of an integer
+ * clear and WebGPU does not do: rgb10a2uint's two-bit alpha handed 4 came
+ * back as zero, because the value wrapped rather than saturating.
+ * util_format_get_component_bits reads the width through the format's
+ * swizzle, so it is right for the packed and reversed layouts too. */
+static union pipe_color_union
+gex_wgpu_storable_clear(enum pipe_format format,
+                        const union pipe_color_union *color)
+{
+   union pipe_color_union stored;
+   for (unsigned c = 0; c < 4; ++c) {
+      if (util_format_is_pure_sint(format))
+         stored.i[c] = gex_wgpu_clamp_sint_clear(format, c, color->i[c]);
+      else if (util_format_is_pure_uint(format))
+         stored.ui[c] = gex_wgpu_clamp_uint_clear(format, c, color->ui[c]);
+      else
+         stored.f[c] = gex_wgpu_finite_clear(color->f[c]);
+   }
+   return stored;
+}
+
+/* The same as WebGPU takes it: WGPUColor is doubles, and Dawn takes the
+ * integer value in them for an integer attachment. */
+static WGPUColor
+gex_wgpu_clear_value(enum pipe_format format, const union pipe_color_union *color)
+{
+   double v[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      if (util_format_is_pure_sint(format))
+         v[c] = color->i[c];
+      else if (util_format_is_pure_uint(format))
+         v[c] = color->ui[c];
+      else
+         v[c] = color->f[c];
+   }
+   return (WGPUColor){v[0], v[1], v[2], v[3]};
+}
+
+/* Whether a texel of `format` is just its red, green, blue and alpha, as many
+ * as it has, and padding: none that is a copy of another. */
+static bool
+gex_wgpu_channels_are_plain(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   unsigned channels = 0;
+   for (unsigned i = 0; i < desc->nr_channels; ++i)
+      channels += desc->channel[i].type != UTIL_FORMAT_TYPE_VOID;
+   for (unsigned c = 0; c < 4; ++c)
+      if ((c < channels) != (desc->swizzle[c] <= PIPE_SWIZZLE_W))
+         return false;
+   return true;
+}
+
+/* Whether two texels of `format` hold the same bits in that component. One
+ * that the format does not have differs in nothing. */
+static bool
+gex_wgpu_component_bits_equal(enum pipe_format format, unsigned component,
+                              const uint32_t *a, const uint32_t *b)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned swizzle = desc->swizzle[component];
+   if (swizzle > PIPE_SWIZZLE_W)
+      return true;
+   const struct util_format_channel_description *channel =
+      &desc->channel[swizzle];
+   const unsigned word = channel->shift / 32;
+   return !((a[word] ^ b[word]) >> channel->shift % 32 &
+            BITFIELD_MASK(channel->size));
+}
+
+/* Whether WebGPU stores that component of a clear as it is given, bit for bit.
+ * Dawn limits an integer to an equal share of the texel's bits, so a 10-bit
+ * channel beside a 2-bit alpha stops at 255. A device may flush a denormal and
+ * drop the sign of a zero, no clear value can be a NaN, and devices do not all
+ * encode sRGB alike. */
+static bool
+gex_wgpu_clear_component_is_exact(enum pipe_format format, unsigned component,
+                                  const union pipe_color_union *color)
+{
+   if (util_format_is_pure_uint(format)) {
+      const unsigned share = util_format_get_blocksizebits(format) /
+                             util_format_get_nr_components(format);
+      return share >= 32 || color->ui[component] < 1u << share;
+   }
+   if (util_format_is_pure_sint(format))
+      return true;
+   const float value = color->f[component];
+   if (util_format_is_srgb(format) && component < 3)
+      return value == 0.0f || value == 1.0f;
+   if (!util_format_is_float(format))
+      return true;
+   if (value == 0.0f)
+      return !signbit(value);
+   const bool wide = util_format_get_component_bits(
+      format, UTIL_FORMAT_COLORSPACE_RGB, component) == 32;
+   const float smallest = wide ? 0x1p-126f : 0x1p-14f;
+   return isfinite(value) && fabsf(value) >= smallest;
+}
+
+/* Whether clearing `resource` as what it is leaves the bits that a clear of a
+ * `format` surface of it to `color` leaves, and with what value. Such a clear
+ * needs no scratch: no copies, and no memory that there may not be.
+ *
+ * GL_RGB16F and others are stored with an alpha that GL cannot see, and the
+ * format does not tell. Without `with_alpha`, the bits of an alpha that both
+ * formats have do not matter, and `value` keeps the one it came with. */
+static bool
+gex_wgpu_clear_reinterpreted(struct pipe_resource *resource,
+                             enum pipe_format format,
+                             const union pipe_color_union *color,
+                             bool with_alpha, WGPUColor *value)
+{
+   const enum pipe_format own = resource->format;
+   if (!(gex_resource(resource)->texture_usage & WGPUTextureUsage_RenderAttachment) ||
+       gex_wgpu_stored_format(own) != own || !gex_wgpu_channels_are_plain(own))
+      return false;
+   if (!with_alpha && util_format_get_nr_components(format) < 4)
+      return false;
+   uint32_t wanted[4] = {0}, left[4] = {0};
+   assert(util_format_get_blocksize(format) <= sizeof(wanted) &&
+          util_format_get_blocksize(own) <= sizeof(left));
+   util_format_pack_rgba(format, wanted, color, 1);
+   union pipe_color_union own_color;
+   util_format_unpack_rgba(own, &own_color, wanted, 1);
+   util_format_pack_rgba(own, left, &own_color, 1);
+   for (unsigned c = 0; c < (with_alpha ? 4 : 3); ++c)
+      if (!gex_wgpu_clear_component_is_exact(own, c, &own_color) ||
+          !gex_wgpu_component_bits_equal(own, c, wanted, left))
+         return false;
+   const double alpha = value->a;
+   *value = gex_wgpu_clear_value(own, &own_color);
+   if (!with_alpha)
+      value->a = alpha;
+   return true;
 }
 
 /* Clears go into the pending batch, as a render pass of their own recorded
@@ -28047,6 +28432,15 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
 
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
+   const union pipe_color_union stored =
+      gex_wgpu_storable_clear(dst->format, color);
+   WGPUColor value = gex_wgpu_clear_value(dst->format, &stored);
+   /* The format that is cleared: the texture's own where that comes to the
+    * same, or else the surface's. */
+   const enum pipe_format format =
+      gex_wgpu_color_needs_scratch(dst->format, resource) &&
+      gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, true, &value)
+         ? resource->format : dst->format;
    const bool clear_three_d = resource->target == PIPE_TEXTURE_3D;
    WGPUTextureViewDescriptor clear_view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    /* The *surface's* format, which the draw path has always named here and
@@ -28061,9 +28455,9 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
     * texture of the surface's format below, or is not a view WebGPU would
     * make: resource_create declares the sRGB counterpart in viewFormats and
     * nothing else. */
-   if (dst->format != resource->format &&
-       util_format_linear(dst->format) == util_format_linear(resource->format))
-      clear_view.format = gex_wgpu_texture_format(dst->format);
+   if (format != resource->format &&
+       util_format_linear(format) == util_format_linear(resource->format))
+      clear_view.format = gex_wgpu_texture_format(format);
    clear_view.dimension = clear_three_d ? WGPUTextureViewDimension_3D
                                         : WGPUTextureViewDimension_2D;
    clear_view.baseMipLevel = level;
@@ -28072,14 +28466,23 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       clear_view.baseArrayLayer = dst->first_layer;
       clear_view.arrayLayerCount = 1;
    }
-   /* Into the scratch, when the surface reinterprets the format: draws go
-    * there, so clearing the texture instead would be undone by the copy back
-    * at the next submit. The scratch's own format is the surface's, which is
-    * also what makes the clear value land under the right interpretation.
-    * See gex_wgpu_color_needs_scratch. */
-   const bool clear_scratch =
-      gex_wgpu_color_needs_scratch(dst->format, resource) &&
-      gex_wgpu_rt_scratch_ensure(ctx, resource, dst->format, level) != NULL;
+   /* Into a scratch where the texture's own format has no clear that leaves
+    * these bits: the scratch's format is the surface's, which makes the clear
+    * value land under the right interpretation. See
+    * gex_wgpu_color_needs_scratch. */
+   struct gex_wgpu_pass_targets targets
+      __attribute__((cleanup(gex_wgpu_pass_targets_release))) = {0};
+   const enum gex_wgpu_scratch_answer answer =
+      gex_wgpu_scratch_acquire(ctx, &targets.scratches[0], resource, format,
+                               level, dst->first_layer);
+   /* Without a scratch, an alpha that GL may not have does not stop a clear
+    * whose other channels come out right. */
+   if (answer == GEX_WGPU_SCRATCH_IMPOSSIBLE &&
+       !gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, false, &value)) {
+      gex_decline(ctx);
+      return;
+   }
+   const bool clear_scratch = answer == GEX_WGPU_SCRATCH_READY;
    if (clear_scratch) {
       clear_view.baseMipLevel = 0;
       clear_view.mipLevelCount = 1;
@@ -28096,7 +28499,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       !GEX_GETENV_ONCE("GEX_WGPU_NO_CLEAR_VIEW_CACHE");
    WGPUTextureView view = view_borrowed
       ? gex_wgpu_attachment_view(ctx, gex_resource(resource)->texture, &clear_view)
-      : wgpuTextureCreateView(clear_scratch ? gex_resource(resource)->rt_scratch
+      : wgpuTextureCreateView(clear_scratch ? targets.scratches[0].scratch->texture
                                             : gex_resource(resource)->texture,
                               &clear_view);
    /* Into the batch unless the clear goes to a scratch, whose bytes are
@@ -28119,41 +28522,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       attachment.depthSlice = dst->first_layer;
    attachment.loadOp = WGPULoadOp_Clear;
    attachment.storeOp = WGPUStoreOp_Store;
-   /* Which arm of the union carries the value depends on the target.
-    *
-    * pipe_color_union is a union, and for a pure-integer render target
-    * st/mesa fills `i` or `ui` rather than `f`. Reading `f` unconditionally
-    * reinterpreted the integer's bit pattern as a float: glClearBufferiv with
-    * 1 became the denormal 1.4e-45, which rounds to zero, so every integer
-    * clear produced 0,0,0,0. WGPUColor is doubles, and Dawn takes the integer
-    * value in them for an integer attachment. */
-   /* Clamped to what each component can hold, which GL requires of an integer
-    * clear and WebGPU does not do: rgb10a2uint's two-bit alpha handed 4 came
-    * back as zero, because the value wrapped rather than saturating.
-    * util_format_get_component_bits reads the width through the format's
-    * swizzle, so it is right for the packed and reversed layouts too. */
-   if (util_format_is_pure_sint(dst->format)) {
-      double v[4];
-      for (unsigned c = 0; c < 4; ++c)
-         v[c] = (double)gex_wgpu_clamp_sint_clear(dst->format, c, color->i[c]);
-      attachment.clearValue.r = v[0];
-      attachment.clearValue.g = v[1];
-      attachment.clearValue.b = v[2];
-      attachment.clearValue.a = v[3];
-   } else if (util_format_is_pure_uint(dst->format)) {
-      double v[4];
-      for (unsigned c = 0; c < 4; ++c)
-         v[c] = (double)gex_wgpu_clamp_uint_clear(dst->format, c, color->ui[c]);
-      attachment.clearValue.r = v[0];
-      attachment.clearValue.g = v[1];
-      attachment.clearValue.b = v[2];
-      attachment.clearValue.a = v[3];
-   } else {
-      attachment.clearValue.r = gex_wgpu_finite_clear(color->f[0]);
-      attachment.clearValue.g = gex_wgpu_finite_clear(color->f[1]);
-      attachment.clearValue.b = gex_wgpu_finite_clear(color->f[2]);
-      attachment.clearValue.a = gex_wgpu_finite_clear(color->f[3]);
-   }
+   attachment.clearValue = value;
    WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
    pass_desc.colorAttachmentCount = 1;
    pass_desc.colorAttachments = &attachment;
@@ -28173,6 +28542,9 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
          gex_decline(ctx);
       return;
    }
+   if (pass && clear_scratch &&
+       !gex_wgpu_rt_scratch_copy(screen, encoder, &targets.scratches[0], false))
+      gex_decline(ctx);
    WGPUCommandBuffer command = wgpuCommandEncoderFinish(encoder, NULL);
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!view_borrowed)
@@ -28184,10 +28556,6 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
-   /* This surface may not be the bound framebuffer's, in which case no submit
-    * would ever copy the cleared bytes out of the scratch. */
-   if (clear_scratch)
-      gex_wgpu_rt_scratch_copy(ctx, resource, dst->first_layer, false);
 }
 
 static void
@@ -29093,7 +29461,12 @@ gex_wgpu_collect_stage_textures(nir_shader *nir,
       out->bindings[out->count] = var->data.binding;
       /* The split numbers the pair 2*unit and 2*unit+1 from the same base. */
       out->sampler_bindings[out->count] = var->data.binding + 1;
-      out->dimensions[out->count] = view_dimension;
+      /* An integer cube is read as a 2D array here as well; see
+       * gex_wgpu_stage_texture_view. */
+      const bool integer_cube = dim == GLSL_SAMPLER_DIM_CUBE &&
+         ((uint_slots | sint_slots) & (1u << slot));
+      out->dimensions[out->count] = integer_cube
+         ? WGPUTextureViewDimension_2DArray : view_dimension;
       out->sample_types[out->count] =
          (shadow_slots & (1u << slot)) ? WGPUTextureSampleType_Depth
          : (uint_slots & (1u << slot)) ? WGPUTextureSampleType_Uint
@@ -31190,14 +31563,13 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
               flags, gex_screen(pipe->screen)->persistent_count);
    /* Shaders reading what shaders wrote need another pass and no more: WebGPU
     * orders the passes of an encoder, and what a pass stores to packed images
-    * is copied as it ends. Iris asks for this before most of its programs, and
-    * each submit compares the persistent mappings again: nine of the ten a
-    * frame, and most of 40 MiB compared. A colour target drawn through a
-    * scratch texture gets its texels at the submit, so that one stays. A
-    * barrier for framebuffers also submits. */
+    * and scratch textures is copied as it ends. Iris asks for this before most
+    * of its programs, and each submit compares the persistent mappings again:
+    * nine of the ten a frame, and most of 40 MiB compared. */
    const unsigned between_shaders =
-      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER;
-   if (!(flags & ~between_shaders) && !gex_wgpu_draws_through_scratch(ctx) &&
+      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
+      PIPE_BARRIER_FRAMEBUFFER;
+   if (!(flags & ~between_shaders) &&
        !GEX_GETENV_ONCE("GEX_WGPU_BARRIER_SUBMIT")) {
       GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
       gex_wgpu_end_pass(ctx);
@@ -31390,14 +31762,14 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
    ++gex_wgpu_view_conversions;
 }
 
-static void gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
+static bool gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                                     const struct gex_wgpu_norm16 *norm16,
                                     WGPUBuffer wide, WGPUCommandEncoder encoder,
                                     bool pack);
 
 /* One step of it: the texels of `extent` at `at` of `level`, through the
- * view's buffers. */
-static void
+ * view's buffers. False if they could not be converted. */
+static bool
 gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
                           const struct gex_wgpu_sampler_view *view,
                           WGPUCommandEncoder encoder, uint32_t level,
@@ -31429,27 +31801,30 @@ gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
       stored.buffer = view->reinterpret_source;
       stored.layout.bytesPerRow = view->reinterpret_source_row_bytes;
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &stored, &extent);
-      gex_wgpu_norm16_convert(screen, pack, stored.buffer, encoder, true);
+      if (!gex_wgpu_norm16_convert(screen, pack, stored.buffer, encoder, true))
+         return false;
       wgpuCommandEncoderCopyBufferToBuffer(
          encoder, pack->staging, 0, bytes.buffer, 0,
          (uint64_t)pack->narrow_row_bytes * pack->rows);
    } else {
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &bytes, &extent);
    }
-   if (unpack->mode)
-      gex_wgpu_norm16_convert(screen, unpack, staging.buffer, encoder, false);
+   if (unpack->mode &&
+       !gex_wgpu_norm16_convert(screen, unpack, staging.buffer, encoder, false))
+      return false;
    WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    into.texture = view->reinterpret;
    into.mipLevel = level;
    into.origin = at;
    into.aspect = WGPUTextureAspect_All;
    wgpuCommandEncoderCopyBufferToTexture(encoder, &staging, &into, &extent);
+   return true;
 }
 
 /* Copy one mip level of a reinterpreting view from its source texture into
  * the scratch texture, stepping in row/layer bands that fit the view's
- * staging buffers. */
-static void
+ * staging buffers. False if a step could not be converted. */
+static bool
 gex_wgpu_reinterpret_level(struct gex_wgpu_screen *screen,
                            const struct gex_wgpu_sampler_view *view,
                            WGPUCommandEncoder encoder, uint32_t level)
@@ -31467,10 +31842,12 @@ gex_wgpu_reinterpret_level(struct gex_wgpu_screen *screen,
       for (uint32_t y = 0; y < mip_h; y += step_rows) {
          const WGPUExtent3D extent = {
             mip_w, MIN2(step_rows, mip_h - y), layers};
-         gex_wgpu_reinterpret_step(screen, view, encoder, level,
-                                   (WGPUOrigin3D){0, y, z}, extent);
+         if (!gex_wgpu_reinterpret_step(screen, view, encoder, level,
+                                        (WGPUOrigin3D){0, y, z}, extent))
+            return false;
       }
    }
+   return true;
 }
 
 static void
@@ -31494,12 +31871,23 @@ gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
       gex_wgpu_local_encoder(screen);
    if (!encoder)
       return;
-   for (uint32_t level = 0; level < view->reinterpret_levels; ++level)
-      gex_wgpu_reinterpret_level(screen, view, encoder, level);
-   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+   bool converted = true;
+   for (uint32_t level = 0; converted && level < view->reinterpret_levels; ++level)
+      converted = gex_wgpu_reinterpret_level(screen, view, encoder, level);
+   WGPUCommandBuffer commands =
+      converted ? wgpuCommandEncoderFinish(encoder, NULL) : NULL;
    gex_wgpu_local_encoder_release(screen, encoder);
-   if (!commands)
+   /* Without all of it the view keeps its last texels, and the next draw
+    * tries again. */
+   if (!commands) {
+      static bool said;
+      if (!said) {
+         said = true;
+         log_wrn("a view of a texture in another format could not be brought "
+                 "up to date\n");
+      }
       return;
+   }
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
    view->reinterpret_serial = source->write_serial;
@@ -31631,7 +32019,7 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    struct gex_wgpu_resource *gex = gex_resource(resource);
-   if (ctx->failed || !gex->texture || gex->rt_scratch ||
+   if (ctx->failed || !gex->texture || gex->rt_scratches[0] ||
        GEX_GETENV_ONCE("GEX_WGPU_NO_MIPMAP"))
       return false;
    if (format != resource->format || MAX2(resource->nr_samples, 1) != 1 ||
@@ -31728,9 +32116,10 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
  * The bytes are the same, though. Every pair asked for here is equal in bytes
  * per texel, and a copy through a buffer is format-agnostic -- the same
  * reasoning the cross-class sampler views rest on. So the pass renders into a
- * scratch texture of the *surface's* format; the texture's bytes are copied
- * in when the framebuffer is bound, and the scratch's bytes are copied back
- * at every submit.
+ * scratch texture of the *surface's* format. The texture's bytes are copied in
+ * before the pass and the scratch's are copied back after it, on the encoder
+ * of the pass. Whatever is recorded before or after it, or between two such
+ * passes, then finds and leaves the texels in the texture.
  *
  * This used to latch the context, which stopped every draw that came after:
  * Blender's window froze on a half-painted frame with no viewport and half
@@ -31763,40 +32152,53 @@ gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
              WGPUTextureFormat_Undefined;
 }
 
-static WGPUTexture
-gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
-                           struct pipe_resource *resource,
+static void
+gex_wgpu_rt_scratch_unref(struct gex_wgpu_screen *screen,
+                          struct gex_wgpu_rt_scratch *scratch)
+{
+   if (!scratch || !pipe_reference(&scratch->reference, NULL))
+      return;
+   gex_wgpu_doom_texture(screen, scratch->texture);
+   gex_wgpu_doom_buffer(screen, scratch->staging);
+   gex_wgpu_norm16_release(screen, &scratch->norm16);
+   FREE(scratch);
+}
+
+static void
+gex_wgpu_rt_scratches_drop(struct gex_wgpu_screen *screen,
+                           struct gex_wgpu_resource *gex)
+{
+   for (unsigned i = 0; i < GEX_WGPU_RT_SCRATCHES; ++i) {
+      gex_wgpu_rt_scratch_unref(screen, gex->rt_scratches[i]);
+      gex->rt_scratches[i] = NULL;
+   }
+}
+
+/* A new scratch, or NULL where the device has no memory for one or cannot do
+ * its copies. Everything that those need is made here, and known to be there:
+ * the scratch is kept, and each copy goes into an encoder that holds other
+ * draws as well. */
+static struct gex_wgpu_rt_scratch *
+gex_wgpu_rt_scratch_create(struct gex_wgpu_screen *screen,
+                           const struct pipe_resource *resource,
                            enum pipe_format format, unsigned level)
 {
-   struct gex_wgpu_resource *gex = gex_resource(resource);
-   const uint32_t width = u_minify(resource->width0, level);
-   const uint32_t height = u_minify(resource->height0, level);
    const uint32_t layers = resource->target == PIPE_TEXTURE_3D
       ? MAX2(u_minify(resource->depth0, level), 1u)
       : MAX2(resource->array_size, 1u);
-   if (gex->rt_scratch && gex->rt_scratch_format == format &&
-       gex->rt_scratch_level == level && gex->rt_scratch_layers == layers &&
-       gex->rt_scratch_width == width && gex->rt_scratch_height == height)
-      return gex->rt_scratch;
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   gex_wgpu_doom_texture(screen, gex->rt_scratch);
-   gex_wgpu_doom_buffer(screen, gex->rt_scratch_staging);
-   gex_wgpu_norm16_release(screen, &gex->rt_scratch_norm16);
-   gex->rt_scratch = NULL;
-   gex->rt_scratch_staging = NULL;
-   WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-   desc.dimension = WGPUTextureDimension_2D;
-   desc.size = (WGPUExtent3D){width, height, layers};
-   desc.format = gex_wgpu_texture_format(format);
-   desc.mipLevelCount = 1;
-   desc.sampleCount = 1;
-   /* No StorageBinding: it would forbid an sRGB scratch, which is one of the
-    * cases this exists to serve. */
-   desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc |
-                WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
-   gex->rt_scratch = wgpuDeviceCreateTexture(screen->device, &desc);
+   if (layers > screen->max_texture_layers)
+      return NULL;
+   struct gex_wgpu_rt_scratch *scratch = CALLOC_STRUCT(gex_wgpu_rt_scratch);
+   if (!scratch)
+      return NULL;
+   pipe_reference_init(&scratch->reference, 1);
+   scratch->format = format;
+   scratch->level = level;
+   scratch->layers = layers;
+   scratch->width = u_minify(resource->width0, level);
+   scratch->height = u_minify(resource->height0, level);
    /* copyTextureToBuffer wants a 256-byte row pitch, and the pitch has to be
-    * measured in the format the scratch was just *created* as -- which is
+    * measured in the format the scratch is *created* as -- which is
     * gex_wgpu_texture_format(format), the promotion applied. Measuring the
     * Gallium format instead gave a scratch of eight bytes per texel with rows
     * for four:
@@ -31807,73 +32209,177 @@ gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
     * cross-class sampler view and the image alias. Anything that both creates
     * a texture from gex_wgpu_texture_format and measures its rows has to ask
     * gex_wgpu_stored_format for the size. */
-   gex->rt_scratch_row_bytes = ALIGN_POT(
-      width * util_format_get_blocksize(gex_wgpu_stored_format(format)), 256u);
-   gex->rt_scratch_bytes = (uint64_t)gex->rt_scratch_row_bytes * height;
-   WGPUBufferDescriptor staging_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   const uint32_t stored = util_format_get_blocksize(gex_wgpu_stored_format(format));
+   scratch->row_bytes = ALIGN_POT(scratch->width * stored, 256u);
    /* A 16-bit normalized scratch is stored wider than the bytes GL defines the
     * reinterpretation over, so those have to be converted on the way. */
    const bool convert = gex_wgpu_norm16_mode(format) != GEX_WGPU_NORM16_NONE;
+   scratch->step_rows = MIN2(scratch->height,
+                             gex_wgpu_step_bytes(screen, convert) / scratch->row_bytes);
+
+   WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   desc.dimension = WGPUTextureDimension_2D;
+   desc.size = (WGPUExtent3D){scratch->width, scratch->height, layers};
+   desc.format = gex_wgpu_texture_format(format);
+   desc.mipLevelCount = 1;
+   desc.sampleCount = 1;
+   /* No StorageBinding: it would forbid an sRGB scratch, which is one of the
+    * cases this exists to serve. */
+   desc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc |
+                WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+   WGPUBufferDescriptor staging_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
    staging_desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
                         (convert ? WGPUBufferUsage_Storage : 0);
-   staging_desc.size = gex->rt_scratch_bytes;
-   gex->rt_scratch_staging = gex_wgpu_create_buffer(screen, &staging_desc);
-   const bool converts =
-      !convert || gex_wgpu_norm16_init(screen, &gex->rt_scratch_norm16, format,
-                                       width, height, gex->rt_scratch_row_bytes);
-   if (!gex->rt_scratch || !gex->rt_scratch_staging || !converts) {
-      gex_wgpu_free_texture(gex->rt_scratch);
-      gex_wgpu_free_buffer(gex->rt_scratch_staging);
-      gex_wgpu_norm16_release(screen, &gex->rt_scratch_norm16);
-      gex->rt_scratch = NULL;
-      gex->rt_scratch_staging = NULL;
-      return NULL;
-   }
-   gex->rt_scratch_format = format;
-   gex->rt_scratch_level = level;
-   gex->rt_scratch_layers = layers;
-   gex->rt_scratch_width = width;
-   gex->rt_scratch_height = height;
-   return gex->rt_scratch;
+   staging_desc.size = (uint64_t)scratch->row_bytes * scratch->step_rows;
+   /* The buffer first: it says no where the rows do not fit at all. */
+   scratch->staging = gex_wgpu_create_checked_buffer(screen, &staging_desc);
+   if (scratch->staging)
+      scratch->texture = gex_wgpu_create_checked_texture(screen, &desc);
+   scratch->norm16.checked = true;
+   uint32_t grid[3];
+   if (scratch->texture &&
+       (!convert ||
+        (gex_wgpu_norm16_init(screen, &scratch->norm16, format, scratch->width,
+                              scratch->step_rows, scratch->row_bytes) &&
+         gex_wgpu_norm16_grid(screen, &scratch->norm16, grid))))
+      return scratch;
+   gex_wgpu_discard_buffer(scratch->staging);
+   gex_wgpu_free_texture(scratch->texture);
+   gex_wgpu_norm16_discard(&scratch->norm16);
+   FREE(scratch);
+   return NULL;
 }
 
-/* Moves one level of one layer between the texture and its scratch. The two
- * are equal in bytes per texel as GL counts them. Where they are stored so too,
- * the buffer in between needs no conversion; a 16-bit normalized scratch is
- * stored wider, and is converted between a buffer of each.
- * Recorded on its own command buffer and submitted, which is what orders it:
- * the caller submits the work that produced the bytes first. */
-static void
-gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
-                         struct pipe_resource *resource, unsigned layer,
-                         bool into_scratch)
+/* The kept scratch of that format and level, moved to the front, or NULL with
+ * the front free for a new one. */
+static struct gex_wgpu_rt_scratch *
+gex_wgpu_rt_scratch_find(struct gex_wgpu_screen *screen,
+                         struct gex_wgpu_resource *gex,
+                         enum pipe_format format, unsigned level)
 {
-   struct gex_wgpu_resource *gex = gex_resource(resource);
-   if (!gex->texture || !gex->rt_scratch || !gex->rt_scratch_staging)
-      return;
+   struct gex_wgpu_rt_scratch **kept = gex->rt_scratches;
+   unsigned at = 0;
+   while (at < GEX_WGPU_RT_SCRATCHES - 1 && kept[at] &&
+          (kept[at]->format != format || kept[at]->level != level))
+      ++at;
+   struct gex_wgpu_rt_scratch *found = kept[at];
+   if (found && (found->format != format || found->level != level)) {
+      gex_wgpu_rt_scratch_unref(screen, found);
+      found = NULL;
+   }
+   memmove(kept + 1, kept, at * sizeof(*kept));
+   kept[0] = found;
+   return found;
+}
+
+/* The scratch of a colour attachment, and a reference to it for `target`.
+ * May submit, so before the caller takes the encoder. */
+static enum gex_wgpu_scratch_answer
+gex_wgpu_scratch_acquire(struct gex_wgpu_context *ctx,
+                         struct gex_wgpu_scratch_target *target,
+                         struct pipe_resource *resource,
+                         enum pipe_format format, unsigned level,
+                         unsigned layer)
+{
+   if (!gex_wgpu_color_needs_scratch(format, resource))
+      return GEX_WGPU_SCRATCH_NOT_NEEDED;
+   /* No copy between a buffer and a multisampled texture exists. */
+   if (resource->nr_samples > 1)
+      return GEX_WGPU_SCRATCH_IMPOSSIBLE;
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   WGPUCommandEncoder encoder =
-      gex_wgpu_local_encoder(screen);
-   if (!encoder)
+   struct gex_wgpu_resource *gex = gex_resource(resource);
+   struct gex_wgpu_rt_scratch *scratch =
+      gex_wgpu_rt_scratch_find(screen, gex, format, level);
+   if (!scratch) {
+      /* What was let go of stays until the batch that used it is submitted,
+       * and a frame that goes through more formats or levels than are kept
+       * makes a scratch for each pass. */
+      if (gex_wgpu_doomed_bytes >= GEX_WGPU_IDLE_BYTES)
+         gex_wgpu_submit_pending_named(ctx, __func__, true);
+      scratch = gex_wgpu_rt_scratch_create(screen, resource, format, level);
+   }
+   if (!scratch) {
+      /* Once more, without the others and with the memory that only the batch
+       * still holds. */
+      gex_wgpu_rt_scratches_drop(screen, gex);
+      gex_wgpu_submit_pending_named(ctx, __func__, true);
+      scratch = gex_wgpu_rt_scratch_create(screen, resource, format, level);
+   }
+   if (!scratch) {
+      gex_wgpu_rt_scratches_drop(screen, gex);
+      return GEX_WGPU_SCRATCH_IMPOSSIBLE;
+   }
+   gex->rt_scratches[0] = scratch;
+   pipe_reference(NULL, &scratch->reference);
+   target->scratch = scratch;
+   pipe_resource_reference(&target->resource, resource);
+   target->layer = layer;
+   return GEX_WGPU_SCRATCH_READY;
+}
+
+static void
+gex_wgpu_scratch_target_release(struct gex_wgpu_scratch_target *target)
+{
+   if (!target->scratch)
       return;
+   gex_wgpu_rt_scratch_unref(gex_screen(target->resource->screen), target->scratch);
+   target->scratch = NULL;
+   pipe_resource_reference(&target->resource, NULL);
+}
+
+static void
+gex_wgpu_pass_targets_release(struct gex_wgpu_pass_targets *targets)
+{
+   for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i) {
+      gex_wgpu_scratch_target_release(&targets->scratches[i]);
+      if (targets->views[i])
+         wgpuTextureViewRelease(targets->views[i]);
+   }
+   if (targets->depth_view)
+      wgpuTextureViewRelease(targets->depth_view);
+}
+
+/* The scratches of the framebuffer's colour attachments; false where one of
+ * them cannot be had. */
+static bool
+gex_wgpu_acquire_scratches(struct gex_wgpu_context *ctx,
+                           struct gex_wgpu_scratch_target *targets)
+{
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (gex_wgpu_scratch_acquire(ctx, &targets[i], ctx->colors[i],
+                                   ctx->color_formats[i], ctx->color_levels[i],
+                                   ctx->color_layers[i]) ==
+          GEX_WGPU_SCRATCH_IMPOSSIBLE)
+         return false;
+   return true;
+}
+
+/* Moves the rows of `extent` at `y` between the texture and its scratch, as
+ * gex_wgpu_rt_scratch_copy describes. False if they were not. */
+static bool
+gex_wgpu_rt_scratch_copy_rows(struct gex_wgpu_screen *screen,
+                              WGPUCommandEncoder encoder,
+                              const struct gex_wgpu_scratch_target *target,
+                              uint32_t y, WGPUExtent3D extent,
+                              bool into_scratch)
+{
+   const struct gex_wgpu_rt_scratch *from = target->scratch;
    WGPUTexelCopyTextureInfo real = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   real.texture = gex->texture;
-   real.mipLevel = gex->rt_scratch_level;
-   real.origin = (WGPUOrigin3D){0, 0, layer};
+   real.texture = gex_resource(target->resource)->texture;
+   real.mipLevel = from->level;
+   real.origin = (WGPUOrigin3D){0, y, target->layer};
    real.aspect = WGPUTextureAspect_All;
    WGPUTexelCopyTextureInfo scratch = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   scratch.texture = gex->rt_scratch;
+   scratch.texture = from->texture;
    scratch.mipLevel = 0;
-   scratch.origin = (WGPUOrigin3D){0, 0, MIN2(layer, gex->rt_scratch_layers - 1)};
+   scratch.origin = (WGPUOrigin3D){0, y, MIN2(target->layer, from->layers - 1)};
    scratch.aspect = WGPUTextureAspect_All;
    WGPUTexelCopyBufferInfo staging = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-   staging.buffer = gex->rt_scratch_staging;
+   staging.buffer = from->staging;
    staging.layout.offset = 0;
-   staging.layout.bytesPerRow = gex->rt_scratch_row_bytes;
-   staging.layout.rowsPerImage = gex->rt_scratch_height;
-   const WGPUExtent3D extent = {gex->rt_scratch_width,
-                                gex->rt_scratch_height, 1};
-   const struct gex_wgpu_norm16 *norm16 = &gex->rt_scratch_norm16;
+   staging.layout.bytesPerRow = from->row_bytes;
+   staging.layout.rowsPerImage = extent.height;
+   const struct gex_wgpu_norm16 *norm16 = &from->norm16;
    WGPUTexelCopyBufferInfo real_bytes = staging;
    if (norm16->mode) {
       real_bytes.buffer = norm16->staging;
@@ -31885,24 +32391,95 @@ gex_wgpu_rt_scratch_copy(struct gex_wgpu_context *ctx,
    else
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &scratch, &staging,
                                       &extent);
-   if (norm16->mode)
-      gex_wgpu_norm16_convert(screen, norm16, gex->rt_scratch_staging, encoder,
-                              !into_scratch);
+   if (norm16->mode &&
+       !gex_wgpu_norm16_convert(screen, norm16, from->staging, encoder,
+                                !into_scratch))
+      return false;
    if (into_scratch)
       wgpuCommandEncoderCopyBufferToTexture(encoder, &staging, &scratch, &extent);
    else
       wgpuCommandEncoderCopyBufferToTexture(encoder, &real_bytes, &real, &extent);
-   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-   gex_wgpu_local_encoder_release(screen, encoder);
-   if (!commands)
-      return;
-   gex_wgpu_queue_submit(screen, 1, &commands);
-   wgpuCommandBufferRelease(commands);
-   if (!into_scratch) {
-      /* The texture has new bytes, so a reinterpreting sampler view of it
-       * has to copy them again. */
-      gex->texture_written = true;
-      gex->write_serial++;
+   return true;
+}
+
+/* Moves one level of one layer between the texture and its scratch, in bands
+ * that fit the staging buffer. The two are equal in bytes per texel as GL
+ * counts them. Where they are stored so too, the buffer in between needs no
+ * conversion; a 16-bit normalized scratch is stored wider, and is converted
+ * between a buffer of each.
+ * Recorded on the caller's encoder, outside any pass. False if it was not. */
+static bool
+gex_wgpu_rt_scratch_copy(struct gex_wgpu_screen *screen,
+                         WGPUCommandEncoder encoder,
+                         const struct gex_wgpu_scratch_target *target,
+                         bool into_scratch)
+{
+   struct gex_wgpu_resource *gex = gex_resource(target->resource);
+   const struct gex_wgpu_rt_scratch *scratch = target->scratch;
+   if (!encoder || !gex->texture)
+      return false;
+   for (uint32_t y = 0; y < scratch->height; y += scratch->step_rows) {
+      const WGPUExtent3D extent = {
+         scratch->width, MIN2(scratch->step_rows, scratch->height - y), 1};
+      if (!gex_wgpu_rt_scratch_copy_rows(screen, encoder, target, y, extent,
+                                         into_scratch))
+         return false;
+   }
+   if (into_scratch)
+      return true;
+   /* The texture has new bytes, so a reinterpreting sampler view of it has to
+    * copy them again. */
+   gex->texture_written = true;
+   gex->write_serial++;
+   return true;
+}
+
+/* Gives the scratches that a pass is about to draw into the texels of their
+ * textures. Without them the pass would copy others back, so on false it must
+ * not begin. */
+static bool
+gex_wgpu_fill_scratches(struct gex_wgpu_context *ctx, WGPUCommandEncoder encoder,
+                        const struct gex_wgpu_scratch_target *targets)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
+      if (targets[i].scratch &&
+          !gex_wgpu_rt_scratch_copy(screen, encoder, &targets[i], true))
+         return false;
+   return true;
+}
+
+/* The pass that has just begun holds them too, until it ends. */
+static void
+gex_wgpu_set_pass_scratches(struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_scratch_target *targets)
+{
+   for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i) {
+      if (!targets[i].scratch)
+         continue;
+      struct gex_wgpu_scratch_target *held = &ctx->pass_scratches[i];
+      pipe_reference(NULL, &targets[i].scratch->reference);
+      held->scratch = targets[i].scratch;
+      pipe_resource_reference(&held->resource, targets[i].resource);
+      held->layer = targets[i].layer;
+   }
+}
+
+/* What the pass that just ended drew into scratches, for their textures. When a
+ * conversion is refused, memory or objects have run out and GL leaves the result
+ * of the whole draw undefined (4.6, section 2.3.1), so some bands, layers or
+ * targets may get it and others not. */
+static void
+gex_wgpu_drain_scratches(struct gex_wgpu_context *ctx,
+                         WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i) {
+      struct gex_wgpu_scratch_target *target = &ctx->pass_scratches[i];
+      if (target->scratch &&
+          !gex_wgpu_rt_scratch_copy(screen, encoder, target, false))
+         gex_decline(ctx);
+      gex_wgpu_scratch_target_release(target);
    }
 }
 
@@ -33166,10 +33743,7 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
                               struct pipe_resource *src,
                               const struct pipe_box *box)
 {
-   static int off = -1;   /* benign race: every thread reads the same */
-   if (off < 0)
-      off = GEX_GETENV_ONCE("GEX_WGPU_NO_COPY_INBATCH") != NULL;
-   if (off || ctx->failed || box->width <= 0)
+   if (ctx->no_copy_in_batch || ctx->failed || box->width <= 0)
       return false;
    struct gex_wgpu_resource *gex_dst = gex_resource(dst);
    struct gex_wgpu_resource *gex_src = gex_resource(src);
@@ -33208,6 +33782,74 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* A copy between two textures, recorded into the pending batch: a shaderpack
+ * copies its colour and depth targets between its passes, ~4 times a frame,
+ * and gex_wgpu_copy_texture_region costs two submits, the batch's and its own.
+ * Only what it would do with one copy command, no scratch and no refusal, and
+ * between textures that have no scratch, alias or packed level. */
+static bool
+gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
+                               struct pipe_resource *dst, unsigned dst_level,
+                               unsigned dstx, unsigned dsty, unsigned dstz,
+                               struct pipe_resource *src, unsigned src_level,
+                               const struct pipe_box *box)
+{
+   if (ctx->no_copy_in_batch || ctx->failed || !dst || !src ||
+       dst->target == PIPE_BUFFER || src->target == PIPE_BUFFER)
+      return false;
+   struct gex_wgpu_resource *gdst = gex_resource(dst);
+   struct gex_wgpu_resource *gsrc = gex_resource(src);
+   if (!gdst->texture || !gsrc->texture || gdst->texture == gsrc->texture ||
+       gdst->rt_scratches[0] || gsrc->rt_scratches[0] || gdst->image_alias_count ||
+       gsrc->image_alias_count || gdst->packed_image_levels ||
+       gsrc->packed_image_levels || gdst->ms_tile_layers ||
+       gsrc->ms_tile_layers || dst->nr_samples > 1 || src->nr_samples > 1 ||
+       util_format_is_compressed(src->format) ||
+       util_format_is_compressed(dst->format) ||
+       gex_wgpu_texture_format(util_format_linear(dst->format)) !=
+          gex_wgpu_texture_format(util_format_linear(src->format)) ||
+       util_format_linear(dst->format) != util_format_linear(src->format))
+      return false;
+   const unsigned src_w = u_minify(src->width0, src_level);
+   const unsigned src_h = u_minify(src->height0, src_level);
+   const unsigned dst_w = u_minify(dst->width0, dst_level);
+   const unsigned dst_h = u_minify(dst->height0, dst_level);
+   if (box->x < 0 || box->y < 0 || box->z < 0 || box->width <= 0 ||
+       box->height <= 0 || box->depth <= 0 ||
+       box->x + (unsigned)box->width > src_w ||
+       box->y + (unsigned)box->height > src_h ||
+       dstx + (unsigned)box->width > dst_w ||
+       dsty + (unsigned)box->height > dst_h)
+      return false;
+   if (util_format_is_depth_or_stencil(src->format) &&
+       (box->width != src_w || box->height != src_h || src_w != dst_w ||
+        src_h != dst_h))
+      return false;
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (!encoder)
+      return false;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gsrc->texture;
+   from.mipLevel = src_level;
+   from.origin = (WGPUOrigin3D){(uint32_t)box->x, (uint32_t)box->y,
+                                (uint32_t)box->z};
+   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   to.texture = gdst->texture;
+   to.mipLevel = dst_level;
+   to.origin = (WGPUOrigin3D){dstx, dsty, dstz};
+   const WGPUExtent3D extent = {(uint32_t)box->width, (uint32_t)box->height,
+                                (uint32_t)box->depth};
+   wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
+   gex_wgpu_batch_touch(ctx, src);
+   gex_wgpu_batch_touch(ctx, dst);
+   gex_wgpu_batch_texture_write(ctx, dst);
+   ++gex_wgpu_copies_in_batch;
+   if (ctx->batch_touched_overflowed)
+      gex_wgpu_submit_pending(ctx);
+   return true;
+}
+
 static void
 gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               struct pipe_resource *dst, unsigned dst_level,
@@ -33216,6 +33858,10 @@ gex_wgpu_resource_copy_region(struct pipe_context *pipe,
                               const struct pipe_box *box)
 {
    GEX_DEVICE_GUARD(gex_screen(pipe->screen));
+   if (gex_wgpu_copy_texture_in_batch((struct gex_wgpu_context *)pipe, dst,
+                                      dst_level, dstx, dsty, dstz, src,
+                                      src_level, box))
+      return;
    if (dst && src && dst->target == PIPE_BUFFER && src->target == PIPE_BUFFER &&
        gex_wgpu_copy_buffer_in_batch((struct gex_wgpu_context *)pipe, dst, dstx,
                                      src, box))
@@ -33838,7 +34484,7 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
       GEX_FLIP_DECLINE(TARGET);
    struct gex_wgpu_resource *gsrc = gex_resource(src), *gdst = gex_resource(dst);
    if (!gsrc->texture || !gdst->texture || gsrc->texture == gdst->texture ||
-       gsrc->rt_scratch || gdst->rt_scratch || gsrc->ms_tile_layers ||
+       gsrc->rt_scratches[0] || gdst->rt_scratches[0] || gsrc->ms_tile_layers ||
        gdst->ms_tile_layers ||
        !(gsrc->texture_usage & WGPUTextureUsage_TextureBinding) ||
        !(gdst->texture_usage & WGPUTextureUsage_RenderAttachment))
@@ -33936,8 +34582,12 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Before the submit below: the drawn flip records into the batch. */
    if (info && gex_wgpu_flip_blit((struct gex_wgpu_context *)pipe, info))
       return;
-   gex_wgpu_submit_pending((struct gex_wgpu_context *)pipe);
+   /* What is drawn (u_blitter) and what is copied in the batch need no
+    * submit; a resolve, a transfer and a copy that does not fit the batch
+    * make their own. */
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   if (ctx->no_copy_in_batch)
+      gex_wgpu_submit_pending(ctx);
    if (ctx->failed)
       return;
    /* GEX_WGPU_BLIT_LOG names the *levels*, which the existing "sent to
@@ -34190,6 +34840,12 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
+   if (!flip_y &&
+       gex_wgpu_copy_texture_in_batch(ctx, info->dst.resource, info->dst.level,
+                                      info->dst.box.x, info->dst.box.y,
+                                      info->dst.box.z, info->src.resource,
+                                      info->src.level, &info->src.box))
+      return;
    if (!gex_wgpu_copy_texture_region(pipe, info->dst.resource,
                                      info->dst.level, info->dst.box.x,
                                      info->dst.box.y, info->dst.box.z,
@@ -34355,17 +35011,6 @@ gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx)
    return false;
 }
 
-/* The same of a framebuffer about to be bound. */
-static bool
-gex_wgpu_will_draw_through_scratch(const struct pipe_framebuffer_state *state)
-{
-   for (unsigned i = 0; state && i < state->nr_cbufs; ++i)
-      if (gex_wgpu_color_needs_scratch(state->cbufs[i].format,
-                                       state->cbufs[i].texture))
-         return true;
-   return false;
-}
-
 static void
 gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
                                const struct pipe_framebuffer_state *state)
@@ -34373,14 +35018,6 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    GEX_ENTRY_TIMER();
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
-   /* A colour target rendered through a scratch texture is copied back at
-    * submit, and that reads ctx->colors -- so anything still pending for the
-    * *outgoing* framebuffer has to be submitted while those still name it.
-    * For the incoming one the scratch is filled below, in a submit of its own,
-    * from a texture that anything pending may have written. */
-   if (gex_wgpu_draws_through_scratch(ctx) ||
-       gex_wgpu_will_draw_through_scratch(state))
-      gex_wgpu_submit_pending(ctx);
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    struct pipe_resource *colors[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
@@ -34667,19 +35304,6 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
       ctx->color_layers[i] = i < color_count ? color_layers[i] : 0;
    }
    ctx->color_count = color_count;
-   /* The pass loads what is already there (loadOp is always Load), so the
-    * scratch has to start as a copy of the texture. Done here rather than per
-    * pass: between binds the scratch stays authoritative, and the copy back
-    * at each submit leaves the two agreeing. */
-   for (unsigned i = 0; i < ctx->color_count; ++i) {
-      if (!ctx->colors[i] ||
-          !gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
-         continue;
-      if (gex_wgpu_rt_scratch_ensure(ctx, ctx->colors[i], ctx->color_formats[i],
-                                     ctx->color_levels[i]))
-         gex_wgpu_rt_scratch_copy(ctx, ctx->colors[i], ctx->color_layers[i],
-                                  true);
-   }
    pipe_resource_reference(&ctx->depth, depth);
    ctx->depth_level = depth_level;
    ctx->depth_layer = depth_layer;
@@ -34780,7 +35404,7 @@ gex_wgpu_stage_wants_texture_variant(
           sampler->state.wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
           sampler->state.wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
           sampler->state.wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
-          sampler->state.lod_bias != 0.0f)
+          sampler->state.lod_bias != 0.0f || sampler->mip_centre != 0.0f)
          return true;
    }
    return false;
@@ -36100,6 +36724,58 @@ gex_wgpu_collect_varyings(nir_shader *nir, nir_variable_mode mode,
    return true;
 }
 
+/* The triangle a vertex of a routed draw belongs to. */
+struct gex_wgpu_pulled {
+   nir_def *mine;     /* whether it goes to the viewport this draw is for */
+   nir_def *vertex;   /* and the record of this corner */
+};
+
+/* `turn` is how far each triangle is turned. The viewport is still that of
+ * the vertex the geometry shader emitted first, as in
+ * gex_wgpu_gs_route_viewports. */
+static struct gex_wgpu_pulled
+gex_wgpu_pull_vertex(nir_builder *b, const struct gex_wgpu_gs *gs,
+                     unsigned turn)
+{
+   nir_variable *list = gex_wgpu_word_block(b->shader, "gex_route_list",
+                                            GEX_WGPU_ROUTE_LIST_BINDING, 1, true);
+   list->data.descriptor_set = 1;
+   nir_deref_instr *words = gex_wgpu_block_words(b, list);
+#define GEX_LIST(at) nir_load_deref(b, nir_build_deref_array(b, words, at))
+   /* The binding is as long as the list. */
+   nir_def *runs = nir_udiv_imm(b, nir_deref_buffer_array_length(b, 32, &words->def),
+                                gex_wgpu_gs_index_words(gs, 1));
+   nir_def *routes = nir_imul_imm(b, runs, gs->max_output_prims * gs->indices_per_prim *
+                                           gs->streams);
+   nir_def *id = nir_load_vertex_id(b);
+   nir_def *at = nir_iand_imm(b, id, BITFIELD_MASK(GEX_WGPU_ROUTE_SHIFT));
+   nir_def *corner = nir_umod_imm(b, at, 3);
+   nir_def *triangle = nir_isub(b, at, corner);
+   nir_def *first = GEX_LIST(triangle);
+   nir_def *route = GEX_LIST(nir_iadd(b, routes, nir_imul_imm(b, first, gex_wgpu_gs_route_words(gs))));
+   nir_def *viewport = nir_umin(b, route, nir_imm_int(b, GEX_WGPU_MAX_VIEWPORTS - 1));
+   struct gex_wgpu_pulled pulled;
+   pulled.mine = nir_iand(b, nir_ult(b, first, nir_imul_imm(b, runs, gs->max_vertices)),
+                          nir_ieq(b, viewport, nir_ushr_imm(b, id, GEX_WGPU_ROUTE_SHIFT)));
+   pulled.vertex = GEX_LIST(nir_iadd(b, triangle, nir_umod_imm(b, nir_iadd_imm(b, corner, turn), 3)));
+#undef GEX_LIST
+   return pulled;
+}
+
+/* Ends the branch that loaded a corner's record. A corner of another
+ * viewport's triangle did not take it: it gets `outside` for a position. */
+static void
+gex_wgpu_end_pulled_record(nir_builder *b, const struct gex_wgpu_varying_layout *outputs,
+                           nir_def *outside, nir_def *nothing, nir_def **record)
+{
+   nir_pop_if(b, NULL);
+   for (unsigned i = 0; i < outputs->count; ++i) {
+      nir_def *other = outputs->location[i] == VARYING_SLOT_POS ? outside : nothing;
+      if (record[i])
+         record[i] = nir_if_phi(b, record[i], other);
+   }
+}
+
 /* The rasterization half: a vertex shader that reads the geometry shader's
  * output buffer and passes it straight through.
  *
@@ -36107,11 +36783,16 @@ gex_wgpu_collect_varyings(nir_shader *nir, nir_variable_mode mode,
  * gl_VertexID is what the emulated stages use, for the three reasons at
  * GEX_WGPU_PASSTHROUGH_BINDING. One vec4 vertex attribute per varying is
  * what the flat-unfilled replay uses, because its two buffers over one
- * capture have no single record index; see gex_wgpu_flat_replay_get. */
+ * capture have no single record index; see gex_wgpu_flat_replay_get.
+ *
+ * With `pull`, the storage form of a draw that is recorded once per viewport.
+ * It finds its record through the triangle list, `turn` corners further, and
+ * puts the triangles of other viewports outside the clip volume. */
 static nir_shader *
 gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
                             const struct gex_wgpu_varying_layout *outputs,
-                            uint32_t skip, bool storage)
+                            uint32_t skip, bool storage,
+                            const struct gex_wgpu_gs *pull, unsigned turn)
 {
    /* Built with this driver's own compiler options rather than none. A shader
     * created with NULL options has `nir->options` null, and NIR dereferences
@@ -36143,6 +36824,21 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
    for (unsigned i = 0; i < outputs->count; ++i)
       if (outputs->location[i] == VARYING_SLOT_CLIP_DIST1 && !(skip & (1u << i)))
          clip1_slot = (int)i;
+   /* The layer each primitive was routed to, for a fragment shader that
+    * reads gl_Layer (gex_wgpu_lower_fs_layer_input). The builtin slot is
+    * among those skipped -- WGSL has no layer output either -- so it goes out
+    * at that generic location instead, unless an output of the shader's own
+    * is already there. */
+   int layer_slot = -1;
+   bool layer_location_taken = false;
+   for (unsigned i = 0; i < outputs->count; ++i) {
+      if (outputs->location[i] == VARYING_SLOT_LAYER)
+         layer_slot = (int)i;
+      if (outputs->location[i] == GEX_WGPU_LAYER_VARYING)
+         layer_location_taken = true;
+   }
+   if (layer_location_taken)
+      layer_slot = -1;
 
    /* Which *vertex element* feeds each forwarded slot.
     *
@@ -36173,8 +36869,7 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          element_of[i] = (skip & (1u << i)) ? ~0u : next++;
    }
 
-   /* The storage form's two shared values: the block every slot reads from,
-    * and the byte at which this vertex's record starts.
+   /* The storage form's values: this vertex's record.
     *
     * gl_VertexID rather than a sequence number, because the rasterizing draw
     * is indexed and WebGPU hands an indexed draw the index *value* there --
@@ -36183,11 +36878,10 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
     * expansion rewrites this intrinsic to the instance index and the lookup
     * follows it unchanged, which is how points keep their records after
     * every vertex buffer has been rebound per-instance. */
-   nir_variable *records = NULL;
-   nir_def *record_byte = NULL;
+   nir_def *record[GEX_WGPU_MAX_VARYINGS] = {0};
    if (storage) {
-      records = gex_wgpu_word_block(b.shader, "gex_passthrough_records",
-                                    GEX_WGPU_PASSTHROUGH_BINDING, 0, true);
+      nir_variable *records = gex_wgpu_word_block(
+         b.shader, "gex_passthrough_records", GEX_WGPU_PASSTHROUGH_BINDING, 0, true);
       /* Set one, which is the vertex stage's group. gex_wgpu_word_block
        * leaves it at zero and the storage-block pass that would have
        * assigned it now skips the driver's own blocks, so this is the only
@@ -36201,8 +36895,27 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
        * geometry_shader's 136 cases with it. The draw-parameter block sets
        * the same field for the same reason. */
       records->data.descriptor_set = 1;
-      record_byte = nir_imul_imm(&b, nir_load_vertex_id(&b),
-                                 gex_wgpu_varying_stride(outputs));
+      struct gex_wgpu_pulled pulled = {0};
+      nir_def *nothing = NULL, *outside = NULL;
+      if (pull) {
+         pulled = gex_wgpu_pull_vertex(&b, pull, turn);
+         nothing = nir_imm_ivec4(&b, 0, 0, 0, 0);
+         outside = nir_imm_vec4(&b, -2.0f, -2.0f, 0.0f, 1.0f);
+         nir_push_if(&b, pulled.mine);
+      }
+      nir_def *record_byte =
+         nir_imul_imm(&b, pull ? pulled.vertex : nir_load_vertex_id(&b),
+                      gex_wgpu_varying_stride(outputs));
+      /* A slot keeps its place in the record whether or not it is
+       * forwarded, so the offset is the slot number and not a compacted
+       * one -- which is the whole reason the storage form needs no
+       * element_of[] mapping. */
+      for (unsigned i = 0; i < outputs->count; ++i)
+         if (!(skip & (1u << i)) || (int)i == layer_slot)
+            record[i] = gex_wgpu_load_varying(
+               &b, records, nir_iadd_imm(&b, record_byte, i * 16), 4);
+      if (pull)
+         gex_wgpu_end_pulled_record(&b, outputs, outside, nothing, record);
    }
 
    for (unsigned i = 0; i < outputs->count; ++i) {
@@ -36267,15 +36980,7 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          out->data.interpolation = base != GEX_WGPU_VARYING_FLOAT
                                       ? INTERP_MODE_FLAT
                                       : outputs->interpolation[i];
-      /* A slot keeps its place in the record whether or not it is
-       * forwarded, so the offset is the slot number and not a compacted
-       * one -- which is the whole reason the storage form needs no
-       * element_of[] mapping. */
-      nir_def *value =
-         storage ? gex_wgpu_load_varying(&b, records,
-                                         nir_iadd_imm(&b, record_byte, i * 16),
-                                         4)
-                 : nir_load_var(&b, in);
+      nir_def *value = storage ? record[i] : nir_load_var(&b, in);
       if (is_clip) {
          out->data.compact = 1;
          for (unsigned c = 0; c < 4; ++c)
@@ -36288,12 +36993,8 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          if (clip1_slot >= 0) {
             char upper[24];
             snprintf(upper, sizeof(upper), "gex_gs_varying%d", clip1_slot);
-            nir_def *hi;
-            if (storage) {
-               hi = gex_wgpu_load_varying(
-                  &b, records,
-                  nir_iadd_imm(&b, record_byte, clip1_slot * 16), 4);
-            } else {
+            nir_def *hi = record[clip1_slot];
+            if (!storage) {
                nir_variable *in_hi = nir_variable_create(
                   b.shader, nir_var_shader_in, glsl_vec4_type(), upper);
                in_hi->data.location = VERT_ATTRIB_GENERIC0 + clip1_slot;
@@ -36310,25 +37011,9 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          nir_store_var(&b, out, value, 0xf);
       }
    }
-   /* The layer each primitive was routed to, for a fragment shader that
-    * reads gl_Layer (gex_wgpu_lower_fs_layer_input). The builtin slot is
-    * skipped above -- WGSL has no layer output either -- so it goes out at
-    * that generic location instead, unless an output of the shader's own is
-    * already there. */
-   int layer_slot = -1;
-   bool layer_location_taken = false;
-   for (unsigned i = 0; i < outputs->count; ++i) {
-      if (outputs->location[i] == VARYING_SLOT_LAYER)
-         layer_slot = (int)i;
-      if (outputs->location[i] == GEX_WGPU_LAYER_VARYING)
-         layer_location_taken = true;
-   }
-   if (layer_slot >= 0 && !layer_location_taken) {
-      nir_def *value;
-      if (storage) {
-         value = gex_wgpu_load_varying(
-            &b, records, nir_iadd_imm(&b, record_byte, layer_slot * 16), 4);
-      } else {
+   if (layer_slot >= 0) {
+      nir_def *value = record[layer_slot];
+      if (!storage) {
          nir_variable *in = nir_variable_create(
             b.shader, nir_var_shader_in, glsl_vec4_type(), "gex_gs_layer_in");
          in->data.location = VERT_ATTRIB_GENERIC0 + layer_slot;
@@ -36863,7 +37548,7 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
    state.type = PIPE_SHADER_IR_NIR;
    state.ir.nir = lerp
       ? gex_wgpu_clip_replay_nir(&ctx->base, layout, flat_mask)
-      : gex_wgpu_gs_passthrough_nir(&ctx->base, layout, 0, false);
+      : gex_wgpu_gs_passthrough_nir(&ctx->base, layout, 0, false, NULL, 0);
    state.report_compile_error = true;
    replay->shader = state.ir.nir
       ? gex_wgpu_create_shader_state(&ctx->base, &state, MESA_SHADER_VERTEX)
@@ -38534,7 +39219,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
    tes->nir = nir;
    struct pipe_shader_state passthrough_state = {0};
    passthrough_state.type = PIPE_SHADER_IR_NIR;
-   passthrough_state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &tes->outputs, 0, true);
+   passthrough_state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &tes->outputs, 0, true, NULL, 0);
    /* The same inheritance the geometry passthrough needs; see the note there.
     * When tessellation is bound its evaluation stage is the last one before
     * the rasterizer, so its distances are the ones GL culls on. */
@@ -38643,6 +39328,38 @@ gex_wgpu_delete_tes_state(struct pipe_context *pipe, void *state)
    gex_wgpu_dispatch_module_release(tes->xfb_module);
    free(tes->xfb);
    FREE(tes);
+}
+
+/* The rasterization half as a shader object, see gex_wgpu_gs_passthrough_nir. */
+static struct gex_wgpu_shader *
+gex_wgpu_gs_passthrough_create(struct pipe_context *pipe, const struct gex_wgpu_gs *gs,
+                               const struct gex_wgpu_gs *pull, unsigned turn)
+{
+   struct pipe_shader_state state = {0};
+   state.type = PIPE_SHADER_IR_NIR;
+   state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &gs->outputs, gs->passthrough_skip,
+                                              true, pull, turn);
+   /* The passthrough inherits the emulated stage's clip/cull split, or the
+    * cull filter never runs at all.
+    *
+    * gl_CullDistance is served in two halves -- the shader keeps the real
+    * distances, and gex_wgpu_cull_distance_filter reads them back and rebuilds
+    * the index list from the primitives that survive. The draw path gates that
+    * on `ctx->vs->cull_distances`, and the draw that rasterizes this stage's
+    * output comes back through it with *this* generated shader bound, whose
+    * own info says zero however many distances the stage produced.
+    *
+    * GEX_WGPU_CULL_TRACE prints a whole trace for the same test without the
+    * extra stage and nothing whatever with it, which is what located this. */
+   state.ir.nir->info.clip_distance_array_size =
+      gs->nir->info.clip_distance_array_size;
+   state.ir.nir->info.cull_distance_array_size =
+      gs->nir->info.cull_distance_array_size;
+   state.report_compile_error = true;
+   struct gex_wgpu_shader *shader =
+      gex_wgpu_create_shader_state(pipe, &state, MESA_SHADER_VERTEX);
+   free(state.error_message);
+   return shader;
 }
 
 static void *
@@ -38956,30 +39673,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
    gs->module = (gs->integer_sampled_slots || gs->textures.buftex_count)
       ? NULL : gex_wgpu_gs_build_module(pipe, gs, NULL);
 
-   struct pipe_shader_state passthrough_state = {0};
-   passthrough_state.type = PIPE_SHADER_IR_NIR;
-   passthrough_state.ir.nir = gex_wgpu_gs_passthrough_nir(pipe, &gs->outputs,
-                                                 gs->passthrough_skip, true);
-   /* The passthrough inherits the emulated stage's clip/cull split, or the
-    * cull filter never runs at all.
-    *
-    * gl_CullDistance is served in two halves -- the shader keeps the real
-    * distances, and gex_wgpu_cull_distance_filter reads them back and rebuilds
-    * the index list from the primitives that survive. The draw path gates that
-    * on `ctx->vs->cull_distances`, and the draw that rasterizes this stage's
-    * output comes back through it with *this* generated shader bound, whose
-    * own info says zero however many distances the stage produced.
-    *
-    * GEX_WGPU_CULL_TRACE prints a whole trace for the same test without the
-    * extra stage and nothing whatever with it, which is what located this. */
-   passthrough_state.ir.nir->info.clip_distance_array_size =
-      nir->info.clip_distance_array_size;
-   passthrough_state.ir.nir->info.cull_distance_array_size =
-      nir->info.cull_distance_array_size;
-   passthrough_state.report_compile_error = true;
-   gs->passthrough = gex_wgpu_create_shader_state(pipe, &passthrough_state,
-                                                  MESA_SHADER_VERTEX);
-   free(passthrough_state.error_message);
+   gs->passthrough = gex_wgpu_gs_passthrough_create(pipe, gs, NULL, 0);
 
    /* A NULL base module is expected for a shader whose only modules are
     * variants -- integer sampling or a buffer texture, both of which bake in
@@ -39032,6 +39726,10 @@ gex_wgpu_delete_gs_state(struct pipe_context *pipe, void *state)
    free(gs->xfb);
    if (gs->passthrough)
       gex_wgpu_delete_shader_state(pipe, gs->passthrough);
+   for (unsigned i = 0; i < ARRAY_SIZE(gs->pull); ++i)
+      if (gs->pull[i])
+         gex_wgpu_delete_shader_state(pipe, gs->pull[i]);
+   gex_wgpu_dispatch_module_release(gs->mark_module);
    if (gs->nir)
       ralloc_free(gs->nir);
    FREE(gs);
@@ -39476,28 +40174,6 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
 
    const uint32_t written = writable_prims * verts_per_prim;
    params[GEX_WGPU_PARAM_COUNT] = written;
-   /* Now that the count is known, move each target on by what this capture
-    * will record, so a resumed or appended capture starts after it and
-    * DrawTransformFeedback can read the total back. */
-   for (unsigned i = 0; xfb && i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
-      if (!(variant->so_mask & (1u << i)) ||
-          !(xfb->buffers_written & (1u << i)))
-         continue;
-      struct gex_wgpu_so_target *so =
-         (struct gex_wgpu_so_target *)ctx->so_targets[i];
-      if (!so)
-         continue;
-      so->stride = xfb->buffers[i].stride;
-      so->written += written * so->stride;
-   }
-   /* PRIMITIVES_GENERATED counts what the vertex stage produced;
-    * PRIMITIVES_EMITTED counts what transform feedback recorded. */
-   gex_wgpu_query_add(ctx, GEX_WGPU_QUERY_EMITTED, 0, writable_prims);
-   /* `total_prims` is what the draw assembled across every instance and
-    * `writable_prims` is what the bound buffers had room for; GL stops on a
-    * whole primitive, so the difference is exactly what overflowed. */
-   if (total_prims > writable_prims)
-      gex_wgpu_query_overflow(ctx, 0);
 
    WGPUBufferDescriptor params_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
    params_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
@@ -39694,10 +40370,8 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       bool owned = false;
       if (!gex_wgpu_stage_image_view(ctx, MESA_SHADER_VERTEX,
                                      &ctx->vs->capture_images, i,
-                                     "vertex capture", &aliases, &view, &owned)) {
-         gex_fail(ctx);
+                                     "vertex capture", &aliases, &view, &owned))
          goto cleanup;
-      }
       if (owned)
          capture_image_views[capture_image_view_count++] = view;
       ubo_entries[ubo_total] =
@@ -39916,8 +40590,34 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    if (ubo_group)
       wgpuBindGroupRelease(ubo_group);
    gex_wgpu_dispatch_setup_release(&setup);
-   if (!ok)
+   if (!ok) {
       gex_fail(ctx);
+      goto cleanup;
+   }
+   /* Now that it is submitted, move each target on by what this capture
+    * records, so a resumed or appended capture starts after it and
+    * DrawTransformFeedback can read the total back. One that was declined
+    * above records nothing, and the next has to find the targets as they
+    * were. */
+   for (unsigned i = 0; xfb && i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
+      if (!(variant->so_mask & (1u << i)) ||
+          !(xfb->buffers_written & (1u << i)))
+         continue;
+      struct gex_wgpu_so_target *so =
+         (struct gex_wgpu_so_target *)ctx->so_targets[i];
+      if (!so)
+         continue;
+      so->stride = xfb->buffers[i].stride;
+      so->written += written * so->stride;
+   }
+   /* PRIMITIVES_GENERATED counts what the vertex stage produced;
+    * PRIMITIVES_EMITTED counts what transform feedback recorded. */
+   gex_wgpu_query_add(ctx, GEX_WGPU_QUERY_EMITTED, 0, writable_prims);
+   /* `total_prims` is what the draw assembled across every instance and
+    * `writable_prims` is what the bound buffers had room for; GL stops on a
+    * whole primitive, so the difference is exactly what overflowed. */
+   if (total_prims > writable_prims)
+      gex_wgpu_query_overflow(ctx, 0);
 cleanup:
    /* A refused capture never filled its buffers, and the next pass would copy
     * them out. */
@@ -40196,8 +40896,12 @@ gex_wgpu_bind_stage_images(struct gex_wgpu_context *ctx,
       WGPUTextureView view = NULL;
       bool owned = false;
       if (!gex_wgpu_stage_image_view(ctx, stage, images, i, stage_name,
-                                     &group->aliases, &view, &owned))
+                                     &group->aliases, &view, &owned)) {
+         /* For gex_dispatch_gave_up. The passes that run a vertex shader
+          * decline without it. */
+         ctx->dispatch_declined = stage != MESA_SHADER_VERTEX;
          return false;
+      }
       if (owned)
          views[(*view_count)++] = view;
       if (group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
@@ -40768,10 +41472,9 @@ gex_wgpu_try_dispatch(struct gex_wgpu_context *ctx, const char *what,
    return ran;
 }
 
-/* A small storage buffer holding the parameter words, valid for one dispatch. */
+/* A storage buffer of `count` words, valid for one dispatch. */
 static struct pipe_resource *
-gex_wgpu_params_buffer(struct gex_wgpu_context *ctx, const uint32_t *words,
-                       unsigned count)
+gex_wgpu_words_buffer(struct gex_wgpu_context *ctx, unsigned count)
 {
    struct pipe_resource templ;
    memset(&templ, 0, sizeof(templ));
@@ -40782,8 +41485,15 @@ gex_wgpu_params_buffer(struct gex_wgpu_context *ctx, const uint32_t *words,
    templ.depth0 = 1;
    templ.array_size = 1;
    templ.bind = PIPE_BIND_SHADER_BUFFER;
-   struct pipe_resource *resource =
-      ctx->base.screen->resource_create(ctx->base.screen, &templ);
+   return ctx->base.screen->resource_create(ctx->base.screen, &templ);
+}
+
+/* A small storage buffer holding the parameter words, valid for one dispatch. */
+static struct pipe_resource *
+gex_wgpu_params_buffer(struct gex_wgpu_context *ctx, const uint32_t *words,
+                       unsigned count)
+{
+   struct pipe_resource *resource = gex_wgpu_words_buffer(ctx, count);
    if (resource)
       wgpuQueueWriteBuffer(gex_screen(ctx->base.screen)->queue,
                            gex_resource(resource)->buffer, 0, words, count * 4);
@@ -41035,6 +41745,282 @@ give_up:
    return false;
 }
 
+/* Whether any of a shader's inputs is flat-interpolated, which is what makes
+ * the provoking vertex observable. */
+static bool
+gex_wgpu_shader_has_flat_varying(const struct gex_wgpu_shader *shader)
+{
+   for (unsigned i = 0; i < GEX_WGPU_MAX_VARYING_LOCATIONS; ++i)
+      if ((shader->varying_interp_mask & BITFIELD64_BIT(i)) &&
+          shader->varying_interp[i] == INTERP_MODE_FLAT)
+         return true;
+   return false;
+}
+
+/* Whether a draw of `mode` has its primitives turned so that GL's provoking
+ * vertex comes first, which is the one WGSL's flat interpolation takes.
+ *
+ * Points are excluded, and not only to save the work: a point primitive has
+ * one vertex, so its first vertex *is* its provoking one and the rewrite
+ * cannot change any flat varying's value. What it can do is turn a non-indexed
+ * draw into an indexed one, which the wide-point expansion then has to refuse
+ * -- so a program whose fragment shader happens to have a flat varying would
+ * silently lose its wide points.
+ *
+ * An unfilled polygon is excluded, and this is the *order* of the two
+ * rewrites rather than a saving.
+ *
+ * This one rotates each primitive so GL's provoking vertex comes first,
+ * which is only sound while the primitive is still a polygon. Run before
+ * the unfilled rewrite it did two things wrong at once: the rotated ring
+ * no longer starts where GL's does, so the edge list's per-polygon
+ * provoking vertex moved; and for a quad the rotation goes through
+ * u_index_translator, which emits *triangles*, so the wireframe gained
+ * the diagonal that glPolygonMode is documented not to draw. Both were
+ * visible as soon as a flat quad was drawn unfilled.
+ *
+ * The unfilled rewrite serves the provoking convention itself -- see
+ * gex_wgpu_flat_unfilled_draw, which has to, because no index order can
+ * express it -- so skipping it here loses nothing. */
+static bool
+gex_wgpu_turns_to_provoking(const struct gex_wgpu_context *ctx, enum mesa_prim mode)
+{
+   /* GEX_WGPU_NO_PROVOKING=1 turns the rewrite off, which is how its cost was
+    * measured against a run that needs it. */
+   static int no_pv = -1;
+   if (no_pv < 0)
+      no_pv = GEX_GETENV_ONCE("GEX_WGPU_NO_PROVOKING") ? 1 : 0;
+   const enum mesa_prim reduced = u_reduced_prim(mode);
+   if (no_pv || !ctx->fs || !ctx->rasterizer || ctx->rasterizer->flatshade_first ||
+       reduced == MESA_PRIM_POINTS ||
+       (reduced == MESA_PRIM_TRIANGLES &&
+        ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL))
+      return false;
+   return gex_wgpu_shader_has_flat_varying(ctx->fs);
+}
+
+/* A GL viewport in WebGPU's terms. */
+struct gex_wgpu_window {
+   /* What to set: x, y, width, height and the depth range. */
+   float rect[6];
+   /* What the vertex shader does instead, when `folded`: scale and translate
+    * x and y, and scale z. Identity, so a fold that only wants the depth half
+    * leaves x and y alone. */
+   float fold[6];
+   bool folded;
+   bool flipped;
+};
+
+/* False when the viewport covers no pixels. Without a viewport, the whole
+ * framebuffer.
+ *
+ * This and gex_wgpu_scissor_rect add ms_tile_x, and nothing else in the driver
+ * has to know: a tiled multisampled array puts layer l at x + l * width of one
+ * wide texture, so everything the pass draws moves with it. */
+static bool
+gex_wgpu_viewport_window(const struct gex_wgpu_context *ctx,
+                         const struct pipe_viewport_state *viewport,
+                         struct gex_wgpu_window *window)
+{
+   *window = (struct gex_wgpu_window){
+      .rect = {(float)ctx->ms_tile_x, 0.0f, ctx->fb_width, ctx->fb_height, 0.0f, 1.0f},
+      .fold = {1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f},
+   };
+   if (!viewport)
+      return true;
+   const float sx = viewport->scale[0];
+   const float sy = viewport->scale[1];
+   const float sz = viewport->scale[2];
+   const float x = viewport->translate[0] - sx;
+   const float y = viewport->translate[1] - fabsf(sy);
+   const float width = 2.0f * sx;
+   const float height = 2.0f * fabsf(sy);
+   /* Gallium's depth transform is z * scale + translate, over the clip
+    * volume's z: [-1, 1], or [0, 1] when the rasterizer says clip_halfz
+    * (D3D, glClipControl's GL_ZERO_TO_ONE), whose range is then
+    * translate .. translate + scale. */
+   const bool halfz = ctx->rasterizer && ctx->rasterizer->clip_halfz;
+   float min_depth = halfz ? viewport->translate[2] : viewport->translate[2] - sz;
+   float max_depth = viewport->translate[2] + sz;
+   window->flipped = sy > 0.0f;
+   /* WebGPU takes a depth range inside [0, 1]. glDepthRange clamps to that
+    * already, so a viewport outside it never came from an application:
+    * Mesa's internal helpers set the conventional full-range transform
+    * -- u_blitter uses scale 1, translate 0 -- because the range only
+    * matters to a draw that writes depth, and theirs do not. Clamping is
+    * what every other driver's viewport setup does with it. */
+   if (min_depth < 0.0f || max_depth > 1.0f) {
+      static bool said;
+      if (!said) {
+         said = true;
+         log_dbg("clamping viewport depth %.3f..%.3f into "
+                 "[0, 1]\n", min_depth, max_depth);
+      }
+      min_depth = CLAMP(min_depth, 0.0f, 1.0f);
+      max_depth = CLAMP(max_depth, 0.0f, 1.0f);
+   }
+   window->rect[0] = x + (float)ctx->ms_tile_x;
+   window->rect[1] = y;
+   window->rect[2] = width;
+   window->rect[3] = height;
+   /* Ahead of the clipping fold, not inside it: a viewport with no area
+    * that happens to sit *within* the framebuffer never reached this and
+    * went to setViewport instead. Nothing can be drawn through a rectangle
+    * covering no pixels, which is exactly what GL means by it. */
+   if (width <= 0.0f || height <= 0.0f || ctx->fb_width == 0 || ctx->fb_height == 0)
+      return false;
+   /* GL allows a viewport that reaches outside the framebuffer and simply
+    * clips; WebGPU's setViewport requires the rectangle to be inside the
+    * attachment, and passing one that is not is a validation error, which
+    * poisons the device. The transform is affine, so it is folded into
+    * gl_Position instead and WebGPU is given the whole framebuffer --
+    * which is what a driver on a clipped-viewport API does. */
+   if (x < 0.0f || y < 0.0f || x + width > ctx->fb_width || y + height > ctx->fb_height) {
+      const float full_width = (float)ctx->fb_width;
+      const float full_height = (float)ctx->fb_height;
+      window->fold[0] = width / full_width;
+      window->fold[1] = height / full_height;
+      window->fold[2] = (2.0f * x + width) / full_width - 1.0f;
+      window->fold[3] = (2.0f * y + height) / full_height - 1.0f;
+      window->folded = true;
+      window->rect[0] = (float)ctx->ms_tile_x;
+      window->rect[1] = 0.0f;
+      window->rect[2] = full_width;
+      window->rect[3] = full_height;
+   }
+   /* An inverted depth range -- glDepthRange(n, f) with n > f -- which
+    * WebGPU's viewport cannot take: it requires minDepth <= maxDepth.
+    * This used to decline the draw, and that is a poor trade, because an
+    * inverted range is how reverse-Z is spelled and modern renderers use
+    * it as a matter of course.
+    *
+    * The range is sorted for the viewport and clip z negated in the vertex
+    * shader, which is exactly equivalent; see the depth half of
+    * gex_wgpu_lower_viewport_transform for why. */
+   if (min_depth > max_depth) {
+      const float sorted_min = max_depth;
+      max_depth = min_depth;
+      min_depth = sorted_min;
+      window->fold[4] = -1.0f;
+      window->folded = true;
+      if (GEX_GETENV_ONCE("GEX_WGPU_DEPTH_LOG"))
+         log_dbg("gex-depth: inverted range folded, viewport now "
+                 "%.3f..%.3f with clip z negated\n", min_depth, max_depth);
+   }
+   window->rect[4] = min_depth;
+   window->rect[5] = max_depth;
+   return true;
+}
+
+/* The rectangle a draw may touch: the scissor, or with the test disabled what
+ * the framebuffer covers. That is the tile, not the whole attachment: for a
+ * tiled multisampled array it is one layer's slice of a wider texture. False
+ * when nothing is left.
+ *
+ * There is no scissor_set check, and deliberately no refusal either.
+ *
+ * st's update_scissor pushes a rectangle only when the one it computes
+ * differs from its own cache, and that cache is zero-initialised -- so an
+ * all-zero (empty) scissor is indistinguishable from one never sent, and
+ * set_scissor_states is simply not called for it. "Enabled and never
+ * pushed" therefore means an *empty* box, not GL's default whole-window
+ * one: an application that enables the test without ever calling glScissor
+ * gets the window dimensions from Mesa, which differ from the zero cache
+ * and are pushed normally.
+ *
+ * ctx->scissor is zero-initialised to match, so an empty box skips the
+ * draw, which is the right answer. Refusing here failed the
+ * context, and treating it as no-scissoring drew the whole framebuffer --
+ * gl44-conditional-render-probe scissors to nothing to make an occlusion
+ * query count zero samples, and got 64. */
+static bool
+gex_wgpu_scissor_rect(const struct gex_wgpu_context *ctx,
+                      const struct pipe_scissor_state *scissor, uint32_t rect[4])
+{
+   rect[0] = ctx->ms_tile_x;
+   rect[1] = 0;
+   rect[2] = ctx->fb_width;
+   rect[3] = ctx->fb_height;
+   if (!ctx->rasterizer || !ctx->rasterizer->scissor)
+      return true;
+   const uint32_t minx = MIN2(scissor->minx, ctx->fb_width);
+   const uint32_t miny = MIN2(scissor->miny, ctx->fb_height);
+   const uint32_t maxx = MIN2(scissor->maxx, ctx->fb_width);
+   const uint32_t maxy = MIN2(scissor->maxy, ctx->fb_height);
+   if (maxx <= minx || maxy <= miny)
+      return false;
+   rect[0] += minx;
+   rect[1] = miny;
+   rect[2] = maxx - minx;
+   rect[3] = maxy - miny;
+   return true;
+}
+
+/* These two return whether the open pass needed the call. */
+static bool
+gex_wgpu_emit_viewport(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
+                       const float rect[6])
+{
+   if (memcmp(ctx->emitted.viewport, rect, sizeof(ctx->emitted.viewport)) == 0)
+      return false;
+   wgpuRenderPassEncoderSetViewport(pass, rect[0], rect[1], rect[2], rect[3],
+                                    rect[4], rect[5]);
+   memcpy(ctx->emitted.viewport, rect, sizeof(ctx->emitted.viewport));
+   return true;
+}
+
+static bool
+gex_wgpu_emit_scissor(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass,
+                      const uint32_t rect[4])
+{
+   if (ctx->emitted.scissor_set &&
+       memcmp(ctx->emitted.scissor, rect, sizeof(ctx->emitted.scissor)) == 0)
+      return false;
+   wgpuRenderPassEncoderSetScissorRect(pass, rect[0], rect[1], rect[2], rect[3]);
+   memcpy(ctx->emitted.scissor, rect, sizeof(ctx->emitted.scissor));
+   ctx->emitted.scissor_set = true;
+   return true;
+}
+
+/* What every draw uses, slot zero of the viewports and scissors. */
+struct gex_wgpu_viewport_saved {
+   struct pipe_viewport_state viewport;
+   struct pipe_scissor_state scissor;
+   bool viewport_set, scissor_set;
+};
+
+static struct gex_wgpu_viewport_saved
+gex_wgpu_save_viewport(const struct gex_wgpu_context *ctx)
+{
+   return (struct gex_wgpu_viewport_saved){ctx->viewport, ctx->scissor,
+                                           ctx->viewport_set, ctx->scissor_set};
+}
+
+static void
+gex_wgpu_restore_viewport(struct gex_wgpu_context *ctx,
+                          const struct gex_wgpu_viewport_saved *saved)
+{
+   ctx->viewport = saved->viewport;
+   ctx->scissor = saved->scissor;
+   ctx->viewport_set = saved->viewport_set;
+   ctx->scissor_set = saved->scissor_set;
+}
+
+/* Puts another slot there. GL applies the viewport's own scissor box to a
+ * routed primitive, so the scissor array is indexed the same way. */
+static void
+gex_wgpu_use_viewport(struct gex_wgpu_context *ctx, unsigned v)
+{
+   if (ctx->viewport_slots_set & (1u << v)) {
+      ctx->viewport = ctx->viewports[v];
+      ctx->viewport_set = true;
+   }
+   if (ctx->scissor_slots_set & (1u << v)) {
+      ctx->scissor = ctx->scissors[v];
+      ctx->scissor_set = true;
+   }
+}
+
 /* Sort the geometry shader's output triangles by the viewport each one asked
  * for, and draw them in runs.
  *
@@ -41160,10 +42146,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
 
    /* One draw per viewport that got any triangles, with that viewport
     * installed for the length of it. */
-   const struct pipe_viewport_state saved = ctx->viewport;
-   const bool saved_set = ctx->viewport_set;
-   const struct pipe_scissor_state saved_scissor = ctx->scissor;
-   const bool saved_scissor_set = ctx->scissor_set;
+   const struct gex_wgpu_viewport_saved saved = gex_wgpu_save_viewport(ctx);
    unsigned saved_colors[GEX_WGPU_MAX_COLOR_TARGETS];
    for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
       saved_colors[i] = ctx->color_layers[i];
@@ -41178,21 +42161,12 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
       while (end < key_count && keys[end].viewport == v &&
              keys[end].layer == layer)
          ++end;
-      if (ctx->viewport_slots_set & (1u << v)) {
-         ctx->viewport = ctx->viewports[v];
-         ctx->viewport_set = true;
-      }
+      gex_wgpu_use_viewport(ctx, v);
       if (route_layers) {
          for (unsigned i = 0; i < ctx->color_count; ++i)
             ctx->color_layers[i] = saved_colors[i] + layer;
          ctx->depth_layer = saved_depth_layer + layer;
          gex_wgpu_update_ms_tile_x(ctx);
-      }
-      /* The scissor array is indexed the same way, and GL applies the
-       * viewport's own scissor box to a routed primitive. */
-      if (ctx->scissor_slots_set & (1u << v)) {
-         ctx->scissor = ctx->scissors[v];
-         ctx->scissor_set = true;
       }
       if (getenv("GEX_WGPU_VPROUTE_LOG"))
          log_dbg("gex-vp: v=%u tris=%u vp_set=%d sc_set=%d "
@@ -41206,10 +42180,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
       piece.count = (end - run) * 3;
       gex_wgpu_draw_vbo(&ctx->base, raster, drawid_offset, NULL, &piece, 1);
       ++passes;
-      ctx->viewport = saved;
-      ctx->viewport_set = saved_set;
-      ctx->scissor = saved_scissor;
-      ctx->scissor_set = saved_scissor_set;
+      gex_wgpu_restore_viewport(ctx, &saved);
       if (route_layers) {
          for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
             ctx->color_layers[i] = saved_colors[i];
@@ -42800,6 +43771,73 @@ gex_wgpu_gs_read_index(const void *raw, unsigned index_size, unsigned at,
    return (uint32_t)((int64_t)vertex + index_bias);
 }
 
+/* Where a geometry draw's slot table comes from: the vertex index of every
+ * vertex of every input primitive, which the vertex pass reads. */
+enum gex_wgpu_gs_table {
+   GEX_WGPU_GS_TABLE_NONE,   /* not needed: the draw's own vertices in order */
+   GEX_WGPU_GS_TABLE_BUILT,  /* the CPU reads the indices and assembles them */
+   GEX_WGPU_GS_TABLE_COPIED, /* the GPU copies the indices as they are */
+};
+
+/* Slot tables of either kind, for the smoke test: nothing else shows which. */
+uint64_t gex_wgpu_gs_tables_built, gex_wgpu_gs_tables_copied;
+
+/* An indexed list of the shader's own kind, with 32-bit indices and no bias,
+ * has the table's words in its index buffer already. `resolved` is false for
+ * a draw that has not been through the multi-draw, indirect and restart
+ * splits, which may still replace its indices. */
+static enum gex_wgpu_gs_table
+gex_wgpu_gs_table_source(const struct gex_wgpu_context *ctx,
+                         const struct gex_wgpu_gs *gs,
+                         const struct pipe_draw_info *info,
+                         const struct pipe_draw_start_count_bias *draw,
+                         bool resolved)
+{
+   const bool list = info->mode == gs->input_list_prim;
+   if (!info->index_size && list)
+      return GEX_WGPU_GS_TABLE_NONE;
+   if (!resolved || !list || info->index_size != sizeof(uint32_t) ||
+       info->has_user_indices || draw->index_bias ||
+       gex_wgpu_draws_through_scratch(ctx))
+      return GEX_WGPU_GS_TABLE_BUILT;
+   /* This prints the words, so it needs them here. */
+   return getenv("GEX_WGPU_GS_ASSEMBLY") ? GEX_WGPU_GS_TABLE_BUILT
+                                         : GEX_WGPU_GS_TABLE_COPIED;
+}
+
+/* One slice's table, copied on the GPU. Reading the indices on the CPU waits
+ * for whatever wrote them, and EEVEE's meshes get theirs from a compute
+ * shader. NULL if the copy could not be recorded: the table is then built. */
+static struct pipe_resource *
+gex_wgpu_gs_copy_slot_table(struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_gs *gs,
+                            const struct pipe_draw_info *info,
+                            const struct pipe_draw_start_count_bias *draw,
+                            unsigned prim_start, unsigned assembled)
+{
+   struct pipe_resource *indices = info->index.resource;
+   const uint64_t first =
+      (uint64_t)draw->start + (uint64_t)prim_start * gs->verts_per_input_prim;
+   const uint64_t offset = first * sizeof(uint32_t);
+   const uint64_t size = (uint64_t)assembled * sizeof(uint32_t);
+   if (offset + size > indices->width0 || offset + size > INT32_MAX)
+      return NULL;
+   struct pipe_resource *slot_table = gex_wgpu_words_buffer(ctx, assembled);
+   if (!slot_table)
+      return NULL;
+   /* Only the dispatch reads the table, so the copy needs no CPU shadow. */
+   gex_wgpu_set_gpu_written(gex_resource(slot_table));
+   gex_wgpu_submit_other_writers(ctx, indices);
+   struct pipe_box box;
+   u_box_1d((int)offset, (int)size, &box);
+   if (!gex_wgpu_copy_buffer_in_batch(ctx, slot_table, 0, indices, &box)) {
+      pipe_resource_reference(&slot_table, NULL);
+      return NULL;
+   }
+   ++gex_wgpu_gs_tables_copied;
+   return slot_table;
+}
+
 static struct pipe_resource *
 gex_wgpu_gs_build_slot_table(struct gex_wgpu_context *ctx,
                              const struct gex_wgpu_gs *gs,
@@ -42876,8 +43914,11 @@ gex_wgpu_gs_build_slot_table(struct gex_wgpu_context *ctx,
    struct pipe_resource *slot_table =
       gex_wgpu_params_buffer(ctx, table, assembled);
    FREE(table);
-   if (!slot_table)
+   if (!slot_table) {
       *out_why = "the slot table could not be uploaded";
+      return NULL;
+   }
+   ++gex_wgpu_gs_tables_built;
    return slot_table;
 }
 
@@ -42967,6 +44008,334 @@ gex_wgpu_gs_write_point_sentinel(struct gex_wgpu_context *ctx,
    wgpuQueueWriteBuffer(screen->queue, verts->buffer, 0, sentinel, gs_stride);
 }
 
+/* How the triangles of a geometry shader that writes gl_ViewportIndex reach
+ * their viewports: the vertex shader picks them out of the list, once per
+ * viewport, or the CPU reads the list back and sorts it, for one of these
+ * reasons. */
+enum gex_wgpu_route_choice {
+   GEX_WGPU_ROUTE_PULLED,
+   GEX_WGPU_ROUTE_UNRESOLVED,        /* not through the multi-draw, indirect and restart splits */
+   GEX_WGPU_ROUTE_FACING_SPLIT,      /* one of two passes with a polygon mode each */
+   GEX_WGPU_ROUTE_CULL_DISTANCE,     /* the CPU culls the list */
+   GEX_WGPU_ROUTE_LAYERS,            /* the sort takes the layer along */
+   GEX_WGPU_ROUTE_DISCARD,
+   GEX_WGPU_ROUTE_UNFILLED,          /* the CPU makes lines or points of the list */
+   GEX_WGPU_ROUTE_CULLED,            /* both faces */
+   GEX_WGPU_ROUTE_STENCIL_FACES,     /* drawn once for each face */
+   GEX_WGPU_ROUTE_NO_FRAGMENT_SHADER,
+   GEX_WGPU_ROUTE_PRIMITIVE_ID,      /* counted in the order of the list */
+   GEX_WGPU_ROUTE_EARLY_TESTS,       /* a copy of the depth before each draw */
+   GEX_WGPU_ROUTE_LOGIC_OP,          /* a copy of the target before each draw */
+   GEX_WGPU_ROUTE_FETCH,             /* the same */
+   GEX_WGPU_ROUTE_SAMPLED_TARGET,    /* the same */
+   GEX_WGPU_ROUTE_SCRATCH,           /* see gex_wgpu_draws_through_scratch */
+   GEX_WGPU_ROUTE_OCCLUSION,         /* a query takes a render pass per draw */
+   GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE,  /* the vertex shader folds in one viewport */
+   GEX_WGPU_ROUTE_DEPTH_REVERSED,    /* the same */
+   GEX_WGPU_ROUTE_MIXED_FLIPS,       /* the same */
+   GEX_WGPU_ROUTE_LENGTH,            /* the list has too many entries */
+   GEX_WGPU_ROUTE_LIMITS,            /* the device takes too few */
+   GEX_WGPU_ROUTE_OBJECTS,           /* a buffer or shader could not be made */
+   GEX_WGPU_ROUTE_MARK,              /* the dispatch was refused; counts slices */
+};
+
+/* How often each happened, for the smoke test and the draw census. */
+struct gex_wgpu_route_count {
+   const char *name;
+   uint64_t draws;
+} gex_wgpu_routes[] = {
+   [GEX_WGPU_ROUTE_PULLED] = {"pulled", 0},
+   [GEX_WGPU_ROUTE_UNRESOLVED] = {"unresolved", 0},
+   [GEX_WGPU_ROUTE_FACING_SPLIT] = {"facing split", 0},
+   [GEX_WGPU_ROUTE_CULL_DISTANCE] = {"cull distance", 0},
+   [GEX_WGPU_ROUTE_LAYERS] = {"layers", 0},
+   [GEX_WGPU_ROUTE_DISCARD] = {"discard", 0},
+   [GEX_WGPU_ROUTE_UNFILLED] = {"unfilled", 0},
+   [GEX_WGPU_ROUTE_CULLED] = {"culled", 0},
+   [GEX_WGPU_ROUTE_STENCIL_FACES] = {"stencil faces", 0},
+   [GEX_WGPU_ROUTE_NO_FRAGMENT_SHADER] = {"no fragment shader", 0},
+   [GEX_WGPU_ROUTE_PRIMITIVE_ID] = {"primitive id", 0},
+   [GEX_WGPU_ROUTE_EARLY_TESTS] = {"early tests", 0},
+   [GEX_WGPU_ROUTE_LOGIC_OP] = {"logic op", 0},
+   [GEX_WGPU_ROUTE_FETCH] = {"fetch", 0},
+   [GEX_WGPU_ROUTE_SAMPLED_TARGET] = {"sampled target", 0},
+   [GEX_WGPU_ROUTE_SCRATCH] = {"scratch", 0},
+   [GEX_WGPU_ROUTE_OCCLUSION] = {"occlusion", 0},
+   [GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE] = {"viewport outside", 0},
+   [GEX_WGPU_ROUTE_DEPTH_REVERSED] = {"depth reversed", 0},
+   [GEX_WGPU_ROUTE_MIXED_FLIPS] = {"mixed flips", 0},
+   [GEX_WGPU_ROUTE_LENGTH] = {"length", 0},
+   [GEX_WGPU_ROUTE_LIMITS] = {"limits", 0},
+   [GEX_WGPU_ROUTE_OBJECTS] = {"objects", 0},
+   [GEX_WGPU_ROUTE_MARK] = {"mark", 0},
+   {NULL, 0},
+};
+
+/* A draw that is recorded once per viewport. */
+struct gex_wgpu_route {
+   /* The viewports that show anything. */
+   struct gex_wgpu_route_slot {
+      unsigned viewport;
+      float window[6];
+      uint32_t scissor[4];
+   } slots[GEX_WGPU_MAX_VIEWPORTS];
+   unsigned count;
+   struct gex_wgpu_shader *vs;
+   /* This slice's list. The buffer may be longer. */
+   uint64_t list_bytes;
+};
+
+/* The parts of the list as in gex_wgpu_pull_vertex. */
+static struct gex_wgpu_dispatch_module *
+gex_wgpu_gs_mark_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
+{
+   if (gs->mark_module)
+      return gs->mark_module;
+   char code[2048];
+   const unsigned entries = gs->max_output_prims * gs->indices_per_prim;
+   snprintf(code, sizeof(code),
+      "@group(0) @binding(0) var<storage, read> list: array<u32>;\n"
+      "@group(0) @binding(1) var<storage, read_write> args: array<atomic<u32>>;\n"
+      "var<workgroup> used: atomic<u32>;\n"
+      "@compute @workgroup_size(%u)\n"
+      "fn main(@builtin(workgroup_id) group: vec3u, @builtin(num_workgroups) groups: vec3u, @builtin(local_invocation_index) local: u32) {\n"
+      "  let runs = arrayLength(&list) / %uu;\n"
+      "  let entries = runs * %uu;\n"
+      "  let at = 3u * (%uu * (group.x + group.y * groups.x) + local);\n"
+      "  if (at < entries && list[at] < runs * %uu && (list[at] != list[at + 1u] || list[at] != list[at + 2u])) {\n"
+      "    atomicOr(&used, 1u << min(list[runs * %uu + list[at] * %uu], %uu));\n"
+      "  }\n"
+      "  workgroupBarrier();\n"
+      "  if (local < %uu && ((atomicLoad(&used) >> local) & 1u) != 0u) {\n"
+      "    atomicStore(&args[4u * local], entries);\n"
+      "    atomicStore(&args[4u * local + 1u], 1u);\n"
+      "    atomicStore(&args[4u * local + 2u], local << %uu);\n"
+      "  }\n"
+      "}\n",
+      GEX_WGPU_ROUTE_GROUP, (unsigned)gex_wgpu_gs_index_words(gs, 1), entries,
+      GEX_WGPU_ROUTE_GROUP, gs->max_vertices, entries * gs->streams,
+      gex_wgpu_gs_route_words(gs), GEX_WGPU_MAX_VIEWPORTS - 1,
+      GEX_WGPU_MAX_VIEWPORTS, GEX_WGPU_ROUTE_SHIFT);
+   WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+   wgsl.code = (WGPUStringView){code, WGPU_STRLEN};
+   WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   desc.nextInChain = &wgsl.chain;
+   desc.label = (WGPUStringView){"gs mark", WGPU_STRLEN};
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   gs->mark_module = gex_wgpu_dispatch_module_create(
+      screen, wgpuDeviceCreateShaderModule(screen->device, &desc));
+   return gs->mark_module;
+}
+
+static bool
+gex_wgpu_is_target(const struct gex_wgpu_context *ctx, const struct pipe_resource *resource)
+{
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (resource && ctx->colors[i] == resource)
+         return true;
+   return resource && ctx->depth == resource;
+}
+
+static bool
+gex_wgpu_samples_a_target(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   for (unsigned i = 0; i < fs->texture_count; ++i) {
+      const struct pipe_sampler_view *view = ctx->sampler_views[fs->texture_slots[i]];
+      if (view && gex_wgpu_is_target(ctx, view->texture))
+         return true;
+   }
+   for (unsigned i = 0; i < fs->image_count; ++i)
+      if (gex_wgpu_is_target(ctx, ctx->shader_images[MESA_SHADER_FRAGMENT][fs->image_slots[i]].resource))
+         return true;
+   for (unsigned i = 0; i < fs->packed_image_count; ++i)
+      if (gex_wgpu_is_target(ctx, ctx->shader_images[MESA_SHADER_FRAGMENT][fs->packed_image_slots[i]].resource))
+         return true;
+   return false;
+}
+
+/* The state of all viewports, as a draw through each would take it. */
+static enum gex_wgpu_route_choice
+gex_wgpu_route_viewports(const struct gex_wgpu_context *ctx, struct gex_wgpu_route *route)
+{
+   bool flipped = false;
+   route->count = 0;
+   for (unsigned v = 0; v < GEX_WGPU_MAX_VIEWPORTS; ++v) {
+      const struct pipe_viewport_state *viewport = ctx->viewport_set ? &ctx->viewport : NULL;
+      if (ctx->viewport_slots_set & (1u << v))
+         viewport = &ctx->viewports[v];
+      const struct pipe_scissor_state *scissor =
+         (ctx->scissor_slots_set & (1u << v)) ? &ctx->scissors[v] : &ctx->scissor;
+      struct gex_wgpu_route_slot *slot = &route->slots[route->count];
+      struct gex_wgpu_window window;
+      if (!gex_wgpu_viewport_window(ctx, viewport, &window) ||
+          !gex_wgpu_scissor_rect(ctx, scissor, slot->scissor))
+         continue;
+      if (window.fold[4] < 0.0f)
+         return GEX_WGPU_ROUTE_DEPTH_REVERSED;
+      if (window.folded)
+         return GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE;
+      for (unsigned i = 0; i < ARRAY_SIZE(window.rect); ++i)
+         if (!isfinite(window.rect[i]))
+            return GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE;
+      if (route->count && window.flipped != flipped)
+         return GEX_WGPU_ROUTE_MIXED_FLIPS;
+      flipped = window.flipped;
+      slot->viewport = v;
+      memcpy(slot->window, window.rect, sizeof(slot->window));
+      ++route->count;
+   }
+   return GEX_WGPU_ROUTE_PULLED;
+}
+
+/* For a whole draw, before its geometry passes. `runs` is how often the
+ * geometry shader runs in the longest slice. */
+static enum gex_wgpu_route_choice
+gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
+                         bool resolved, uint64_t runs, struct gex_wgpu_route *route)
+{
+   const struct gex_wgpu_rasterizer *raster = ctx->rasterizer;
+   if (!resolved)
+      return GEX_WGPU_ROUTE_UNRESOLVED;
+   if (ctx->facing_split)
+      return GEX_WGPU_ROUTE_FACING_SPLIT;
+   if (gs->passthrough->cull_distances)
+      return GEX_WGPU_ROUTE_CULL_DISTANCE;
+   if (gs->layer_slot >= 0 && ctx->fb_layer_count > 1)
+      return GEX_WGPU_ROUTE_LAYERS;
+   if (raster && raster->discard)
+      return GEX_WGPU_ROUTE_DISCARD;
+   if (raster && (raster->fill_front != PIPE_POLYGON_MODE_FILL ||
+                  raster->fill_back != PIPE_POLYGON_MODE_FILL))
+      return GEX_WGPU_ROUTE_UNFILLED;
+   if (raster && raster->cull_face == PIPE_FACE_FRONT_AND_BACK)
+      return GEX_WGPU_ROUTE_CULLED;
+   if (gex_wgpu_stencil_faces_differ(ctx))
+      return GEX_WGPU_ROUTE_STENCIL_FACES;
+   if (!ctx->fs)
+      return GEX_WGPU_ROUTE_NO_FRAGMENT_SHADER;
+   if (ctx->fs->reads_primitive_id)
+      return GEX_WGPU_ROUTE_PRIMITIVE_ID;
+   struct gex_wgpu_early_test_key early;
+   gex_wgpu_early_test_key_build(ctx, true, 0.0f, 1.0f, &early);
+   if (early.active)
+      return GEX_WGPU_ROUTE_EARLY_TESTS;
+   if (ctx->blend && ctx->blend->logicop_enable &&
+       ctx->blend->logicop_func != PIPE_LOGICOP_COPY &&
+       ctx->blend->logicop_func != PIPE_LOGICOP_NOOP)
+      return GEX_WGPU_ROUTE_LOGIC_OP;
+   if (ctx->fs->fb_fetch)
+      return GEX_WGPU_ROUTE_FETCH;
+   if (gex_wgpu_samples_a_target(ctx))
+      return GEX_WGPU_ROUTE_SAMPLED_TARGET;
+   if (gex_wgpu_draws_through_scratch(ctx))
+      return GEX_WGPU_ROUTE_SCRATCH;
+   if (ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0])
+      return GEX_WGPU_ROUTE_OCCLUSION;
+   const enum gex_wgpu_route_choice viewports = gex_wgpu_route_viewports(ctx, route);
+   if (viewports != GEX_WGPU_ROUTE_PULLED)
+      return viewports;
+   if (runs * gs->max_output_prims * gs->indices_per_prim > BITFIELD_BIT(GEX_WGPU_ROUTE_SHIFT))
+      return GEX_WGPU_ROUTE_LENGTH;
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   /* The records and the list. Zero is a limit nobody reported. */
+   if ((screen->max_storage_buffers_vertex && screen->max_storage_buffers_vertex < 2) ||
+       screen->base.compute_caps.max_threads_per_block < GEX_WGPU_ROUTE_GROUP ||
+       screen->base.compute_caps.max_block_size[0] < GEX_WGPU_ROUTE_GROUP)
+      return GEX_WGPU_ROUTE_LIMITS;
+   /* The replay is a plain draw of triangles, so it turns them where any
+    * other would. */
+   const bool turned = !ctx->provoking_rewritten &&
+                       gex_wgpu_turns_to_provoking(ctx, MESA_PRIM_TRIANGLES);
+   if (!gs->pull[turned])
+      gs->pull[turned] = gex_wgpu_gs_passthrough_create(&ctx->base, gs, gs, turned ? 2 : 0);
+   route->vs = gs->pull[turned];
+   if (!route->vs || !gex_wgpu_gs_mark_module(ctx, gs) ||
+       !gex_wgpu_ensure_buffer(ctx, &ctx->gs_draw_args,
+                               GEX_WGPU_MAX_VIEWPORTS * GEX_WGPU_DRAW_ARG_BYTES,
+                               PIPE_BIND_SHADER_BUFFER | PIPE_BIND_COMMAND_ARGS_BUFFER))
+      return GEX_WGPU_ROUTE_OBJECTS;
+   return GEX_WGPU_ROUTE_PULLED;
+}
+
+/* Finds the viewports in use and writes each one's draw arguments. An unused
+ * one keeps zeros, which draw nothing. */
+static bool
+gex_wgpu_gs_mark_viewports(struct gex_wgpu_context *ctx, const struct gex_wgpu_gs *gs,
+                           const struct gex_wgpu_route *route, unsigned index_count)
+{
+   struct gex_wgpu_bindings group0 = {0}, group1 = {0};
+   gex_wgpu_bind_storage_access(&group0, 0, ctx->gs_indices, true);
+   group0.size[0] = route->list_bytes;
+   gex_wgpu_bind_storage(&group0, 1, ctx->gs_draw_args);
+   if (gex_wgpu_dispatch(ctx, "gs mark", gs->mark_module, &group0, &group1, ctx->gs_draw_args,
+                         gex_wgpu_workgroups_1d(index_count / 3, GEX_WGPU_ROUTE_GROUP)))
+      return true;
+   /* Nothing is lost: the list is as it was, and the CPU sorts it. */
+   ctx->dispatch_declined = false;
+   ++gex_wgpu_routes[GEX_WGPU_ROUTE_MARK].draws;
+   return false;
+}
+
+/* Draws the unsorted list once per viewport. gex_wgpu_draw_vbo prepares one
+ * draw, with the state of the first viewport, and records all of them; see
+ * gex_wgpu_emit_route. Returns false having drawn nothing. */
+static bool
+gex_wgpu_gs_draw_per_viewport(struct gex_wgpu_context *ctx, const struct gex_wgpu_gs *gs,
+                              struct gex_wgpu_route *route, unsigned index_count,
+                              unsigned runs, const struct pipe_draw_info *indexed,
+                              unsigned drawid_offset)
+{
+   if (!route->count)
+      return true;
+   route->list_bytes = gex_wgpu_gs_index_words(gs, runs) * sizeof(uint32_t);
+   if (!gex_wgpu_gs_mark_viewports(ctx, gs, route, index_count))
+      return false;
+
+   struct pipe_draw_info raster = *indexed;
+   raster.index_size = 0;
+   raster.index.resource = NULL;
+   struct pipe_draw_start_count_bias draw;
+   memset(&draw, 0, sizeof(draw));
+   draw.count = index_count;
+
+   const struct gex_wgpu_viewport_saved saved = gex_wgpu_save_viewport(ctx);
+   struct gex_wgpu_shader *saved_vs = ctx->vs;
+   const bool saved_rewritten = ctx->provoking_rewritten;
+   gex_wgpu_use_viewport(ctx, route->slots[0].viewport);
+   ctx->vs = route->vs;
+   ctx->provoking_rewritten = true;
+   ctx->route = route;
+   gex_wgpu_draw_vbo(&ctx->base, &raster, drawid_offset, NULL, &draw, 1);
+   ctx->route = NULL;
+   ctx->provoking_rewritten = saved_rewritten;
+   ctx->vs = saved_vs;
+   gex_wgpu_restore_viewport(ctx, &saved);
+   return true;
+}
+
+/* Inside the pass, with everything bound that the draws share. The caller
+ * counts one draw and times all of this as the draw call: a clock read around
+ * each change of the viewport would cost as much as the change. */
+static void
+gex_wgpu_emit_route(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass)
+{
+   const struct gex_wgpu_route *route = ctx->route;
+   const WGPUBuffer args = gex_resource(ctx->gs_draw_args)->buffer;
+   unsigned changes = 0;
+   for (unsigned i = 0; i < route->count; ++i) {
+      const struct gex_wgpu_route_slot *slot = &route->slots[i];
+      changes += gex_wgpu_emit_viewport(ctx, pass, slot->window);
+      changes += gex_wgpu_emit_scissor(ctx, pass, slot->scissor);
+      wgpuRenderPassEncoderDrawIndirect(pass, args, slot->viewport * GEX_WGPU_DRAW_ARG_BYTES);
+   }
+   gex_wgpu_draws_issued += route->count - 1;
+   if (!gex_wgpu_timing_enabled())
+      return;
+   gex_wgpu_set_calls[GEX_SET_DYNAMIC] += changes;
+   gex_wgpu_set_calls[GEX_SET_DRAW] += route->count - 1;
+}
+
 static bool
 gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        struct gex_wgpu_varying_variant *variant,
@@ -42976,7 +44345,8 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        unsigned prim_start, unsigned chunk_prims,
                        unsigned instance_start, unsigned instances,
                        unsigned vs_stride,
-                       unsigned gs_stride, bool needs_table)
+                       unsigned gs_stride, enum gex_wgpu_gs_table table,
+                       struct gex_wgpu_route *route)
 {
    struct pipe_resource *slot_table = NULL;
 #define GEX_GS_SLICE_DECLINE(why)                                             \
@@ -43011,7 +44381,10 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       index_count = (unsigned)index_count_64;
    }
 
-   if (needs_table) {
+   if (table == GEX_WGPU_GS_TABLE_COPIED)
+      slot_table = gex_wgpu_gs_copy_slot_table(ctx, gs, info, draw, prim_start,
+                                               assembled);
+   if (table != GEX_WGPU_GS_TABLE_NONE && !slot_table) {
       const char *why = "the slot table could not be built";
       slot_table = gex_wgpu_gs_build_slot_table(ctx, gs, info, draw, prim_start,
                                                 chunk_prims, &why);
@@ -43027,7 +44400,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    u_upload_unmap(ctx->base.stream_uploader);
    uint32_t params[GEX_WGPU_PARAM_WORDS] = {0};
    params[GEX_WGPU_PARAM_FIRST_VERTEX] =
-      needs_table ? 0u : draw->start + prim_start * gs->verts_per_input_prim;
+      slot_table ? 0u : draw->start + prim_start * gs->verts_per_input_prim;
    params[GEX_WGPU_PARAM_COUNT] = captured;
    params[GEX_WGPU_PARAM_INSTANCE_OFFSET] = instance_start;
    params[GEX_WGPU_PARAM_VERTS_PER_INSTANCE] = instances > 1 ? assembled : 0;
@@ -43220,8 +44593,9 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    if (getenv("GEX_WGPU_GS_LOG") && atoi(getenv("GEX_WGPU_GS_LOG")) > 1 &&
        ctx->gs_vertices && ctx->gs_indices && index_count)
       gex_wgpu_gs_dump_capture(ctx, gs, index_count, active_vertex_bytes);
-   bool routed = false;
-   if (gs->viewport_slot >= 0 && raster.mode == MESA_PRIM_TRIANGLES &&
+   bool routed = route && gex_wgpu_gs_draw_per_viewport(ctx, gs, route, index_count,
+                                                        runs, &raster, drawid_offset);
+   if (!routed && gs->viewport_slot >= 0 && raster.mode == MESA_PRIM_TRIANGLES &&
        index_count % 3 == 0)
       routed = gex_wgpu_gs_route_viewports(ctx, gs, index_count,
                                            runs,
@@ -43248,7 +44622,7 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
 static bool
 gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
                  const struct pipe_draw_info *info, unsigned drawid_offset,
-                 const struct pipe_draw_start_count_bias *draw)
+                 const struct pipe_draw_start_count_bias *draw, bool resolved)
 {
    struct gex_wgpu_gs *gs = ctx->gs;
    const enum mesa_prim wanted_mode = gs->input_list_prim;
@@ -43272,8 +44646,8 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       u_decomposed_prims_for_vertices(info->mode, (int)draw->count);
    if (!prims_per_instance)
       return true;   /* fewer vertices than one primitive needs */
-   const bool needs_table =
-      info->index_size || info->mode != gs->input_list_prim;
+   const enum gex_wgpu_gs_table table =
+      gex_wgpu_gs_table_source(ctx, gs, info, draw, resolved);
    const unsigned vs_stride =
       MAX2(gex_wgpu_varying_stride(&gs->inputs), 16u);
    const unsigned gs_stride =
@@ -43281,7 +44655,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
 
    struct gex_wgpu_capture_layout layout;
    memset(&layout, 0, sizeof(layout));
-   layout.index_table = needs_table ? 1 : 0;
+   layout.index_table = table != GEX_WGPU_GS_TABLE_NONE;
    if (ctx->vertex_elements) {
       layout.count = ctx->vertex_elements->count;
       for (unsigned i = 0; i < layout.count; ++i) {
@@ -43305,9 +44679,18 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
 
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const unsigned max_chunk = gex_wgpu_gs_chunk_prims(
-      screen, gs, vs_stride, gs_stride, needs_table);
+      screen, gs, vs_stride, gs_stride, table != GEX_WGPU_GS_TABLE_NONE);
    if (!max_chunk)
       GEX_GS_DECLINE("single geometry primitive exceeds buffer limits");
+   struct gex_wgpu_route route;
+   bool pulled = false;
+   if (gs->viewport_slot >= 0 && gs->indices_per_prim == 3 && gs->outputs.count) {
+      const uint64_t prims = (uint64_t)prims_per_instance * instances;
+      const enum gex_wgpu_route_choice choice = gex_wgpu_gs_choose_route(
+         ctx, gs, resolved, MIN2(prims, max_chunk) * gs->invocations, &route);
+      ++gex_wgpu_routes[choice].draws;
+      pulled = choice == GEX_WGPU_ROUTE_PULLED;
+   }
    /* Batch whole instances when they fit. If a single instance is too
     * large, finish its primitive ranges before starting the next one. */
    const unsigned batch = MAX2(1u, max_chunk / prims_per_instance);
@@ -43317,7 +44700,7 @@ gex_wgpu_gs_draw(struct gex_wgpu_context *ctx,
       const unsigned chunk = MIN2(max_chunk, prims_per_instance - prim_start);
       if (!gex_wgpu_gs_draw_slice(ctx, gs, variant, info, drawid_offset, draw,
                                   prim_start, chunk, first, count, vs_stride,
-                                  gs_stride, needs_table)) {
+                                  gs_stride, table, pulled ? &route : NULL)) {
          if (ctx->gs_primitive_base_active)
             ctx->gs_primitive_base += prim_start;
          return false;
@@ -44506,7 +45889,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
             sampler->state.wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
             sampler->state.wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
             sampler->state.wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
-            sampler->state.lod_bias != 0.0f;
+            sampler->state.lod_bias != 0.0f ||
+            sampler->mip_centre != 0.0f;
    }
    if (!lower_textures)
       sampler_mask = 0;
@@ -45812,7 +47196,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             const double f = gex_wgpu_presents > was_presents
                                 ? (double)(gex_wgpu_presents - was_presents) : 1.0;
 #define GEX_PER(field) ((m->field - was.field) / f)
-            static uint64_t was_ver[2], was_rb[2], was_co[3];
+            static uint64_t was_ver[2], was_rb[2], was_co[3], was_staged;
             static unsigned long was_rn[5], was_not[GEX_WGPU_NORENAME_COUNT];
 #define GEX_NOT(why) ((gex_wgpu_norename[why] - was_not[why]) / f)
             log_dbg("per frame (%.0f frames) -- made: render pipelines %.1f, "
@@ -45847,7 +47231,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
                     (gex_wgpu_renamed_carried - was_rn[1]) / f,
                     (gex_wgpu_renamed_bytes - was_rb[0]) / f / 1024,
                     (gex_wgpu_renamed_upload_bytes - was_rb[1]) / f / 1024,
-                    (gex_wgpu_staged_in_batch - was_rn[2]) / f,
+                    (gex_wgpu_staged_in_batch - was_staged) / f,
                     GEX_NOT(GEX_WGPU_NORENAME_BIND), GEX_NOT(GEX_WGPU_NORENAME_GPU),
                     GEX_NOT(GEX_WGPU_NORENAME_BIG), GEX_NOT(GEX_WGPU_NORENAME_STAGED),
                     GEX_NOT(GEX_WGPU_NORENAME_UNALIGNED),
@@ -46011,7 +47395,7 @@ gex_wgpu_report_timing_emit(const struct gex_wgpu_screen *sc)
             }
             was_rn[0] = gex_wgpu_renamed;
             was_rn[1] = gex_wgpu_renamed_carried;
-            was_rn[2] = gex_wgpu_staged_in_batch;
+            was_staged = gex_wgpu_staged_in_batch;
             was_rn[3] = gex_wgpu_range_direct;
             was_rn[4] = gex_wgpu_range_overlap;
             memcpy(was_not, gex_wgpu_norename, sizeof(was_not));
@@ -47113,6 +48497,15 @@ gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
    *norm16 = (struct gex_wgpu_norm16){0};
 }
 
+/* The same where no encoder has seen them. */
+static void
+gex_wgpu_norm16_discard(struct gex_wgpu_norm16 *norm16)
+{
+   gex_wgpu_discard_buffer(norm16->staging);
+   gex_wgpu_discard_buffer(norm16->params);
+   *norm16 = (struct gex_wgpu_norm16){0};
+}
+
 /* What converts `rows` rows of `width` texels of `format`, against a staging
  * buffer whose rows are `wide_row_bytes` apart. */
 static bool
@@ -47132,28 +48525,43 @@ gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
       (norm16->stage_wide ? wide_row_bytes : norm16->narrow_row_bytes);
    staging.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
                    WGPUBufferUsage_Storage;
-   norm16->staging = gex_wgpu_create_buffer(screen, &staging);
+   norm16->staging = norm16->checked
+      ? gex_wgpu_create_checked_buffer(screen, &staging)
+      : gex_wgpu_create_buffer(screen, &staging);
    const uint32_t values[8] = {norm16->width, rows, wide_row_bytes / 4,
                                norm16->narrow_row_bytes / 4, norm16->mode, 0, 0, 0};
    WGPUBufferDescriptor params = WGPU_BUFFER_DESCRIPTOR_INIT;
    params.size = sizeof(values);
    params.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-   norm16->params = wgpuDeviceCreateBuffer(screen->device, &params);
-   if (!norm16->staging || !norm16->params) {
-      gex_wgpu_norm16_release(screen, norm16);
+   if (norm16->staging)
+      norm16->params = norm16->checked
+         ? gex_wgpu_create_checked_buffer(screen, &params)
+         : wgpuDeviceCreateBuffer(screen->device, &params);
+   if (!norm16->params) {
+      gex_wgpu_norm16_discard(norm16);
       return false;
    }
    wgpuQueueWriteBuffer(screen->queue, norm16->params, 0, values, sizeof(values));
    return true;
 }
 
-/* Record the conversion onto `encoder`, outside any pass: pack (the stored
- * texels in `wide` to GL's bytes) or unpack (GL's bytes to `wide`). */
+/* Whether the next conversion gets no pass. Only wink_smoke defines it, and in
+ * any other program the linker makes its address null. */
+extern bool wink_test_refuse_conversion(void) __attribute__((weak));
+
+static WGPUComputePassEncoder
+gex_wgpu_begin_norm16_pass(WGPUCommandEncoder encoder)
+{
+   if (wink_test_refuse_conversion && wink_test_refuse_conversion())
+      return NULL;
+   WGPUComputePassDescriptor desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   return wgpuCommandEncoderBeginComputePass(encoder, &desc);
+}
+
+/* The workgroups of a conversion, or false where this device cannot do it. */
 static bool
-gex_wgpu_norm16_convert_range(struct gex_wgpu_screen *screen,
-                              const struct gex_wgpu_norm16 *norm16,
-                              WGPUBuffer data, uint64_t offset, uint64_t size,
-                              WGPUCommandEncoder encoder, bool pack)
+gex_wgpu_norm16_grid(struct gex_wgpu_screen *screen,
+                     const struct gex_wgpu_norm16 *norm16, uint32_t grid[3])
 {
    if (!gex_wgpu_norm16_pipelines(screen)) {
       static bool said;
@@ -47165,11 +48573,23 @@ gex_wgpu_norm16_convert_range(struct gex_wgpu_screen *screen,
       return false;
    }
    const uint32_t max_dim = gex_wgpu_max_workgroups_per_dim(screen);
-   const uint32_t gx = gex_wgpu_workgroups_1d(norm16->width, 8u);
-   uint32_t gy = 0, gz = 0;
-   if (gx > max_dim ||
-       !gex_wgpu_dispatch_grid_2d(gex_wgpu_workgroups_1d(norm16->rows, 8u),
-                                  max_dim, 8u, &gy, &gz))
+   grid[0] = gex_wgpu_workgroups_1d(norm16->width, 8u);
+   return grid[0] <= max_dim &&
+          gex_wgpu_dispatch_grid_2d(gex_wgpu_workgroups_1d(norm16->rows, 8u),
+                                    max_dim, 8u, &grid[1], &grid[2]);
+}
+
+/* Record the conversion onto `encoder`, outside any pass: pack (the stored
+ * texels in `wide` to GL's bytes) or unpack (GL's bytes to `wide`). False if
+ * nothing was recorded: the target then holds what it had before. */
+static bool
+gex_wgpu_norm16_convert_range(struct gex_wgpu_screen *screen,
+                              const struct gex_wgpu_norm16 *norm16,
+                              WGPUBuffer data, uint64_t offset, uint64_t size,
+                              WGPUCommandEncoder encoder, bool pack)
+{
+   uint32_t grid[3];
+   if (!gex_wgpu_norm16_grid(screen, norm16, grid))
       return false;
    WGPUBindGroupEntry bindings[3];
    const unsigned data_index = norm16->stage_wide ? 1 : 0;
@@ -47191,28 +48611,27 @@ gex_wgpu_norm16_convert_range(struct gex_wgpu_screen *screen,
    WGPUBindGroup group = wgpuDeviceCreateBindGroup(screen->device, &group_desc);
    if (!group)
       return false;
-   WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-   WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+   WGPUComputePassEncoder pass = gex_wgpu_begin_norm16_pass(encoder);
    if (!pass) {
       wgpuBindGroupRelease(group);
       return false;
    }
    wgpuComputePassEncoderSetPipeline(pass, pack ? screen->norm16_pack : screen->norm16_unpack);
    wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
-   wgpuComputePassEncoderDispatchWorkgroups(pass, gx, gy, gz);
+   wgpuComputePassEncoderDispatchWorkgroups(pass, grid[0], grid[1], grid[2]);
    wgpuComputePassEncoderEnd(pass);
    wgpuComputePassEncoderRelease(pass);
    wgpuBindGroupRelease(group);
    return true;
 }
 
-static void
+static bool
 gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                         const struct gex_wgpu_norm16 *norm16, WGPUBuffer wide,
                         WGPUCommandEncoder encoder, bool pack)
 {
-   gex_wgpu_norm16_convert_range(screen, norm16, wide, 0, WGPU_WHOLE_SIZE,
-                                 encoder, pack);
+   return gex_wgpu_norm16_convert_range(screen, norm16, wide, 0, WGPU_WHOLE_SIZE,
+                                        encoder, pack);
 }
 
 /* The conversion and its texture copy run together on one encoder.
@@ -47424,16 +48843,17 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
    return true;
 }
 
-static void
+/* False if the alias does not have the texture's texels. */
+static bool
 gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
                           struct gex_wgpu_resource *gex,
                           const struct gex_wgpu_image_alias *alias)
 {
    if (!gex->texture)
-      return;
+      return true;
    WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
    if (!encoder)
-      return;
+      return false;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    from.texture = gex->texture;
    from.mipLevel = alias->level;
@@ -47445,13 +48865,14 @@ gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
    through.layout.bytesPerRow = alias->row_bytes;
    through.layout.rowsPerImage = alias->height;
    const WGPUExtent3D extent = {alias->width, alias->height, alias->layers};
+   bool converted = true;
    if (alias->norm16.mode) {
       WGPUTexelCopyBufferInfo narrow = through;
       narrow.buffer = alias->norm16.staging;
       narrow.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &narrow, &extent);
-      gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging, encoder,
-                              false);
+      converted = gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging,
+                                          encoder, false);
    } else {
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
    }
@@ -47461,12 +48882,14 @@ gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
    into.origin = (WGPUOrigin3D){0, 0, 0};
    into.aspect = WGPUTextureAspect_All;
    wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
-   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+   WGPUCommandBuffer commands =
+      converted ? wgpuCommandEncoderFinish(encoder, NULL) : NULL;
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!commands)
-      return;
+      return false;
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
+   return true;
 }
 
 static bool
@@ -47661,8 +49084,10 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    /* Seeded whatever the access says, and *not* only when the image is read.
     * The copy back below writes the whole subresource, so a texel the shader
     * never stores to would take the alias's contents rather than keeping its
-    * own -- and GL is explicit that a store touches only the texel it names. */
-   gex_wgpu_image_alias_seed(screen, gex, alias);
+    * own -- and GL is explicit that a store touches only the texel it names.
+    * So without the seed there is no alias. */
+   if (!gex_wgpu_image_alias_seed(screen, gex, alias))
+      return NULL;
 
    if (!writes)
       return alias->texture;
@@ -47671,6 +49096,18 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                     writes == &ctx->render_aliases))
       return NULL;
    return alias->texture;
+}
+
+/* A texture keeps the texels it has if WebGPU refuses to convert the ones that
+ * a shader stored. */
+static void
+gex_wgpu_say_store_lost(void)
+{
+   static bool said;
+   if (p_atomic_xchg(&said, true))
+      return;
+   log_wrn("an image store is lost: its 16-bit normalized texels "
+           "could not be converted\n");
 }
 
 static void
@@ -47697,8 +49134,11 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
    into.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
    into.aspect = WGPUTextureAspect_All;
    if (alias->norm16.mode) {
-      gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging, encoder,
-                              true);
+      if (!gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging,
+                                   encoder, true)) {
+         gex_wgpu_say_store_lost();
+         return;
+      }
       through.buffer = alias->norm16.staging;
       through.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
    }
@@ -47774,8 +49214,13 @@ gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
       if (!gex->texture || !ctx->packed_copies[i].store)
          continue;
       if (!gex_wgpu_transfer_packed_image(ctx, &ctx->packed_copies[i], encoder, true)) {
-         gex_fail(ctx);
-         break;
+         gex_wgpu_say_store_lost();
+         continue;
+      }
+      /* A copy in the batch gets to the texture when that is submitted. */
+      if (encoder == ctx->pending_encoder) {
+         gex_wgpu_batch_texture_write(ctx, &gex->base);
+         continue;
       }
       /* So a sampler view reinterpreting this texture, or a read map, knows
        * it holds something newer than it last saw. */
@@ -47808,6 +49253,7 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    struct gex_wgpu_image_aliases *writes = &ctx->render_aliases;
    gex_wgpu_flush_image_aliases(ctx, ctx->pending_encoder, writes);
    gex_wgpu_clear_render_aliases(writes);
+   gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
 }
 
 /* ARB_buffer_storage: hand the device whatever has been written into a
@@ -48552,15 +49998,6 @@ gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx, const char *why,
    gex_wgpu_pending_encoder_closed(ctx);
    gex_wgpu_batched_submits++;
    gex_wgpu_batched_draws += draws;
-   /* After the submit, so the copy reads what these draws wrote. A colour
-    * target whose surface reinterprets its format was rendered into a scratch
-    * texture; this is where the bytes go back. */
-   for (unsigned i = 0; i < ctx->color_count; ++i) {
-      if (ctx->colors[i] &&
-          gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
-         gex_wgpu_rt_scratch_copy(ctx, ctx->colors[i], ctx->color_layers[i],
-                                  false);
-   }
 }
 
 /* Dynamic offsets, which WebGPU takes as one array per bind group in
@@ -49442,18 +50879,6 @@ gex_wgpu_draw_adjacency(struct pipe_context *pipe,
    gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw, 1);
    FREE(out);
    return true;
-}
-
-/* Whether any of a shader's inputs is flat-interpolated, which is what makes
- * the provoking vertex observable. */
-static bool
-gex_wgpu_shader_has_flat_varying(const struct gex_wgpu_shader *shader)
-{
-   for (unsigned i = 0; i < GEX_WGPU_MAX_VARYING_LOCATIONS; ++i)
-      if ((shader->varying_interp_mask & BITFIELD64_BIT(i)) &&
-          shader->varying_interp[i] == INTERP_MODE_FLAT)
-         return true;
-   return false;
 }
 
 /* Whether bytes_written moves with everything that writes the buffer. It does
@@ -52333,6 +53758,18 @@ gex_wgpu_draw_census(unsigned frames)
               rewrites / f, rewrite_hits / f, uploads / f,
               upload_bytes / 1024.0 / f);
 
+   at = 0;
+   static uint64_t was_routed[ARRAY_SIZE(gex_wgpu_routes)];
+   for (unsigned i = 0; gex_wgpu_routes[i].name; ++i) {
+      const uint64_t count = gex_wgpu_routes[i].draws - was_routed[i];
+      was_routed[i] += count;
+      if (count && at < (int)sizeof(line))
+         at += snprintf(line + at, sizeof(line) - at, "%s%s %.2f",
+                        at ? ", " : "", gex_wgpu_routes[i].name, count / f);
+   }
+   if (at)
+      log_dbg("frame: draws routed to viewports, or why the CPU sorted them: %s\n", line);
+
    GEX_SINCE(scans, gex_wgpu_persist_calls);
    GEX_SINCE(sent, gex_wgpu_persist_bytes);
    GEX_SINCE(compared, gex_wgpu_persist_compared);
@@ -52565,36 +54002,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * has a flat varying at all -- otherwise there is nothing to get wrong and
     * nothing to pay for. Before the unfilled rewrite and the topology
     * rewrite, both of which come back through here. */
-   /* GEX_WGPU_NO_PROVOKING=1 turns the rewrite off, which is how its cost was
-    * measured against a run that needs it. */
-   static int no_pv = -1;
-   if (no_pv < 0)
-      no_pv = GEX_GETENV_ONCE("GEX_WGPU_NO_PROVOKING") ? 1 : 0;
-   /* Points are excluded, and not only to save the work: a point primitive
-    * has one vertex, so its first vertex *is* its provoking one and the
-    * rewrite cannot change any flat varying's value. What it can do is turn a
-    * non-indexed draw into an indexed one, which the wide-point expansion
-    * below then has to refuse -- so a program whose fragment shader happens
-    * to have a flat varying would silently lose its wide points. */
-   /* An unfilled polygon is excluded, and this is the *order* of the two
-    * rewrites rather than a saving.
-    *
-    * This one rotates each primitive so GL's provoking vertex comes first,
-    * which is only sound while the primitive is still a polygon. Run before
-    * the unfilled rewrite it did two things wrong at once: the rotated ring
-    * no longer starts where GL's does, so the edge list's per-polygon
-    * provoking vertex moved; and for a quad the rotation goes through
-    * u_index_translator, which emits *triangles*, so the wireframe gained
-    * the diagonal that glPolygonMode is documented not to draw. Both were
-    * visible as soon as a flat quad was drawn unfilled.
-    *
-    * The unfilled rewrite serves the provoking convention itself -- see
-    * gex_wgpu_flat_unfilled_draw, which has to, because no index order can
-    * express it -- so skipping it here loses nothing. */
-   const bool unfilled_draw_pending =
-      ctx->rasterizer && info &&
-      ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL &&
-      u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
    /* A patch draw is excluded, and so is any draw with a tessellation or
     * geometry stage bound.
     *
@@ -52616,12 +54023,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Whether the capture below has already run for this draw, on the
     * application's own vertices, ahead of a rewrite that then declined. */
    bool captured_early = false;
-   if (!no_pv && !ctx->failed && !ctx->provoking_rewritten && info && draws &&
-       num_draws == 1 && !indirect && ctx->fs && ctx->rasterizer &&
-       !ctx->rasterizer->flatshade_first && !unfilled_draw_pending &&
-       !downstream_primitives &&
-       u_reduced_prim(info->mode) != MESA_PRIM_POINTS &&
-       gex_wgpu_shader_has_flat_varying(ctx->fs)) {
+   if (!ctx->failed && !ctx->provoking_rewritten && info && draws &&
+       num_draws == 1 && !indirect && !downstream_primitives &&
+       gex_wgpu_turns_to_provoking(ctx, info->mode)) {
       /* The rewrite re-issues this draw as an indexed *list*, and a list has
        * more vertices than the strip or fan it came from -- six against four
        * for a two-triangle strip. Invisible for an ordinary shader, and
@@ -52979,7 +54383,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * geometry shader and overflowed the 16 MiB host stack, which aborts
        * the wasm module and loses every case after it. */
       if (ctx->gs) {
-         gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0]);
+         gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0], false);
          GEX_DRAW_DROP();
       }
       /* With no geometry shader the adjacent vertices are dropped and the
@@ -53548,7 +54952,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * shader bound it is the geometry stage's output that is recorded and
        * not the vertex stage's -- which is why this returns before the
        * capture block below, and why gex_wgpu_gs_draw does its own. */
-      gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0]);
+      gex_wgpu_gs_draw(ctx, info, drawid_offset, &draws[0], true);
       GEX_DRAW_DROP();
    }
 
@@ -53593,7 +54997,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       const float fixed_size = ctx->rasterizer->point_size;
       const bool want = writes_size || fixed_size > 1.0f;
       /* The GL viewport, not the WebGPU one: the clipped-viewport fold above
-       * has already replaced viewport_width with the framebuffer's. */
+       * has already replaced the window's width with the framebuffer's. */
       const float vp_width = ctx->viewport_set
          ? fabsf(2.0f * ctx->viewport.scale[0]) : (float)ctx->fb_width;
       const float vp_height = ctx->viewport_set
@@ -54027,152 +55431,20 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    if (gex_timing) gex_wgpu_time_bounds += (gex_wgpu_clock() - t_bounds_start) * gex_wgpu_timing_every();
 
-   float viewport_x = 0.0f;
-   float viewport_y = 0.0f;
-   float viewport_width = ctx->fb_width;
-   float viewport_height = ctx->fb_height;
-   float min_depth = 0.0f;
-   float max_depth = 1.0f;
-   bool vertex_flipped = false;
-   /* Filled in when the GL viewport cannot be given to WebGPU directly and is
-    * folded into the vertex shader instead. */
-   /* Identity, so a fold that only wants the depth half leaves x and y
-    * alone: scale one, translate zero, in all three axes. */
-   float viewport_fold[6] = {1.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
-   bool fold_viewport = false;
-   if (ctx->viewport_set) {
-      const float sx = ctx->viewport.scale[0];
-      const float sy = ctx->viewport.scale[1];
-      const float sz = ctx->viewport.scale[2];
-      viewport_x = ctx->viewport.translate[0] - sx;
-      viewport_y = ctx->viewport.translate[1] - fabsf(sy);
-      viewport_width = 2.0f * sx;
-      viewport_height = 2.0f * fabsf(sy);
-      /* Gallium's depth transform is z * scale + translate, over the clip
-       * volume's z: [-1, 1], or [0, 1] when the rasterizer says clip_halfz
-       * (D3D, glClipControl's GL_ZERO_TO_ONE), whose range is then
-       * translate .. translate + scale. */
-      if (ctx->rasterizer && ctx->rasterizer->clip_halfz) {
-         min_depth = ctx->viewport.translate[2];
-         max_depth = ctx->viewport.translate[2] + sz;
-      } else {
-         min_depth = ctx->viewport.translate[2] - sz;
-         max_depth = ctx->viewport.translate[2] + sz;
+   struct gex_wgpu_window window;
+   uint32_t scissor[4];
+   if (!gex_wgpu_viewport_window(ctx, ctx->viewport_set ? &ctx->viewport : NULL, &window)) {
+      static bool said;
+      if (!said) {
+         said = true;
+         log_wrn("draw declined (viewport covers no pixels) "
+                 "%.1f,%.1f %.1fx%.1f fb=%ux%u\n", window.rect[0], window.rect[1],
+                 window.rect[2], window.rect[3], ctx->fb_width, ctx->fb_height);
       }
-      if (sy > 0.0f)
-         vertex_flipped = true;
-      /* WebGPU takes a depth range inside [0, 1]. glDepthRange clamps to that
-       * already, so a viewport outside it never came from an application:
-       * Mesa's internal helpers set the conventional full-range transform
-       * -- u_blitter uses scale 1, translate 0 -- because the range only
-       * matters to a draw that writes depth, and theirs do not. Clamping is
-       * what every other driver's viewport setup does with it. */
-      if (min_depth < 0.0f || max_depth > 1.0f) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_dbg("clamping viewport depth %.3f..%.3f into "
-                    "[0, 1]\n", min_depth, max_depth);
-         }
-         min_depth = CLAMP(min_depth, 0.0f, 1.0f);
-         max_depth = CLAMP(max_depth, 0.0f, 1.0f);
-      }
-      /* GL allows a viewport that reaches outside the framebuffer and simply
-       * clips; WebGPU's setViewport requires the rectangle to be inside the
-       * attachment, and passing one that is not is a validation error, which
-       * poisons the device. The transform is affine, so it is folded into
-       * gl_Position instead and WebGPU is given the whole framebuffer --
-       * which is what a driver on a clipped-viewport API does. */
-      /* Ahead of the clipping fold, not inside it: a viewport with no area
-       * that happens to sit *within* the framebuffer never reached this and
-       * went to setViewport instead. Nothing can be drawn through a rectangle
-       * covering no pixels, which is exactly what GL means by it. */
-      if (viewport_width <= 0.0f || viewport_height <= 0.0f ||
-          ctx->fb_width == 0 || ctx->fb_height == 0) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_wrn("draw declined (viewport covers no pixels) "
-                    "%.1f,%.1f %.1fx%.1f fb=%ux%u\n", viewport_x, viewport_y,
-                    viewport_width, viewport_height, ctx->fb_width,
-                    ctx->fb_height);
-         }
-         GEX_DRAW_DROP();
-      }
-      if (viewport_x < 0.0f || viewport_y < 0.0f ||
-          viewport_x + viewport_width > ctx->fb_width ||
-          viewport_y + viewport_height > ctx->fb_height) {
-         const float full_width = (float)ctx->fb_width;
-         const float full_height = (float)ctx->fb_height;
-         viewport_fold[0] = viewport_width / full_width;
-         viewport_fold[1] = viewport_height / full_height;
-         viewport_fold[2] =
-            (2.0f * viewport_x + viewport_width) / full_width - 1.0f;
-         viewport_fold[3] =
-            (2.0f * viewport_y + viewport_height) / full_height - 1.0f;
-         fold_viewport = true;
-         viewport_x = 0.0f;
-         viewport_y = 0.0f;
-         viewport_width = full_width;
-         viewport_height = full_height;
-      }
-      /* An inverted depth range -- glDepthRange(n, f) with n > f -- which
-       * WebGPU's viewport cannot take: it requires minDepth <= maxDepth.
-       * This used to decline the draw, and that is a poor trade, because an
-       * inverted range is how reverse-Z is spelled and modern renderers use
-       * it as a matter of course.
-       *
-       * The range is sorted for the viewport and clip z negated in the vertex
-       * shader, which is exactly equivalent; see the depth half of
-       * gex_wgpu_lower_viewport_transform for why. */
-      if (min_depth > max_depth) {
-         const float sorted_min = max_depth;
-         const float sorted_max = min_depth;
-         min_depth = sorted_min;
-         max_depth = sorted_max;
-         viewport_fold[4] = -1.0f;
-         fold_viewport = true;
-         if (GEX_GETENV_ONCE("GEX_WGPU_DEPTH_LOG"))
-            log_dbg("gex-depth: inverted range folded, viewport now "
-                    "%.3f..%.3f with clip z negated\n", min_depth, max_depth);
-      }
+      GEX_DRAW_DROP();
    }
-
-   bool scissor_enabled = ctx->rasterizer && ctx->rasterizer->scissor;
-   uint32_t scissor_x = 0, scissor_y = 0;
-   uint32_t scissor_width = ctx->fb_width, scissor_height = ctx->fb_height;
-   /* No scissor_set check, and deliberately not a refusal either.
-    *
-    * st's update_scissor pushes a rectangle only when the one it computes
-    * differs from its own cache, and that cache is zero-initialised -- so an
-    * all-zero (empty) scissor is indistinguishable from one never sent, and
-    * set_scissor_states is simply not called for it. "Enabled and never
-    * pushed" therefore means an *empty* box, not GL's default whole-window
-    * one: an application that enables the test without ever calling glScissor
-    * gets the window dimensions from Mesa, which differ from the zero cache
-    * and are pushed normally.
-    *
-    * ctx->scissor is zero-initialised to match, so the empty-box path below
-    * skips the draw, which is the right answer. Refusing here failed the
-    * context, and treating it as no-scissoring drew the whole framebuffer --
-    * gl44-conditional-render-probe scissors to nothing to make an occlusion
-    * query count zero samples, and got 64. */
-   if (scissor_enabled) {
-      scissor_x = MIN2(ctx->scissor.minx, ctx->fb_width);
-      scissor_y = MIN2(ctx->scissor.miny, ctx->fb_height);
-      const uint32_t maxx = MIN2(ctx->scissor.maxx, ctx->fb_width);
-      const uint32_t maxy = MIN2(ctx->scissor.maxy, ctx->fb_height);
-      if (maxx <= scissor_x || maxy <= scissor_y)
-         GEX_DRAW_DROP();
-      scissor_width = maxx - scissor_x;
-      scissor_height = maxy - scissor_y;
-   }
-   /* One place, after both are in GL's tile-relative coordinates and before
-    * either reaches WebGPU. A tiled multisampled array puts layer l at
-    * x + l * width of one wide texture, so everything the pass draws moves
-    * with it -- and nothing else in the driver has to know. */
-   viewport_x += (float)ctx->ms_tile_x;
-   scissor_x += ctx->ms_tile_x;
+   if (!gex_wgpu_scissor_rect(ctx, &ctx->scissor, scissor))
+      GEX_DRAW_DROP();
 
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    WGPUColorTargetState color_targets[GEX_WGPU_MAX_COLOR_TARGETS];
@@ -54284,7 +55556,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_pipe_memo memo_val;   /* the hit's answers; its key unused */
    if (memo_mode) {
       memo_keyed = gex_wgpu_pipe_memo_key_build(
-         ctx, screen, info, vertex_flipped, fold_viewport, viewport_fold,
+         ctx, screen, info, window.flipped, window.folded, window.fold,
          vb_slot_count, vb_buffer, vb_instanced, &memo_key);
       if (memo_keyed) {
          memo_hash = gex_wgpu_cache_hash(&memo_key,
@@ -54314,7 +55586,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       fs_topology == WGPUPrimitiveTopology_TriangleStrip;
    struct gex_wgpu_early_test_key early_key;
    gex_wgpu_early_test_key_build(ctx, fs_drawing_triangles,
-                                 min_depth, max_depth, &early_key);
+                                 window.rect[4], window.rect[5], &early_key);
    if (memo_skip) {
       fragment.module = memo_val.fs_module;
       omitted_texture_slots = memo_val.omitted_texture_slots;
@@ -54351,7 +55623,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    WGPUShaderModule vertex_module = memo_skip ? memo_val.vs_module
       : gex_wgpu_interp_variant_get(
-           ctx, vertex_flipped, fold_viewport ? viewport_fold : NULL,
+           ctx, window.flipped, window.folded ? window.fold : NULL,
            ctx->point_expand.active ? &wide_point : NULL);
    if (memo_check && vertex_module != memo_val.vs_module)
       gex_wgpu_pipe_memo_mismatch_note(ctx, info, "vertex module");
@@ -54576,10 +55848,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                     (unsigned long long)missing,
                     ctx->vertex_elements ? (int)ctx->vertex_elements->count : -1,
                     vb_slot_count,
-                    viewport_x, viewport_y, viewport_width, viewport_height,
-                    min_depth, max_depth, (int)vertex_flipped,
-                    (int)fold_viewport, (int)scissor_enabled,
-                    scissor_x, scissor_y, scissor_width, scissor_height,
+                    window.rect[0], window.rect[1], window.rect[2], window.rect[3],
+                    window.rect[4], window.rect[5], (int)window.flipped,
+                    (int)window.folded, ctx->rasterizer && ctx->rasterizer->scissor,
+                    scissor[0], scissor[1], scissor[2], scissor[3],
                     ctx->fb_width, ctx->fb_height,
                     ctx->dsa ? (int)ctx->dsa->depth_enabled : -1,
                     ctx->dsa ? (int)ctx->dsa->depth_func : -1,
@@ -55041,10 +56313,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * shader is the generated passthrough that reads it. */
    const bool vs_records =
       ctx->vs->reads_passthrough_records && ctx->passthrough_records;
+   /* And one for the list of a draw that is recorded once per viewport. */
+   const bool vs_list = ctx->vs->reads_route_list && ctx->route;
    const unsigned vertex_group_count =
       ctx->vs->ubo_count + ctx->vs->ssbo_count + ctx->vs->buftex_count +
       vs_packed_entries + ctx->vs->image_count +
-      (ctx->vs->reads_draw_params ? 1u : 0u) + (vs_records ? 1u : 0u);
+      (ctx->vs->reads_draw_params ? 1u : 0u) + (vs_records ? 1u : 0u) +
+      (vs_list ? 1u : 0u);
    const unsigned fragment_group_count =
       ctx->fs->ubo_count + ctx->fs->ssbo_count + ctx->fs->image_count +
       ctx->fs->buftex_count +
@@ -55586,7 +56861,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                or the other, never both, but a packed one
                                takes two bindings */
                             3 * GEX_WGPU_MAX_SHADER_IMAGES +
-                            /* the draw parameters */ 1];
+                            /* the draw parameters, and the records and the
+                               list of an emulated stage */ 3];
    WGPUBindGroupLayoutEntry
       fragment_layout_entries[GEX_WGPU_MAX_CONSTANT_BUFFERS +
                               GEX_WGPU_MAX_SHADER_BUFFERS +
@@ -55886,6 +57162,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * group anyway, so there is nothing for a dynamic offset to save. */
       vertex_layout_entries[at].buffer.type =
          WGPUBufferBindingType_ReadOnlyStorage;
+   }
+   if (vs_list) {
+      WGPUBindGroupLayoutEntry *entry = &vertex_layout_entries[vertex_group_count - 1];
+      *entry = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+      entry->binding = GEX_WGPU_ROUTE_LIST_BINDING;
+      entry->visibility = WGPUShaderStage_Vertex;
+      entry->buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
    }
    for (unsigned i = 0; i < ctx->fs->ubo_count; ++i) {
       const bool storage = ctx->fs->ubo_storage_mask & (UINT64_C(1) << i);
@@ -56230,12 +57513,17 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    saved_packed_serial = ctx->packed_copy_flush_serial;
    const bool reuse = !counting_now && ctx->pending_pass &&
       memcmp(&ctx->pending_pass_key, &wanted_pass, sizeof(wanted_pass)) == 0;
-   WGPUTextureView views[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
-   /* Which targets ended up attached through their scratch texture, which the
-    * pass descriptor below needs because a scratch takes no depth slice. */
-   bool scratch_attached[GEX_WGPU_MAX_COLOR_TARGETS] = {false};
-   WGPUTextureView depth_view = NULL;
+   struct gex_wgpu_pass_targets targets
+      __attribute__((cleanup(gex_wgpu_pass_targets_release))) = {0};
    bool missing_view = false;
+   /* Before any view, and before the encoder: this may submit too, and an
+    * attachment that cannot be had drops this draw alone. */
+   if (!reuse && !gex_wgpu_acquire_scratches(ctx, targets.scratches)) {
+      if (pipeline && !pipeline_cached)
+         wgpuRenderPipelineRelease(pipeline);
+      gex_decline(ctx);
+      GEX_DRAW_DROP();
+   }
    /* Only a pass that is about to begin needs attachment views. Making them
     * for a pass that is already open, and releasing them unused, was two to
     * three microseconds of every draw. */
@@ -56284,44 +57572,30 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * back a non-null one, so missing_view below cannot even see it: the
        * whole pass would be dropped with nothing said. */
       WGPUTexture attach = gex_resource(ctx->colors[i])->texture;
-      if (gex_wgpu_color_needs_scratch(ctx->color_formats[i],
-                                       ctx->colors[i])) {
-         WGPUTexture scratch =
-            gex_wgpu_rt_scratch_ensure(ctx, ctx->colors[i],
-                                       ctx->color_formats[i],
-                                       ctx->color_levels[i]);
-         if (scratch) {
-            attach = scratch;
-            /* The scratch is a plain 2D texture holding one slice, whatever
-             * the resource behind it is, so the view has to describe *it*
-             * rather than the resource. Left at the resource's shape a 3D
-             * destination asked for a 3D view of a 2D texture --
-             *
-             *   The dimension (TextureViewDimension::e3D) of the texture view
-             *   is not compatible with the dimension (TextureDimension::e2D)
-             *
-             * -- which is an invalid view, an invalid command buffer, and
-             * every copy_image case that reinterprets a format into a 3D
-             * texture. */
-            color_view.dimension = WGPUTextureViewDimension_2D;
-            color_view.baseMipLevel = 0;
-            color_view.mipLevelCount = 1;
-            color_view.baseArrayLayer = ctx->color_layers[i];
-            color_view.arrayLayerCount = 1;
-            scratch_attached[i] = true;
-         } else {
-            static bool said;
-            if (!said) {
-               said = true;
-               log_wrn("colour target %u could not get a "
-                       "%s scratch for its %s texture\n", i,
-                       util_format_short_name(ctx->color_formats[i]),
-                       util_format_short_name(ctx->colors[i]->format));
-            }
-         }
+      if (targets.scratches[i].scratch) {
+         attach = targets.scratches[i].scratch->texture;
+         /* The scratch is a plain 2D texture holding one slice, whatever
+          * the resource behind it is, so the view has to describe *it*
+          * rather than the resource. Left at the resource's shape a 3D
+          * destination asked for a 3D view of a 2D texture --
+          *
+          *   The dimension (TextureViewDimension::e3D) of the texture view
+          *   is not compatible with the dimension (TextureDimension::e2D)
+          *
+          * -- which is an invalid view, an invalid command buffer, and
+          * every copy_image case that reinterprets a format into a 3D
+          * texture. */
+         color_view.dimension = WGPUTextureViewDimension_2D;
+         color_view.baseMipLevel = 0;
+         color_view.mipLevelCount = 1;
+         color_view.baseArrayLayer = ctx->color_layers[i];
+         color_view.arrayLayerCount = 1;
       }
-      views[i] = gex_wgpu_attachment_view(ctx, attach, &color_view);
-      missing_view |= !views[i];
+      targets.views[i] = gex_wgpu_attachment_view(ctx, attach, &color_view);
+      if (targets.views[i])
+         wgpuTextureViewAddRef(targets.views[i]);
+      else
+         missing_view = true;
    }
    if (!reuse && ctx->depth) {
       /* Explicitly one level and one layer. A NULL descriptor gives a view of
@@ -56340,9 +57614,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       view_desc.mipLevelCount = 1;
       view_desc.baseArrayLayer = ctx->depth_layer;
       view_desc.arrayLayerCount = 1;
-      depth_view = gex_wgpu_attachment_view(ctx,
-                                            gex_resource(ctx->depth)->texture,
-                                            &view_desc);
+      targets.depth_view = gex_wgpu_attachment_view(
+         ctx, gex_resource(ctx->depth)->texture, &view_desc);
+      if (targets.depth_view)
+         wgpuTextureViewAddRef(targets.depth_view);
    }
    if (gex_timing) gex_wgpu_time_views += (gex_wgpu_clock() - t_record_start) * gex_wgpu_timing_every();
    const int64_t t_encoder_start = gex_timing ? gex_wgpu_clock() : 0;
@@ -56366,9 +57641,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_image_aliases draw_aliases = {0};
    struct gex_wgpu_packed_copy draw_copies[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned draw_copy_count = 0;
+   /* With the pipeline, unless the cache owns it. */
 #define GEX_DRAW_DROP_VIEWS()                                                 \
    do {                                                                       \
       gex_wgpu_release_image_views(image_views, &image_view_count);           \
+      if (pipeline && !pipeline_cached)                                       \
+         wgpuRenderPipelineRelease(pipeline);                                 \
       GEX_DRAW_DROP();                                                        \
    } while (0)
    struct gex_wgpu_dynamic_offsets dynamic[4] = {{0}, {0}, {0}, {0}};
@@ -56408,7 +57686,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        (int)ctx->fs->texture_sample_types[i]);
             }
             gex_fail(ctx);
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
       }
       unsigned next_sampler_entry = ctx->fs->texture_count;
@@ -56467,7 +57745,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                  GEX_WGPU_MAX_BUFFER_TEXTURES +
                  /* images, plain and packed, as in the layout above */
                  3 * GEX_WGPU_MAX_SHADER_IMAGES +
-                 /* the draw parameters */ 1];
+                 /* the draw parameters, the records and the list */ 3];
       for (unsigned i = 0; i < ctx->vs->ubo_count; ++i) {
          const unsigned slot = ctx->vs->ubo_slots[i];
          const struct pipe_constant_buffer *constant =
@@ -56540,7 +57818,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             sb_size = ctx->placeholder_storage->width0;
             if (!sb_buffer) {
                gex_fail(ctx);
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             }
          }
          entries[at] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
@@ -56573,7 +57851,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             }
             buftex_buffer = gex_wgpu_placeholder_storage(ctx, 0);
             if (!buftex_buffer)
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             buftex_offset = 0;
             /* The whole placeholder; an explicit zero is a rejected binding. */
             buftex_size = ctx->placeholder_storage->width0;
@@ -56609,7 +57887,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                log_wrn("draw declined (no buffer for packed "
                        "vertex image %u)\n", slot);
             }
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
          for (unsigned half = 0; half < 2; ++half) {
             if (half == 0 && i != 0)
@@ -56684,6 +57962,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          entries[at].buffer = rec->buffer;
          entries[at].offset = 0;
          entries[at].size = rec->allocation_size;
+      }
+      if (vs_list) {
+         WGPUBindGroupEntry *entry = &entries[vertex_group_count - 1];
+         *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+         entry->binding = GEX_WGPU_ROUTE_LIST_BINDING;
+         entry->buffer = gex_resource(ctx->gs_indices)->buffer;
+         /* The shader finds the parts of the list by its length. */
+         entry->size = ctx->route->list_bytes;
       }
       if (gex_wgpu_trace_buffer_aliasing("vertex", vertex_layout_entries,
                                         entries, vertex_group_count))
@@ -57080,14 +58366,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       /* Group 3 was left out, so a vertex-texture bind group that failed to
        * build was bound as NULL and the draw went ahead reading nothing. */
       (needs_vertex_texture && !bind_groups[3]);
-   if (!pipeline || (!reuse && (missing_view || (ctx->depth && !depth_view))) ||
+   if (!pipeline || (!reuse && (missing_view || (ctx->depth && !targets.depth_view))) ||
        !encoder || bind_failed) {
       log_err("draw objects pipeline=%s view=%s encoder=%s bind=%s\n",
               pipeline ? "ok" : "failed", !missing_view ? "ok" : "failed",
               encoder ? "ok" : "failed",
               !bind_failed ? "ok" : "failed");
       if (pipeline && !pipeline_cached) wgpuRenderPipelineRelease(pipeline);
-      /* The attachment views are the context's (gex_wgpu_attachment_view). */
       /* encoder is ctx->pending_encoder, which gex_fail tears down. */
       gex_fail(ctx);
       GEX_DRAW_DROP();
@@ -57098,14 +58383,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    for (unsigned i = 0; i < ctx->color_count; ++i) {
       attachments[i] =
          (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-      if (!views[i])
+      if (!targets.views[i])
          continue;   /* a hole: null view, and no load or store op */
-      attachments[i].view = views[i];
+      attachments[i].view = targets.views[i];
       /* ...and no depth slice either when the pass renders into the scratch:
        * it is 2D, and a slice index on a 2D attachment is as invalid as the
        * 3D view was. The slice is applied when the scratch is copied back. */
       if (ctx->colors[i] && ctx->colors[i]->target == PIPE_TEXTURE_3D &&
-          !scratch_attached[i])
+          !targets.scratches[i].scratch)
          attachments[i].depthSlice = ctx->color_layers[i];
       attachments[i].loadOp = WGPULoadOp_Load;
       attachments[i].storeOp = WGPUStoreOp_Store;
@@ -57115,8 +58400,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    pass_desc.colorAttachments = attachments;
    WGPURenderPassDepthStencilAttachment depth_attachment =
       WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-   if (depth_view) {
-      gex_wgpu_fill_depth_attachment(ctx, depth_view, &wanted_pass,
+   if (targets.depth_view) {
+      gex_wgpu_fill_depth_attachment(ctx, targets.depth_view, &wanted_pass,
                                      &depth_attachment);
       pass_desc.depthStencilAttachment = &depth_attachment;
    }
@@ -57217,9 +58502,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (!reuse || serial_ordered) {
          GEX_WGPU_PASS_END(ctx, serial_ordered ? GEX_WGPU_PASS_END_ORDERED : GEX_WGPU_PASS_END_TARGETS);
          gex_wgpu_end_pass(ctx);
+         if (!gex_wgpu_fill_scratches(ctx, encoder, targets.scratches)) {
+            pass = NULL;
+            break;
+         }
          gex_wgpu_cmd_note("BEGIN-PASS");
          ctx->pending_pass =
             wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+         if (ctx->pending_pass)
+            gex_wgpu_set_pass_scratches(ctx, targets.scratches);
          /* The descriptor, when the pass could not be begun.
           *
           * Dawn raises a validation error and returns an *invalid* object rather
@@ -57309,8 +58600,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                            ctx->rasterizer ? (int)ctx->rasterizer->front_ccw : -1,
                            (unsigned)info->mode, MAX2(1u, ctx->fb_samples),
                            ctx->color_count ? (int)ctx->color_formats[0] : -1,
-                           viewport_width, viewport_height,
-                           (int)scissor_enabled);
+                           window.rect[2], window.rect[3],
+                           ctx->rasterizer && ctx->rasterizer->scissor);
          if (ctx->emitted.pipeline != draw_pipeline) {
             wgpuRenderPassEncoderSetPipeline(pass, draw_pipeline);
             ctx->emitted.pipeline = draw_pipeline;
@@ -57357,18 +58648,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * every resize, for every shader -- or a uniform read by every vertex
           * shader in the driver. Both are real costs for one pixel, and neither
           * has been shown to be worth it. */
-         const float wanted_viewport[6] = { viewport_x, viewport_y,
-                                            viewport_width, viewport_height,
-                                            min_depth, max_depth };
-         if (memcmp(ctx->emitted.viewport, wanted_viewport,
-                    sizeof(wanted_viewport)) != 0) {
-            wgpuRenderPassEncoderSetViewport(pass, viewport_x, viewport_y,
-                                             viewport_width, viewport_height,
-                                             min_depth, max_depth);
-            memcpy(ctx->emitted.viewport, wanted_viewport,
-                   sizeof(wanted_viewport));
+         if (gex_wgpu_emit_viewport(ctx, pass, window.rect))
             GEX_SET_CALL(GEX_SET_DYNAMIC);
-         }
          /* A draw with the scissor disabled wants the whole attachment, and has
           * to say so: the scissor belongs to the pass, and draws now share one,
           * so leaving it alone means inheriting whatever rect the last draw
@@ -57376,32 +58657,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * the icon bar beside it, and without this the two were drawn on top of
           * each other -- the sort of thing that looks like a layout quirk until
           * the same frame from softpipe is put next to it. */
-         uint32_t wanted_scissor[4];
-         if (scissor_enabled) {
-            wanted_scissor[0] = scissor_x;
-            wanted_scissor[1] = scissor_y;
-            wanted_scissor[2] = scissor_width;
-            wanted_scissor[3] = scissor_height;
-         } else {
-            /* The tile, not the whole attachment: with the scissor off a draw
-             * wants everything the framebuffer covers, and for a tiled
-             * multisampled array that is one layer's slice of a wider texture.
-             * Left at zero this let every draw write across all the layers. */
-            wanted_scissor[0] = ctx->ms_tile_x;
-            wanted_scissor[1] = 0;
-            wanted_scissor[2] = ctx->fb_width;
-            wanted_scissor[3] = ctx->fb_height;
-         }
-         if (!ctx->emitted.scissor_set ||
-             memcmp(ctx->emitted.scissor, wanted_scissor,
-                    sizeof(wanted_scissor)) != 0) {
-            wgpuRenderPassEncoderSetScissorRect(
-               pass, wanted_scissor[0], wanted_scissor[1],
-               wanted_scissor[2], wanted_scissor[3]);
-            memcpy(ctx->emitted.scissor, wanted_scissor, sizeof(wanted_scissor));
-            ctx->emitted.scissor_set = true;
+         if (gex_wgpu_emit_scissor(ctx, pass, scissor))
             GEX_SET_CALL(GEX_SET_DYNAMIC);
-         }
          GEX_SET_MARK(GEX_SET_DYNAMIC);
          for (unsigned group = 0; group < 4; ++group) {
             if (!bind_groups[group])
@@ -57610,10 +58867,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_cmd_note("draw count=%u inst=%u first=%u", vertices,
                               instances, first_vertex);
             gex_wgpu_cmd_end();
-            wgpuRenderPassEncoderDraw(pass, serial_ordered ? primitive_size : vertices,
-                                      serial_ordered ? 1 : instances,
-                                      first_vertex + (serial_ordered ? ordered_primitive * primitive_step : 0),
-                                      first_instance + (serial_ordered ? ordered_instance : 0));
+            if (vs_list)
+               gex_wgpu_emit_route(ctx, pass);
+            else
+               wgpuRenderPassEncoderDraw(pass, serial_ordered ? primitive_size : vertices,
+                                         serial_ordered ? 1 : instances,
+                                         first_vertex + (serial_ordered ? ordered_primitive * primitive_step : 0),
+                                         first_instance + (serial_ordered ? ordered_instance : 0));
          }
          if (counting)
             wgpuRenderPassEncoderEndOcclusionQuery(pass);
@@ -57642,8 +58902,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          if (bind_groups[group])
             wgpuBindGroupRelease(bind_groups[group]);
    }
-   /* The attachment views are the context's (gex_wgpu_attachment_view):
-    * nothing to release here. */
    if (!pipeline_cached)
       wgpuRenderPipelineRelease(pipeline);
    /* bind_groups[] and, when cached, the pipeline belong to the screen. */
@@ -57794,6 +59052,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                  ctx->deindex_records_gathered)
                                    ? ctx->point_gathered_records
                                    : ctx->passthrough_records);
+   if (vs_list) {
+      gex_wgpu_batch_touch(ctx, ctx->gs_indices);
+      gex_wgpu_batch_touch(ctx, ctx->gs_draw_args);
+   }
    for (unsigned i = 0; i < ctx->vs->ubo_count; ++i) {
       const struct pipe_constant_buffer *cb =
          &ctx->constant_buffers[MESA_SHADER_VERTEX][ctx->vs->ubo_slots[i]];
@@ -58011,6 +59273,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    pipe_resource_reference(&ctx->gs_vertices, NULL);
    pipe_resource_reference(&ctx->passthrough_records, NULL);
    pipe_resource_reference(&ctx->gs_indices, NULL);
+   pipe_resource_reference(&ctx->gs_draw_args, NULL);
    pipe_resource_reference(&ctx->tess_vs_out, NULL);
    pipe_resource_reference(&ctx->tess_tcs_out, NULL);
    pipe_resource_reference(&ctx->tess_patch_out, NULL);
@@ -58123,6 +59386,7 @@ gex_wgpu_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
       return NULL;
    ctx->base.screen = screen;
    ctx->base.priv = priv;
+   ctx->no_copy_in_batch = getenv("GEX_WGPU_NO_COPY_INBATCH") != NULL;
    /* GL's defaults, which apply until glPatchParameterfv says otherwise --
     * and a context that never calls it still draws patches. */
    for (unsigned i = 0; i < 4; ++i)
@@ -58276,6 +59540,9 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
    simple_mtx_destroy(&gex_screen(base)->queue_lock);
    mtx_destroy(&gex_screen(base)->device_lock);
    struct gex_wgpu_screen *screen = gex_screen(base);
+#ifdef __wasi__
+   wink_mip_centre_destroy(screen->mip_centre);
+#endif
    free(screen->persistent);
    for (unsigned i = 0; i < GEX_WGPU_PIPELINE_CACHE_SLOTS; ++i)
       free(screen->pipeline_cache[i].key);
@@ -59517,6 +60784,19 @@ wink_test_groups_share_a_layout(void *device, bool *made, unsigned *kept,
    return true;
 }
 
+#ifdef __wasi__
+/* GEX_WGPU_MIP_CENTRE=<n> replaces the measurement by n / 256 of a level:
+ * 0 turns the correction off, and another number shows it at work where the
+ * driver blends in the middle already. */
+static struct WinkMipCentre *
+gex_wgpu_begin_mip_centre(WGPUDevice device)
+{
+   const char *fixed = getenv("GEX_WGPU_MIP_CENTRE");
+   return fixed ? wink_mip_centre_fixed(atoi(fixed))
+                : wink_mip_centre_begin(device);
+}
+#endif
+
 struct pipe_screen *
 gex_wgpu_screen_create(WGPUDevice device)
 {
@@ -59907,5 +61187,9 @@ gex_wgpu_screen_create(WGPUDevice device)
    /* Set even though it can only say no: Mesa calls it without checking. */
    screen->base.resource_get_handle = gex_wgpu_resource_get_handle;
    screen->base.resource_destroy = gex_wgpu_resource_destroy;
+#ifdef __wasi__
+   /* Last, so that no query above waits behind its draw. */
+   screen->mip_centre = gex_wgpu_begin_mip_centre(device);
+#endif
    return &screen->base;
 }
