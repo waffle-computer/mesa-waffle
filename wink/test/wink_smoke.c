@@ -13089,6 +13089,9 @@ cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
 /* One row further is one texel of the first level, so its level is 0. */
 #define TURNS_BIAS(sampler, kind)                                              \
    BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y/4.0),ivec2(1,0),float(p.w)).rrrr")
+/* The level is -1, or 3 where p.z is 16. */
+#define TURNS_SCALED_BIAS(sampler, kind)                                       \
+   BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y*float(p.z)/8.0),ivec2(1,0),float(p.w)).rrrr")
 #define TURNS_NEAREST GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
 #define TURNS_EDGE {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
 /* The two columns of a quad are one texture to either side of T = 0, so the
@@ -13126,7 +13129,7 @@ static const struct turns_case {
    struct border_case base;
    struct turn {
       GLenum format;   /* 0 for that of the case */
-      float bias, min_lod, max_lod, want[2];
+      float bias, min_lod, max_lod, want[3];
       bool seamless;
    } turns[6];
    bool fragment_only;
@@ -13158,31 +13161,39 @@ static const struct turns_case {
    {{"no border, integer cube array gathers and a level range",
      TURNS_GATHER(CUBE_MAP_ARRAY, "isamplerCubeArray", "vec4(p.xyz,0)"),
      TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 0}}, {{8, -1, -1, 1}}}}, TURNS_CUBE_GATHERS},
-   /* The driver computes integer lookups itself, so these need no sampler. */
+   /* The driver computes integer lookups itself, so these need no sampler. The
+    * lookups at the levels -1 and 3 end at level 1 because GL_MAX_TEXTURE_LOD_BIAS
+    * is 2. A larger bias would take them past the levels of the texture. */
    {{"no border, integer level ranges", TURNS_LOD("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
-     2, {{{-2, 4, 0, 0}}, {{3, 4, 0, 4}}}},
-    {{0, 0, -1000, 1000, {9, 129}}, {0, 0, -1000, -1, {9, 10}}, {0, 16, -1000, 1000, {129, 129}},
-     {0, -16, -1000, 1000, {9, 10}}, {0, 1, -1000, 1000, {69, 129}}, {0, 16, -1000, -1, {9, 10}}}},
-   {{"no border, two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
-     2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}},
-    {{0, 0, -1000, 1000, {1, 129}}, {0, 3, -1000, 1000, {129, 129}}, {0, -3, -1000, 1000, {1, 65}},
-     {0, 16, -1000, 1000, {129, 129}}, {0, -16, -1000, 1000, {1, 1}}}, .fragment_only = true},
-   /* A rectangle has one level, so no bias changes what it reads. */
+     3, {{{-2, 4, 0, 0}}, {{-2, 4, 0, -2}}, {{-2, 4, 0, 6}}}},
+    {{0, 0, -1000, 1000, {9, 9, 129}}, {0, 0, -1000, -1, {9, 9, 9}}, {0, 16, -1000, 1000, {129, 69, 129}},
+     {0, -16, -1000, 1000, {9, 9, 69}}, {0, 1, -1000, 1000, {69, 9, 129}}, {0, 16, -1000, -1, {9, 9, 9}}}},
+   {{"no border, two integer biases", TURNS_SCALED_BIAS("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
+     3, {{{-2, 0, 1, -1}}, {{-2, 0, 1, 4}}, {{-2, 0, 16, -4}}}},
+    {{0, 0, -1000, 1000, {1, 65, 69}}, {0, 3, -1000, 1000, {65, 65, 129}}, {0, -2, -1000, 1000, {1, 65, 69}},
+     {0, 16, -1000, 1000, {65, 65, 129}}, {0, -16, -1000, 1000, {1, 1, 69}}}, .fragment_only = true},
    {{"no border, a rectangle with a bias", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
      GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 1, -1000, 1000, {6}}, {0, -1, -1000, 1000, {6}}}},
+   /* The levels are -3 and -1. Below 0 the lookup magnifies and reads a texel,
+    * and above it blends a quarter of the next one. */
+   {{"no border, a rectangle with a bias and two filters", BORDER_COLOR(RECTANGLE, "sampler2DRect",
+      "texture(tex,vec2(0.75+(gl_FragCoord.x-0.5-float(p.x))/float(p.w),0.5)).rrrr"),
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 2, {{{0, 0, 0, 8}}, {{1, 0, 0, 2}}}},
+    {{0, 0, -1000, 1000, {1, 1}}, {0, 2, -1000, 1000, {1, 1.25f}}, {0, 4, -1000, 1000, {1, 1.25f}},
+     {0, -4, -1000, 1000, {1, 1}}}, .fragment_only = true},
    {{"no border, an integer rectangle with a bias",
      BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
      GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}},
     {{0, 1, -1000, 1000, {6}}, {0, 16, -1000, 1000, {6}}, {0, -16, -1000, 1000, {6}}}},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
-    * a nearest one without bias. That is no answer in general, but it is the
-    * right one here. The geometry and tessellation stages fail instead. */
+    * a nearest one without bias, in every stage. That is no answer in general,
+    * but it is the right one here. */
    {{"no border, a bias past the limit", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, TURNS_EDGE,
-     1, {{{4, 4, 0, -4}}}}, {{0, 16, -1000, 1000, {11}}, {0, 0, -1000, 1000, {11}}}, .fragment_only = true},
+     1, {{{4, 4, 0, -4}}}}, {{0, 16, -1000, 1000, {11}}, {0, 0, -1000, 1000, {11}}}},
    {{"no border, a range below zero", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/16.0,float(p.w)/2.0).rrrr"),
-     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{7, 6, 0, 2}}}, .one_level = true}, {{0, 0, -1000, -1, {6}}}, .fragment_only = true},
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{7, 6, 0, 2}}}, .one_level = true}, {{0, 0, -1000, -1, {6}}}},
    {{"no border, a rectangle with a bias past the limit", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
-     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 16, -1000, 1000, {6}}}, .fragment_only = true},
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 16, -1000, 1000, {6}}}},
    /* A pixel is two textures wide, so the query starts at level 3 of 0 to 2.
     * The lookup beside it starts at level 0. */
    {{"a level query", BORDER_COLOR(2D, "sampler2D",

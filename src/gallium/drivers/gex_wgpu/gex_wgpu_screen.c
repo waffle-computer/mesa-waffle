@@ -9176,6 +9176,12 @@ gex_wgpu_compares_at_level(const nir_tex_instr *tex)
 /* GL_MAX_TEXTURE_LOD_BIAS. */
 #define GEX_WGPU_MAX_LOD_BIAS 2.0f
 
+static float
+gex_wgpu_limit_bias(float bias)
+{
+   return CLAMP(bias, -GEX_WGPU_MAX_LOD_BIAS, GEX_WGPU_MAX_LOD_BIAS);
+}
+
 /* What a texture unit's sampler and view decide about its lookups. */
 struct gex_wgpu_slot_lowering {
    /* PIPE_TEX_WRAP_*. A 2D array's layer is selected rather than wrapped, so
@@ -9399,7 +9405,10 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
       gex_tex_lower_fail(table, "a LOD-bias slot with no sampler state");
       return false;
    }
-   const float bias = table->slots[slot].lod_bias;
+   /* The bias of a rectangle still decides between its two filters. */
+   const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
+   const float bias = lower->unnormalized ? gex_wgpu_limit_bias(lower->lod_bias)
+                                          : lower->lod_bias;
    if (bias == 0.0f)
       return false;
    /* gex_wgpu_lower_border_query_instr has added it. */
@@ -9609,12 +9618,6 @@ gex_wgpu_cube_face_border(nir_builder *b,
       result = nir_bcsel(b, outside, border, result);
    }
    return result;
-}
-
-static float
-gex_wgpu_limit_bias(float bias)
-{
-   return CLAMP(bias, -GEX_WGPU_MAX_LOD_BIAS, GEX_WGPU_MAX_LOD_BIAS);
 }
 
 static nir_def *
