@@ -57,4 +57,15 @@ if with_tests
     ),
     suite: 'd3d12'
   )
+  test(
+    'dxil_nir_lower_int_cubemaps',
+    executable(
+      'dxil_nir_lower_int_cubemaps_test',
+      files('dxil_nir_lower_int_cubemaps_test.cpp'),
+      include_directories : [inc_include, inc_src],
+      dependencies : [dep_thread, idep_gtest, idep_nir, idep_mesautil, idep_libdxil_compiler]
+    ),
+    suite: 'd3d12',
+    protocol : 'gtest',
+  )
 endif

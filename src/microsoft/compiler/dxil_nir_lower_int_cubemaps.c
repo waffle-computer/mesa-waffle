@@ -193,7 +193,7 @@ create_array_tex_from_cube_tex(nir_builder *b, nir_tex_instr *tex, nir_def *coor
    array_tex->texture_index = tex->texture_index;
    array_tex->sampler_index = tex->sampler_index;
    array_tex->dest_type = tex->dest_type;
-   array_tex->coord_components = 3;
+   array_tex->coord_components = coord->num_components;
    array_tex->can_speculate = tex->can_speculate;
    /* A fetch returns every component, and NIR allows it no choice. */
    if (op == nir_texop_tg4)
@@ -486,9 +486,14 @@ lower_cube_sample(nir_builder *b, nir_tex_instr *tex,
 
    /* Evaluate the face and the xy coordinates for a 2D tex op */
    nir_def *coord = tex->src[coord_index].src.ssa;
-   nir_def *first_face = tex->is_array
+   /* A level query takes no layer: neither that of a cube map array nor the
+    * face that the lookup of a 2D array would need. */
+   const bool is_query = tex->op == nir_texop_lod;
+   nir_def *first_face = tex->is_array && !is_query
       ? first_face_of_cube(b, tex, coord) : NULL;
    nir_def *coord_and_face = lower_cube_coords(b, coord, first_face, false);
+   if (is_query)
+      coord_and_face = nir_trim_vector(b, coord_and_face, 2);
 
    if (tex->op == nir_texop_tg4 && !samples_one_face(tex, one_face_samplers))
       return handle_cube_gather(b, tex, coord_and_face);
