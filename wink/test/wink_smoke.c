@@ -2721,12 +2721,15 @@ extern int64_t gex_wgpu_test_live_pipelines(void);
 /* Which of the next conversions the driver gets no pass for, the lowest bit
  * being the next one. */
 static uint64_t refused_conversions;
+/* And how many it asked for so far. */
+static unsigned asked_conversions;
 
 bool wink_test_refuse_conversion(void);
 bool
 wink_test_refuse_conversion(void)
 {
    const bool refused = refused_conversions & 1;
+   ++asked_conversions;
    refused_conversions >>= 1;
    return refused;
 }
@@ -21280,6 +21283,130 @@ packed_binding_at_the_limit(wink_context *original, wink_surface *surface)
    wink_context_destroy(other);
 #undef ADD_TO
 }
+
+enum {
+   CONVERTED_WIDTH = 60, /* 512 bytes for a row that is stored wider, and 256 for GL's */
+   CONVERTED_MOST_ROWS = 5,
+   CONVERTED_LAYERS = 2,
+   CONVERTED_LAYER = CONVERTED_WIDTH * CONVERTED_MOST_ROWS,
+};
+
+/* An array in one of the formats that hold a word in a texel. No two are alike. */
+static GLuint
+converted_words(GLenum internal, GLenum format, GLenum type, int rows, uint32_t *words)
+{
+   for (int i = 0; i < CONVERTED_LAYERS * CONVERTED_WIDTH * rows; ++i)
+      words[i] = 0x10203040u + (uint32_t)i * 0x00070003u;
+   GLuint texture = 0;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, internal, CONVERTED_WIDTH, rows, CONVERTED_LAYERS);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, CONVERTED_WIDTH, rows, CONVERTED_LAYERS, format, type, words);
+   return texture;
+}
+
+static int
+first_wrong_word(const uint32_t *got, const uint32_t *want, int count)
+{
+   int at = 0;
+   while (at < count && got[at] == want[at])
+      ++at;
+   return at;
+}
+
+/* A 16-bit image that a shader has atomics on goes through a buffer, and the
+ * conversion on the way binds another one, with twice the bytes in a row. Where
+ * the device binds less than a layer of that, the rows go in steps. */
+static void
+packed_conversion_in_steps(void)
+{
+   static const struct {
+      int rows;
+      uint64_t limit;
+      unsigned steps;
+   } cases[] = {{4, 2048, 1}, {4, 2047, 2}, {4, 1024, 2}, {3, 1024, 2}, {5, 1536, 2}, {5, 1280, 3}};
+   const uint64_t own = *wink_test_storage_binding_size;
+   const GLuint program = view_compute_program(
+      "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(r32ui, binding = 0) uniform uimage2D words;\n"
+      "void main() { imageAtomicAdd(words, ivec2(gl_GlobalInvocationID.xy) * ivec2(29, 1), 5u); }\n");
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      uint32_t want[CONVERTED_LAYERS * CONVERTED_LAYER], got[CONVERTED_LAYERS * CONVERTED_LAYER] = {0};
+      const int rows = cases[i].rows, count = CONVERTED_WIDTH * rows;
+      const GLuint texture = converted_words(GL_RG16, GL_RG, GL_UNSIGNED_SHORT, rows, want);
+      for (int at = 0; at < count; ++at)
+         want[count + at] += at % CONVERTED_WIDTH % 29 ? 0 : 5;
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, 1, GL_READ_WRITE, GL_R32UI);
+      p_glUseProgram(program);
+      *wink_test_storage_binding_size = cases[i].limit;
+      asked_conversions = 0;
+      p_glDispatchCompute(3, rows, 1);
+      p_glFinish();
+      const unsigned into = asked_conversions;
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RG, GL_UNSIGNED_SHORT, got);
+      const unsigned back = asked_conversions - into;
+      *wink_test_storage_binding_size = own;
+      CHECK(into == cases[i].steps && back == cases[i].steps,
+            "packed conversion %u: %u steps into the buffer and %u back, wanted %u", i, into, back, cases[i].steps);
+      const int wrong = first_wrong_word(got, want, 2 * count);
+      CHECK(wrong == 2 * count, "packed conversion %u: word %d is %08x, wanted %08x", i, wrong,
+            got[wrong % (2 * count)], want[wrong % (2 * count)]);
+      CHECK(p_glGetError() == GL_NO_ERROR, "packed conversion %u: a GL error was left", i);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* A 16-bit image that a shader only stores to is a texture of its own, and its
+ * texels are converted on the way back. A dispatch for which the device can't
+ * bind them is dropped with GL_OUT_OF_MEMORY, and the next one runs. */
+static void
+image_conversion_at_the_limit(void)
+{
+   enum { ROWS = 4, COUNT = CONVERTED_WIDTH * ROWS, STORED = 0x4321a987 };
+   static const uint64_t limits[] = {2048, 2047};
+   const uint64_t own = *wink_test_storage_binding_size;
+   const GLuint program = view_compute_program(
+      "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(rg16, binding = 0) writeonly uniform image2D image;\n"
+      "uniform int column;\nvoid main() { imageStore(image, ivec2(column, gl_GlobalInvocationID.y),\n"
+      "   vec4(unpackUnorm2x16(0x4321a987u), 0, 1)); }\n");
+   const GLint column = p_glGetUniformLocation(program, "column");
+   for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+      uint32_t want[CONVERTED_LAYERS * COUNT], got[CONVERTED_LAYERS * COUNT] = {0};
+      const bool fits = limits[i] == limits[0];
+      const GLuint texture = converted_words(GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, ROWS, want);
+      for (int row = 0; row < ROWS; ++row) {
+         uint32_t *words = &want[COUNT + row * CONVERTED_WIDTH];
+         words[2] = fits ? STORED : words[2];
+         words[7] = STORED;
+      }
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, 1, GL_WRITE_ONLY, GL_RG16);
+      p_glUseProgram(program);
+      p_glUniform1i(column, 2);
+      *wink_test_storage_binding_size = limits[i];
+      p_glDispatchCompute(1, ROWS, 1);
+      p_glFinish();
+      *wink_test_storage_binding_size = own;
+      CHECK(fits ? p_glGetError() == GL_NO_ERROR : ran_out_of_memory(), "image conversion %u: %s", i,
+            fits ? "an error for one that fits" : "not one GL_OUT_OF_MEMORY");
+      p_glUniform1i(column, 7);
+      p_glDispatchCompute(1, ROWS, 1);
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      const int wrong = first_wrong_word(got, want, 2 * COUNT);
+      CHECK(wrong == 2 * COUNT, "image conversion %u: word %d is %08x, wanted %08x", i, wrong,
+            got[wrong % (2 * COUNT)], want[wrong % (2 * COUNT)]);
+      CHECK(p_glGetError() == GL_NO_ERROR, "image conversion %u: a GL error was left", i);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
 #endif
 
 /* A coordinate outside a packed image names no texel. In the buffer it can be
@@ -22738,6 +22865,8 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_buffer_past_the_limit();
 #ifdef __wasi__
          packed_binding_at_the_limit(ctx, surface);
+         packed_conversion_in_steps();
+         image_conversion_at_the_limit();
 #endif
          scratch_target_layers();
          scratch_target_replaced(ctx, surface);

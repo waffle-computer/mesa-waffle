@@ -48674,13 +48674,13 @@ gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
    return ctx->packed_image_headers;
 }
 
-/* The rows of a packed image are padded to 256 bytes, so a narrow texture that
- * the device takes can need a larger buffer, or a larger binding, than it
- * allows. The driver asks for neither, so the device can't say that it ran
- * out. */
+/* The texels of a shader image can go through a buffer whose rows are padded to
+ * 256 bytes, or that holds them in a wider format. So a texture that the device
+ * takes can need a larger buffer, or a larger binding, than it allows. The
+ * driver asks for neither, so the device can't say that it ran out. */
 static bool
-gex_wgpu_packed_size_fits(const struct gex_wgpu_screen *screen,
-                          uint64_t level_bytes, uint64_t bound_bytes)
+gex_wgpu_image_size_fits(const struct gex_wgpu_screen *screen,
+                         uint64_t level_bytes, uint64_t bound_bytes)
 {
    if (level_bytes <= screen->max_buffer_size &&
        bound_bytes <= screen->max_storage_binding_size)
@@ -48728,8 +48728,8 @@ gex_wgpu_packed_level_ensure(struct gex_wgpu_screen *screen,
       align(packed->width * util_format_get_blocksize(resource->format), 256);
    const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
    const unsigned bound = MIN2(gex_wgpu_image_texels(iv).layers, packed->layers);
-   if (!gex_wgpu_packed_size_fits(screen, slice_bytes * packed->layers,
-                                  slice_bytes * bound))
+   if (!gex_wgpu_image_size_fits(screen, slice_bytes * packed->layers,
+                                 slice_bytes * bound))
       return NULL;
    if (packed->buffer)
       return packed;
@@ -49714,7 +49714,68 @@ wink_test_packed_copies(void)
    return gex_wgpu_packed_copies;
 }
 
-/* Record a copy of some layers into `half` from the other one. */
+/* How many of a layer's rows are converted at once. The pass binds the buffer of
+ * the wider texels, which can take more bytes than the image that was let
+ * through. */
+static uint32_t
+gex_wgpu_norm16_step_rows(const struct gex_wgpu_screen *screen, uint32_t rows,
+                          uint32_t wide_row_bytes)
+{
+   const uint64_t bytes =
+      MIN2(screen->max_buffer_size, screen->max_storage_binding_size);
+   return MIN2(rows, bytes / wide_row_bytes);
+}
+
+/* gex_wgpu_copy_to_half for a layer of 16-bit normalized texels. The shaders
+ * pack GL's bytes and the texture is stored wider, so each step converts them
+ * on the way. */
+static bool
+gex_wgpu_convert_to_half(struct gex_wgpu_context *ctx,
+                         struct gex_wgpu_resource *gex, unsigned level,
+                         unsigned layer, enum gex_wgpu_half half,
+                         WGPUBuffer data, uint64_t offset,
+                         WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   const enum pipe_format format = gex->base.format;
+   const uint32_t wide_row = align(packed->width *
+      util_format_get_blocksize(gex_wgpu_stored_format(format)), 256);
+   const uint32_t step =
+      gex_wgpu_norm16_step_rows(screen, packed->height, wide_row);
+   struct gex_wgpu_norm16 *norm = &ctx->packed_norm16;
+   if (!step || !gex_wgpu_prepare_packed_norm16(screen, norm, format,
+                                                packed->width, step, wide_row))
+      return false;
+   WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   texture.texture = gex_wgpu_texture_id(gex);
+   texture.mipLevel = level;
+   texture.origin.z = layer;
+   texture.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyBufferInfo wide = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   wide.buffer = norm->staging;
+   wide.layout.bytesPerRow = wide_row;
+   wide.layout.rowsPerImage = step;
+   const WGPUExtent3D extent = {packed->width, step, 1};
+   const bool pack = half == GEX_WGPU_HALF_BUFFER;
+   for (uint32_t y = 0; y < packed->height; y += step) {
+      /* Every pass converts `step` rows, so the last one takes a few again. */
+      texture.origin.y = MIN2(y, packed->height - step);
+      if (pack)
+         gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &wide, &extent);
+      if (!gex_wgpu_norm16_convert_range(
+             screen, norm, data,
+             offset + (uint64_t)texture.origin.y * packed->row_bytes,
+             (uint64_t)step * packed->row_bytes, encoder, pack))
+         return false;
+      if (!pack)
+         wgpuCommandEncoderCopyBufferToTexture(encoder, &wide, &texture, &extent);
+   }
+   return true;
+}
+
+/* Record a copy of some layers into `half` from the other one. Texels that need
+ * converting come one layer at a time (gex_wgpu_stale_run). */
 static bool
 gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
                       struct gex_wgpu_resource *gex, unsigned level,
@@ -49723,9 +49784,12 @@ gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
-   const enum pipe_format format = gex->base.format;
    const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
    const uint64_t offset = first_layer * slice_bytes;
+   ++gex_wgpu_packed_copies;
+   if (gex_wgpu_norm16_mode(gex->base.format) != GEX_WGPU_NORM16_NONE)
+      return gex_wgpu_convert_to_half(ctx, gex, level, first_layer, half,
+                                      packed->buffer, offset, encoder);
    WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    texture.texture = gex_wgpu_texture_id(gex);
    texture.mipLevel = level;
@@ -49737,29 +49801,10 @@ gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
    buffer.layout.bytesPerRow = packed->row_bytes;
    buffer.layout.rowsPerImage = packed->height;
    const WGPUExtent3D extent = {packed->width, packed->height, layers};
-   /* The shaders pack GL's bytes. A texture stored wider needs them converted. */
-   const bool convert = gex_wgpu_norm16_mode(format) != GEX_WGPU_NORM16_NONE;
-   struct gex_wgpu_norm16 *norm = &ctx->packed_norm16;
-   if (convert) {
-      const uint32_t wide_row = align(packed->width *
-         util_format_get_blocksize(gex_wgpu_stored_format(format)), 256);
-      if (!gex_wgpu_prepare_packed_norm16(screen, norm, format, packed->width,
-                                          packed->height * layers, wide_row))
-         return false;
-      buffer.buffer = norm->staging;
-      buffer.layout.offset = 0;
-      buffer.layout.bytesPerRow = wide_row;
-   }
-   ++gex_wgpu_packed_copies;
-   if (half == GEX_WGPU_HALF_BUFFER) {
+   if (half == GEX_WGPU_HALF_BUFFER)
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &buffer, &extent);
-      return !convert || gex_wgpu_norm16_convert_range(
-         screen, norm, packed->buffer, offset, slice_bytes * layers, encoder, true);
-   }
-   if (convert && !gex_wgpu_norm16_convert_range(
-          screen, norm, packed->buffer, offset, slice_bytes * layers, encoder, false))
-      return false;
-   wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
+   else
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
    return true;
 }
 
@@ -50279,6 +50324,11 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
       gex, iv->format, level, first_layer, layers, writable);
    if (!alias) {
+      /* A conversion binds the buffer whole, and a plain copy doesn't. */
+      const uint64_t buffer_bytes = (uint64_t)row_bytes * height * layers;
+      if (!gex_wgpu_image_size_fits(screen, buffer_bytes,
+                                    convert ? buffer_bytes : 0))
+         return NULL;
       alias = gex_wgpu_alloc_image_alias_slot(screen, gex);
       if (!alias)
          return NULL;
