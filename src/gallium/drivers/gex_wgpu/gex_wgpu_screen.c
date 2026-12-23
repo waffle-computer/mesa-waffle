@@ -35989,6 +35989,20 @@ gex_wgpu_pull_vertex(nir_builder *b, const struct gex_wgpu_gs *gs,
    return pulled;
 }
 
+/* Ends the branch that loaded a corner's record. A corner of another
+ * viewport's triangle did not take it: it gets `outside` for a position. */
+static void
+gex_wgpu_end_pulled_record(nir_builder *b, const struct gex_wgpu_varying_layout *outputs,
+                           nir_def *outside, nir_def *nothing, nir_def **record)
+{
+   nir_pop_if(b, NULL);
+   for (unsigned i = 0; i < outputs->count; ++i) {
+      nir_def *other = outputs->location[i] == VARYING_SLOT_POS ? outside : nothing;
+      if (record[i])
+         record[i] = nir_if_phi(b, record[i], other);
+   }
+}
+
 /* The rasterization half: a vertex shader that reads the geometry shader's
  * output buffer and passes it straight through.
  *
@@ -36127,13 +36141,8 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
          if (!(skip & (1u << i)) || (int)i == layer_slot)
             record[i] = gex_wgpu_load_varying(
                &b, records, nir_iadd_imm(&b, record_byte, i * 16), 4);
-      if (pull) {
-         nir_pop_if(&b, NULL);
-         for (unsigned i = 0; i < outputs->count; ++i)
-            if (record[i])
-               record[i] = nir_if_phi(&b, record[i],
-                                      outputs->location[i] == VARYING_SLOT_POS ? outside : nothing);
-      }
+      if (pull)
+         gex_wgpu_end_pulled_record(&b, outputs, outside, nothing, record);
    }
 
    for (unsigned i = 0; i < outputs->count; ++i) {
@@ -43313,6 +43322,7 @@ enum gex_wgpu_route_choice {
    GEX_WGPU_ROUTE_FETCH,             /* the same */
    GEX_WGPU_ROUTE_SAMPLED_TARGET,    /* the same */
    GEX_WGPU_ROUTE_SCRATCH,           /* see gex_wgpu_draws_through_scratch */
+   GEX_WGPU_ROUTE_UNSEEDED,          /* see gex_wgpu_writes_unseeded_image */
    GEX_WGPU_ROUTE_OCCLUSION,         /* a query takes a render pass per draw */
    GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE,  /* the vertex shader folds in one viewport */
    GEX_WGPU_ROUTE_DEPTH_REVERSED,    /* the same */
@@ -43344,6 +43354,7 @@ struct gex_wgpu_route_count {
    [GEX_WGPU_ROUTE_FETCH] = {"fetch", 0},
    [GEX_WGPU_ROUTE_SAMPLED_TARGET] = {"sampled target", 0},
    [GEX_WGPU_ROUTE_SCRATCH] = {"scratch", 0},
+   [GEX_WGPU_ROUTE_UNSEEDED] = {"unseeded image", 0},
    [GEX_WGPU_ROUTE_OCCLUSION] = {"occlusion", 0},
    [GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE] = {"viewport outside", 0},
    [GEX_WGPU_ROUTE_DEPTH_REVERSED] = {"depth reversed", 0},
@@ -43436,6 +43447,25 @@ gex_wgpu_samples_a_target(const struct gex_wgpu_context *ctx)
    return false;
 }
 
+/* A packed image is copied back whole after the pass, but its buffer is filled
+ * first only for a shader that also reads it. Here the pass starts even if no
+ * triangle shows, so nothing would have been stored and the copy would replace
+ * the texels with what the buffer last held. The CPU starts no pass for such a
+ * draw. */
+static bool
+gex_wgpu_writes_unseeded_image(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   for (unsigned i = 0; i < fs->packed_image_count; ++i) {
+      const struct pipe_resource *image =
+         ctx->shader_images[MESA_SHADER_FRAGMENT][fs->packed_image_slots[i]].resource;
+      if (image && image->target != PIPE_BUFFER &&
+          fs->packed_image_write[i] && !fs->packed_image_read[i])
+         return true;
+   }
+   return false;
+}
+
 /* The state of all viewports, as a draw through each would take it. */
 static enum gex_wgpu_route_choice
 gex_wgpu_route_viewports(const struct gex_wgpu_context *ctx, struct gex_wgpu_route *route)
@@ -43443,9 +43473,9 @@ gex_wgpu_route_viewports(const struct gex_wgpu_context *ctx, struct gex_wgpu_rou
    bool flipped = false;
    route->count = 0;
    for (unsigned v = 0; v < GEX_WGPU_MAX_VIEWPORTS; ++v) {
-      const struct pipe_viewport_state *viewport =
-         (ctx->viewport_slots_set & (1u << v)) ? &ctx->viewports[v]
-                                               : ctx->viewport_set ? &ctx->viewport : NULL;
+      const struct pipe_viewport_state *viewport = ctx->viewport_set ? &ctx->viewport : NULL;
+      if (ctx->viewport_slots_set & (1u << v))
+         viewport = &ctx->viewports[v];
       const struct pipe_scissor_state *scissor =
          (ctx->scissor_slots_set & (1u << v)) ? &ctx->scissors[v] : &ctx->scissor;
       struct gex_wgpu_route_slot *slot = &route->slots[route->count];
@@ -43512,6 +43542,8 @@ gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       return GEX_WGPU_ROUTE_SAMPLED_TARGET;
    if (gex_wgpu_draws_through_scratch(ctx))
       return GEX_WGPU_ROUTE_SCRATCH;
+   if (gex_wgpu_writes_unseeded_image(ctx))
+      return GEX_WGPU_ROUTE_UNSEEDED;
    if (ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0])
       return GEX_WGPU_ROUTE_OCCLUSION;
    const enum gex_wgpu_route_choice viewports = gex_wgpu_route_viewports(ctx, route);
@@ -43596,19 +43628,26 @@ gex_wgpu_gs_draw_per_viewport(struct gex_wgpu_context *ctx, const struct gex_wgp
    return true;
 }
 
-/* Inside the pass, with everything bound that the draws share. */
+/* Inside the pass, with everything bound that the draws share. The caller
+ * counts one draw and times all of this as the draw call: a clock read around
+ * each change of the viewport would cost as much as the change. */
 static void
 gex_wgpu_emit_route(struct gex_wgpu_context *ctx, WGPURenderPassEncoder pass)
 {
    const struct gex_wgpu_route *route = ctx->route;
    const WGPUBuffer args = gex_resource(ctx->gs_draw_args)->buffer;
+   unsigned changes = 0;
    for (unsigned i = 0; i < route->count; ++i) {
       const struct gex_wgpu_route_slot *slot = &route->slots[i];
-      gex_wgpu_emit_viewport(ctx, pass, slot->window);
-      gex_wgpu_emit_scissor(ctx, pass, slot->scissor);
+      changes += gex_wgpu_emit_viewport(ctx, pass, slot->window);
+      changes += gex_wgpu_emit_scissor(ctx, pass, slot->scissor);
       wgpuRenderPassEncoderDrawIndirect(pass, args, slot->viewport * GEX_WGPU_DRAW_ARG_BYTES);
    }
    gex_wgpu_draws_issued += route->count - 1;
+   if (!gex_wgpu_timing_enabled())
+      return;
+   gex_wgpu_set_calls[GEX_SET_DYNAMIC] += changes;
+   gex_wgpu_set_calls[GEX_SET_DRAW] += route->count - 1;
 }
 
 static bool

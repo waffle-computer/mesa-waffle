@@ -210,6 +210,7 @@ note(const char *fmt, ...)
    X(void, VertexPointer, (GLint, GLenum, GLsizei, const void *))                \
    X(void, ColorPointer, (GLint, GLenum, GLsizei, const void *))                 \
    X(void, BlendFunc, (GLenum, GLenum))                                          \
+   X(void, BlendColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                        \
    X(void, GenQueries, (GLsizei, GLuint *))                                  \
    X(void, DeleteQueries, (GLsizei, const GLuint *))                         \
@@ -9040,6 +9041,18 @@ gs_viewports_program(const char *input, struct gs_viewports_source s)
    return link_gs_program(text.vs, text.gs, text.fs, "gs viewports");
 }
 
+/* Of a hundred points, ten emit nothing, ten a line's corners, which make no
+ * triangle, twenty one triangle here and one elsewhere, and the rest a box. */
+static GLuint
+gs_viewports_corners(float share)
+{
+   if (share < 0.1f)
+      return 0;
+   if (share < 0.2f)
+      return 2;
+   return share < 0.4f ? 3 : 4;
+}
+
 /* Boxes of every size. Most draw two triangles, some one here and one in
  * another viewport, some nothing, and some name a viewport there is not. */
 static void
@@ -9057,7 +9070,7 @@ gs_viewports_scatter(int only)
       points[i] = (struct gs_viewports_point){
          {x, y, x + next[2] - 0.5f, y + next[3] - 0.5f},
          only < 0 ? (GLuint)(next[4] * (GS_VIEWPORTS + 2)) : (GLuint)only,
-         next[5] < 0.1f ? 0 : next[5] < 0.2f ? 2 : next[5] < 0.4f ? 3 : 4};
+         gs_viewports_corners(next[5])};
    }
    p_glBufferData(GL_ARRAY_BUFFER, sizeof(points), points, GL_STATIC_DRAW);
 }
@@ -9722,6 +9735,299 @@ gs_viewports_slices(struct gs_viewports *t)
    p_glDeleteProgram(prog);
 }
 
+/* The pixels both ways, against what they have to be. */
+static void
+gs_viewports_exactly(struct gs_viewports *t, const char *label, const uint32_t *want, int slack)
+{
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      const uint8_t *got = (const uint8_t *)t->pixels[sorted], *wanted = (const uint8_t *)want;
+      unsigned wrong = 0, at = 0;
+      for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS * 4; ++i)
+         if (abs(got[i] - wanted[i]) > slack && !wrong++)
+            at = i / 4;
+      CHECK(!wrong, "gs viewports, %s, %s: %u bytes wrong, the first at %u,%u: 0x%08x, wanted 0x%08x",
+            label, sorted ? "sorted" : "pulled", wrong, at % GS_VIEWPORTS_SIDE,
+            at / GS_VIEWPORTS_SIDE, t->pixels[sorted][at], want[at]);
+   }
+}
+
+/* Two triangles in the same place in each of two viewports, and the viewports
+ * overlap. Each has a channel of its own and hides half of what lies below, so
+ * the four shares tell the order, and a lost triangle leaves its channel empty. */
+static void
+gs_viewports_order(struct gs_viewports *t)
+{
+   static uint32_t want[GS_VIEWPORTS_TEXELS];
+   static const char label[] = "triangles over each other";
+   const GLuint prog = link_gs_program(
+      "#version 450 core\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "flat in int id[]; flat out vec4 tone;\n"
+      "void main() {\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+      "    tone = vec4(equal(ivec4(id[0]), ivec4(0, 1, 2, 3)));\n"
+      "    gl_ViewportIndex = id[0] >> 1; EmitVertex();\n"
+      "  }\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, order");
+   for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i) {
+      const unsigned x = i % GS_VIEWPORTS_SIDE, y = i / GS_VIEWPORTS_SIDE;
+      const bool first = x < 128, second = x >= 64 && x < 192;
+      if (y >= 64 || (!first && !second))
+         want[i] = 0;
+      else if (!second)
+         want[i] = 0x00008040;
+      else
+         want[i] = first ? 0x80402010 : 0x80400000;
+   }
+   GLuint query;
+   p_glGenQueries(1, &query);
+   p_glUseProgram(prog);
+   p_glViewportIndexedf(0, 0, 0, 128, 64);
+   p_glViewportIndexedf(1, 64, 0, 128, 64);
+   p_glEnable(GL_BLEND);
+   p_glBlendColor(0, 0, 0, 0.5f);
+   p_glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA);
+   for (unsigned sorted = 0; sorted < 2; ++sorted) {
+      gs_viewports_begin();
+      if (sorted)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_POINTS, 0, 4);
+      if (sorted)
+         p_glEndQuery(GL_SAMPLES_PASSED);
+      gs_routes_expect(label, sorted ? GS_SORTED : GS_PULLED, 1);
+      gs_viewports_read(t->pixels[sorted]);
+   }
+   gs_viewports_exactly(t, label, want, 2);
+   p_glDisable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ZERO);
+   gs_viewports_place();
+   p_glDeleteQueries(1, &query);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A triangle for each pixel of the target, which it adds its own number to. A
+ * triangle that is lost, moved or drawn twice leaves another number there. */
+struct gs_viewports_count {
+   const char *label;
+   GLsizei points, instances;
+   GLsizei restart;                    /* before this index, or none */
+   bool indexed;
+};
+
+static void
+gs_viewports_draw_count(const struct gs_viewports_count *c)
+{
+   if (!c->indexed) {
+      p_glDrawArraysInstanced(GL_POINTS, 0, c->points, c->instances);
+      return;
+   }
+   uint32_t order[4096 + 1];
+   GLsizei count = 0;
+   for (GLsizei i = 0; i < c->points; ++i) {
+      if (c->restart && i == c->restart)
+         order[count++] = UINT32_MAX;
+      order[count++] = i * 7 % c->points;
+   }
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, count * sizeof(order[0]), order, GL_STATIC_DRAW);
+   if (c->restart)
+      p_glEnable(GL_PRIMITIVE_RESTART);
+   p_glPrimitiveRestartIndex(UINT32_MAX);
+   p_glDrawElementsInstanced(GL_POINTS, count, GL_UNSIGNED_INT, NULL, c->instances);
+   p_glDisable(GL_PRIMITIVE_RESTART);
+}
+
+static void
+gs_viewports_each(struct gs_viewports *t)
+{
+   static const struct gs_viewports_count counts[] = {
+      {"a pixel each", GS_VIEWPORTS_TEXELS, 1},
+      {"a pixel each, instances", 4096, 16},
+      {"a pixel each, instances of one point", 1, GS_VIEWPORTS_TEXELS},
+      {"a pixel each, indexed instances", 4096, 16, .indexed = true},
+      {"a pixel each, instances with a restart", 4096, 16, .indexed = true, .restart = 1000},
+   };
+   enum { CELL = GS_VIEWPORTS_SIDE / 4 };
+   static uint32_t want[GS_VIEWPORTS_TEXELS];
+   const GLuint prog = link_gs_program(
+      "#version 450 core\nuniform int points; flat out int id;\n"
+      "void main() { id = gl_InstanceID * points + gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "flat in int id[]; flat out vec4 tone;\n"
+      "void main() {\n"
+      "  vec2 pixel = vec2(id[0] >> 4 & 63, id[0] >> 10) + 0.1;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4((pixel + vec2(i & 1, i >> 1) * 1.2) / 32.0 - 1.0, 0, 1);\n"
+      "    tone = unpackUnorm4x8(uint(id[0]) + 1u);\n"
+      "    gl_ViewportIndex = id[0] & 15; EmitVertex();\n"
+      "  }\n"
+      "}\n",
+      "#version 450 core\nflat in vec4 tone; out vec4 color; void main() { color = tone; }\n",
+      "gs viewports, a pixel each");
+   for (unsigned v = 0; v < GS_VIEWPORTS; ++v)
+      p_glViewportIndexedf(v, v % 4 * CELL, v / 4 * CELL, CELL, CELL);
+   for (unsigned id = 0; id < GS_VIEWPORTS_TEXELS; ++id) {
+      const unsigned v = id % GS_VIEWPORTS, cell = id / GS_VIEWPORTS;
+      const unsigned x = v % 4 * CELL + cell % CELL, y = v / 4 * CELL + cell / CELL;
+      want[y * GS_VIEWPORTS_SIDE + x] = id + 1;
+   }
+   GLuint indices, query;
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glGenQueries(1, &query);
+   p_glUseProgram(prog);
+   p_glEnable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ONE);
+   for (unsigned i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+      const struct gs_viewports_count *c = &counts[i];
+      p_glUniform1i(p_glGetUniformLocation(prog, "points"), c->points);
+      for (unsigned sorted = 0; sorted < 2; ++sorted) {
+         gs_viewports_begin();
+         if (sorted)
+            p_glBeginQuery(GL_SAMPLES_PASSED, query);
+         gs_viewports_draw_count(c);
+         if (sorted)
+            p_glEndQuery(GL_SAMPLES_PASSED);
+         gs_routes_expect(c->label, sorted ? GS_SORTED : GS_PULLED, c->restart ? 2 : 1);
+         gs_viewports_read(t->pixels[sorted]);
+      }
+      gs_viewports_exactly(t, c->label, want, 0);
+   }
+   p_glDisable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ZERO);
+   gs_viewports_place();
+   p_glDeleteQueries(1, &query);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(1, &indices);
+   p_glUseProgram(t->prog);
+   p_glDeleteProgram(prog);
+}
+
+/* A draw that shows nothing writes nothing: not to the target, and not to an
+ * image its fragment shader would have stored to. The driver keeps an image in
+ * one of three ways, and copies two of them back after the pass. */
+struct gs_viewports_image {
+   const char *label;
+   GLenum texture, image;
+   const char *declares, *stores;      /* the fragment shader's */
+   const char *reason;                 /* it goes to the CPU for */
+};
+
+/* How the bytes of a texture are moved. */
+static GLenum
+gs_viewports_channels(GLenum texture)
+{
+   if (texture == GL_RG8)
+      return GL_RG;
+   return texture == GL_R32F ? GL_RED : GL_RGBA;
+}
+
+static GLenum
+gs_viewports_component(GLenum texture)
+{
+   return texture == GL_R32F ? GL_FLOAT : GL_UNSIGNED_BYTE;
+}
+
+enum { GS_UNSEEN_SIDE = 4, GS_UNSEEN_BYTES = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * 4 };
+
+static unsigned
+gs_viewports_image_wrong(GLenum texture, uint8_t want)
+{
+   uint8_t got[GS_UNSEEN_BYTES];
+   unsigned wrong = 0;
+   memset(got, want, sizeof(got));
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, gs_viewports_channels(texture), gs_viewports_component(texture), got);
+   for (unsigned i = 0; i < sizeof(got); ++i)
+      wrong += got[i] != want;
+   return wrong;
+}
+
+static void
+gs_viewports_unseen_draw(struct gs_viewports *t, const struct gs_viewports_image *image,
+                         const char *how, GLint viewport)
+{
+   uint8_t upload[GS_UNSEEN_BYTES];
+   memset(upload, 0x37, sizeof(upload));
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE,
+                     gs_viewports_channels(image->texture), gs_viewports_component(image->texture), upload);
+   gs_viewports_begin();
+   p_glUniform1i(0, viewport);
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   gs_routes_expect(image->label, image->reason, 1);
+   gs_viewports_read(t->pixels[0]);
+   const unsigned wrong = gs_viewports_image_wrong(image->texture, 0x37);
+   unsigned painted = 0;
+   for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i)
+      painted += t->pixels[0][i] != 0x80808080;
+   CHECK(!wrong, "gs viewports, %s, %s: %u bytes of the image changed", image->label, how, wrong);
+   CHECK(!painted, "gs viewports, %s, %s: %u pixels changed", image->label, how, painted);
+}
+
+static void
+gs_viewports_unseen(struct gs_viewports *t)
+{
+   static const char UNSEEDED[] = "unseeded image";
+   static const struct gs_viewports_image images[] = {
+      {"stores to a packed image", GL_RG8, GL_RG8, "layout(rg8, binding=0) writeonly uniform image2D marks;",
+       "imageStore(marks, at, vec4(1));", UNSEEDED},
+      {"reads a packed image as well", GL_RG8, GL_RG8, "layout(rg8, binding=0) uniform image2D marks;",
+       "imageStore(marks, at, imageLoad(marks, at) + vec4(1));", GS_PULLED},
+      {"stores to an image", GL_RGBA8, GL_RGBA8, "layout(rgba8, binding=0) writeonly uniform image2D marks;",
+       "imageStore(marks, at, vec4(1));", GS_PULLED},
+      {"stores to an image of another format", GL_R32F, GL_R32UI,
+       "layout(r32ui, binding=0) writeonly uniform uimage2D marks;",
+       "imageStore(marks, at, uvec4(0x40404040u));", GS_PULLED},
+   };
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   p_glClearColor(0.502f, 0.502f, 0.502f, 0.502f);
+   for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
+      const struct gs_viewports_image *image = &images[i];
+      char fs[512];
+      snprintf(fs, sizeof(fs), "#version 450 core\n%s\nout vec4 color;\n"
+               "void main() { ivec2 at = ivec2(gl_FragCoord.xy) & 3; %s color = vec4(1); }\n",
+               image->declares, image->stores);
+      const GLuint prog = link_gs_program(
+         "#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
+         "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+         "layout(location=0) uniform int viewport;\n"
+         "void main() {\n"
+         "  if (viewport < 0) return;\n"
+         "  for (int i = 0; i < 3; ++i) {\n"
+         "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+         "    gl_ViewportIndex = viewport; EmitVertex();\n"
+         "  }\n"
+         "}\n", fs, image->label);
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, image->texture, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE);
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_READ_WRITE, image->image);
+      p_glUseProgram(prog);
+      p_glViewportIndexedf(3, 0, 0, 0, 0);
+      /* The second time the driver has a used buffer for the image. */
+      for (unsigned round = 0; round < 2; ++round) {
+         gs_viewports_unseen_draw(t, image, "nothing emitted", -1);
+         gs_viewports_unseen_draw(t, image, "an empty viewport", 3);
+         p_glUniform1i(0, 2);
+         p_glDrawArrays(GL_POINTS, 0, 1);
+         CHECK(!gs_viewports_image_wrong(image->texture, image->texture == GL_R32F ? 0x40 : 0xff),
+               "gs viewports, %s: a draw that shows stored nothing", image->label);
+      }
+      p_glDeleteTextures(1, &texture);
+      p_glUseProgram(t->prog);
+      p_glDeleteProgram(prog);
+   }
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   p_glClearColor(0, 0, 0, 0);
+   gs_viewports_place();
+}
+
 /* A polygon mode for each face takes a pass for each. Only a compatibility
  * context has it, and the primitives have to be triangles already. */
 static void
@@ -9764,6 +10070,9 @@ gs_viewports(void)
    gs_viewports_draws(t);
    gs_viewports_feedback(t);
    gs_viewports_slices(t);
+   gs_viewports_order(t);
+   gs_viewports_each(t);
+   gs_viewports_unseen(t);
    gs_viewports_free(t);
 }
 
