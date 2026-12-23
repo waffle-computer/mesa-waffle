@@ -16042,6 +16042,31 @@ stipple_repeats(struct state_scene *s)
    }
 }
 
+/* A stipple counts the pixels of a line's longer axis, and through a strip. */
+static void
+stipple_along_diagonal(struct state_scene *s)
+{
+   enum { REPEAT = 4 };
+   static const GLfloat ends[3][2] = {{4.25f, 4.25f}, {24.25f, 24.25f}, {60.25f, 60.25f}};
+   static const GLushort whole[2] = {0, 2};
+   state_positions(s, ends, 3);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(whole), whole, GL_STATIC_DRAW);
+   for (unsigned strip = 0; strip < 2; ++strip) {
+      state_clear(s, 0);
+      for (int x = 4; x < 60; ++x)
+         if (stipple_has(x - 4, REPEAT, 0x5555))
+            state_expect(s, x, x, 1, 1, (GLubyte)(strip && x >= 24 ? 2 : 1));
+      state_stipple(REPEAT, 0x5555);
+      if (strip)
+         p_glDrawArrays(GL_LINE_STRIP, 0, 3);
+      else
+         p_glDrawElements(GL_LINES, 2, GL_UNSIGNED_SHORT, NULL);
+      state_stipple(0, 0);
+      state_compare(s, strip ? "stipple along a diagonal strip" : "stipple along a diagonal");
+   }
+}
+
 static void
 draw_state(void)
 {
@@ -16086,6 +16111,7 @@ draw_state(void)
    wide_lines(&s, 1);
    wide_lines(&s, 3);
    stipple_repeats(&s);
+   stipple_along_diagonal(&s);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);

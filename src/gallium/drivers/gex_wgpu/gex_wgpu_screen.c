@@ -1008,14 +1008,16 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
 #define GEX_WGPU_PREFIX_POSITIONS_BINDING 1
 #define GEX_WGPU_PREFIX_OUT_BINDING 2
 /* Words of its parameter buffer: how many dwords one captured vertex takes,
- * how many of those a segment advances, how many segments there are, and the
- * two window-space scales -- as float bit patterns, which NIR reads as floats
- * because a NIR value carries no type of its own. */
+ * how many of those a segment advances, how many segments there are, the two
+ * window-space scales -- as float bit patterns, which NIR reads as floats
+ * because a NIR value carries no type of its own -- and whether to count by
+ * length. */
 #define GEX_WGPU_PREFIX_PARAM_RECORD 0
 #define GEX_WGPU_PREFIX_PARAM_SEGMENT 1
 #define GEX_WGPU_PREFIX_PARAM_COUNT 2
 #define GEX_WGPU_PREFIX_PARAM_ASPECT 3
 #define GEX_WGPU_PREFIX_PARAM_HALF_HEIGHT 4
+#define GEX_WGPU_PREFIX_PARAM_BY_LENGTH 5
 #define GEX_WGPU_PREFIX_PARAM_WORDS 8
 
 /* Bindings of the geometry stage's own compute pipeline, which is a separate
@@ -4628,6 +4630,7 @@ struct gex_wgpu_line_quad {
     * offset is perpendicular (smooth) rather than axis-aligned. */
    unsigned edge_location;
    bool perpendicular;
+   bool by_length;         /* how it counts its stipple */
    struct gex_wgpu_shader *shader;
    struct gex_wgpu_vertex_elements *elements;
    struct gex_wgpu_line_quad *next;
@@ -36816,11 +36819,22 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
    return b.shader;
 }
 
+/* How far a stipple advances between two points that are x and y apart.
+ * OpenGL counts a line's fragments, which are one for each pixel along its
+ * longer axis. A line drawn as a rectangle, which smooth and multisampled ones
+ * are, it counts by length. */
+static nir_def *
+gex_wgpu_line_pixels(nir_builder *b, nir_def *x, nir_def *y, nir_def *by_length)
+{
+   return nir_bcsel(b, by_length, nir_fast_length(b, nir_vec2(b, x, y)),
+                    nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y)));
+}
+
 /* Where each segment of a line strip starts, in pixels along the strip.
  *
  * GL's stipple counter resets at every glBegin and, for GL_LINES, before
  * every segment -- but a strip or a loop runs on, so segment *i* starts at
- * the summed length of segments 0..i-1. That sum depends on the transformed
+ * the summed pixels of segments 0..i-1. That sum depends on the transformed
  * positions, so it cannot be computed on the CPU, and one quad shader
  * invocation sees only its own segment.
  *
@@ -36860,6 +36874,7 @@ gex_wgpu_line_prefix_module(struct gex_wgpu_context *ctx)
     * the operation decides how to read it, so no bitcast is needed. */
    nir_def *aspect = GEX_PREFIX_PARAM(GEX_WGPU_PREFIX_PARAM_ASPECT);
    nir_def *half_height = GEX_PREFIX_PARAM(GEX_WGPU_PREFIX_PARAM_HALF_HEIGHT);
+   nir_def *by_length = GEX_PREFIX_PARAM(GEX_WGPU_PREFIX_PARAM_BY_LENGTH);
 #undef GEX_PREFIX_PARAM
 
    nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
@@ -36901,12 +36916,10 @@ gex_wgpu_line_prefix_module(struct gex_wgpu_context *ctx)
                              nir_fdiv(&b, values[0], wa));
       nir_def *dy = nir_fsub(&b, nir_fdiv(&b, values[5], wb),
                              nir_fdiv(&b, values[1], wa));
-      nir_def *ux = nir_fmul(&b, dx, aspect);
-      nir_def *length = nir_fmul(
-         &b, half_height,
-         nir_fsqrt(&b, nir_fadd(&b, nir_fmul(&b, ux, ux),
-                                nir_fmul(&b, dy, dy))));
-      nir_store_var(&b, sum, nir_fadd(&b, nir_load_var(&b, sum), length),
+      nir_def *pixels = gex_wgpu_line_pixels(
+         &b, nir_fmul(&b, dx, aspect), dy, nir_ine_imm(&b, by_length, 0));
+      nir_store_var(&b, sum, nir_ffma(&b, pixels, half_height,
+                                      nir_load_var(&b, sum)),
                     0x1);
       nir_store_var(&b, at, nir_iadd_imm(&b, i, 1), 0x1);
    }
@@ -36958,7 +36971,8 @@ gex_wgpu_line_prefix_module(struct gex_wgpu_context *ctx)
 static nir_shader *
 gex_wgpu_line_quad_nir(struct pipe_context *pipe,
                        const struct gex_wgpu_varying_layout *layout,
-                       unsigned edge_location, bool perpendicular)
+                       unsigned edge_location, bool perpendicular,
+                       bool by_length)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_VERTEX, pipe->screen->nir_options[MESA_SHADER_VERTEX],
@@ -37063,11 +37077,10 @@ gex_wgpu_line_quad_nir(struct pipe_context *pipe,
        * how far along the line this corner is -- the last one summed from
        * the segment's own start, which the prefix pass provides for a strip
        * and which is zero for independent segments. */
-      nir_def *ux = nir_fmul(&b, dx, aspect);
       nir_def *length =
          nir_fmul(&b, nir_channel(&b, p, 3),
-                  nir_fsqrt(&b, nir_fadd(&b, nir_fmul(&b, ux, ux),
-                                         nir_fmul(&b, dy, dy))));
+                  gex_wgpu_line_pixels(&b, nir_fmul(&b, dx, aspect), dy,
+                                       nir_imm_bool(&b, by_length)));
       nir_def *along =
          nir_fadd(&b, nir_load_var(&b, start),
                   nir_bcsel(&b, is_b, length, nir_imm_float(&b, 0.0f)));
@@ -37119,12 +37132,12 @@ static struct gex_wgpu_line_quad *
 gex_wgpu_line_quad_get(struct gex_wgpu_context *ctx,
                        const struct gex_wgpu_varying_layout *layout,
                        unsigned segment_records, unsigned edge_location,
-                       bool perpendicular)
+                       bool perpendicular, bool by_length)
 {
    for (struct gex_wgpu_line_quad *q = ctx->line_quads; q; q = q->next)
       if (q->segment_records == segment_records &&
           q->edge_location == edge_location &&
-          q->perpendicular == perpendicular &&
+          q->perpendicular == perpendicular && q->by_length == by_length &&
           !memcmp(&q->layout, layout, sizeof(*layout)))
          return q;
 
@@ -37142,11 +37155,12 @@ gex_wgpu_line_quad_get(struct gex_wgpu_context *ctx,
    quad->segment_records = segment_records;
    quad->edge_location = edge_location;
    quad->perpendicular = perpendicular;
+   quad->by_length = by_length;
 
    struct pipe_shader_state state = {0};
    state.type = PIPE_SHADER_IR_NIR;
    state.ir.nir = gex_wgpu_line_quad_nir(&ctx->base, layout, edge_location,
-                                         perpendicular);
+                                         perpendicular, by_length);
    state.report_compile_error = true;
    quad->shader = state.ir.nir
       ? gex_wgpu_create_shader_state(&ctx->base, &state, MESA_SHADER_VERTEX)
@@ -42708,6 +42722,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
          edge_location = ~0u;
    }
    const bool perpendicular = smooth && edge_location != ~0u;
+   const bool by_length = smooth || ctx->fb_multisample;
    if (GEX_GETENV_ONCE("GEX_WGPU_LINE_LOG")) {
       static unsigned told;
       if (told < 8) { ++told;
@@ -42720,7 +42735,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
    }
    struct gex_wgpu_line_quad *quad =
       gex_wgpu_line_quad_get(ctx, &varyings, segment_records, edge_location,
-                             perpendicular);
+                             perpendicular, by_length);
    if (!quad)
       GEX_LINE_DECLINE("no quad shader for this varying layout");
 
@@ -42926,6 +42941,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
          prefix_params[GEX_WGPU_PREFIX_PARAM_SEGMENT] =
             segment_records * record / 4;
          prefix_params[GEX_WGPU_PREFIX_PARAM_COUNT] = segments;
+         prefix_params[GEX_WGPU_PREFIX_PARAM_BY_LENGTH] = by_length;
          memcpy(&prefix_params[GEX_WGPU_PREFIX_PARAM_ASPECT], &aspect_value,
                 sizeof(aspect_value));
          memcpy(&prefix_params[GEX_WGPU_PREFIX_PARAM_HALF_HEIGHT],
