@@ -32117,8 +32117,15 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
 
    u_foreach_bit(slot, compute->buffer_fetches) {
       if (!gex_wgpu_bind_buffer_fetch(ctx, ctx->compute_sampler_views[slot], slot,
-                                      &bindings[count]))
+                                      &bindings[count])) {
+         static bool said;
+         if (!said) {
+            said = true;
+            log_wrn("dispatch declined (the buffer of texture unit %u could not "
+                    "be brought up to date)\n", slot);
+         }
          goto release_views;
+      }
       entries[count++] = gex_wgpu_buffer_fetch_layout(slot, WGPUShaderStage_Compute);
    }
 
