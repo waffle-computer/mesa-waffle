@@ -12983,8 +12983,8 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
 #define BORDER_EDGE {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
 #define CUBE_GATHER                                                            \
    BORDER_WHOLE(CUBE_MAP, "isamplerCube",                                      \
-                "p.w==1?textureGather(tex,vec3(p.xyz),1):p.w==2?textureGather(tex,vec3(p.xyz),2):"  \
-                "p.w==3?textureGather(tex,vec3(p.xyz),3):textureGather(tex,vec3(p.xyz))"),  \
+                "ivec4[](textureGather(tex,vec3(p.xyz)),textureGather(tex,vec3(p.xyz),1),"  \
+                "textureGather(tex,vec3(p.xyz),2),textureGather(tex,vec3(p.xyz),3))[p.w]"),  \
    GL_NEAREST, GL_NEAREST
 
 static const struct border_case {
@@ -13180,9 +13180,11 @@ border_level(const struct fetch_case *source, int level)
    else if (target == GL_TEXTURE_CUBE_MAP_ARRAY)
       p_glTexImage3D(target, level, source->format, size, size, CUBES * FACES, 0, layout, type, pixels);
    else if (target == GL_TEXTURE_CUBE_MAP)
-      for (int face = 0; face < FACES; ++face)
+      for (int face = 0; face < FACES; ++face) {
+         const int first = face * size * size;
          p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, source->format, size, size, 0, layout, type,
-                        integers[face * size * size]);
+                        source->format == GL_RGBA32I ? (const void *)integers[first] : texels[first]);
+      }
    else
       p_glTexImage2D(target, level, source->format, size, target == GL_TEXTURE_1D_ARRAY ? 4 : size, 0,
                      layout, type, pixels);
@@ -13335,6 +13337,21 @@ cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
     {0, 1, -1000, 1000, {TURNS_GATHERED, 70}}, {0, 1, -1000, 1000, {TURNS_GATHERED, 70}, true},  \
     {0, 0, 1, 1000, {TURNS_GATHERED, 70}, true}, {0, 0, -1000, 1000, {TURNS_GATHERED, 11}, true}}
 
+/* Both levels of a query count quarters, the one that is read from 1024 and
+ * the one with the bias from 65536, beside a lookup of the same unit. The
+ * coordinate moves by half a texture a pixel, so the query starts at level 1. */
+#define TURNS_LEVELS(dimensions, sampler, kind, at, lookup)                    \
+   BORDER_##kind(dimensions, sampler,                                          \
+                 "vec4(dot(floor(textureQueryLOD(tex," at ")*4.0+0.5),vec2(1024,65536))"  \
+                 "+float(textureLod(tex," lookup ",0.0).r))")
+#define TURNS_FACE "vec3(4.0,mod(gl_FragCoord.xy,2.0)*4.0-4.0)"
+#define TURNS_LEVEL_RANGES                                                     \
+   {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
+    {0, 1, -1000, 1, {528454}}, {0, -0.75, -1000, 1000, {65547}}}
+#define TURNS_WHOLE_RANGES                                                     \
+   {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
+    {0, 16, -1000, 1, {790598}}, {0, -0.75, -1000, 1000, {65547}}, {0, 0, -1000, -1, {262155}}}
+
 static const struct turns_case {
    struct border_case base;
    struct turn {
@@ -13433,6 +13450,38 @@ static const struct turns_case {
      "+textureLod(tex,vec2(p.xy)/8.0,0.0).r)"), TURNS_NEAREST, TURNS_MIRROR, 2, {{{4, 4}}, {{-2, 4}}}},
     {{0, 0, -1000, 1, {1035, 1536}}, {0, 0, -1000, 1000, {2059, 2560}}, {0, 0, 1.5, 1.5, {1094, 1536}},
      {0, 0, 2, 1, {2177, 2560}}}, .fragment_only = true},
+   {{"no border, a level query", TURNS_LEVELS(2D, "sampler2D", COLOR, "gl_FragCoord.xy*0.5", "vec2(p.xy)/8.0"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}}, TURNS_LEVEL_RANGES, .fragment_only = true},
+   {{"no border, a level query of an array",
+     TURNS_LEVELS(2D_ARRAY, "sampler2DArray", COLOR, "gl_FragCoord.xy*0.5", "vec3(vec2(p.xy)/8.0,0)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}}, TURNS_LEVEL_RANGES, .fragment_only = true},
+   {{"no border, a level query of a cube", TURNS_LEVELS(CUBE_MAP, "samplerCube", COLOR, TURNS_FACE, "vec3(p.xyz)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_LEVEL_RANGES, .fragment_only = true},
+   {{"no border, a level query of a cube array",
+     TURNS_LEVELS(CUBE_MAP_ARRAY, "samplerCubeArray", COLOR, TURNS_FACE, "vec4(p.xyz,0)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_LEVEL_RANGES, .fragment_only = true},
+   {{"no border, a level query of integers", TURNS_LEVELS(2D, "isampler2D", WHOLE, "gl_FragCoord.xy*0.5", "vec2(p.xy)/8.0"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}}, TURNS_WHOLE_RANGES, .fragment_only = true},
+   {{"no border, a level query of an integer cube",
+     TURNS_LEVELS(CUBE_MAP, "isamplerCube", WHOLE, TURNS_FACE, "vec3(p.xyz)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_WHOLE_RANGES, .fragment_only = true},
+   {{"no border, a level query of an integer cube array",
+     TURNS_LEVELS(CUBE_MAP_ARRAY, "isamplerCubeArray", WHOLE, TURNS_FACE, "vec4(p.xyz,0)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_WHOLE_RANGES, .fragment_only = true},
+   {{"no border, a level query alone", BORDER_WHOLE(2D, "isampler2D", "vec4(textureQueryLOD(tex,gl_FragCoord.xy*0.5).x)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{0}}}}, {{0, 0, -1000, 1000, {1}}, {0, 1, -1000, 1000, {2}}}, .fragment_only = true},
+   {{"no border, a level query between levels",
+     BORDER_COLOR(2D, "sampler2D", "vec4(dot(floor(textureQueryLOD(tex,gl_FragCoord.xy*0.5)*4.0+0.5),vec2(1024,65536)))"),
+     GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{0}}}},
+    {{0, 0.25, -1000, 1000, {332800}}, {0, 0.25, -1000, 1, {331776}}}, .fragment_only = true},
+   {{"no border, a level query without levels",
+     TURNS_LEVELS(2D, "sampler2D", COLOR, "gl_FragCoord.xy*0.5", "vec2(p.xy)/8.0"),
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}},
+    {{0, 0, -1000, 1000, {262155}}, {0, 1, 1, 1000, {524299}}}, .fragment_only = true},
+   {{"no border, a level query across a mirror", TURNS_MIRROR_QUERY("0.0"), TURNS_NEAREST,
+     {GL_CLAMP_TO_EDGE, GL_MIRROR_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}, 2, {{{4, 4}}, {{-2, 4}}}},
+    {{0, 0, -1000, 1000, {51211, 51209}}, {0, -1.75, -1000, 1000, {21515, 21513}},
+     {0, 0, -1000, 1, {50187, 50185}}}, .fragment_only = true},
 };
 
 static void

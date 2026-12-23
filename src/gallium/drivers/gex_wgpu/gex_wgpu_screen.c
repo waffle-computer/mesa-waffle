@@ -3651,6 +3651,8 @@ struct gex_wgpu_shader {
    /* Slots whose lookups have no module without the bound sampler state: the
     * integer ones, and see gex_wgpu_always_needs_sampler. */
    uint32_t integer_sampled_slots;
+   /* Slots with a textureQueryLod, whose result depends on the sampler state. */
+   uint32_t lod_query_slots;
    /* Texture slots whose shader declaration is multisampled. */
    uint32_t multisampled_slots;
    /* Slots whose *every* use is a query -- textureSize, textureQueryLevels or
@@ -9325,6 +9327,17 @@ gex_wgpu_always_needs_sampler(const nir_tex_instr *tex)
            (tex->op == nir_texop_txb || tex->op == nir_texop_txd));
 }
 
+/* The type of the texels in the texture of `tex`. A textureQueryLod returns
+ * floats, whatever these are. */
+static nir_alu_type
+gex_wgpu_texel_base_type(const nir_tex_instr *tex, const nir_variable *texture)
+{
+   if (tex->op != nir_texop_lod)
+      return nir_alu_type_get_base_type(tex->dest_type);
+   return nir_alu_type_get_base_type(nir_get_nir_type_for_glsl_base_type(
+      glsl_get_sampler_result_type(glsl_without_array(texture->type))));
+}
+
 /* GL_MAX_TEXTURE_LOD_BIAS. */
 #define GEX_WGPU_MAX_LOD_BIAS 2.0f
 
@@ -9665,9 +9678,8 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
    const float mip_centre = gex_wgpu_tex_mip_centre(tex, table, slot);
    if (state_bias == 0.0f && mip_centre == 0.0f)
       return false;
-   /* gex_wgpu_lower_border_query_instr has added it. */
-   if (tex->op == nir_texop_lod &&
-       tex->instr.pass_flags == GEX_WGPU_TEX_PASS_LOWERED)
+   /* gex_wgpu_lower_query_instr has added it. */
+   if (tex->op == nir_texop_lod)
       return false;
    /* Gallium sampler bias does not affect textureGather. */
    if (tex->op == nir_texop_tg4)
@@ -10554,35 +10566,22 @@ gex_wgpu_queried_level(nir_builder *b, nir_tex_instr *tex,
       ? gex_wgpu_nearest_level(b, level) : level;
 }
 
-/* textureQueryLod on a unit with a border. A query takes no array layer, so
- * all its coordinates wrap. */
+/* The level of a textureQueryLod is computed from the derivatives of its
+ * coordinate later on (gex_wgpu_lower_query_lod_instr). So no pass may wrap
+ * the coordinate, and what the sampler does to the level goes here: y is the
+ * level with the bias, x the one that is read. */
 static bool
-gex_wgpu_is_border_query(const nir_tex_instr *tex,
-                         const struct gex_wgpu_slot_lowering *lower)
-{
-   if (tex->op != nir_texop_lod || lower->integer_cube)
-      return false;
-   for (unsigned axis = 0; axis < tex->coord_components; ++axis)
-      if (lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
-         return true;
-   return false;
-}
-
-/* The level of such a query is computed from the derivatives of its coordinate
- * later on (gex_wgpu_lower_query_lod_instr). So no pass may wrap the
- * coordinate, and what the sampler does to the level goes here: y is the level
- * with the bias, x the one that is read. */
-static bool
-gex_wgpu_lower_border_query_instr(nir_builder *b, nir_instr *instr, void *data)
+gex_wgpu_lower_query_instr(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_lod)
+      return false;
    const struct gex_wgpu_slot_lowering *lower = gex_wgpu_sampler_slot(tex, data);
-   if (!lower || !gex_wgpu_is_border_query(tex, lower))
+   if (!lower)
       return false;
 
-   tex->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
    b->cursor = nir_after_instr(instr);
    nir_def *lod = nir_fadd_imm(b, nir_channel(b, &tex->def, 1),
                                gex_wgpu_limit_bias(lower->lod_bias));
@@ -11849,6 +11848,9 @@ gex_wgpu_lower_mirror_clamp_instr(nir_builder *b, nir_instr *instr, void *data)
        tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
        tex->op == nir_texop_texture_samples)
       return false;
+   /* The mirror would change the derivatives. */
+   if (tex->op == nir_texop_lod)
+      return false;
    int slot_src = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (slot_src < 0)
       slot_src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
@@ -11863,7 +11865,7 @@ gex_wgpu_lower_mirror_clamp_instr(nir_builder *b, nir_instr *instr, void *data)
       return false;
    const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
    const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   if (coord_src < 0 || gex_wgpu_is_border_query(tex, lower))
+   if (coord_src < 0)
       return false;
    nir_def *coord = tex->src[coord_src].src.ssa;
    const unsigned components = coord->num_components;
@@ -12654,7 +12656,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       nir, gex_wgpu_lower_integer_sample_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
-      nir, gex_wgpu_lower_border_query_instr,
+      nir, gex_wgpu_lower_query_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_sampler_lod_bias_instr,
@@ -16994,22 +16996,22 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
                continue;
             }
             sampled_slots |= 1u << texture_slot;
+            if (tex->op == nir_texop_lod)
+               shader->lod_query_slots |= 1u << texture_slot;
+            const nir_alu_type texel_type =
+               gex_wgpu_texel_base_type(tex, texture_var);
             if (tex->is_shadow)
                shadow_slots |= 1u << texture_slot;
-            else if (nir_alu_type_get_base_type(tex->dest_type) ==
-                     nir_type_float)
+            else if (texel_type == nir_type_float)
                float_slots |= 1u << texture_slot;
-            else if (nir_alu_type_get_base_type(tex->dest_type) ==
-                     nir_type_uint)
+            else if (texel_type == nir_type_uint)
                uint_slots |= 1u << texture_slot;
-            else if (nir_alu_type_get_base_type(tex->dest_type) ==
-                     nir_type_int)
+            else if (texel_type == nir_type_int)
                sint_slots |= 1u << texture_slot;
             else
                descriptors_valid = false;
             if (sampler_src >= 0 &&
-                (nir_alu_type_get_base_type(tex->dest_type) == nir_type_uint ||
-                 nir_alu_type_get_base_type(tex->dest_type) == nir_type_int ||
+                (texel_type == nir_type_uint || texel_type == nir_type_int ||
                  gex_wgpu_always_needs_sampler(tex)))
                shader->integer_sampled_slots |= 1u << texture_slot;
          }
@@ -19094,6 +19096,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          }
          needs_sampler_variant |=
             (fs->integer_sampled_slots & (1u << slot)) ||
+            (fs->lod_query_slots & (1u << slot)) ||
             sampler->state.wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
             sampler->state.wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
             sampler->state.wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
