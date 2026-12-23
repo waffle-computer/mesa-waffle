@@ -22243,6 +22243,15 @@ gex_wgpu_resource_texture(struct pipe_resource *resource)
 }
 
 #if defined(__wasi__) && !MESA_GLTHREAD_REMOTE
+/* Render pipelines made and not released yet, for wink_smoke. */
+int64_t gex_wgpu_test_live_pipelines(void);
+int64_t
+gex_wgpu_test_live_pipelines(void)
+{
+   return gex_wgpu_made.render_pipelines + gex_wgpu_calls[GEX_WGPU_CALL_RenderPipelineAddRef] -
+          gex_wgpu_calls[GEX_WGPU_CALL_RenderPipelineRelease];
+}
+
 /* The single-threaded smoke test queries a specific texture on demand. */
 uint64_t gex_wgpu_test_written_serial(struct pipe_resource *);
 uint64_t
@@ -39563,10 +39572,8 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       bool owned = false;
       if (!gex_wgpu_stage_image_view(ctx, MESA_SHADER_VERTEX,
                                      &ctx->vs->capture_images, i,
-                                     "vertex capture", &aliases, &view, &owned)) {
-         gex_fail(ctx);
+                                     "vertex capture", &aliases, &view, &owned))
          goto cleanup;
-      }
       if (owned)
          capture_image_views[capture_image_view_count++] = view;
       ubo_entries[ubo_total] =
@@ -40099,8 +40106,12 @@ gex_wgpu_bind_stage_images(struct gex_wgpu_context *ctx,
       WGPUTextureView view = NULL;
       bool owned = false;
       if (!gex_wgpu_stage_image_view(ctx, stage, images, i, stage_name,
-                                     &group->aliases, &view, &owned))
+                                     &group->aliases, &view, &owned)) {
+         /* For gex_dispatch_gave_up. The passes that run a vertex shader
+          * decline without it. */
+         ctx->dispatch_declined = stage != MESA_SHADER_VERTEX;
          return false;
+      }
       if (owned)
          views[(*view_count)++] = view;
       if (group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
@@ -46826,21 +46837,15 @@ gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
    return true;
 }
 
-#ifdef __wasi__
-/* For wink_smoke: which of the next conversions get no pass, the lowest bit
- * being the next one. */
-uint64_t wink_test_refused_conversions;
-#endif
+/* Whether the next conversion gets no pass. Only wink_smoke defines it, and in
+ * any other program the linker makes its address null. */
+extern bool wink_test_refuse_conversion(void) __attribute__((weak));
 
 static WGPUComputePassEncoder
 gex_wgpu_begin_norm16_pass(WGPUCommandEncoder encoder)
 {
-#ifdef __wasi__
-   const bool refused = wink_test_refused_conversions & 1;
-   wink_test_refused_conversions >>= 1;
-   if (refused)
+   if (wink_test_refuse_conversion && wink_test_refuse_conversion())
       return NULL;
-#endif
    WGPUComputePassDescriptor desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
    return wgpuCommandEncoderBeginComputePass(encoder, &desc);
 }
@@ -47403,8 +47408,12 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
    if (alias->norm16.mode) {
       if (!gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging,
                                    encoder, true)) {
-         log_wrn("an image store is lost: its 16-bit normalized texels could "
-                 "not be converted\n");
+         static bool said;
+         if (!said) {
+            said = true;
+            log_wrn("an image store is lost: its 16-bit normalized texels "
+                    "could not be converted\n");
+         }
          return;
       }
       through.buffer = alias->norm16.staging;
@@ -56074,9 +56083,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_image_aliases draw_aliases = {0};
    struct gex_wgpu_packed_copy draw_copies[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned draw_copy_count = 0;
+   /* With the pipeline, unless the cache owns it. */
 #define GEX_DRAW_DROP_VIEWS()                                                 \
    do {                                                                       \
       gex_wgpu_release_image_views(image_views, &image_view_count);           \
+      if (pipeline && !pipeline_cached)                                       \
+         wgpuRenderPipelineRelease(pipeline);                                 \
       GEX_DRAW_DROP();                                                        \
    } while (0)
    struct gex_wgpu_dynamic_offsets dynamic[4] = {{0}, {0}, {0}, {0}};
@@ -56116,7 +56128,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        (int)ctx->fs->texture_sample_types[i]);
             }
             gex_fail(ctx);
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
       }
       unsigned next_sampler_entry = ctx->fs->texture_count;
@@ -56248,7 +56260,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             sb_size = ctx->placeholder_storage->width0;
             if (!sb_buffer) {
                gex_fail(ctx);
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             }
          }
          entries[at] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
@@ -56281,7 +56293,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             }
             buftex_buffer = gex_wgpu_placeholder_storage(ctx, 0);
             if (!buftex_buffer)
-               GEX_DRAW_DROP();
+               GEX_DRAW_DROP_VIEWS();
             buftex_offset = 0;
             /* The whole placeholder; an explicit zero is a rejected binding. */
             buftex_size = ctx->placeholder_storage->width0;
@@ -56317,7 +56329,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                log_wrn("draw declined (no buffer for packed "
                        "vertex image %u)\n", slot);
             }
-            GEX_DRAW_DROP();
+            GEX_DRAW_DROP_VIEWS();
          }
          for (unsigned half = 0; half < 2; ++half) {
             if (half == 0 && i != 0)
