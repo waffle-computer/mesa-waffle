@@ -26,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __wasi__
+#include <unistd.h>
+#endif
 
 #include "wink.h"
 
@@ -2570,6 +2573,469 @@ view_target_after_draw(void)
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
 }
+
+extern uint64_t wink_test_written_serial(uint32_t texture);
+
+#ifdef __wasi__
+extern int64_t gex_wgpu_test_live_pipelines(void);
+
+/* Which of the next conversions the driver gets no pass for, the lowest bit
+ * being the next one. */
+static uint64_t refused_conversions;
+
+bool wink_test_refuse_conversion(void);
+bool
+wink_test_refuse_conversion(void)
+{
+   const bool refused = refused_conversions & 1;
+   refused_conversions >>= 1;
+   return refused;
+}
+
+/* The driver converts a view between a 16-bit normalized format and another in
+ * a pass of its own, one or two for each level, and WebGPU can refuse each. */
+struct converted_view {
+   const char *name;
+   GLenum stored, format, type, view;
+   const char *channels; /* the two with the words' high bytes */
+   int scale, passes;
+};
+
+enum { CONVERTED_LEVELS = 2, CONVERTED_OLD = 0, CONVERTED_NEW };
+
+/* The high bytes of the two words, by state and level. */
+static const uint8_t converted_high[][CONVERTED_LEVELS][2] = {
+   [CONVERTED_OLD] = {{0x10, 0x20}, {0x30, 0x40}},
+   [CONVERTED_NEW] = {{0x60, 0x18}, {0x08, 0x50}},
+};
+
+static void
+converted_view_upload(const struct converted_view *v, const GLuint textures[2], int state)
+{
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   for (int level = 0; level < CONVERTED_LEVELS; ++level) {
+      const uint8_t *high = converted_high[state][level];
+      uint8_t bytes[16];
+      for (int i = 0; i < 16; ++i)
+         bytes[i] = i % 2 ? high[i / 2 % 2] : 0;
+      p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, 2 >> level, 2 >> level, v->format, v->type, bytes);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+}
+
+/* Draws both levels of the bound view while WebGPU refuses the passes in the
+ * mask, and compares with the texels of `state`. */
+static void
+converted_view_shows(const struct converted_view *v, uint64_t refused, int state, const char *when)
+{
+   refused_conversions = refused;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   CHECK(!refused_conversions, "%s %s: no conversion was asked for", v->name, when);
+   refused_conversions = 0;
+   uint8_t px[4] = {0};
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   int want[4], wrong = 0;
+   for (int i = 0; i < 4; ++i) {
+      want[i] = converted_high[state][i / 2][i % 2] * v->scale;
+      wrong += abs(px[i] - want[i]) > 2;
+   }
+   CHECK(!wrong, "%s %s (passes %llx): %02x,%02x and %02x,%02x, wanted %02x,%02x and %02x,%02x", v->name, when,
+         (unsigned long long)refused, px[0], px[1], px[2], px[3], want[0], want[1], want[2], want[3]);
+}
+
+/* Without one of its passes the view keeps all its last texels. The next draw
+ * has to show the new ones, although nothing was written in between. */
+static void
+converted_view_refused(const struct converted_view *v, int pass)
+{
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, CONVERTED_LEVELS, v->stored, 2, 2);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], v->view, 0, CONVERTED_LEVELS, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   converted_view_upload(v, textures, CONVERTED_OLD);
+   converted_view_shows(v, 0, CONVERTED_OLD, "at first");
+   converted_view_upload(v, textures, CONVERTED_NEW);
+   converted_view_shows(v, 1ull << pass, CONVERTED_OLD, "without a pass");
+   converted_view_shows(v, 0, CONVERTED_NEW, "after that");
+   p_glDeleteTextures(2, textures);
+}
+
+static void
+norm16_views_refused(void)
+{
+   static const struct converted_view views[] = {
+      {"rgba8 as rg16", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16, "rg", 1, 1},
+      {"rg16 as rgba8", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RGBA8, "ga", 1, 1},
+      {"rg16 as rg16_snorm", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RG16_SNORM, "rg", 2, 2},
+   };
+   GLuint vao, target, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, 1, 1);
+   for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); ++i) {
+      const struct converted_view *v = &views[i];
+      char fs[256];
+      snprintf(fs, sizeof(fs), "#version 430 core\nuniform sampler2D tex; out vec4 color;\n"
+               "void main() { color=vec4(texelFetch(tex,ivec2(0),0).%s,texelFetch(tex,ivec2(0),1).%s); }\n",
+               v->channels, v->channels);
+      const GLuint program = link_program("#version 430 core\n"
+         "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+         "gl_Position=vec4(p*2.0-1.0,0,1); }\n", fs, v->name);
+      p_glUseProgram(program);
+      for (int pass = 0; pass < CONVERTED_LEVELS * v->passes; ++pass)
+         converted_view_refused(v, pass);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "refused views: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* What is written to stderr goes to a pipe until told_count puts it back and
+ * counts a text in it. */
+static int told_stderr = -1, told_log = -1;
+
+static void
+told_start(void)
+{
+   int ends[2];
+   fflush(stderr);
+   told_stderr = dup(STDERR_FILENO);
+   const bool ready = told_stderr >= 0 && !pipe(ends);
+   CHECK(ready, "stderr could not be taken");
+   if (!ready)
+      return;
+   dup2(ends[1], STDERR_FILENO);
+   close(ends[1]);
+   told_log = ends[0];
+}
+
+static unsigned
+told_count(const char *text)
+{
+   static char log[1 << 14];
+   size_t length = 0;
+   fflush(stderr);
+   dup2(told_stderr, STDERR_FILENO);
+   close(told_stderr);
+   for (ssize_t got = 1; got > 0 && length < sizeof(log) - 1; length += got) {
+      got = read(told_log, log + length, sizeof(log) - 1 - length);
+      if (got < 0)
+         break;
+   }
+   close(told_log);
+   log[length] = 0;
+   fputs(log, stderr);
+   unsigned count = 0;
+   for (const char *at = log; (at = strstr(at, text)); ++at)
+      ++count;
+   return count;
+}
+
+/* A program that stores to the first texel of the view in one of its stages. */
+struct storing_stage {
+   GLenum stage;
+   const char *name, *layout, *body;
+};
+
+#define STORING_TRIANGLE "gl_Position=vec4(vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0,0,1);"
+#define STORING_VERTEX 0
+#define STORING_FRAGMENT 1
+static const struct storing_stage storing_stages[] = {
+   [STORING_VERTEX] = {GL_VERTEX_SHADER, "vertex", "", STORING_TRIANGLE},
+   [STORING_FRAGMENT] = {GL_FRAGMENT_SHADER, "fragment", "out vec4 color;", "color=vec4(0,1,0,1);"},
+   {GL_TESS_CONTROL_SHADER, "tessellation control", "layout(vertices=3) out;",
+    "gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position; gl_TessLevelInner[0]=1.0;"
+    "gl_TessLevelOuter[0]=1.0; gl_TessLevelOuter[1]=1.0; gl_TessLevelOuter[2]=1.0;"},
+   {GL_TESS_EVALUATION_SHADER, "tessellation evaluation", "layout(triangles) in;",
+    "gl_Position=gl_in[0].gl_Position*gl_TessCoord.x+gl_in[1].gl_Position*gl_TessCoord.y"
+    "+gl_in[2].gl_Position*gl_TessCoord.z;"},
+   {GL_GEOMETRY_SHADER, "geometry", "layout(triangles) in; layout(triangle_strip,max_vertices=3) out;",
+    "for (int i=0;i<3;++i) { gl_Position=gl_in[i].gl_Position; EmitVertex(); } EndPrimitive();"},
+   {GL_COMPUTE_SHADER, "compute", "layout(local_size_x=1) in;", ""},
+};
+
+static bool
+storing_program_has(GLenum stage, GLenum storing)
+{
+   if (stage == storing)
+      return true;
+   if (storing == GL_COMPUTE_SHADER)
+      return false;
+   if (stage == GL_VERTEX_SHADER || stage == GL_FRAGMENT_SHADER)
+      return true;
+   return (stage == GL_TESS_CONTROL_SHADER && storing == GL_TESS_EVALUATION_SHADER) ||
+          (stage == GL_TESS_EVALUATION_SHADER && storing == GL_TESS_CONTROL_SHADER);
+}
+
+static GLuint
+storing_program(const struct storing_stage *storing, const char *image, const char *use)
+{
+   const GLuint program = p_glCreateProgram();
+   for (size_t i = 0; i < sizeof(storing_stages) / sizeof(storing_stages[0]); ++i) {
+      const struct storing_stage *s = &storing_stages[i];
+      if (!storing_program_has(s->stage, storing->stage))
+         continue;
+      char source[700];
+      snprintf(source, sizeof(source), "#version 430 core\n%s\n%s\nvoid main() { %s %s }\n", s->layout,
+               s == storing ? image : "", s->body, s == storing ? use : "");
+      const GLuint shader = compile(s->stage, source);
+      p_glAttachShader(program, shader);
+      p_glDeleteShader(shader);
+   }
+   p_glLinkProgram(program);
+   GLint linked = 0;
+   p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+   CHECK(linked, "the %s program did not link", storing->name);
+   return program;
+}
+
+static void
+storing_work(const struct storing_stage *storing)
+{
+   if (storing->stage == GL_COMPUTE_SHADER) {
+      p_glDispatchCompute(1, 1, 1);
+      return;
+   }
+   const bool patches = storing->stage == GL_TESS_CONTROL_SHADER || storing->stage == GL_TESS_EVALUATION_SHADER;
+   p_glDrawArrays(patches ? GL_PATCHES : GL_TRIANGLES, 0, 3);
+}
+
+/* A view that is converted, bound as image 0. */
+static void
+storing_view(GLuint textures[2], GLenum access)
+{
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16UI, 2, 1);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16, 0, 1, 0, 1);
+   p_glBindImageTexture(0, textures[1], 0, GL_FALSE, 0, access, GL_RGBA16);
+}
+
+/* A store over new texels while WebGPU refuses the passes in the mask. It is
+ * lost without one of its two, and the second texel keeps what it has either
+ * way. Returns how many writes of the texture the driver counted. */
+static uint64_t
+converted_store(const struct storing_stage *storing, GLuint texture, uint64_t refused, unsigned base, const char *when)
+{
+   uint16_t want[8], got[8] = {0};
+   for (int i = 0; i < 8; ++i)
+      want[i] = (uint16_t)(base + i);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, want);
+   const uint64_t serial = wink_test_written_serial(texture);
+   refused_conversions = refused;
+   storing_work(storing);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, got);
+   CHECK(!refused_conversions, "a %s store %s: no conversion was asked for", storing->name, when);
+   refused_conversions = 0;
+   const uint64_t writes = wink_test_written_serial(texture) - serial;
+   if (!refused)
+      memcpy(want, (uint16_t[4]){65535, 0, 65535, 0}, 4 * sizeof(want[0]));
+   CHECK(!memcmp(got, want, sizeof(got)),
+         "a %s store %s (passes %llx): %u,%u,%u,%u and %u,%u,%u,%u, wanted %u,%u,%u,%u and %u,%u,%u,%u",
+         storing->name, when, (unsigned long long)refused, got[0], got[1], got[2], got[3], got[4], got[5], got[6],
+         got[7], want[0], want[1], want[2], want[3], want[4], want[5], want[6], want[7]);
+   return writes;
+}
+
+/* A draw that has nothing to do with the refused work. */
+static void
+plain_draw_shows(GLuint plain, const char *after)
+{
+   p_glUseProgram(plain);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   uint8_t px[4] = {0};
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(near(px, 0, 255, 0), "a draw after a refused %s store: %u,%u,%u", after, px[0], px[1], px[2]);
+}
+
+#define LOST_STORE "an image store is lost"
+
+/* Returns how often the driver said that a store is lost. */
+static unsigned
+converted_stores_refused(const struct storing_stage *storing, GLuint plain)
+{
+   const GLuint program = storing_program(storing, "layout(rgba16,binding=0) uniform writeonly image2D image;",
+                                          "imageStore(image,ivec2(0),vec4(1,0,1,0));");
+   GLuint textures[2];
+   p_glUseProgram(program);
+   storing_view(textures, GL_WRITE_ONLY);
+   converted_store(storing, textures[0], 0, 1000, "at first");
+   const uint64_t begun = converted_store(storing, textures[0], 1, 2000, "that is not begun");
+   CHECK(!begun, "a %s store that is not begun: its texture was written", storing->name);
+   plain_draw_shows(plain, storing->name);
+   p_glUseProgram(program);
+   const uint64_t copied = converted_store(storing, textures[0], 0, 3000, "after that");
+   told_start();
+   const uint64_t kept = converted_store(storing, textures[0], 2, 4000, "that is not finished");
+   const unsigned told = told_count(LOST_STORE);
+   /* The copy back to the texture is a write of its own. */
+   CHECK(kept < copied, "a %s store that is not finished: its texels were copied all the same", storing->name);
+   plain_draw_shows(plain, storing->name);
+   p_glUseProgram(program);
+   converted_store(storing, textures[0], 0, 5000, "at last");
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   return told;
+}
+
+/* A draw whose image is refused gives back the render pipeline it made. The
+ * cache keeps one of the first draw. With GEX_WGPU_NO_PIPELINE_CACHE in the
+ * environment every draw makes its own. */
+static void
+refused_draws_keep_no_pipeline(const struct storing_stage *reading, const char *image, GLenum access, const char *use)
+{
+   const GLuint program = storing_program(reading, image, use);
+   GLuint textures[2];
+   p_glUseProgram(program);
+   storing_view(textures, access);
+   int64_t first = 0;
+   for (int draw = 0; draw < 4; ++draw) {
+      refused_conversions = 1;
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      CHECK(!refused_conversions, "a refused %s image: no conversion was asked for", reading->name);
+      if (!draw)
+         first = gex_wgpu_test_live_pipelines();
+   }
+   refused_conversions = 0;
+   CHECK(gex_wgpu_test_live_pipelines() == first, "three draws with a refused %s image kept %lld pipelines",
+         reading->name, (long long)(gex_wgpu_test_live_pipelines() - first));
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* Two captures into one feedback buffer by a vertex shader that also stores.
+ * One whose image is refused records nothing, and the next starts where it
+ * would have. The room is in triangles. */
+static void
+feedback_after_refused_capture(uint64_t refused, int room, const float want[6], GLuint recorded, bool overflow)
+{
+   const char *const varying = "value";
+   const GLuint program = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER, "#version 430 core\n"
+      "layout(rgba16,binding=0) uniform writeonly image2D image; out float value;\n"
+      "void main() { value=float(gl_VertexID+1); gl_Position=vec4(0,0,0,1);"
+      " if (gl_VertexID==0) imageStore(image,ivec2(0),vec4(1)); }\n");
+   p_glAttachShader(program, shader);
+   p_glDeleteShader(shader);
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   p_glUseProgram(program);
+   GLuint textures[2], buffer, queries[2], results[2] = {99, 99};
+   storing_view(textures, GL_WRITE_ONLY);
+   float got[6] = {0};
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_STATIC_DRAW);
+   p_glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer, 0, room * 3 * (GLsizeiptr)sizeof(float));
+   static const GLenum targets[2] = {GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, GL_TRANSFORM_FEEDBACK_OVERFLOW};
+   p_glGenQueries(2, queries);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   for (int i = 0; i < 2; ++i)
+      p_glBeginQuery(targets[i], queries[i]);
+   p_glBeginTransformFeedback(GL_TRIANGLES);
+   refused_conversions = refused;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   CHECK(!refused_conversions, "feedback beside a refused store: no conversion was asked for");
+   refused_conversions = 0;
+   p_glDrawArrays(GL_TRIANGLES, 3, 3);
+   p_glEndTransformFeedback();
+   for (int i = 0; i < 2; ++i) {
+      p_glEndQuery(targets[i]);
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &results[i]);
+   }
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+   CHECK(!memcmp(got, want, sizeof(got)) && results[0] == recorded && !!results[1] == overflow,
+         "feedback of two draws, passes %llx refused in the first, room for %d: %g,%g,%g,%g,%g,%g, %u written, "
+         "overflow %u, wanted %g,%g,%g,%g,%g,%g, %u, %d",
+         (unsigned long long)refused, room, got[0], got[1], got[2], got[3], got[4], got[5], results[0], results[1],
+         want[0], want[1], want[2], want[3], want[4], want[5], recorded, overflow);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+static void
+feedback_after_refused_captures(void)
+{
+   enum { NONE = 0, FIRST_PASS = 1, SECOND_PASS = 2 };
+   static const float both[6] = {1, 2, 3, 4, 5, 6}, first[6] = {1, 2, 3}, second[6] = {4, 5, 6};
+   if (!offers_gl(46))
+      return;
+   feedback_after_refused_capture(NONE, 2, both, 2, false);
+   feedback_after_refused_capture(NONE, 1, first, 1, true);
+   feedback_after_refused_capture(FIRST_PASS, 2, second, 1, false);
+   feedback_after_refused_capture(FIRST_PASS, 1, second, 1, false);
+   /* The store is lost after the capture ran. */
+   feedback_after_refused_capture(SECOND_PASS, 2, both, 2, false);
+}
+
+static void
+norm16_stores_refused(void)
+{
+   void (*const patch_parameter)(GLenum, GLint) =
+      (void (*)(GLenum, GLint))wink_get_proc_address("glPatchParameteri");
+   GLuint vao, target, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, 1, 1);
+   p_glClearColor(1, 0, 0, 1);
+   patch_parameter(GL_PATCH_VERTICES, 3);
+   const GLuint plain = storing_program(&storing_stages[STORING_FRAGMENT], "", "");
+   static unsigned told;
+   for (size_t i = 0; i < sizeof(storing_stages) / sizeof(storing_stages[0]); ++i)
+      told += converted_stores_refused(&storing_stages[i], plain);
+   CHECK(told == 1, "the driver said %u times that a store is lost", told);
+   refused_draws_keep_no_pipeline(&storing_stages[STORING_FRAGMENT],
+                                  "layout(rgba16,binding=0) uniform writeonly image2D image;", GL_WRITE_ONLY,
+                                  "imageStore(image,ivec2(0),vec4(1));");
+   refused_draws_keep_no_pipeline(&storing_stages[STORING_VERTEX],
+                                  "layout(rgba16,binding=0) uniform readonly image2D image;", GL_READ_ONLY,
+                                  "gl_Position.z=imageLoad(image,ivec2(0)).x*0.5;");
+   feedback_after_refused_captures();
+   plain_draw_shows(plain, "vertex or fragment");
+   p_glClearColor(0, 0, 0, 0);
+   p_glUseProgram(0);
+   p_glDeleteProgram(plain);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "refused stores: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+#endif
 
 /* A float texture, drawn into through a view of another format class and then
  * read as itself, with a barrier and nothing else in between: by an image load
@@ -5129,7 +5595,6 @@ early_fragment_tests(void)
 }
 
 extern uint64_t gex_wgpu_view_conversions;
-extern uint64_t wink_test_written_serial(uint32_t texture);
 
 static void
 store_without_rasterization(void)
@@ -11909,6 +12374,10 @@ exercise(const char *label, int api, wink_surface *surface)
          snorm16_view_loads();
          norm16_open_store_backings();
          norm16_view_samples();
+#ifdef __wasi__
+         norm16_views_refused();
+         norm16_stores_refused();
+#endif
          large_view_samples();
          /* Both patterns and their doubles are normal floats. The low
           * bytes give the first two channels of each view. */
