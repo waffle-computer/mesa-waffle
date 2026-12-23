@@ -244,6 +244,12 @@ note(const char *fmt, ...)
    X(void, BindSampler, (GLuint, GLuint))                                        \
    X(void, SamplerParameteri, (GLuint, GLenum, GLint))                           \
    X(void, SamplerParameterf, (GLuint, GLenum, GLfloat))                         \
+   X(void, BindProgramARB, (GLenum, GLuint))                                     \
+   X(void, DeleteProgramsARB, (GLsizei, const GLuint *))                         \
+   X(void, GenProgramsARB, (GLsizei, GLuint *))                                  \
+   X(void, ProgramStringARB, (GLenum, GLenum, GLsizei, const void *))            \
+   X(void, ProgramLocalParameter4fARB,                                           \
+     (GLenum, GLuint, GLfloat, GLfloat, GLfloat, GLfloat))                       \
    X(void, SamplerParameterfv, (GLuint, GLenum, const GLfloat *))                \
    X(void, SamplerParameterIuiv, (GLuint, GLenum, const GLuint *))               \
    X(void, GenRenderbuffers, (GLsizei, GLuint *))                                \
@@ -2601,6 +2607,8 @@ view_target_after_draw(void)
 }
 
 extern uint64_t wink_test_written_serial(uint32_t texture);
+/* The sampler that Mesa bound last for the fragment stage. */
+extern const void *wink_test_bound_sampler(unsigned unit);
 
 #ifdef __wasi__
 extern int64_t gex_wgpu_test_live_pipelines(void);
@@ -12926,8 +12934,8 @@ offset_from_stage(const struct fetch_stage *stage, const struct offset_case *c, 
    CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c->source.name, stage->name, error);
 }
 
-/* An integer texture has no shader for this wrap mode. Its draw is refused,
- * but the draws after it are not. */
+/* A filtered float texture has no shader that reads it as integers. OpenGL
+ * leaves the values open. The draw is refused, but the draws after it are not. */
 static void
 sampled_after_refused_draw(const struct fetch_stage *stage, const char *context, GLuint target)
 {
@@ -12935,10 +12943,12 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
       "after a refused draw", "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0)", GL_TEXTURE_2D,
       GL_RGBA32I, FETCH_ONE_TEXEL, 0, {{{4, 4}, 1}, FETCH_END}};
    float refused[FETCH_POINTS][4];
-   GLuint name;
-   p_glGenTextures(1, &name);
-   fetch_create(&c, &name, 0);
-   p_glTexParameteri(c.target, GL_TEXTURE_WRAP_S, GL_MIRROR_CLAMP_TO_EDGE);
+   GLuint names[2];
+   p_glGenTextures(2, names);
+   fetch_create(&c, names, 0);
+   p_glBindTexture(c.target, names[1]);
+   p_glTexImage2D(c.target, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glTexParameteri(c.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
    const GLuint prog = fetch_program(stage, &c);
    p_glBindFramebuffer(GL_FRAMEBUFFER, target);
    p_glUseProgram(prog);
@@ -12946,10 +12956,10 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
    CHECK(!memcmp(refused[0], fetch_nothing, sizeof(refused[0])),
          "%s, %s, %s: the first draw was not refused and gave %g,%g,%g,%g", c.name, stage->name, context,
          refused[0][0], refused[0][1], refused[0][2], refused[0][3]);
-   p_glTexParameteri(c.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glBindTexture(c.target, names[0]);
    fetch_run(stage, &c, prog, context);
    p_glDeleteProgram(prog);
-   p_glDeleteTextures(1, &name);
+   p_glDeleteTextures(2, names);
    const GLenum error = p_glGetError();
    CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c.name, stage->name, error);
 }
@@ -12984,6 +12994,7 @@ static const struct border_case {
    struct { int p[4]; float want[4]; } points[6];
    bool swizzled;   /* to alpha, one, red, green */
    bool one_level;
+   bool lod_below_zero;   /* the maximum, which reads level 0 */
    float bias;
 } border_cases[] = {
    {"linear with an offset", BORDER_COLOR(2D, "sampler2D", "textureLodOffset(tex,vec2(p.xy)/8.0,0.0,ivec2(1,0)).rrrr"),
@@ -13094,6 +13105,30 @@ static const struct border_case {
    {"integer cube gather", CUBE_GATHER, {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER},
     6, {{{8, -1, 7}, {512, 9, 5, 512}}, {{8, 7, -1}, {2, 3, 512, 512}}, {{-7, -1, -8}, {92, 512, 512, 88}},
         {{8, -1, 7, 1}, {6, 2, 2, 6}}, {{8, 7, -1, 2}, {3, 3, 7, 7}}, {{-7, -1, -8, 3}, {4, 8, 8, 4}}}},
+   /* The offset is added before the mirror. The cube reads no third axis. */
+   {"no border, integer mirror clamp", BORDER_WHOLE(2D, "isampler2D", "textureLodOffset(tex,vec2(p.xy)/8.0,0.0,ivec2(1,0)).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_MIRROR_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    3, {{{-5, 4}, BORDER_ALL(10)}, {{-1, 4}, BORDER_ALL(9)}, {{12, 4}, BORDER_ALL(12)}}},
+   {"no border, integer cube with a mirror clamp", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),0.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_MIRROR_CLAMP_TO_EDGE},
+    2, {{{8, -1, -1}, BORDER_ALL(11)}, {{1, 1, -8}, BORDER_ALL(86)}}},
+   /* WebGPU has no sampler with such a maximum. */
+   {"no border, LOD below zero", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}, .lod_below_zero = true},
+   {"no border, rectangle, LOD below zero", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}, .lod_below_zero = true},
+   {"no border, integer, LOD below zero", BORDER_WHOLE(2D, "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}, .lod_below_zero = true},
+   {"no border, integer cube, LOD below zero", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{8, -1, -1}, BORDER_ALL(11)}, {{1, 1, -8}, BORDER_ALL(86)}}, .lod_below_zero = true},
+   /* A lookup in a cube map never reaches its border. */
+   {"integer cube, LOD below zero", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER},
+    2, {{{8, -1, -1}, BORDER_ALL(11)}, {{1, 1, -8}, BORDER_ALL(86)}}, .lod_below_zero = true},
 };
 
 /* A gather of a cube map with seamless filtering turned off, on and off again.
@@ -13171,6 +13206,8 @@ border_texture(const struct border_case *c)
       p_glTexParameteri(target, GL_TEXTURE_WRAP_T, c->wrap[1]);
    if (c->wrap[2])
       p_glTexParameteri(target, GL_TEXTURE_WRAP_R, c->wrap[2]);
+   if (c->lod_below_zero)
+      p_glTexParameterf(target, GL_TEXTURE_MAX_LOD, -1);
    p_glTexParameterf(target, GL_TEXTURE_LOD_BIAS, c->bias);
    for (int i = 0; c->swizzled && i < 4; ++i)
       p_glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + i, swizzle[i]);
@@ -13259,6 +13296,9 @@ cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
 /* One row further is one texel of the first level, so its level is 0. */
 #define TURNS_BIAS(sampler, kind)                                              \
    BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y/4.0),ivec2(1,0),float(p.w)).rrrr")
+/* The level is -1, or 3 where p.z is 16. */
+#define TURNS_SCALED_BIAS(sampler, kind)                                       \
+   BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y*float(p.z)/8.0),ivec2(1,0),float(p.w)).rrrr")
 #define TURNS_NEAREST GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
 #define TURNS_EDGE {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
 /* The two columns of a quad are one texture to either side of T = 0, so the
@@ -13296,7 +13336,7 @@ static const struct turns_case {
    struct border_case base;
    struct turn {
       GLenum format;   /* 0 for that of the case */
-      float bias, min_lod, max_lod, want[2];
+      float bias, min_lod, max_lod, want[3];
       bool seamless;
    } turns[6];
    bool fragment_only;
@@ -13328,15 +13368,46 @@ static const struct turns_case {
    {{"no border, integer cube array gathers and a level range",
      TURNS_GATHER(CUBE_MAP_ARRAY, "isamplerCubeArray", "vec4(p.xyz,0)"),
      TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 0}}, {{8, -1, -1, 1}}}}, TURNS_CUBE_GATHERS},
+   /* The driver computes integer lookups itself, so these need no sampler. The
+    * lookups at the levels -1 and 3 end at level 1 because GL_MAX_TEXTURE_LOD_BIAS
+    * is 2. A larger bias would take them past the levels of the texture. */
+   {{"no border, integer level ranges", TURNS_LOD("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
+     3, {{{-2, 4, 0, 0}}, {{-2, 4, 0, -2}}, {{-2, 4, 0, 6}}}},
+    {{0, 0, -1000, 1000, {9, 9, 129}}, {0, 0, -1000, -1, {9, 9, 9}}, {0, 16, -1000, 1000, {129, 69, 129}},
+     {0, -16, -1000, 1000, {9, 9, 69}}, {0, 1, -1000, 1000, {69, 9, 129}}, {0, 16, -1000, -1, {9, 9, 9}}}},
+   {{"no border, two integer biases", TURNS_SCALED_BIAS("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
+     3, {{{-2, 0, 1, -1}}, {{-2, 0, 1, 4}}, {{-2, 0, 16, -4}}}},
+    {{0, 0, -1000, 1000, {1, 65, 69}}, {0, 3, -1000, 1000, {65, 65, 129}}, {0, -2, -1000, 1000, {1, 65, 69}},
+     {0, 16, -1000, 1000, {65, 65, 129}}, {0, -16, -1000, 1000, {1, 1, 69}}}, .fragment_only = true},
+   {{"no border, a rectangle with a bias", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 1, -1000, 1000, {6}}, {0, -1, -1000, 1000, {6}}}},
+   /* The levels are -3 and -1. Below 0 the lookup magnifies and reads a texel,
+    * and above it blends a quarter of the next one. */
+   {{"no border, a rectangle with a bias and two filters", BORDER_COLOR(RECTANGLE, "sampler2DRect",
+      "texture(tex,vec2(0.75+(gl_FragCoord.x-0.5-float(p.x))/float(p.w),0.5)).rrrr"),
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 2, {{{0, 0, 0, 8}}, {{1, 0, 0, 2}}}},
+    {{0, 0, -1000, 1000, {1, 1}}, {0, 2, -1000, 1000, {1, 1.25f}}, {0, 4, -1000, 1000, {1, 1.25f}},
+     {0, -4, -1000, 1000, {1, 1}}}, .fragment_only = true},
+   /* The same with 2, 1/2 and 1/8 texels for each pixel, so the levels are 1,
+    * -1 and -3. */
+   {{"no border, a rectangle with gradients", BORDER_COLOR(RECTANGLE, "sampler2DRect",
+      "textureGrad(tex,vec2(0.75,0.5),vec2(float(p.w)/8.0,0),vec2(0)).rrrr"),
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 3, {{{0, 0, 0, 16}}, {{0, 0, 0, 4}}, {{0, 0, 0, 1}}}},
+    {{0, 0, -1000, 1000, {1.25f, 1, 1}}, {0, -2, -1000, 1000, {1, 1, 1}}, {0, 2, -1000, 1000, {1.25f, 1.25f, 1}},
+     {0, 4, -1000, 1000, {1.25f, 1.25f, 1}}, {0, -4, -1000, 1000, {1, 1, 1}}}},
+   {{"no border, an integer rectangle with a bias",
+     BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}},
+    {{0, 1, -1000, 1000, {6}}, {0, 16, -1000, 1000, {6}}, {0, -16, -1000, 1000, {6}}}},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
-    * a nearest one without bias. That is no answer in general, but it is the
-    * right one here. The geometry and tessellation stages fail instead. */
+    * a nearest one without bias, in every stage. That is no answer in general,
+    * but it is the right one here. */
    {{"no border, a bias past the limit", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, TURNS_EDGE,
-     1, {{{4, 4, 0, -4}}}}, {{0, 16, -1000, 1000, {11}}, {0, 0, -1000, 1000, {11}}}, .fragment_only = true},
+     1, {{{4, 4, 0, -4}}}}, {{0, 16, -1000, 1000, {11}}, {0, 0, -1000, 1000, {11}}}},
    {{"no border, a range below zero", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/16.0,float(p.w)/2.0).rrrr"),
-     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{7, 6, 0, 2}}}, .one_level = true}, {{0, 0, -1000, -1, {6}}}, .fragment_only = true},
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{7, 6, 0, 2}}}, .one_level = true}, {{0, 0, -1000, -1, {6}}}},
    {{"no border, a rectangle with a bias past the limit", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
-     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 16, -1000, 1000, {6}}}, .fragment_only = true},
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 16, -1000, 1000, {6}}}},
    /* A pixel is two textures wide, so the query starts at level 3 of 0 to 2.
     * The lookup beside it starts at level 0. */
    {{"a level query", BORDER_COLOR(2D, "sampler2D",
@@ -13463,6 +13534,86 @@ border_sampler_object(GLuint target)
 }
 
 static void
+scaled_blit(void)
+{
+   enum { FROM = 4, TO = 8 };
+   GLuint textures[2], framebuffers[2];
+   p_glGenTextures(2, textures);
+   p_glGenFramebuffers(2, framebuffers);
+   for (int i = 0; i < 2; ++i) {
+      const int size = i ? TO : FROM;
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      p_glBindFramebuffer(i ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, framebuffers[i]);
+      p_glFramebufferTexture2D(i ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, textures[i], 0);
+   }
+   p_glBlitFramebuffer(0, 0, FROM, FROM, 0, 0, TO, TO, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+   p_glDeleteFramebuffers(2, framebuffers);
+   p_glDeleteTextures(2, textures);
+}
+
+/* Mesa binds the samplers again before the next draw, which hides a wrong one
+ * from it. So this looks at the bound sampler itself. */
+static void
+scaled_blit_keeps_sampler(void)
+{
+#ifdef __wasi__
+   const void *bound = wink_test_bound_sampler(0);
+   CHECK(bound, "no sampler bound before a blit");
+   scaled_blit();
+   CHECK(wink_test_bound_sampler(0) == bound, "a blit replaced the bound sampler");
+#else
+   scaled_blit();
+#endif
+}
+
+/* A float texture cannot use the sampler, so the driver reads it with another.
+ * The integer texture after it can, also when a blit has bound and restored the
+ * samplers in between. */
+static void
+sampler_after_blit(GLuint target)
+{
+   static const struct border_case cases[] = {
+      {"float before a blit", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, TURNS_EDGE},
+      {"integer after a blit", TURNS_LOD("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE},
+   };
+   const float wants[] = {11, 129};
+   GLuint sampler, textures[2], programs[2];
+   p_glGenSamplers(1, &sampler);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, 16);
+   for (int i = 0; i < 2; ++i) {
+      struct fetch_case source = cases[i].source;
+      source.name = cases[i].name;
+      textures[i] = border_texture(&cases[i]);
+      programs[i] = fetch_program(&fetch_stages[0], &source);
+   }
+   for (int i = 0; i < 2; ++i) {
+      struct fetch_case points = cases[i].source;
+      points.points[0].p[0] = points.points[0].p[1] = 4;
+      points.points[0].p[3] = i ? 0 : -4;
+      points.points[1].id = FETCH_LAST;
+      if (i)
+         scaled_blit_keeps_sampler();
+      float got[FETCH_POINTS][4];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glBindSampler(0, sampler);
+      p_glUseProgram(programs[i]);
+      fetch_draw_points(&points, programs[i], fetch_stages[0].mode, got);
+      CHECK(got[0][0] == wants[i], "%s: %g instead of %g", cases[i].name, got[0][0], wants[i]);
+   }
+   p_glUseProgram(0);
+   p_glBindSampler(0, 0);
+   p_glDeleteSamplers(1, &sampler);
+   for (int i = 0; i < 2; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glDeleteTextures(2, textures);
+}
+
+static void
 sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint target)
 {
    for (unsigned i = 0; i < FETCH_COUNT(sampled_cases); ++i)
@@ -13475,8 +13626,10 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
    for (unsigned i = 0; i < FETCH_COUNT(turns_cases); ++i)
       if (stage == fetch_stages || !turns_cases[i].fragment_only)
          turns_from_stage(stage, &turns_cases[i], target);
-   if (stage == fetch_stages)
+   if (stage == fetch_stages) {
       border_sampler_object(target);
+      sampler_after_blit(target);
+   }
    if (stage->mode)
       sampled_after_refused_draw(stage, context, target);
 }
@@ -13550,6 +13703,90 @@ texel_fetch_bounds(const char *context)
    p_glDeleteTextures(1, &target);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+/* GLSL has no bias for a rectangle texture, but a fragment program has. The
+ * values are those of the rectangle with a bias and two filters. */
+static void
+rectangle_program_bias(void)
+{
+   static const char vertex[] = "#version 130\nvoid main(){gl_Position=" FETCH_CORNER ";}";
+   static const char fragment[] =
+      "!!ARBfp1.0\nPARAM c=program.local[0];TEMP at;"
+      "MAD at.x,fragment.position.x,c.x,c.y;MOV at.y,c.w;MOV at.w,c.z;"
+      "TXB result.color,at,texture[0],RECT;END";
+   /* The level is log2(step) before the bias. */
+   static const struct {
+      float sampler_bias, shader_bias, step, want;
+   } cases[] = {
+      {4, -2, 0.5f, 1.25f}, {2, 2, 0.125f, 1}, {-4, 2, 2, 1}, {0, 4, 0.125f, 1}, {0, 2, 0.5f, 1.25f},
+      {0, -4, 8, 1.25f}, {0, -2, 2, 1}, {0, 0, 2, 1.25f}, {0, 0, 0.5f, 1}, {4, 0, 0.125f, 1},
+   };
+   static const struct border_case rectangle = {
+      "rectangle", {.sampler = "sampler2DRect", .target = GL_TEXTURE_RECTANGLE, .format = GL_RGBA16F},
+      GL_LINEAR, GL_NEAREST, TURNS_EDGE,
+   };
+   GLuint vao, target, fbo, program;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 1, 0, GL_RGBA, GL_FLOAT, NULL);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glGenProgramsARB(1, &program);
+   p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, program);
+   p_glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, sizeof(fragment) - 1, fragment);
+   p_glEnable(GL_FRAGMENT_PROGRAM_ARB);
+   const GLuint corners = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER, vertex);
+   p_glAttachShader(corners, shader);
+   p_glLinkProgram(corners);
+   p_glUseProgram(corners);
+   p_glViewport(0, 0, 1, 1);
+   const GLuint texture = border_texture(&rectangle);
+   for (unsigned i = 0; i < FETCH_COUNT(cases); ++i) {
+      float got[4];
+      p_glTexParameterf(GL_TEXTURE_RECTANGLE, GL_TEXTURE_LOD_BIAS, cases[i].sampler_bias);
+      p_glProgramLocalParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, 0, cases[i].step, 0.75f - cases[i].step / 2,
+                                     cases[i].shader_bias, 0.5f);
+      p_glClearColor(fetch_nothing[0], fetch_nothing[1], fetch_nothing[2], fetch_nothing[3]);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, got);
+      CHECK(got[0] == cases[i].want, "rectangle program, biases %g and %g, step %g: %g instead of %g",
+            cases[i].sampler_bias, cases[i].shader_bias, cases[i].step, got[0], cases[i].want);
+   }
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "rectangle program: GL error 0x%x", error);
+   p_glUseProgram(0);
+   p_glDisable(GL_FRAGMENT_PROGRAM_ARB);
+   p_glDeleteProgramsARB(1, &program);
+   p_glDeleteShader(shader);
+   p_glDeleteProgram(corners);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+rectangle_program_context(const char *label, wink_surface *surface)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_COMPAT;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: rectangle program context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   wink_make_current(ctx, surface, surface);
+   rectangle_program_bias();
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
 }
 
 static void
@@ -16640,6 +16877,7 @@ run_pass(const char *label)
    client_textures(label, surface);
    alphaless_targets(label, surface);
    texel_fetch_contexts(label, surface);
+   rectangle_program_context(label, surface);
    newest_core_context(label, surface, uniform_set_once);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
