@@ -42453,6 +42453,16 @@ gex_wgpu_can_widen_instanced_points(const struct gex_wgpu_context *ctx,
           !(info->index_size && gex_wgpu_reads_vertex_id(ctx));
 }
 
+/* Whether the lines of an instanced draw can be drawn wide. The outline of an
+ * unfilled polygon takes its flat values from the polygon, which its lines do
+ * not know, so while there are outlines lines stay as they are. */
+static bool
+gex_wgpu_can_widen_instanced_lines(const struct gex_wgpu_context *ctx)
+{
+   return !gex_wgpu_draw_is_recorded(ctx) &&
+          ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_FILL;
+}
+
 /* Whether the vertex shader sets each point's size. */
 static bool
 gex_wgpu_points_set_size(const struct gex_wgpu_context *ctx)
@@ -42801,8 +42811,8 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < layout.count; ++i) {
          const struct pipe_vertex_element *ve =
             &ctx->vertex_elements->elements[i];
-         if (ve->instance_divisor && gex_wgpu_draw_is_recorded(ctx))
-            GEX_LINE_DECLINE("per-instance attributes of a recorded draw");
+         if (ve->instance_divisor && !gex_wgpu_can_widen_instanced_lines(ctx))
+            GEX_LINE_DECLINE("per-instance attributes");
          layout.buffer[i] = ve->vertex_buffer_index;
          layout.offset[i] = ve->src_offset;
          layout.stride[i] = ve->src_stride;
@@ -54056,7 +54066,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       num_draws == 1 && !indirect && ctx->vs && gex_wgpu_wide_lines(ctx, info);
    /* Each line's quad is an instance, which leaves none for the draw's. */
    if (wide_lines && !ctx->gs && !ctx->tcs && !ctx->tes &&
-       !gex_wgpu_draw_is_recorded(ctx) &&
+       gex_wgpu_can_widen_instanced_lines(ctx) &&
        gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
    if (wide_lines && info->instance_count <= 1 &&
