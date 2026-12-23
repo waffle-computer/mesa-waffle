@@ -448,6 +448,13 @@ textures, fragment shading rate and mesh shaders. Some of the fp64 builtin
 tests take close to the 60-second limit, because their shaders are software
 doubles.
 
+## Known limits
+
+* **Cube maps are always seamless.** WebGPU filters across the faces of a cube
+  map and has no switch for it. Depth cube maps and color cube maps that are
+  not integer therefore ignore `GL_TEXTURE_CUBE_MAP_SEAMLESS` and
+  `GL_CLAMP_TO_BORDER`.
+
 ## Symbol checks
 
 The packaging stage runs `tools/wink-symbols.py`, which **fails** on:
