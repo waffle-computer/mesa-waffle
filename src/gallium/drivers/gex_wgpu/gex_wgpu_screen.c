@@ -42402,6 +42402,21 @@ gex_wgpu_wide_points(const struct gex_wgpu_context *ctx)
           (gex_wgpu_points_set_size(ctx) || ctx->rasterizer->point_size > 1.0f);
 }
 
+/* Whether a draw is of lines that WebGPU's own, one pixel wide and solid,
+ * cannot stand for. */
+static bool
+gex_wgpu_wide_lines(const struct gex_wgpu_context *ctx,
+                    const struct pipe_draw_info *info)
+{
+   const struct gex_wgpu_rasterizer *rasterizer = ctx->rasterizer;
+   if (!rasterizer || (info->mode != MESA_PRIM_LINES &&
+                       info->mode != MESA_PRIM_LINE_STRIP))
+      return false;
+   return rasterizer->line_width > 1.0f || rasterizer->line_smooth ||
+          (rasterizer->line_stipple &&
+           rasterizer->line_stipple_pattern != 0xffffu);
+}
+
 /* De-index a draw so that its vertex order is its primitive order, which is
  * what lets the vertex stage derive gl_PrimitiveID.
  *
@@ -42716,8 +42731,6 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < layout.count; ++i) {
          const struct pipe_vertex_element *ve =
             &ctx->vertex_elements->elements[i];
-         if (ve->instance_divisor)
-            GEX_LINE_DECLINE("per-instance attributes");
          layout.buffer[i] = ve->vertex_buffer_index;
          layout.offset[i] = ve->src_offset;
          layout.stride[i] = ve->src_stride;
@@ -42816,6 +42829,7 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
    uint32_t params[GEX_WGPU_PARAM_WORDS] = {0};
    params[GEX_WGPU_PARAM_FIRST_VERTEX] = draw->start;
    params[GEX_WGPU_PARAM_COUNT] = draw->count;
+   params[GEX_WGPU_PARAM_FIRST_INSTANCE] = info->start_instance;
    struct gex_wgpu_bindings vs_group0 = {0}, vs_group1 = {0};
    for (unsigned i = 0; i < GEX_WGPU_MAX_VERTEX_BUFFERS; ++i) {
       if (!(variant->vb_mask & (1u << i)))
@@ -53964,15 +53978,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                  info->instance_count, (int)ctx->failed);
       }
    }
-   if (!ctx->failed && !ctx->line_rewritten && info && draws &&
-       num_draws == 1 && !indirect && ctx->vs && ctx->rasterizer &&
-       info->instance_count <= 1 &&
-       (info->mode == MESA_PRIM_LINES ||
-        info->mode == MESA_PRIM_LINE_STRIP) &&
-       (ctx->rasterizer->line_width > 1.0f ||
-        ctx->rasterizer->line_smooth ||
-        (ctx->rasterizer->line_stipple &&
-         ctx->rasterizer->line_stipple_pattern != 0xffffu)) &&
+   const bool wide_lines =
+      !ctx->failed && !ctx->line_rewritten && info && draws &&
+      num_draws == 1 && !indirect && ctx->vs && gex_wgpu_wide_lines(ctx, info);
+   /* Each line's quad is an instance, which leaves none for the draw's. */
+   if (wide_lines && !ctx->gs && !ctx->tcs && !ctx->tes &&
+       gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, &draws[0]))
+      GEX_DRAW_DROP();
+   if (wide_lines && info->instance_count <= 1 &&
        gex_wgpu_line_draw(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
 

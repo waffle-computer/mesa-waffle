@@ -16042,6 +16042,7 @@ draw_state(void)
    wide_point_instances(&s, false);
    wide_point_instances(&s, true);
    wide_lines(&s, 1);
+   wide_lines(&s, 3);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
