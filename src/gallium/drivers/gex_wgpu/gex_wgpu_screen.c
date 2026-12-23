@@ -2461,6 +2461,8 @@ enum gex_wgpu_norm16_mode {
    GEX_WGPU_NORM16_SNORM,
    /* snorm whose two words for -1 stay apart, for texels that go back. */
    GEX_WGPU_NORM16_SNORM_WORDS,
+   /* snorm packed over the texels that are there: a -1 keeps its word. */
+   GEX_WGPU_NORM16_SNORM_OVER,
 };
 
 struct gex_wgpu_norm16 {
@@ -2471,8 +2473,8 @@ struct gex_wgpu_norm16 {
    WGPUBuffer params;
    uint32_t narrow_row_bytes;
    bool stage_wide;
-   /* The unpacked texels are packed again, even those nothing wrote. */
-   bool keep_words;
+   /* How signed texels are converted, if not by GEX_WGPU_NORM16_SNORM. */
+   enum gex_wgpu_norm16_mode signed_mode;
    /* The buffers are kept and recorded beside other work, so they are checked
     * however small they are. */
    bool checked;
@@ -32068,7 +32070,7 @@ gex_wgpu_rt_scratch_create(struct gex_wgpu_screen *screen,
    if (scratch->staging)
       scratch->texture = gex_wgpu_create_checked_texture(screen, &desc);
    scratch->norm16.checked = true;
-   scratch->norm16.keep_words = true;
+   scratch->norm16.signed_mode = GEX_WGPU_NORM16_SNORM_OVER;
    uint32_t grid[3];
    if (scratch->texture &&
        (!convert ||
@@ -32223,6 +32225,10 @@ gex_wgpu_rt_scratch_copy_rows(struct gex_wgpu_screen *screen,
                                       &extent);
    else
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &scratch, &staging,
+                                      &extent);
+   /* Packed over what the texture has. Blending and clears see plain values. */
+   if (!into_scratch && norm16->mode == GEX_WGPU_NORM16_SNORM_OVER)
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, &real, &real_bytes,
                                       &extent);
    if (norm16->mode &&
        !gex_wgpu_norm16_convert(screen, norm16, from->staging, encoder,
@@ -48036,13 +48042,20 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
  * paired with the row's padding, which no copy reads.
  *
  * -32768 and -32767 are both -1. In mode 3 the first unpacks to the float just
- * below, which no store leaves (gex_wgpu_norm_value), and packs back from it. */
+ * below, which no store leaves (gex_wgpu_norm_value), and packs back from it.
+ * Mode 4 is for texels that blending or a clear can change, where that float
+ * would count. There `narrow` has the texture's own words, and a channel that is
+ * still -1 keeps its word. */
 static const char gex_wgpu_norm16_wgsl[] =
    "const LOWEST = 0xbf800001u;\n"
    "struct P { width: u32, rows: u32, wide_row: u32, narrow_row: u32, mode: u32 };\n"
    "@group(0) @binding(0) var<storage, read_write> wide: array<u32>;\n"
    "@group(0) @binding(1) var<storage, read_write> narrow: array<u32>;\n"
    "@group(0) @binding(2) var<uniform> p: P;\n"
+   "fn keep(b: u32, old: u32, channel: u32) -> u32 {\n"
+   "  let both = (b & channel) == (0x80018001u & channel) && (old & channel) == (0x80008000u & channel);\n"
+   "  return select(b, (b & ~channel) | (old & channel), both);\n"
+   "}\n"
    "@compute @workgroup_size(8, 8) fn pack(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {\n"
    "  let row = g.y + g.z * nw.y * 8u;\n"
    "  if (g.x >= p.width || row >= p.rows) { return; }\n"
@@ -48051,7 +48064,9 @@ static const char gex_wgpu_norm16_wgsl[] =
    "  var b = select(pack2x16unorm(v), pack2x16snorm(v), p.mode >= 2u);\n"
    "  if (p.mode == 3u && wide[w] == LOWEST) { b = (b & 0xffff0000u) | 0x8000u; }\n"
    "  if (p.mode == 3u && wide[w + 1u] == LOWEST) { b = (b & 0xffffu) | 0x80000000u; }\n"
-   "  narrow[row * p.narrow_row + g.x] = b;\n"
+   "  let at = row * p.narrow_row + g.x;\n"
+   "  if (p.mode == 4u) { b = keep(keep(b, narrow[at], 0xffffu), narrow[at], 0xffff0000u); }\n"
+   "  narrow[at] = b;\n"
    "}\n"
    "@compute @workgroup_size(8, 8) fn unpack(@builtin(global_invocation_id) g: vec3u, @builtin(num_workgroups) nw: vec3u) {\n"
    "  let row = g.y + g.z * nw.y * 8u;\n"
@@ -48149,8 +48164,8 @@ gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
 {
    const uint32_t row_bytes = width * util_format_get_blocksize(format);
    norm16->mode = gex_wgpu_norm16_mode(format);
-   if (norm16->keep_words && norm16->mode == GEX_WGPU_NORM16_SNORM)
-      norm16->mode = GEX_WGPU_NORM16_SNORM_WORDS;
+   if (norm16->signed_mode && norm16->mode == GEX_WGPU_NORM16_SNORM)
+      norm16->mode = norm16->signed_mode;
    norm16->width = DIV_ROUND_UP(row_bytes, 4);
    norm16->rows = rows;
    norm16->narrow_row_bytes = align(row_bytes, 256);
@@ -48457,7 +48472,8 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
       alias->texture = NULL;
       return false;
    }
-   alias->norm16.keep_words = writable;
+   if (writable)
+      alias->norm16.signed_mode = GEX_WGPU_NORM16_SNORM_WORDS;
    if (convert &&
        !gex_wgpu_norm16_init(screen, &alias->norm16, format, width,
                              height * layers, row_bytes)) {

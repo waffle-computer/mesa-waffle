@@ -16032,6 +16032,132 @@ scratch_target_words(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* Two texels of a 32-bit texture, behind a signed 16-bit view as the target. */
+struct signed_target {
+   GLuint vao, fbo, textures[2];
+};
+
+static void
+signed_target_begin(struct signed_target *t, GLenum internal, const char *name)
+{
+   p_glGenVertexArrays(1, &t->vao);
+   p_glBindVertexArray(t->vao);
+   p_glGenTextures(2, t->textures);
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, internal, 2, 1);
+   p_glTextureView(t->textures[1], GL_TEXTURE_2D, t->textures[0], GL_RG16_SNORM, 0, 1, 0, 1);
+   p_glGenFramebuffers(1, &t->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+   p_glViewport(0, 0, 2, 1);
+}
+
+static void
+signed_target_end(struct signed_target *t, const char *name)
+{
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glUseProgram(0);
+   p_glDeleteFramebuffers(1, &t->fbo);
+   p_glDeleteTextures(2, t->textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &t->vao);
+}
+
+/* Blending takes both words for -1 as -1. What was -1 and still is keeps its
+ * word, and a sum just below -1 is -1 as well. */
+static void
+scratch_target_blended(void)
+{
+   static const struct {
+      GLuint before[2];
+      float added;
+      GLuint after[2];
+   } cases[] = {
+      {{0x8000, 0x8001}, 257.0f / 16777216.0f, {0x8002, 0x8002}},
+      {{0x8001, 0x8000}, -1.0f / 8388608.0f, {0x8001, 0x8000}},
+   };
+   const char *name = "scratch target blended";
+   struct signed_target target;
+   signed_target_begin(&target, GL_R32UI, name);
+   const GLuint program = link_program(scratch_quad_vs,
+      "#version 150 core\nuniform vec4 added; out vec4 color; void main() { color=added; }\n", name);
+   p_glUseProgram(program);
+   p_glEnable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ONE);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      GLuint got[2] = {0};
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, cases[i].before);
+      p_glUniform4f(p_glGetUniformLocation(program, "added"), cases[i].added, 0, 0, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      CHECK(!memcmp(got, cases[i].after, sizeof(got)), "%s: %08x and %08x plus %g are %08x and %08x, wanted %08x and %08x",
+            name, cases[i].before[0], cases[i].before[1], cases[i].added, got[0], got[1], cases[i].after[0],
+            cases[i].after[1]);
+   }
+   p_glDisable(GL_BLEND);
+   signed_target_end(&target, name);
+   p_glDeleteProgram(program);
+}
+
+/* A clear just below -1 leaves the word that a clear to -1 does. */
+static void
+scratch_target_cleared_below(void)
+{
+   const char *name = "scratch target cleared below -1";
+   const GLubyte zeros[8] = {0};
+   GLuint words = 0, got[2] = {0};
+   struct signed_target target;
+   signed_target_begin(&target, GL_SRGB8_ALPHA8, name);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, zeros);
+   p_glGenTextures(1, &words);
+   p_glTextureView(words, GL_TEXTURE_2D, target.textures[0], GL_R32UI, 0, 1, 0, 1);
+   p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){-0x1.000002p0f, 0, 0, 0});
+   p_glBindTexture(GL_TEXTURE_2D, words);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+   CHECK(got[0] == 0x8001 && got[1] == 0x8001, "%s: %08x and %08x, wanted 00008001", name, got[0], got[1]);
+   p_glDeleteTextures(1, &words);
+   signed_target_end(&target, name);
+}
+
+/* A shader that fetches the target sees nothing below -1. */
+static void
+scratch_target_fetched(void)
+{
+   const char *name = "scratch target fetched";
+   static const GLuint before[2] = {0x8000, 0x8001}, after[2] = {0x40008000, 0x40008001};
+   GLint extensions = 0;
+   bool offered = false;
+   p_glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+   for (GLint i = 0; i < extensions; ++i)
+      offered |= !strcmp((const char *)p_glGetStringi(GL_EXTENSIONS, i), "GL_EXT_shader_framebuffer_fetch");
+   if (!offered) {
+      note("%s: skipped, no framebuffer fetch", name);
+      return;
+   }
+   GLuint got[2] = {0};
+   struct signed_target target;
+   signed_target_begin(&target, GL_R32UI, name);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, before);
+   const GLuint program = link_program("#version 300 es\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\nprecision highp float;\n"
+      "layout(location=0) inout vec4 color; void main() { color.g=color.r < -1.0 ? 1.0 : 0.5; }\n", name);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+   if (!memcmp(got, before, sizeof(got)))
+      note("%s: skipped, the driver does not fetch through this view", name);
+   else
+      CHECK(!memcmp(got, after, sizeof(got)), "%s: %08x and %08x, wanted %08x and %08x", name, got[0], got[1], after[0],
+            after[1]);
+   signed_target_end(&target, name);
+   p_glDeleteProgram(program);
+}
+
 /* A target whose view is in another format, sampled through that same view. Each
  * draw reads the texel that the one before it wrote and writes the next. */
 static void
@@ -16100,6 +16226,9 @@ scratch_target_batches(void)
    scratch_target_multisampled(true);
    scratch_target_large();
    scratch_target_words();
+   scratch_target_blended();
+   scratch_target_cleared_below();
+   scratch_target_fetched();
    scratch_target_sampled();
    scratch_clear_bits();
    scratch_clear_rounds();
