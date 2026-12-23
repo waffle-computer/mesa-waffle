@@ -2728,6 +2728,16 @@ wink_test_refuse_conversion(void)
    return refused;
 }
 
+/* Whether the driver cannot read the samples that its passes counted. */
+static bool refused_counts;
+
+bool wink_test_refuse_counts(void);
+bool
+wink_test_refuse_counts(void)
+{
+   return refused_counts;
+}
+
 /* The driver converts a view between a 16-bit normalized format and another in
  * a pass of its own, one or two for each level, and WebGPU can refuse each. */
 struct converted_view {
@@ -18723,6 +18733,123 @@ culled_target(int side, GLuint *target, GLuint *texture)
    p_glClear(GL_COLOR_BUFFER_BIT);
 }
 
+#ifdef __wasi__
+/* Samples whose count is lost may have passed. The query says so whenever it is
+ * asked, and the next one that uses the object starts over. */
+static void
+lost_sample_counts(void)
+{
+   static const struct { GLenum target; const char *name; } kinds[3] = {
+      {GL_SAMPLES_PASSED, "samples"}, {GL_ANY_SAMPLES_PASSED, "any samples"},
+      {GL_ANY_SAMPLES_PASSED_CONSERVATIVE, "any samples, conservative"}};
+   const GLuint program = link_program(
+      "#version 330 core\nvoid main() { gl_Position=vec4(vec2(gl_VertexID&1,gl_VertexID>>1)*4.0-1.0,0,1); }",
+      "#version 330 core\nout vec4 color; void main() { color=vec4(1); }", "lost sample counts");
+   GLuint vao, target, texture, query;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(8, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < 6; ++i) {
+      const bool polled = i % 2;
+      GLuint ready = 1, first = 0, again = 0, empty = 99;
+      p_glGenQueries(1, &query);
+      p_glBeginQuery(kinds[i / 2].target, query);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glEndQuery(kinds[i / 2].target);
+      refused_counts = true;
+      if (polled)
+         p_glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &ready);
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &first);
+      refused_counts = false;
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &again);
+      CHECK(ready && first && again == first, "lost count of %s%s: ready %u, %u, then %u", kinds[i / 2].name,
+            polled ? ", polled" : "", ready, first, again);
+      p_glBeginQuery(kinds[i / 2].target, query);
+      p_glEndQuery(kinds[i / 2].target);
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &empty);
+      CHECK(!empty, "after a lost count of %s%s: %u and not 0", kinds[i / 2].name, polled ? ", polled" : "", empty);
+      p_glDeleteQueries(1, &query);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+#endif
+
+/* An attribute that advances every second or third instance starts at the base
+ * instance, whose number is not divided. Drawn as a point for each instance and
+ * captured. */
+static void
+divided_base_instances(void)
+{
+   enum { RECORDS = 12, INSTANCES = 7, SIDE = 8 };
+   static const struct { GLuint divisor, base; GLsizei instances; } draws[] = {
+      {1, 3, INSTANCES}, {2, 0, INSTANCES}, {2, 3, INSTANCES}, {3, 4, INSTANCES}, {3, 2, 1}, {2, 8, INSTANCES}};
+   static const char *const varying = "captured";
+   GLfloat records[RECORDS];
+   for (unsigned i = 0; i < RECORDS; ++i)
+      records[i] = (GLfloat)(i + 1);
+   const GLuint program = link_program(
+      "#version 430 core\nlayout(location=0) in float value; out float captured; flat out float number;\n"
+      "void main() { captured=number=value; gl_Position=vec4((float(gl_InstanceID)+0.5)/4.0-1.0,0.5/4.0-1.0,0,1); }",
+      "#version 430 core\nflat in float number; out vec4 color; void main() { color=vec4(number/255.0); }",
+      "divided base instances");
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   GLuint vao, target, texture, buffers[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, buffers);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(records), records, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1]);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < sizeof(draws) / sizeof(draws[0]) * 2; ++i) {
+      const bool captures = i % 2;
+      GLfloat got[INSTANCES] = {0};
+      GLubyte pixels[SIDE][4];
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      p_glVertexAttribDivisor(0, draws[i / 2].divisor);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      if (captures)
+         p_glBeginTransformFeedback(GL_POINTS);
+      p_glDrawArraysInstancedBaseInstance(GL_POINTS, 0, 1, draws[i / 2].instances, draws[i / 2].base);
+      if (captures)
+         p_glEndTransformFeedback();
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      p_glReadPixels(0, 0, SIDE, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+      int wrong = -1;
+      for (int n = draws[i / 2].instances - 1; n >= 0; --n) {
+         const unsigned want = (unsigned)n / draws[i / 2].divisor + draws[i / 2].base + 1;
+         if (pixels[n][0] != want || (captures && got[n] != (GLfloat)want))
+            wrong = n;
+      }
+      const int at = wrong < 0 ? 0 : wrong;
+      CHECK(wrong < 0, "divisor %u from instance %u%s: instance %d drew %u, captured %g, and not %u", draws[i / 2].divisor,
+            draws[i / 2].base, captures ? ", captured" : "", at, pixels[at][0], got[at],
+            (unsigned)at / draws[i / 2].divisor + draws[i / 2].base + 1);
+   }
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteBuffers(2, buffers);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A primitive whose instance is culled still runs its vertex shader, and one
  * that gl_CullDistance drops is still counted and captured. The first is a
  * triangle drawn as points, the second one with an attribute for each instance.
@@ -20019,6 +20146,10 @@ exercise(const char *label, int api, wink_surface *surface)
          wide_line_stores();
          unfilled_stores();
          culled_draws();
+         divided_base_instances();
+#ifdef __wasi__
+         lost_sample_counts();
+#endif
          recorded_culled_draws();
          culled_point_instances();
          stage_image_alias(GL_VERTEX_SHADER, "vertex alias");
