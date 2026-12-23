@@ -31033,10 +31033,10 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
     * is copied as it ends. Iris asks for this before most of its programs, and
     * each submit compares the persistent mappings again: nine of the ten a
     * frame, and most of 40 MiB compared. A colour target drawn through a
-    * scratch texture gets its texels at the submit, so that one stays. A
-    * barrier for framebuffers also submits. */
+    * scratch texture gets its texels at the submit, so that one stays. */
    const unsigned between_shaders =
-      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER;
+      PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
+      PIPE_BARRIER_FRAMEBUFFER;
    if (!(flags & ~between_shaders) && !gex_wgpu_draws_through_scratch(ctx) &&
        !GEX_GETENV_ONCE("GEX_WGPU_BARRIER_SUBMIT")) {
       GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
@@ -34298,8 +34298,7 @@ static bool
 gex_wgpu_will_draw_through_scratch(const struct pipe_framebuffer_state *state)
 {
    for (unsigned i = 0; state && i < state->nr_cbufs; ++i)
-      if (gex_wgpu_color_needs_scratch(state->cbufs[i].format,
-                                       state->cbufs[i].texture))
+      if (gex_wgpu_color_needs_scratch(state->cbufs[i].format, state->cbufs[i].texture))
          return true;
    return false;
 }
@@ -34315,9 +34314,8 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
     * submit, and that reads ctx->colors -- so anything still pending for the
     * *outgoing* framebuffer has to be submitted while those still name it.
     * For the incoming one the scratch is filled below, in a submit of its own,
-    * from a texture that anything pending may have written. */
-   if (gex_wgpu_draws_through_scratch(ctx) ||
-       gex_wgpu_will_draw_through_scratch(state))
+    * from a texture that a pending copy or image store may write. */
+   if (gex_wgpu_draws_through_scratch(ctx) || gex_wgpu_will_draw_through_scratch(state))
       gex_wgpu_submit_pending(ctx);
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
