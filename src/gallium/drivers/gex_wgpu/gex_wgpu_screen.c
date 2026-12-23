@@ -34833,17 +34833,6 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
    }
 }
 
-/* Whether a colour target of the bound framebuffer is drawn through a scratch
- * texture. */
-static bool
-gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx)
-{
-   for (unsigned i = 0; i < ctx->color_count; ++i)
-      if (gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
-         return true;
-   return false;
-}
-
 static void
 gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
                                const struct pipe_framebuffer_state *state)
@@ -43698,8 +43687,7 @@ gex_wgpu_gs_table_source(const struct gex_wgpu_context *ctx,
    if (!info->index_size && list)
       return GEX_WGPU_GS_TABLE_NONE;
    if (!resolved || !list || info->index_size != sizeof(uint32_t) ||
-       info->has_user_indices || draw->index_bias ||
-       gex_wgpu_draws_through_scratch(ctx))
+       info->has_user_indices || draw->index_bias)
       return GEX_WGPU_GS_TABLE_BUILT;
    /* This prints the words, so it needs them here. */
    return getenv("GEX_WGPU_GS_ASSEMBLY") ? GEX_WGPU_GS_TABLE_BUILT
@@ -43929,7 +43917,6 @@ enum gex_wgpu_route_choice {
    GEX_WGPU_ROUTE_LOGIC_OP,          /* a copy of the target before each draw */
    GEX_WGPU_ROUTE_FETCH,             /* the same */
    GEX_WGPU_ROUTE_SAMPLED_TARGET,    /* the same */
-   GEX_WGPU_ROUTE_SCRATCH,           /* see gex_wgpu_draws_through_scratch */
    GEX_WGPU_ROUTE_OCCLUSION,         /* a query takes a render pass per draw */
    GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE,  /* the vertex shader folds in one viewport */
    GEX_WGPU_ROUTE_DEPTH_REVERSED,    /* the same */
@@ -43960,7 +43947,6 @@ struct gex_wgpu_route_count {
    [GEX_WGPU_ROUTE_LOGIC_OP] = {"logic op", 0},
    [GEX_WGPU_ROUTE_FETCH] = {"fetch", 0},
    [GEX_WGPU_ROUTE_SAMPLED_TARGET] = {"sampled target", 0},
-   [GEX_WGPU_ROUTE_SCRATCH] = {"scratch", 0},
    [GEX_WGPU_ROUTE_OCCLUSION] = {"occlusion", 0},
    [GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE] = {"viewport outside", 0},
    [GEX_WGPU_ROUTE_DEPTH_REVERSED] = {"depth reversed", 0},
@@ -44127,8 +44113,6 @@ gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       return GEX_WGPU_ROUTE_FETCH;
    if (gex_wgpu_samples_a_target(ctx))
       return GEX_WGPU_ROUTE_SAMPLED_TARGET;
-   if (gex_wgpu_draws_through_scratch(ctx))
-      return GEX_WGPU_ROUTE_SCRATCH;
    if (ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0])
       return GEX_WGPU_ROUTE_OCCLUSION;
    const enum gex_wgpu_route_choice viewports = gex_wgpu_route_viewports(ctx, route);

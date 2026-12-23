@@ -8913,16 +8913,25 @@ gs_indices_instanced(struct gs_indices *t)
 }
 
 /* A target whose view reads its bytes as another format is drawn through a
- * scratch texture, which every submit copies over it. A draw that emits
- * nothing submits nothing, so an upload before it has to survive it. With an
- * ordinary target the same draw copies its table. */
+ * scratch texture. A draw that emits nothing has to leave what was uploaded
+ * before it, with such a target and with an ordinary one, and neither may make
+ * the CPU read indices or triangles. */
 static void
 gs_indices_scratch_target(void)
 {
    enum { SIDE = 4, TEXELS = SIDE * SIDE };
+   static const struct {
+      const char *label;
+      GLenum texture, view;
+      uint32_t word;
+   } targets[] = {
+      {"ordinary target", GL_RGBA8, GL_RGBA8, 0xffffffff},
+      {"scratch target", GL_R32UI, GL_RGBA8, 0xffffffff},
+      /* Both halves are -1, and so is 0x8001. */
+      {"scratch target, signed", GL_R32UI, GL_RG16_SNORM, 0x80008000},
+   };
    static const uint32_t indices[2] = {0, 1};
-   uint32_t white[TEXELS], got[TEXELS];
-   memset(white, 0xff, sizeof(white));
+   uint32_t sent[TEXELS], got[TEXELS];
    const GLuint prog = link_gs_program(
       "#version 150\nflat out int id; void main() { id = gl_VertexID; gl_Position = vec4(0, 0, 0, 1); }\n",
       "#version 410\nlayout(points) in; layout(triangle_strip, max_vertices=3) out; flat in int id[];\n"
@@ -8945,38 +8954,42 @@ gs_indices_scratch_target(void)
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    p_glViewport(0, 0, SIDE, SIDE);
    p_glUseProgram(prog);
-   for (unsigned scratch = 0; scratch < 2; ++scratch) {
-      const char *label = scratch ? "scratch target" : "ordinary target";
+   for (unsigned k = 0; k < sizeof(targets) / sizeof(targets[0]); ++k) {
+      const char *label = targets[k].label;
+      const bool words = targets[k].texture == GL_R32UI;
+      for (unsigned i = 0; i < TEXELS; ++i)
+         sent[i] = targets[k].word;
       p_glGenTextures(2, textures);
       p_glBindTexture(GL_TEXTURE_2D, textures[0]);
-      p_glTexStorage2D(GL_TEXTURE_2D, 1, scratch ? GL_R32UI : GL_RGBA8, SIDE, SIDE);
-      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8, 0, 1, 0, 1);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, targets[k].texture, SIDE, SIDE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], targets[k].view, 0, 1, 0, 1);
       p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
       p_glDrawArrays(GL_POINTS, 1, 1);
       p_glFinish();
-      const GLenum format = scratch ? GL_RED_INTEGER : GL_RGBA;
-      const GLenum type = scratch ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
-      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, white);
+      const GLenum format = words ? GL_RED_INTEGER : GL_RGBA;
+      const GLenum type = words ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
+      gs_routes_begin();
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, sent);
       const uint64_t copied = gex_wgpu_gs_tables_copied, built = gex_wgpu_gs_tables_built;
       p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, NULL);
-      p_glFinish();
+      gs_routes_expect(label, GS_PULLED, 1);
       const unsigned were_copied = (unsigned)(gex_wgpu_gs_tables_copied - copied);
       const unsigned were_built = (unsigned)(gex_wgpu_gs_tables_built - built);
-      CHECK(were_copied == !scratch && were_built == scratch,
+      CHECK(were_copied == 1 && !were_built,
             "gs indices, %s: %u tables copied and %u built", label, were_copied, were_built);
       p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
-      CHECK(!memcmp(got, white, sizeof(got)), "gs indices, %s: an empty draw left 0x%08x", label, got[0]);
+      CHECK(!memcmp(got, sent, sizeof(got)), "gs indices, %s: an empty draw left 0x%08x", label, got[0]);
       p_glDrawElements(GL_POINTS, 1, GL_UNSIGNED_INT, (const void *)sizeof(uint32_t));
       p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
       CHECK(!got[0] && !got[TEXELS - 1], "gs indices, %s: a draw left 0x%08x", label, got[0]);
 
       /* Nor does a draw without indices, which has no table. */
       gs_routes_begin();
-      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, white);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, format, type, sent);
       p_glDrawArrays(GL_POINTS, 0, 1);
-      gs_routes_expect(label, scratch ? "scratch" : GS_PULLED, 1);
+      gs_routes_expect(label, GS_PULLED, 1);
       p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
-      CHECK(!memcmp(got, white, sizeof(got)), "gs routes, %s: an empty draw left 0x%08x", label, got[0]);
+      CHECK(!memcmp(got, sent, sizeof(got)), "gs routes, %s: an empty draw left 0x%08x", label, got[0]);
       p_glDrawArrays(GL_POINTS, 1, 1);
       p_glGetTexImage(GL_TEXTURE_2D, 0, format, type, got);
       CHECK(!got[0] && !got[TEXELS - 1], "gs routes, %s: a draw left 0x%08x", label, got[0]);
