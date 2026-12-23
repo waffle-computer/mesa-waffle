@@ -10370,9 +10370,8 @@ gs_viewports_polygon_modes(void)
    p_glPolygonMode(GL_BACK, GL_LINE);
    gs_viewports_begin();
    p_glDrawArrays(GL_TRIANGLES, 0, GS_VIEWPORTS_POINTS);
-   /* The pass for the lines never gets here: it makes lines of the triangles
-    * the geometry shader asks for, and the driver declines them. */
-   gs_routes_expect("back faces as lines", "facing split", 1);
+   /* The driver splits the faces after it has sorted the triangles. */
+   gs_routes_expect("back faces as lines", "unfilled", 1);
    p_glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
    p_glUseProgram(t->prog);
    p_glDeleteProgram(prog);
@@ -16691,6 +16690,7 @@ enum { STATE_SIDE = 64, STATE_DRAWN = 254, STATE_ANY = 255 };
 struct state_scene {
    GLuint numbered, vao, target, attachments[2];
    GLuint positions, moves, indices;
+   bool exact; /* see count_agrees */
    GLubyte want[STATE_SIDE][STATE_SIDE];
 };
 
@@ -16797,7 +16797,7 @@ count_agrees(GLuint counted, GLuint want, bool exact)
 
 /* A query counts every draw between its begin and its end. */
 static void
-counted_draws(const struct state_scene *s)
+counted_draws(struct state_scene *s)
 {
    enum { MANY = 1100 }; /* more passes than the driver keeps counts for */
    static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
@@ -16821,13 +16821,13 @@ counted_draws(const struct state_scene *s)
    state_positions(s, whole, 3);
    p_glEnable(GL_SCISSOR_TEST);
    p_glEnable(GL_DEPTH_TEST);
-   const bool exact = count_draws(queries[0], sets[0].sides, 1) != 1;
-   if (!exact)
+   s->exact = count_draws(queries[0], sets[0].sides, 1) != 1;
+   if (!s->exact)
       note("draw state: samples are counted as yes or no");
    for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
       const GLuint counted = count_draws(queries[i % 2], sets[i].sides, sets[i].count);
-      CHECK(count_agrees(counted, sets[i].want, exact), "draw state, counted samples, %s: %u and not %u", sets[i].name, counted,
-            sets[i].want);
+      CHECK(count_agrees(counted, sets[i].want, s->exact), "draw state, counted samples, %s: %u and not %u", sets[i].name,
+            counted, sets[i].want);
    }
    p_glDisable(GL_DEPTH_TEST);
    p_glDepthFunc(GL_LESS);
@@ -16841,7 +16841,7 @@ counted_draws(const struct state_scene *s)
    }
    for (unsigned i = 2; i-- > 0;)
       p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &samples[i]);
-   CHECK(count_agrees(samples[0], 9, exact) && count_agrees(samples[1], 18, exact),
+   CHECK(count_agrees(samples[0], 9, s->exact) && count_agrees(samples[1], 18, s->exact),
          "draw state, counted samples, two queries: %u and %u, not 9 and 18", samples[0], samples[1]);
    p_glDisable(GL_SCISSOR_TEST);
    p_glDeleteQueries(2, queries);
@@ -16875,7 +16875,6 @@ cleared_in_query(const struct state_scene *s)
    p_glGenQueries(2, queries);
    state_positions(s, whole, 3);
    p_glEnable(GL_DEPTH_TEST);
-   const bool exact = count_draws(queries[0], (const int[]){SIDE}, 1) != 1;
    for (unsigned i = 0; i < 2 * sizeof(clears) / sizeof(clears[0]); ++i) {
       const GLenum target = i % 2 ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
       for (GLuint hit = 0; hit < 2; ++hit) {
@@ -16888,7 +16887,7 @@ cleared_in_query(const struct state_scene *s)
          const GLuint want = hit * (i % 2 ? 1 : SIDE * SIDE);
          GLuint counted = 0;
          p_glGetQueryObjectuiv(queries[i % 2], GL_QUERY_RESULT, &counted);
-         CHECK(count_agrees(counted, want, exact || i % 2), "draw state, %s after %s in a query: %s is %u and not %u",
+         CHECK(count_agrees(counted, want, s->exact || i % 2), "draw state, %s after %s in a query: %s is %u and not %u",
                hit ? "a draw" : "a miss", clears[i / 2].name, i % 2 ? "any sample" : "samples", counted, want);
       }
    }
@@ -17668,6 +17667,91 @@ culled_point_instances(void)
    p_glDeleteProgram(program);
 }
 
+/* The shaders before and after a geometry shader store once for what they run
+ * for, also where its triangle is cut and drawn as edges or corners. A clear
+ * in the queries counts for nothing. */
+static void
+unfilled_stores(void)
+{
+   enum { SIDE = 64 };
+   static const struct { GLenum mode, cull; GLuint samples; const char *name; } draws[] = {
+      {GL_FILL, GL_NONE, 0, "a filled triangle"},
+      {GL_POINT, GL_NONE, 4, "corners"},
+      {GL_LINE, GL_NONE, 0, "edges"},
+      {GL_POINT, GL_BACK, 4, "corners in front"},
+      {GL_POINT, GL_FRONT, 0, "culled corners"},
+   };
+   static const GLenum targets[2] = {GL_PRIMITIVES_GENERATED, GL_SAMPLES_PASSED};
+   const GLuint program = link_gs_program(
+      "#version 430 core\nlayout(std430,binding=0) buffer Vertices { uint vertices; };\n"
+      "void main() { atomicAdd(vertices,1u); gl_Position=vec4(vec2(8.5+16.0*float(gl_VertexID==1),4.5+16.0*float(gl_VertexID==2))"
+      "/32.0-1.0,0,1); }",
+      "#version 430 core\nlayout(triangles) in; layout(triangle_strip, max_vertices=4) out;\n"
+      "void main() { for (int i=0; i<3; ++i) { gl_Position=gl_in[i].gl_Position; gl_ClipDistance[0]=i==1 ? -1.0 : 1.0;"
+      " EmitVertex(); } }",
+      "#version 430 core\nlayout(std430,binding=1) buffer Fragments { uint fragments; }; out vec4 color;\n"
+      "void main() { atomicAdd(fragments,1u); color=vec4(1); }", "unfilled stores");
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   GLuint vao, target, texture, buffers[2], queries[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, buffers);
+   p_glGenQueries(2, queries);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   p_glEnable(GL_CLIP_DISTANCE0);
+   bool exact = true;
+   for (unsigned draw = 0; draw < sizeof(draws) / sizeof(draws[0]); ++draw) {
+      GLuint stored[2] = {0}, counted[2] = {0};
+      for (unsigned i = 0; i < 2; ++i) {
+         p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffers[i]);
+         p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(stored[i]), &stored[i], GL_DYNAMIC_COPY);
+         p_glBeginQuery(targets[i], queries[i]);
+      }
+      p_glColorMask(GL_TRUE, GL_FALSE, GL_FALSE, GL_FALSE);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      polygon_mode(GL_FRONT_AND_BACK, draws[draw].mode);
+      if (draws[draw].cull) {
+         p_glEnable(GL_CULL_FACE);
+         p_glCullFace(draws[draw].cull);
+      }
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glDisable(GL_CULL_FACE);
+      p_glCullFace(GL_BACK);
+      p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      for (unsigned i = 0; i < 2; ++i) {
+         p_glEndQuery(targets[i]);
+         p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &counted[i]);
+         p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[i]);
+         p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(stored[i]), &stored[i]);
+      }
+      const GLenum mode = draws[draw].mode;
+      const bool fits = mode == GL_POINT ? stored[1] == draws[draw].samples : stored[1] > 0;
+      CHECK(stored[0] == 3 && counted[0] == 1, "unfilled stores, %s: %u vertices, %u triangles", draws[draw].name, stored[0],
+            counted[0]);
+      /* This one only shows how samples are counted. SwiftShader counts those that the plane cuts away too. */
+      if (mode == GL_FILL)
+         exact = counted[1] != 1;
+      CHECK(fits && count_agrees(counted[1], stored[1], exact && mode != GL_FILL),
+            "unfilled stores, %s: %u fragments, %u samples", draws[draw].name, stored[1], counted[1]);
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glDisable(GL_CLIP_DISTANCE0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(2, buffers);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
 /* A vertex shader's stores happen for wide lines of instances as well. */
 static void
 wide_line_stores(void)
@@ -17700,6 +17784,78 @@ wide_line_stores(void)
    p_glDeleteProgram(program);
 }
 
+/* The inside, an edge and a corner of a triangle, this far to the right. */
+static void
+expect_unfilled_face(struct state_scene *s, int x, GLenum mode, bool culled)
+{
+   state_expect(s, x + 12, 8, 1, 1, !culled && mode == GL_FILL);
+   if (mode != GL_FILL)
+      state_expect(s, x + 16, 4, 1, 1, !culled && mode == GL_LINE);
+   if (mode == GL_POINT)
+      state_expect(s, x + 8, 4, 1, 1, !culled);
+}
+
+/* Polygon mode and culling belong to the triangles a geometry shader puts
+ * out. This one puts out the triangle it takes, and then a copy turned to its
+ * other face, half the target to the right. */
+static void
+unfilled_geometry(struct state_scene *s)
+{
+   static const GLfloat corners[3][2] = {{8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f}};
+   static const struct { GLenum front, back, cull; const char *name; } sets[] = {
+      {GL_LINE, GL_LINE, GL_NONE, "edges of a geometry shader's triangles"},
+      {GL_POINT, GL_POINT, GL_NONE, "corners of a geometry shader's triangles"},
+      {GL_FILL, GL_LINE, GL_NONE, "edges of a geometry shader's back faces"},
+      {GL_LINE, GL_POINT, GL_NONE, "edges and corners of a geometry shader's faces"},
+      {GL_LINE, GL_LINE, GL_BACK, "edges of a geometry shader's culled triangles"},
+      {GL_POINT, GL_POINT, GL_FRONT, "corners of a geometry shader's culled triangles"},
+   };
+   static const char *const fragment = "#version 150\nout vec4 color; void main() { color=vec4(1.0/255.0); }";
+   const GLuint faces = link_gs_program(
+      state_vertex,
+      "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices=6) out;\n"
+      "void main() {\n"
+      "  for (int i=0; i<3; ++i) { gl_Position=gl_in[i].gl_Position; EmitVertex(); }\n"
+      "  EndPrimitive();\n"
+      "  for (int i=2; i>=0; --i) { gl_Position=gl_in[i].gl_Position+vec4(1,0,0,0); EmitVertex(); }\n"
+      "}", fragment, "unfilled geometry");
+   const GLuint edge = link_gs_program(
+      state_vertex,
+      "#version 150\nlayout(triangles) in; layout(line_strip, max_vertices=2) out;\n"
+      "void main() { for (int i=0; i<2; ++i) { gl_Position=gl_in[i].gl_Position; EmitVertex(); } }",
+      fragment, "unfilled geometry lines");
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   state_positions(s, corners, 3);
+   p_glUseProgram(faces);
+   for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
+      state_clear(s, STATE_ANY);
+      expect_unfilled_face(s, 0, sets[i].front, sets[i].cull == GL_FRONT);
+      expect_unfilled_face(s, STATE_SIDE / 2, sets[i].back, sets[i].cull == GL_BACK);
+      polygon_mode(GL_FRONT, sets[i].front);
+      polygon_mode(GL_BACK, sets[i].back);
+      if (sets[i].cull) {
+         p_glEnable(GL_CULL_FACE);
+         p_glCullFace(sets[i].cull);
+      }
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glDisable(GL_CULL_FACE);
+      p_glCullFace(GL_BACK);
+      state_compare(s, sets[i].name);
+   }
+   /* Lines that come out have no polygon mode. */
+   state_clear(s, STATE_ANY);
+   state_expect(s, 16, 4, 1, 1, 1);
+   state_expect(s, 8, 12, 1, 1, 0);
+   polygon_mode(GL_FRONT_AND_BACK, GL_POINT);
+   p_glUseProgram(edge);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   state_compare(s, "a geometry shader's lines from triangles");
+   p_glUseProgram(s->numbered);
+   p_glDeleteProgram(faces);
+   p_glDeleteProgram(edge);
+}
+
 /* A program of one stage. */
 static GLuint
 stage_program(GLenum stage, const char *source, const char *label)
@@ -17718,34 +17874,165 @@ stage_program(GLenum stage, const char *source, const char *label)
    return program;
 }
 
-enum { FLAT_TRIANGLE = 3, FLAT_CHECKS = 4, FLAT_NUMBER = 20, FLAT_STEP = 10, FLAT_UNREAD = 1 };
+enum { FLAT_TRIANGLE = 3, FLAT_CHECKS = 5, FLAT_NUMBER = 20, FLAT_STEP = 10, FLAT_UNREAD = 1, FLAT_EMPTY = -1 };
 
-enum flat_source { FLAT_LINKED, FLAT_PIPELINE, FLAT_SOURCES };
+enum flat_source { FLAT_LINKED, FLAT_PIPELINE, FLAT_VERTEX, FLAT_SOURCES };
+
+/* What goes on besides the picture: a count of primitives, and also a capture. */
+enum flat_record { FLAT_PLAIN, FLAT_COUNTED, FLAT_CAPTURED };
+
+/* The plane goes through the middle of column 16. */
+#define FLAT_CUT "gl_ClipDistance[0]=16.5/32.0-mod(gl_Position.x+1.0,1.0);"
+#define FLAT_INSIDE "gl_ClipDistance[0]=1.0;"
+#define FLAT_OUTSIDE "gl_ClipDistance[0]=-1.0;"
+#define FLAT_DROPPED "gl_CullDistance[0]=-1.0;"
+#define FLAT_KEPT "gl_CullDistance[0]=i==1 ? 1.0 : -1.0;"
 
 /* What a geometry shader makes of a triangle, and the vertices that the pixels
  * take their numbers from under GL_FIRST_VERTEX_CONVENTION and
- * GL_LAST_VERTEX_CONVENTION. */
+ * GL_LAST_VERTEX_CONVENTION, or FLAT_EMPTY where nothing is. The shader could
+ * put out one vertex more. */
 struct flat_case {
    const char *name, *out;
    int vertices;
+   GLenum front, back;
    GLfloat size;
+   const char *distance;
+   enum flat_record record;
    bool unread;
    struct {
       int x, y, first, last;
    } checks[FLAT_CHECKS];
+   /* What a triangle that comes in puts on the target where something is captured, 0 if that is not checked. */
+   int samples;
 };
 
+#define FLAT_EDGES {{16, 4, 0, 2}, {16, 12, 0, 2}, {8, 12, 0, 2}}
+#define FLAT_CORNERS {{8, 4, 0, 2}, {24, 4, 0, 2}, {8, 20, 0, 2}, {16, 4, FLAT_EMPTY, FLAT_EMPTY}}
+#define FLAT_CUT_EDGES {{12, 4, 0, 2}, {16, 8, 0, 2}, {8, 12, 0, 2}, {20, 4, FLAT_EMPTY, FLAT_EMPTY}}
+#define FLAT_CUT_CORNERS {{8, 4, 0, 2}, {8, 20, 0, 2}, {16, 4, 0, 2}, {16, 12, 0, 2}, {24, 4, FLAT_EMPTY, FLAT_EMPTY}}
+#define FLAT_NO_EDGES {{16, 4, FLAT_EMPTY, FLAT_EMPTY}, {16, 12, FLAT_EMPTY, FLAT_EMPTY}, {8, 12, FLAT_EMPTY, FLAT_EMPTY}}
+#define FLAT_NO_CORNERS {{8, 4, FLAT_EMPTY, FLAT_EMPTY}, {24, 4, FLAT_EMPTY, FLAT_EMPTY}, {8, 20, FLAT_EMPTY, FLAT_EMPTY}}
+
 static const struct flat_case flat_cases[] = {
-   {"triangles", "triangle_strip", FLAT_TRIANGLE, 1, false, {{12, 8, 0, 2}}},
-   {"triangles, unread", "triangle_strip", FLAT_TRIANGLE, 1, true, {{12, 8, 0, 0}}},
-   {"strips", "triangle_strip", 4, 1, false, {{12, 8, 0, 2}, {20, 16, 1, 3}}},
-   {"wide lines", "line_strip", 2, 3, false, {{16, 5, 0, 1}}},
-   {"wide points", "points", 1, 3, false, {{9, 5, 0, 0}}},
+   {"triangles", "triangle_strip", FLAT_TRIANGLE, GL_FILL, GL_FILL, 1, NULL, FLAT_PLAIN, false, {{12, 8, 0, 2}}},
+   {"triangles, unread", "triangle_strip", FLAT_TRIANGLE, GL_FILL, GL_FILL, 1, NULL, FLAT_PLAIN, true, {{12, 8, 0, 0}}},
+   {"strips", "triangle_strip", 4, GL_FILL, GL_FILL, 1, NULL, FLAT_PLAIN, false, {{12, 8, 0, 2}, {20, 16, 1, 3}}},
+   {"wide lines", "line_strip", 2, GL_FILL, GL_FILL, 3, NULL, FLAT_PLAIN, false, {{16, 5, 0, 1}}},
+   {"wide points", "points", 1, GL_FILL, GL_FILL, 3, NULL, FLAT_PLAIN, false, {{9, 5, 0, 0}}},
+   {"edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, NULL, FLAT_PLAIN, false, FLAT_EDGES},
+   {"wide edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 3, NULL, FLAT_PLAIN, false,
+    {{16, 5, 0, 2}, {16, 13, 0, 2}, {9, 12, 0, 2}}},
+   {"corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, NULL, FLAT_PLAIN, false, FLAT_CORNERS},
+   {"wide corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 3, NULL, FLAT_PLAIN, false,
+    {{9, 5, 0, 2}, {25, 5, 0, 2}, {9, 21, 0, 2}}},
+   {"edges of the front", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_FILL, 1, NULL, FLAT_PLAIN, false, FLAT_EDGES},
+   {"corners of the front", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_FILL, 1, NULL, FLAT_PLAIN, false, FLAT_CORNERS},
+   {"fronts with edges behind", "triangle_strip", FLAT_TRIANGLE, GL_FILL, GL_LINE, 1, NULL, FLAT_PLAIN, false, {{12, 8, 0, 2}}},
+   {"cut edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_CUT, FLAT_PLAIN, false, FLAT_CUT_EDGES},
+   {"cut corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_CUT, FLAT_PLAIN, false, FLAT_CUT_CORNERS},
+   {"wide cut corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 3, FLAT_CUT, FLAT_PLAIN, false,
+    {{9, 5, 0, 2}, {9, 21, 0, 2}, {17, 5, 0, 2}, {17, 13, 0, 2}, {25, 5, FLAT_EMPTY, FLAT_EMPTY}}},
+   {"edges inside a plane", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_INSIDE, FLAT_PLAIN, false, FLAT_EDGES},
+   {"corners inside a plane", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_INSIDE, FLAT_PLAIN, false, FLAT_CORNERS},
+   {"edges outside a plane", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_OUTSIDE, FLAT_PLAIN, false, FLAT_NO_EDGES},
+   {"corners outside a plane", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_OUTSIDE, FLAT_PLAIN, false,
+    FLAT_NO_CORNERS},
+   {"dropped edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_DROPPED, FLAT_PLAIN, false, FLAT_NO_EDGES},
+   {"dropped corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_DROPPED, FLAT_PLAIN, false, FLAT_NO_CORNERS},
+   {"kept edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_KEPT, FLAT_PLAIN, false, FLAT_EDGES},
+   {"kept corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_KEPT, FLAT_PLAIN, false, FLAT_CORNERS},
+   {"counted edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, NULL, FLAT_COUNTED, false, FLAT_EDGES},
+   {"counted corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, NULL, FLAT_COUNTED, false, FLAT_CORNERS},
+   {"captured edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, NULL, FLAT_CAPTURED, false, FLAT_EDGES},
+   {"captured corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, NULL, FLAT_CAPTURED, false, FLAT_CORNERS},
+   {"captured cut edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_CUT, FLAT_CAPTURED, false, FLAT_CUT_EDGES},
+   {"captured cut corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_CUT, FLAT_CAPTURED, false,
+    FLAT_CUT_CORNERS},
+   {"captured dropped edges", "triangle_strip", FLAT_TRIANGLE, GL_LINE, GL_LINE, 1, FLAT_DROPPED, FLAT_CAPTURED, false,
+    FLAT_NO_EDGES},
+   {"captured outside corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, FLAT_OUTSIDE, FLAT_CAPTURED, false,
+    FLAT_NO_CORNERS},
+   /* The plane goes through the second vertex. */
+   {"captured touched corners", "triangle_strip", FLAT_TRIANGLE, GL_POINT, GL_POINT, 1, "gl_ClipDistance[0]=float(i-1);",
+    FLAT_CAPTURED, false, {{8, 4, FLAT_EMPTY, FLAT_EMPTY}, {24, 4, 0, 2}, {8, 20, 0, 2}, {8, 12, 0, 2}}, 4},
+   {"captured strip corners", "triangle_strip", 4, GL_POINT, GL_FILL, 1, FLAT_INSIDE, FLAT_CAPTURED, false,
+    {{8, 4, 0, 2}, {24, 4, 1, 3}, {8, 20, 1, 3}, {24, 20, 1, 3}}, 6},
+   {"captured wide strip corners", "triangle_strip", 4, GL_POINT, GL_FILL, 3, FLAT_INSIDE, FLAT_CAPTURED, false,
+    {{9, 5, 0, 2}, {25, 5, 1, 3}, {9, 21, 1, 3}, {25, 21, 1, 3}}, 54},
 };
+
+static bool
+flat_case_drops(const struct flat_case *c)
+{
+   return c->distance && strstr(c->distance, "gl_CullDistance");
+}
+
+/* Whether a case can be made with these shaders. A pipeline would need another
+ * way to name what is captured, and the draws of a vertex shader that
+ * something records or gl_CullDistance drops have checks of their own.
+ *
+ * Without a geometry shader, corners and the edges of only one face do not
+ * take the value of the provoking vertex, and edges outside a plane are
+ * drawn. */
+static bool
+flat_case_applies(const struct flat_case *c, enum flat_source source)
+{
+   switch (source) {
+   case FLAT_PIPELINE: return c->record != FLAT_CAPTURED;
+   case FLAT_VERTEX:
+      if (c->front == GL_POINT || (c->front == GL_LINE && c->back == GL_FILL) ||
+          (c->distance && !strcmp(c->distance, FLAT_OUTSIDE)))
+         return false;
+      return c->vertices == FLAT_TRIANGLE && !c->unread && !c->record && !flat_case_drops(c);
+   default:            return true;
+   }
+}
 
 struct flat_programs {
    GLuint pipeline, programs[3];
 };
+
+struct flat_texts {
+   char vertex[900], geometry[1200], fragment[500];
+};
+
+#define FLAT_HEADER \
+   "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n" \
+   "#extension GL_ARB_separate_shader_objects : require\n"
+
+static void
+flat_texts(const struct flat_case *c, enum flat_source source, struct flat_texts *t)
+{
+   const bool geometric = source != FLAT_VERTEX;
+   const char *const distance = c->distance ? c->distance : "";
+   const char *block = c->distance ? " float gl_ClipDistance[1];" : "";
+   if (flat_case_drops(c))
+      block = " float gl_CullDistance[1];";
+   snprintf(t->vertex, sizeof(t->vertex),
+            FLAT_HEADER
+            "layout(location=0) in vec2 pos; out gl_PerVertex { vec4 gl_Position;%s };\n%s\n"
+            "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); %s %s }",
+            geometric ? "" : block, geometric ? "" : "layout(location=0) flat out int value;", geometric ? "" : distance,
+            geometric ? "" : "value=20+10*(gl_VertexID/3)+gl_VertexID%3;");
+   snprintf(t->geometry, sizeof(t->geometry),
+            FLAT_HEADER
+            "%slayout(triangles) in; layout(%s, max_vertices=%d) out;\n"
+            "in gl_PerVertex { vec4 gl_Position; } gl_in[]; out gl_PerVertex { vec4 gl_Position;%s };\n"
+            "layout(location=0) flat out int value;\n"
+            "void main() {\n"
+            "  for (int i=0; i<%d; ++i) {\n"
+            "    gl_Position=i<3 ? gl_in[i].gl_Position : gl_in[1].gl_Position+gl_in[2].gl_Position-gl_in[0].gl_Position;\n"
+            "    %s value=%d+%d*gl_PrimitiveIDIn+i; gl_PrimitiveID=value; EmitVertex();\n"
+            "  }\n"
+            "}", flat_case_drops(c) ? "#extension GL_ARB_cull_distance : require\n" : "", c->out, c->vertices + 1, block,
+            c->vertices, distance, FLAT_NUMBER, FLAT_STEP);
+   const char *number = geometric ? "float(gl_PrimitiveID==value ? value : 99)" : "float(value)";
+   if (c->unread)
+      number = "1.0";
+   snprintf(t->fragment, sizeof(t->fragment),
+            FLAT_HEADER "layout(location=0) flat in int value; out vec4 color; void main() { color=vec4(%s/255.0); }", number);
+}
 
 /* Installs the shaders of a case, in one program or in a pipeline of three. */
 static struct flat_programs
@@ -17753,34 +18040,17 @@ flat_programs_use(const struct flat_case *c, enum flat_source source, const char
 {
    static const GLenum stages[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
    static const GLbitfield bits[3] = {GL_VERTEX_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_FRAGMENT_SHADER_BIT};
-   static const char *const vertex =
-      "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
-      "#extension GL_ARB_separate_shader_objects : require\n"
-      "layout(location=0) in vec2 pos; out gl_PerVertex { vec4 gl_Position; };\n"
-      "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); }";
-   const bool pipeline = source == FLAT_PIPELINE;
-   char geometry[1000], fragment[400];
-   snprintf(geometry, sizeof(geometry),
-            "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
-            "#extension GL_ARB_separate_shader_objects : require\n"
-            "layout(triangles) in; layout(%s, max_vertices=%d) out;\n"
-            "in gl_PerVertex { vec4 gl_Position; } gl_in[]; out gl_PerVertex { vec4 gl_Position; };\n"
-            "%s"
-            "void main() {\n"
-            "  for (int i=0; i<%d; ++i) {\n"
-            "    gl_Position=i<3 ? gl_in[i].gl_Position : gl_in[1].gl_Position+gl_in[2].gl_Position-gl_in[0].gl_Position;\n"
-            "    gl_PrimitiveID=%d+%d*gl_PrimitiveIDIn+i; %s EmitVertex();\n"
-            "  }\n"
-            "}", c->out, c->vertices, pipeline ? "" : "flat out int value;\n", c->vertices, FLAT_NUMBER, FLAT_STEP,
-            pipeline ? "" : "value=gl_PrimitiveID;");
-   const char *number = pipeline ? "float(gl_PrimitiveID)" : "float(gl_PrimitiveID==value ? value : 99)";
-   if (c->unread)
-      number = "1.0";
-   snprintf(fragment, sizeof(fragment), "#version 150\n%sout vec4 color; void main() { color=vec4(%s/255.0); }",
-            pipeline ? "" : "flat in int value; ", number);
+   static const char *const varying = "value";
+   struct flat_texts t;
+   flat_texts(c, source, &t);
    struct flat_programs p = {0};
-   if (!pipeline) {
-      p.programs[0] = link_gs_program(vertex, geometry, fragment, what);
+   if (source != FLAT_PIPELINE) {
+      p.programs[0] = source == FLAT_VERTEX ? link_program(t.vertex, t.fragment, what)
+                                            : link_gs_program(t.vertex, t.geometry, t.fragment, what);
+      if (c->record == FLAT_CAPTURED) {
+         p_glTransformFeedbackVaryings(p.programs[0], 1, &varying, GL_INTERLEAVED_ATTRIBS);
+         p_glLinkProgram(p.programs[0]);
+      }
       p_glUseProgram(p.programs[0]);
       return p;
    }
@@ -17788,7 +18058,7 @@ flat_programs_use(const struct flat_case *c, enum flat_source source, const char
    void (*bind_pipeline)(GLuint) = (void (*)(GLuint))wink_get_proc_address("glBindProgramPipeline");
    void (*use_stages)(GLuint, GLbitfield, GLuint) =
       (void (*)(GLuint, GLbitfield, GLuint))wink_get_proc_address("glUseProgramStages");
-   const char *const texts[3] = {vertex, geometry, fragment};
+   const char *const texts[3] = {t.vertex, t.geometry, t.fragment};
    gen_pipelines(1, &p.pipeline);
    p_glUseProgram(0);
    bind_pipeline(p.pipeline);
@@ -17812,38 +18082,191 @@ flat_programs_free(const struct flat_programs *p)
       p_glDeleteProgram(p->programs[stage]);
 }
 
-/* A primitive of a geometry shader takes its flat values from its first or last
- * vertex. Every vertex has a number of its own, in gl_PrimitiveID and in one
- * program also in an int varying. */
 static void
-flat_value_draw(struct state_scene *s, const struct flat_case *c, enum flat_source source, bool first)
+flat_expect(struct state_scene *s, const struct flat_case *c, bool first)
 {
-   void (*provoking)(GLenum) = (void (*)(GLenum))wink_get_proc_address("glProvokingVertex");
-   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
-   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
-   char what[120];
-   snprintf(what, sizeof(what), "%s of a geometry shader%s, %s vertex", c->name,
-            source == FLAT_PIPELINE ? " in a pipeline" : "", first ? "first" : "last");
-   const struct flat_programs programs = flat_programs_use(c, source, what);
    state_clear(s, STATE_ANY);
    for (int check = 0; check < 2 * FLAT_CHECKS; ++check) {
       const int at = check % FLAT_CHECKS, primitive = check / FLAT_CHECKS;
       if (!c->checks[at].x)
          continue;
       const int from = first ? c->checks[at].first : c->checks[at].last;
-      state_expect(s, c->checks[at].x + primitive * STATE_SIDE / 2, c->checks[at].y, 1, 1,
-                   (GLubyte)(c->unread ? FLAT_UNREAD : FLAT_NUMBER + primitive * FLAT_STEP + from));
+      GLubyte want = (GLubyte)(FLAT_NUMBER + primitive * FLAT_STEP + from);
+      if (c->unread)
+         want = FLAT_UNREAD;
+      if (from == FLAT_EMPTY)
+         want = 0;
+      state_expect(s, c->checks[at].x + primitive * STATE_SIDE / 2, c->checks[at].y, 1, 1, want);
    }
+}
+
+/* Draws two triangles. What is counted and captured are the geometry shader's
+ * triangles, however they are drawn and whatever is left of them. */
+static void
+flat_draw(const struct flat_case *c, bool first, bool exact, const char *what)
+{
+   enum { INPUTS = 2, MOST = INPUTS * 2 * FLAT_TRIANGLE, TAIL = 2 * FLAT_TRIANGLE, UNTOUCHED = -7 };
+   /* The vertices of a strip's triangles, under the first and the last convention. */
+   static const int corners[2][2 * FLAT_TRIANGLE] = {{0, 1, 2, 2, 1, 3}, {0, 1, 2, 1, 3, 2}};
+   static const GLenum targets[3] = {GL_PRIMITIVES_GENERATED, GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, GL_SAMPLES_PASSED};
+   const bool captures = c->record == FLAT_CAPTURED;
+   if (c->record == FLAT_PLAIN) {
+      p_glDrawArrays(GL_TRIANGLES, 0, INPUTS * FLAT_TRIANGLE);
+      return;
+   }
+   const int triangles = c->vertices - 2, values = triangles * FLAT_TRIANGLE;
+   GLint want[MOST + TAIL], got[MOST + TAIL];
+   for (int i = 0; i < MOST + TAIL; ++i) {
+      want[i] = got[i] = UNTOUCHED;
+      if (captures && i < INPUTS * values)
+         want[i] = FLAT_NUMBER + i / values * FLAT_STEP + corners[first][i % values];
+   }
+   GLuint queries[3], results[3] = {0}, buffer;
+   p_glGenQueries(3, queries);
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+   for (int i = 0; i < 3; ++i)
+      p_glBeginQuery(targets[i], queries[i]);
+   if (captures)
+      p_glBeginTransformFeedback(GL_TRIANGLES);
+   p_glDrawArrays(GL_TRIANGLES, 0, INPUTS * FLAT_TRIANGLE);
+   if (captures)
+      p_glEndTransformFeedback();
+   for (int i = 0; i < 3; ++i) {
+      p_glEndQuery(targets[i]);
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &results[i]);
+   }
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteQueries(3, queries);
+   const GLuint made = (GLuint)(INPUTS * triangles);
+   CHECK(results[0] == made && results[1] == (captures ? made : 0), "draw state, %s: %u triangles generated and %u written",
+         what, results[0], results[1]);
+   CHECK(!c->samples || count_agrees(results[2], (GLuint)(INPUTS * c->samples), exact), "draw state, %s: %u samples", what,
+         results[2]);
+   int at = 0;
+   while (at < MOST + TAIL - 1 && got[at] == want[at])
+      ++at;
+   CHECK(got[at] == want[at], "draw state, %s: captured value %d is %d and not %d", what, at, got[at], want[at]);
+}
+
+/* A primitive takes its flat values from its first or last vertex, also where a
+ * polygon is drawn as edges or corners. Every vertex has a number of its own,
+ * which gl_PrimitiveID and an int varying hold. */
+static void
+flat_value_draw(struct state_scene *s, const struct flat_case *c, enum flat_source source, bool first)
+{
+   static const char *const sources[FLAT_SOURCES] = {"a geometry shader", "a geometry shader in a pipeline",
+                                                     "a vertex shader"};
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   void (*provoking)(GLenum) = (void (*)(GLenum))wink_get_proc_address("glProvokingVertex");
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   char what[120];
+   snprintf(what, sizeof(what), "%s of %s, %s vertex", c->name, sources[source], first ? "first" : "last");
+   const struct flat_programs programs = flat_programs_use(c, source, what);
+   flat_expect(s, c, first);
+   if (c->distance && !flat_case_drops(c))
+      p_glEnable(GL_CLIP_DISTANCE0);
+   polygon_mode(GL_FRONT, c->front);
+   polygon_mode(GL_BACK, c->back);
    line_width(c->size);
    point_size(c->size);
    provoking(first ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
-   p_glDrawArrays(GL_TRIANGLES, 0, 6);
+   flat_draw(c, first, s->exact, what);
    provoking(GL_LAST_VERTEX_CONVENTION);
    line_width(1);
    point_size(1);
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glDisable(GL_CLIP_DISTANCE0);
    state_compare(s, what);
    flat_programs_free(&programs);
    p_glUseProgram(s->numbered);
+}
+
+/* Corners of polygons that a clip plane has to do with. A vertex shader gives
+ * vertex `i` of instance `n` its flat number and distance, and draws the
+ * triangles itself or hands them to a geometry shader. */
+struct clip_case {
+   const char *name, *number, *distance;
+   GLenum topology, front, back;
+   int count, instances;
+   bool reads;
+   /* The pixels, -1 where only a geometry shader's draw is checked and with what. */
+   struct {
+      int x, y, vertex, geometry;
+   } checks[5];
+   /* With a geometry shader. */
+   GLuint samples;
+};
+
+static const struct clip_case clip_cases[] = {
+   {"the odd triangle of a strip", "10*(i+1)", "1.0", GL_TRIANGLE_STRIP, GL_POINT, GL_FILL, 4, 1, false,
+    {{24, 20, 40, 40}, {8, 4, -1, 30}}, 6},
+   {"an instance outside a plane", "30", "float(n)-0.5", GL_TRIANGLES, GL_POINT, GL_POINT, 3, 2, false,
+    {{8, 4, 30, 30}, {24, 4, 30, 30}, {8, 20, 30, 30}}, 3},
+   {"a cut triangle over a whole one", "10+10*(i/3)", "i==4 ? -1.0 : 1.0", GL_TRIANGLES, GL_POINT, GL_POINT, 6, 1, false,
+    {{8, 4, 20, 20}, {8, 20, 20, 20}, {16, 4, -1, 20}, {16, 12, -1, 20}, {24, 4, 10, 10}}, 7},
+   {"a whole triangle over a cut one", "10+10*(i/3)", "i==1 ? -1.0 : 1.0", GL_TRIANGLES, GL_POINT, GL_POINT, 6, 1, false,
+    {{8, 4, 20, 20}, {8, 20, 20, 20}, {16, 4, -1, 10}, {16, 12, -1, 10}, {24, 4, 20, 20}}, 7},
+   {"a shader that reads the distance", "30", "i==1 ? 1.0 : 2.0", GL_TRIANGLES, GL_POINT, GL_POINT, 3, 1, true,
+    {{8, 4, 60, 60}, {24, 4, 30, 30}, {8, 20, 60, 60}}, 3},
+};
+
+static void
+clip_case_draw(struct state_scene *s, const struct clip_case *c, bool geometric)
+{
+   static const GLfloat square[4][2] = {{8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f}, {24.5f, 20.5f}};
+   static const GLfloat twice[6][2] = {{8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f}, {8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f}};
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   char vertex[700], fragment[300], what[120];
+   snprintf(what, sizeof(what), "%s, %s shader", c->name, geometric ? "geometry" : "vertex");
+   snprintf(vertex, sizeof(vertex),
+            "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+            "layout(location=0) in vec2 pos; %s\n"
+            "void main() { int i=gl_VertexID, n=gl_InstanceID; gl_Position=vec4(pos/32.0-1.0,0,1); %s=%s; %s=%s; }",
+            geometric ? "flat out int given; out float away;" : "flat out int value;", geometric ? "given" : "value",
+            c->number, geometric ? "away" : "gl_ClipDistance[0]", c->distance);
+   snprintf(fragment, sizeof(fragment),
+            "#version 150\nflat in int value; out vec4 color; void main() { color=vec4(float(value)%s/255.0); }",
+            c->reads ? "*gl_ClipDistance[0]" : "");
+   const GLuint program = !geometric ? link_program(vertex, fragment, what) : link_gs_program(
+      vertex,
+      "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices=4) out;\n"
+      "flat in int given[]; in float away[]; flat out int value;\n"
+      "void main() { for (int i=0; i<3; ++i) {\n"
+      "  gl_Position=gl_in[i].gl_Position; value=given[i]; gl_ClipDistance[0]=away[i]; EmitVertex(); } }",
+      fragment, what);
+   GLuint query, samples = 0;
+   if (c->count == 6)
+      state_positions(s, twice, 6);
+   else
+      state_positions(s, square, 4);
+   state_clear(s, STATE_ANY);
+   for (unsigned i = 0; i < 5 && c->checks[i].x; ++i) {
+      const int want = geometric ? c->checks[i].geometry : c->checks[i].vertex;
+      if (want >= 0)
+         state_expect(s, c->checks[i].x, c->checks[i].y, 1, 1, (GLubyte)want);
+   }
+   p_glUseProgram(program);
+   p_glEnable(GL_CLIP_DISTANCE0);
+   polygon_mode(GL_FRONT, c->front);
+   polygon_mode(GL_BACK, c->back);
+   p_glGenQueries(1, &query);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   p_glDrawArraysInstanced(c->topology, 0, c->count, c->instances);
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glDisable(GL_CLIP_DISTANCE0);
+   state_compare(s, what);
+   CHECK(!geometric || count_agrees(samples, c->samples, s->exact), "draw state, %s: %u samples and not %u", what,
+         samples, c->samples);
+   p_glUseProgram(s->numbered);
+   p_glDeleteQueries(1, &query);
+   p_glDeleteProgram(program);
 }
 
 static void
@@ -17853,7 +18276,8 @@ flat_values(struct state_scene *s, enum flat_source source)
                                          {40.5f, 4.5f}, {56.5f, 4.5f}, {40.5f, 20.5f}};
    state_positions(s, corners, 6);
    for (unsigned i = 0; i < sizeof(flat_cases) / sizeof(flat_cases[0]) * 2; ++i)
-      flat_value_draw(s, &flat_cases[i / 2], source, i % 2);
+      if (flat_case_applies(&flat_cases[i / 2], source))
+         flat_value_draw(s, &flat_cases[i / 2], source, i % 2);
 }
 
 static void
@@ -17908,8 +18332,11 @@ draw_state(void)
    stipple_along_diagonal(&s);
    loop_parameters(&s);
    empty_loops(&s);
+   unfilled_geometry(&s);
    for (enum flat_source source = 0; source < FLAT_SOURCES; ++source)
       flat_values(&s, source);
+   for (unsigned i = 0; i < sizeof(clip_cases) / sizeof(clip_cases[0]) * 2; ++i)
+      clip_case_draw(&s, &clip_cases[i / 2], i % 2);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -18069,6 +18496,7 @@ exercise(const char *label, int api, wink_surface *surface)
       if (offers_shader_images()) {
          unused_storage_block();
          wide_line_stores();
+         unfilled_stores();
          culled_draws();
          recorded_culled_draws();
          culled_point_instances();
