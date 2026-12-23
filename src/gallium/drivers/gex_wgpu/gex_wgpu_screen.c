@@ -2471,6 +2471,9 @@ struct gex_wgpu_norm16 {
    bool stage_wide;
    /* The unpacked texels are packed again, even those nothing wrote. */
    bool keep_words;
+   /* The buffers are kept and recorded beside other work, so they are checked
+    * however small they are. */
+   bool checked;
    /* Pairs of channels in a row, and rows over every layer. */
    uint32_t width, rows;
 };
@@ -8075,15 +8078,30 @@ gex_wgpu_reap(struct gex_wgpu_screen *screen)
    simple_mtx_unlock(&screen->doom_lock);
 }
 
+/* A held write goes before the buffer can be destroyed. */
+static void
+gex_wgpu_coalesce_send_for(WGPUBuffer buffer)
+{
+   for (unsigned i = 0; buffer && i < GEX_WGPU_COALESCE_SLOTS; ++i)
+      if (gex_wgpu_coalesce.slot[i].buffer == buffer)
+         gex_wgpu_coalesce_send(&gex_wgpu_coalesce.slot[i]);
+}
+
+/* Destroys a buffer that no encoder has seen. gex_wgpu_doom would keep it for
+ * as long as any context has an older encoder open. */
+static void
+gex_wgpu_discard_buffer(WGPUBuffer buffer)
+{
+   gex_wgpu_coalesce_send_for(buffer);
+   gex_wgpu_free_buffer(buffer);
+}
+
 static void
 gex_wgpu_doom(struct gex_wgpu_screen *screen, WGPUBuffer buffer, WGPUTexture texture)
 {
    if (!buffer && !texture)
       return;
-   /* A held write goes before the buffer can be destroyed. */
-   for (unsigned i = 0; buffer && i < GEX_WGPU_COALESCE_SLOTS; ++i)
-      if (gex_wgpu_coalesce.slot[i].buffer == buffer)
-         gex_wgpu_coalesce_send(&gex_wgpu_coalesce.slot[i]);
+   gex_wgpu_coalesce_send_for(buffer);
    const uint64_t bytes = (buffer ? wgpuBufferGetSize(buffer) : 0) +
                           (texture ? gex_wgpu_texture_bytes(texture) : 0);
    simple_mtx_lock(&screen->doom_lock);
@@ -8348,6 +8366,7 @@ static bool gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
                                  uint32_t rows, uint32_t wide_row_bytes);
 static void gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
                                     struct gex_wgpu_norm16 *norm16);
+static void gex_wgpu_norm16_discard(struct gex_wgpu_norm16 *norm16);
 static bool gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
                                     const struct gex_wgpu_norm16 *norm16,
                                     WGPUBuffer wide, WGPUCommandEncoder encoder,
@@ -8450,6 +8469,65 @@ static void gex_wgpu_release_image_views(WGPUTextureView *views,
  * should have kept a shadow can be told apart. */
 uint64_t gex_wgpu_readbacks;
 
+#ifdef __wasi__
+/* For wink_smoke: which of the next checked creations WebGPU refuses, the
+ * lowest bit being the next one. */
+uint64_t wink_test_refused_creations;
+
+static bool
+gex_wgpu_refused_by_test(void)
+{
+   const bool refused = wink_test_refused_creations & 1;
+   wink_test_refused_creations >>= 1;
+   return refused;
+}
+#endif
+
+/* A buffer that is there, or NULL. WebGPU hands out a buffer where the device
+ * has no memory for one, and says so later, once the batch that uses it is
+ * lost. So this waits for the answer, which costs a turn to the GPU process. */
+static WGPUBuffer
+gex_wgpu_create_checked_buffer(struct gex_wgpu_screen *screen,
+                               const WGPUBufferDescriptor *desc)
+{
+   if (desc->size == 0 ||
+       (screen->max_buffer_size && desc->size > screen->max_buffer_size))
+      return NULL;
+#ifdef __wasi__
+   WGPUBufferDescriptor asked = *desc;
+   if (gex_wgpu_refused_by_test())
+      asked.usage |= WGPUBufferUsage_MapRead | WGPUBufferUsage_MapWrite;
+   gex_wgpu_coalesce_flush();
+   WGPUBuffer made =
+      (WGPUBuffer)wink_waffle_create_buffer_checked(screen->device, &asked);
+   if (made)
+      ++gex_wgpu_made.buffers;
+   return made;
+#else
+   return wgpuDeviceCreateBuffer(screen->device, desc);
+#endif
+}
+
+/* The same for a texture. */
+static WGPUTexture
+gex_wgpu_create_checked_texture(struct gex_wgpu_screen *screen,
+                                const WGPUTextureDescriptor *desc)
+{
+#ifdef __wasi__
+   WGPUTextureDescriptor asked = *desc;
+   if (gex_wgpu_refused_by_test())
+      asked.sampleCount = 3;
+   gex_wgpu_coalesce_flush();
+   WGPUTexture made =
+      (WGPUTexture)wink_waffle_create_texture_checked(screen->device, &asked);
+   if (made)
+      ++gex_wgpu_made.textures;
+   return made;
+#else
+   return wgpuDeviceCreateTexture(screen->device, desc);
+#endif
+}
+
 /* Allocate a WebGPU buffer while checking device size limits and, for large
  * buffers or once GPU OOM has occurred, verifying OutOfMemory/Validation error
  * scopes so an invalid WGPUBuffer is destroyed immediately rather than cached
@@ -8463,35 +8541,10 @@ gex_wgpu_create_buffer(struct gex_wgpu_screen *screen,
    if (screen->max_buffer_size && desc->size > screen->max_buffer_size)
       return NULL;
 #ifdef __wasi__
-   if (desc->size >= GEX_WGPU_CHECKED_BYTES || wink_waffle_oom_seen()) {
-      gex_wgpu_coalesce_flush();
-      WGPUBuffer made =
-         (WGPUBuffer)wink_waffle_create_buffer_checked(screen->device, desc);
-      if (made)
-         ++gex_wgpu_made.buffers;
-      return made;
-   }
+   if (desc->size >= GEX_WGPU_CHECKED_BYTES || wink_waffle_oom_seen())
+      return gex_wgpu_create_checked_buffer(screen, desc);
 #endif
    return wgpuDeviceCreateBuffer(screen->device, desc);
-}
-
-/* The same for a texture of about `bytes`, whose failure the caller can still
- * answer for. */
-static WGPUTexture
-gex_wgpu_create_texture(struct gex_wgpu_screen *screen,
-                        const WGPUTextureDescriptor *desc, uint64_t bytes)
-{
-#ifdef __wasi__
-   if (bytes >= GEX_WGPU_CHECKED_BYTES || wink_waffle_oom_seen()) {
-      gex_wgpu_coalesce_flush();
-      WGPUTexture made =
-         (WGPUTexture)wink_waffle_create_texture_checked(screen->device, desc);
-      if (made)
-         ++gex_wgpu_made.textures;
-      return made;
-   }
-#endif
-   return wgpuDeviceCreateTexture(screen->device, desc);
 }
 
 static bool
@@ -31727,7 +31780,9 @@ gex_wgpu_rt_scratches_drop(struct gex_wgpu_screen *screen,
 }
 
 /* A new scratch, or NULL where the device has no memory for one or cannot do
- * its copies. Every buffer and binding that those need is made here. */
+ * its copies. Everything that those need is made here, and known to be there:
+ * the scratch is kept, and each copy goes into an encoder that holds other
+ * draws as well. */
 static struct gex_wgpu_rt_scratch *
 gex_wgpu_rt_scratch_create(struct gex_wgpu_screen *screen,
                            const struct pipe_resource *resource,
@@ -31782,11 +31837,10 @@ gex_wgpu_rt_scratch_create(struct gex_wgpu_screen *screen,
                         (convert ? WGPUBufferUsage_Storage : 0);
    staging_desc.size = (uint64_t)scratch->row_bytes * scratch->step_rows;
    /* The buffer first: it says no where the rows do not fit at all. */
-   scratch->staging = gex_wgpu_create_buffer(screen, &staging_desc);
+   scratch->staging = gex_wgpu_create_checked_buffer(screen, &staging_desc);
    if (scratch->staging)
-      scratch->texture = gex_wgpu_create_texture(
-         screen, &desc,
-         (uint64_t)scratch->width * scratch->height * layers * stored);
+      scratch->texture = gex_wgpu_create_checked_texture(screen, &desc);
+   scratch->norm16.checked = true;
    uint32_t grid[3];
    if (scratch->texture &&
        (!convert ||
@@ -31794,7 +31848,10 @@ gex_wgpu_rt_scratch_create(struct gex_wgpu_screen *screen,
                               scratch->step_rows, scratch->row_bytes) &&
          gex_wgpu_norm16_grid(screen, &scratch->norm16, grid))))
       return scratch;
-   gex_wgpu_rt_scratch_unref(screen, scratch);
+   gex_wgpu_discard_buffer(scratch->staging);
+   gex_wgpu_free_texture(scratch->texture);
+   gex_wgpu_norm16_discard(&scratch->norm16);
+   FREE(scratch);
    return NULL;
 }
 
@@ -47858,6 +47915,15 @@ gex_wgpu_norm16_release(struct gex_wgpu_screen *screen,
    *norm16 = (struct gex_wgpu_norm16){0};
 }
 
+/* The same where no encoder has seen them. */
+static void
+gex_wgpu_norm16_discard(struct gex_wgpu_norm16 *norm16)
+{
+   gex_wgpu_discard_buffer(norm16->staging);
+   gex_wgpu_discard_buffer(norm16->params);
+   *norm16 = (struct gex_wgpu_norm16){0};
+}
+
 /* What converts `rows` rows of `width` texels of `format`, against a staging
  * buffer whose rows are `wide_row_bytes` apart. */
 static bool
@@ -47877,15 +47943,20 @@ gex_wgpu_norm16_init(struct gex_wgpu_screen *screen,
       (norm16->stage_wide ? wide_row_bytes : norm16->narrow_row_bytes);
    staging.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
                    WGPUBufferUsage_Storage;
-   norm16->staging = gex_wgpu_create_buffer(screen, &staging);
+   norm16->staging = norm16->checked
+      ? gex_wgpu_create_checked_buffer(screen, &staging)
+      : gex_wgpu_create_buffer(screen, &staging);
    const uint32_t values[8] = {norm16->width, rows, wide_row_bytes / 4,
                                norm16->narrow_row_bytes / 4, norm16->mode, 0, 0, 0};
    WGPUBufferDescriptor params = WGPU_BUFFER_DESCRIPTOR_INIT;
    params.size = sizeof(values);
    params.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-   norm16->params = wgpuDeviceCreateBuffer(screen->device, &params);
-   if (!norm16->staging || !norm16->params) {
-      gex_wgpu_norm16_release(screen, norm16);
+   if (norm16->staging)
+      norm16->params = norm16->checked
+         ? gex_wgpu_create_checked_buffer(screen, &params)
+         : wgpuDeviceCreateBuffer(screen->device, &params);
+   if (!norm16->params) {
+      gex_wgpu_norm16_discard(norm16);
       return false;
    }
    wgpuQueueWriteBuffer(screen->queue, norm16->params, 0, values, sizeof(values));

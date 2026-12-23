@@ -232,6 +232,7 @@ note(const char *fmt, ...)
    X(void, EndTransformFeedback, (void))                                         \
    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
+   X(void, ClearBufferiv, (GLenum, GLint, const GLint *))                        \
    X(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                      \
    X(void, DisableVertexAttribArray, (GLuint))                                   \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))         \
@@ -5618,6 +5619,10 @@ early_fragment_tests(void)
 }
 
 extern uint64_t gex_wgpu_view_conversions;
+extern uint64_t gex_wgpu_doomed_bytes;
+#ifdef __wasi__
+extern uint64_t wink_test_refused_creations;
+#endif
 
 static void
 store_without_rasterization(void)
@@ -14764,6 +14769,21 @@ scratch_target_layers(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* A value for a clear of an R32F target through an integer view that no clear
+ * of the texture itself can leave: as a float it is a denormal. */
+#define SCRATCH_ONLY_BITS 7u
+#define SCRATCH_ONLY_FLOAT 0x7p-149f
+
+/* Every texel of the bound framebuffer's R32UI or RG16 target. */
+static void
+scratch_clear_to(GLenum format, GLuint bits)
+{
+   if (format == GL_R32UI)
+      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){bits});
+   else
+      p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){(bits & 0xffff) / 65535.0f, (bits >> 16) / 65535.0f});
+}
+
 /* Two mips of a texture take turns in its one scratch texture: under draws, and
  * under a draw and a clear. With `other`, that context draws the first mip and
  * does not submit it until the second is done. */
@@ -14806,7 +14826,7 @@ scratch_target_mips(wink_context *original, wink_context *other, wink_surface *s
       p_glEnable(GL_SCISSOR_TEST);
       if (clear && level) {
          p_glDisable(GL_SCISSOR_TEST);
-         p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){0x42c80000}); /* 100.0f */
+         scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
          continue;
       }
       scratch_draw(prog, 30.0f + turn, turn / 2);
@@ -14817,7 +14837,7 @@ scratch_target_mips(wink_context *original, wink_context *other, wink_surface *s
       wink_make_current(original, surface, surface);
    }
    const float want[2][SCRATCH_TEXELS] = {
-      {30, 32, 3, 4}, {clear ? 100 : 31, clear ? 100 : 33},
+      {30, 32, 3, 4}, {clear ? SCRATCH_ONLY_FLOAT : 31, clear ? SCRATCH_ONLY_FLOAT : 33},
    };
    p_glBindTexture(GL_TEXTURE_2D, textures[0]);
    for (int level = 0; level < 2; ++level) {
@@ -14945,9 +14965,10 @@ scratch_target_formats(GLenum second, bool image, bool clear, bool first)
    p_glViewport(0, 0, 1, 1);
    p_glUseProgram(program);
    p_glBindImageTexture(0, read, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R11F_G11F_B10F);
+   const float want[2] = {clear ? SCRATCH_ONLY_FLOAT : 1, clear && norm ? SCRATCH_ONLY_FLOAT : 1};
    if (clear) {
-      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){0x3f800000}); /* 1.0f, as below */
-      p_glClearBufferfv(GL_COLOR, 1, norm ? (const GLfloat[4]){0, 0x3f80 / 65535.0f} : (const GLfloat[4]){1});
+      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){SCRATCH_ONLY_BITS});
+      p_glClearBufferfv(GL_COLOR, 1, (const GLfloat[4]){norm ? SCRATCH_ONLY_BITS / 65535.0f : 1});
    } else {
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
    }
@@ -14955,7 +14976,8 @@ scratch_target_formats(GLenum second, bool image, bool clear, bool first)
    float got[2] = {0};
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
    p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED, GL_FLOAT, got);
-   CHECK(got[0] == 1 && got[1] == 1, "%s: the layers hold %g and %g, wanted 1 and 1", name, got[0], got[1]);
+   CHECK(got[0] == want[0] && got[1] == want[1], "%s: the layers hold %g and %g, wanted %g and %g", name,
+         got[0], got[1], want[0], want[1]);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
    p_glBindTexture(GL_TEXTURE_2D, 0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -15150,6 +15172,152 @@ scratch_target_large(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+#ifdef __wasi__
+/* A texture of R32F, and two targets that see it in other formats. */
+struct refused_scratch {
+   GLuint vao, program, textures[3], fbos[2];
+};
+
+static void
+refused_scratch_begin(struct refused_scratch *r, GLenum format)
+{
+   enum { SIZE = 16 };
+   static float start[SIZE * SIZE];
+   for (int i = 0; i < SIZE * SIZE; ++i)
+      start[i] = 5;
+   const bool norm = format == GL_RG16;
+   const GLenum views[2] = {format, GL_R32I};
+   p_glGenVertexArrays(1, &r->vao);
+   p_glBindVertexArray(r->vao);
+   r->program = link_program(scratch_quad_vs,
+      norm ? "#version 430 core\nout vec4 color; void main() { color=vec4(unpackUnorm2x16(0x3f800000u),0,1); }\n"
+           : "#version 430 core\nout uvec4 color; void main() { color=uvec4(0x3f800000u); }\n", "refused scratch");
+   p_glGenTextures(3, r->textures);
+   p_glBindTexture(GL_TEXTURE_2D, r->textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, SIZE, SIZE);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIZE, SIZE, GL_RED, GL_FLOAT, start);
+   p_glGenFramebuffers(2, r->fbos);
+   for (int i = 0; i < 2; ++i) {
+      p_glTextureView(r->textures[1 + i], GL_TEXTURE_2D, r->textures[0], views[i], 0, 1, 0, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, r->fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->textures[1 + i], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "refused scratch: incomplete");
+   }
+   p_glViewport(0, 0, SIZE, SIZE);
+   p_glFinish();
+}
+
+static void
+refused_scratch_holds(const struct refused_scratch *r, float want, const char *name)
+{
+   float got[16 * 16] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, r->textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+   CHECK(got[0] == want && got[255] == want, "%s: the texture holds %g and %g, wanted %g", name, got[0], got[255], want);
+}
+
+static void
+refused_scratch_end(struct refused_scratch *r, const char *name)
+{
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glDeleteProgram(r->program);
+   p_glDeleteFramebuffers(2, r->fbos);
+   p_glDeleteTextures(3, r->textures);
+   p_glDeleteVertexArrays(1, &r->vao);
+}
+
+/* WebGPU refuses the `nth` object of the first scratch, but hands one out. That
+ * scratch must not come back once the texture was a target in another format
+ * meanwhile. With `settled`, the error is known before anything else is drawn. */
+static void
+scratch_target_refused(GLenum format, unsigned nth, bool clear, bool settled)
+{
+   char name[96];
+   snprintf(name, sizeof(name), "%s scratch, object %u refused, %s%s", format == GL_RG16 ? "rg16" : "r32ui", nth,
+            clear ? "cleared" : "drawn", settled ? " later" : "");
+   struct refused_scratch r;
+   refused_scratch_begin(&r, format);
+   struct bystanders others;
+   if (!settled)
+      bystanders_begin(&others, false);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   wink_test_refused_creations = 1ull << nth;
+   scratch_clear_to(format, SCRATCH_ONLY_BITS);
+   /* A device that stores 16-bit channels as they are converts nothing. */
+   CHECK(!wink_test_refused_creations || nth >= 2, "%s: the scratch has no such object", name);
+   wink_test_refused_creations = 0;
+   if (settled)
+      refused_scratch_holds(&r, SCRATCH_ONLY_FLOAT, name);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[1]);
+   p_glClearBufferiv(GL_COLOR, 0, (const GLint[4]){-5});
+   if (settled) {
+      p_glFinish();
+      bystanders_begin(&others, false);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   p_glViewport(0, 0, 16, 16);
+   if (clear) {
+      scratch_clear_to(format, SCRATCH_ONLY_BITS);
+   } else {
+      p_glUseProgram(r.program);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   bystanders_end(&others, name);
+   refused_scratch_holds(&r, clear ? SCRATCH_ONLY_FLOAT : 1, name);
+   refused_scratch_end(&r, name);
+}
+
+/* Attempts that fail leave nothing behind, not even while another context has a
+ * batch open that is older than they are. */
+static void
+scratch_target_refused_often(wink_context *original, wink_surface *surface)
+{
+   const char *const name = "scratches refused often";
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, name);
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   struct refused_scratch r;
+   refused_scratch_begin(&r, GL_R32UI);
+   wink_make_current(other, surface, surface);
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   wink_make_current(original, surface, surface);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   /* Two attempts for each clear, and each gets a buffer and no texture. */
+   wink_test_refused_creations = 0xaaaaaaaaaaaaaaaaull;
+   scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+   /* Only from here: the first one also lets go of what the context still held. */
+   const uint64_t kept = gex_wgpu_doomed_bytes;
+   for (int i = 1; i < 16; ++i)
+      scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+   CHECK(!wink_test_refused_creations, "%s: %llx is left to refuse", name,
+         (unsigned long long)wink_test_refused_creations);
+   wink_test_refused_creations = 0;
+   CHECK(gex_wgpu_doomed_bytes == kept, "%s: %llu bytes wait to be destroyed, and %llu did before", name,
+         (unsigned long long)gex_wgpu_doomed_bytes, (unsigned long long)kept);
+   refused_scratch_holds(&r, 5, name);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, r.fbos[0]);
+   scratch_clear_to(GL_R32UI, SCRATCH_ONLY_BITS);
+   refused_scratch_holds(&r, SCRATCH_ONLY_FLOAT, name);
+   wink_make_current(other, surface, surface);
+   bystanders_end(&others, name);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   wink_make_current(original, surface, surface);
+   refused_scratch_end(&r, name);
+   wink_context_destroy(other);
+}
+#endif
+
 /* What cannot use the scratch that the texture already has. */
 static void
 scratch_target_batches(void)
@@ -15165,6 +15333,14 @@ scratch_target_batches(void)
    scratch_target_multisampled(false);
    scratch_target_multisampled(true);
    scratch_target_large();
+#ifdef __wasi__
+   for (int variant = 0; variant < 4; ++variant) {
+      for (unsigned nth = 0; nth < 2; ++nth)
+         scratch_target_refused(GL_R32UI, nth, variant & 1, variant & 2);
+      for (unsigned nth = 0; nth < 4; ++nth)
+         scratch_target_refused(GL_RG16, nth, variant & 1, variant & 2);
+   }
+#endif
 }
 
 static void
@@ -15178,6 +15354,9 @@ scratch_target_replaced(wink_context *original, wink_surface *surface)
    wink_make_current(original, surface, surface);
    scratch_target_mips(original, other, surface, false);
    wink_context_destroy(other);
+#ifdef __wasi__
+   scratch_target_refused_often(original, surface);
+#endif
 }
 
 static void
