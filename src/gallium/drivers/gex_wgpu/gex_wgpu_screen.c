@@ -8577,10 +8577,10 @@ static void gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx,
  * go of: a window that waits for a render held 24 GB of that render's.
  *
  * Called where the current context has closed its pending encoder, so that
- * context is never the idle one: after a batch and after a dispatch. No lock
- * keeps another thread out of the idle context, so only one this thread
- * recorded into is submitted. Where GL calls run on one driver thread
- * (wink_kick), that is every context.
+ * context is never the idle one: after a batch, after a dispatch and after a
+ * clear that had an encoder of its own. No lock keeps another thread out of
+ * the idle context, so only one this thread recorded into is submitted. Where
+ * GL calls run on one driver thread (wink_kick), that is every context.
  * Elsewhere a context is flushed as a thread lets go of it, and opens its next
  * encoder on the new one. With WINK_CONTEXT_RELEASE_NONE it is not: its open
  * batch still counts as the old thread's, so moving one with a batch open is
@@ -28964,6 +28964,8 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
+   /* A scratch may have been let go of for this one. */
+   gex_wgpu_submit_idle(screen);
 }
 
 static void

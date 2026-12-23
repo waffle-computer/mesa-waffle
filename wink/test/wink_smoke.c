@@ -18070,6 +18070,79 @@ scratch_target_sampled_refused(void)
 #endif
 #undef SAMPLED_NORM
 
+/* Clears of one texture through more formats than it keeps scratches for, each
+ * to a value that needs one, while another context has a batch open that is
+ * older than they are. What they let go of does not wait for that batch
+ * without end. */
+static void
+scratch_clears_beside_open_batch(wink_context *original, wink_surface *surface)
+{
+   enum { SIZE = 512, CLEARS = 64 };
+   static const GLenum formats[] = {GL_R32UI, GL_R32I, GL_RG16UI, GL_RG16I, GL_RGBA8UI};
+   enum { FORMATS = sizeof(formats) / sizeof(formats[0]) };
+   const char *const name = "scratch clears beside an open batch";
+   /* The driver submits an idle batch at 64 MiB, and a clear adds two or three. */
+   const uint64_t most = 72ull << 20;
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, name);
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   GLuint textures[1 + FORMATS], fbos[FORMATS];
+   p_glGenTextures(1 + FORMATS, textures);
+   p_glGenFramebuffers(FORMATS, fbos);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, SIZE, SIZE);
+   for (int f = 0; f < FORMATS; ++f) {
+      p_glTextureView(textures[1 + f], GL_TEXTURE_2D, textures[0], formats[f], 0, 1, 0, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[f]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1 + f], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: %d incomplete", name, f);
+   }
+   p_glFinish();
+   wink_make_current(other, surface, surface);
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   wink_make_current(original, surface, surface);
+   uint64_t held = 0;
+   for (int i = 0; i < CLEARS; ++i) {
+      const int f = i % FORMATS;
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[f]);
+      /* As a float all of these are denormals. */
+      if (formats[f] == GL_R32I || formats[f] == GL_RG16I)
+         p_glClearBufferiv(GL_COLOR, 0, (const GLint[4]){1 + i});
+      else
+         p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){1 + i});
+      held = held > gex_wgpu_doomed_bytes ? held : gex_wgpu_doomed_bytes;
+   }
+   CHECK(held < most, "%s: up to %llu bytes wait to be destroyed", name, (unsigned long long)held);
+   GLfloat *got = malloc(SIZE * SIZE * sizeof(*got));
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+   int wrong = 0;
+   for (int i = 0; i < SIZE * SIZE; ++i) {
+      GLuint bits;
+      memcpy(&bits, &got[i], sizeof(bits));
+      wrong += bits != CLEARS;
+   }
+   CHECK(!wrong, "%s: %d texels are not the last clear's", name, wrong);
+   free(got);
+   wink_make_current(other, surface, surface);
+   bystanders_end(&others, name);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: the other context failed", name);
+   wink_make_current(original, surface, surface);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(FORMATS, fbos);
+   p_glDeleteTextures(1 + FORMATS, textures);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   wink_context_destroy(other);
+}
+
 /* What cannot use the scratch that the texture already has. */
 static void
 scratch_target_batches(void)
@@ -22417,6 +22490,7 @@ exercise(const char *label, int api, wink_surface *surface)
          scratch_target_replaced(ctx, surface);
          scratch_target_batches();
          finish_keeps_upload();
+         scratch_clears_beside_open_batch(ctx, surface);
          packed_halves(2);
          packed_halves(1);
          packed_halves_in_one_pass(2);
