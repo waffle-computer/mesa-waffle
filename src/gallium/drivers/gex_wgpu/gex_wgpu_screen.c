@@ -42408,6 +42408,51 @@ gex_wgpu_draw_instances_apart(struct gex_wgpu_context *ctx,
    return true;
 }
 
+static bool
+gex_wgpu_has_instanced_attribute(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_vertex_elements *ve = ctx->vertex_elements;
+   for (unsigned i = 0; ve && i < ve->count; ++i)
+      if (ve->elements[i].instance_divisor)
+         return true;
+   return false;
+}
+
+/* Whether a draw has results besides its picture: vertices captured, a count
+ * of primitives, or what the vertex shader stores. A draw that stands in for
+ * the application's would change them. */
+static bool
+gex_wgpu_draw_is_recorded(const struct gex_wgpu_context *ctx)
+{
+   return ctx->so_target_count || ctx->vs->writes_storage ||
+          gex_wgpu_query_active(ctx, GEX_WGPU_QUERY_GENERATED);
+}
+
+static bool
+gex_wgpu_reads_vertex_id(const struct gex_wgpu_context *ctx)
+{
+   return ctx->vs->original_nir &&
+          BITSET_TEST(ctx->vs->original_nir->info.system_values_read,
+                      SYSTEM_VALUE_VERTEX_ID);
+}
+
+/* Whether a draw's vertices can be numbered from zero and nothing tells. */
+static bool
+gex_wgpu_can_renumber_vertices(const struct gex_wgpu_context *ctx)
+{
+   return !gex_wgpu_draw_is_recorded(ctx) && !gex_wgpu_reads_vertex_id(ctx);
+}
+
+/* Whether the points of an instanced draw can be drawn wide. A wide point is
+ * numbered by its place in the draw, which an index may differ from. */
+static bool
+gex_wgpu_can_widen_instanced_points(const struct gex_wgpu_context *ctx,
+                                    const struct pipe_draw_info *info)
+{
+   return !gex_wgpu_draw_is_recorded(ctx) &&
+          !(info->index_size && gex_wgpu_reads_vertex_id(ctx));
+}
+
 /* Whether the vertex shader sets each point's size. */
 static bool
 gex_wgpu_points_set_size(const struct gex_wgpu_context *ctx)
@@ -42496,7 +42541,8 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
       GEX_PID_DECLINE("no vertex layout to gather");
    if (info->primitive_restart && info->index_size)
       GEX_PID_DECLINE("primitive restart");
-   if (gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, draw))
+   if (gex_wgpu_can_renumber_vertices(ctx) &&
+       gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, draw))
       return true;
    if (info->instance_count > 1)
       GEX_PID_DECLINE("instanced");
@@ -42754,6 +42800,8 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < layout.count; ++i) {
          const struct pipe_vertex_element *ve =
             &ctx->vertex_elements->elements[i];
+         if (ve->instance_divisor && gex_wgpu_draw_is_recorded(ctx))
+            GEX_LINE_DECLINE("per-instance attributes of a recorded draw");
          layout.buffer[i] = ve->vertex_buffer_index;
          layout.offset[i] = ve->src_offset;
          layout.stride[i] = ve->src_stride;
@@ -54007,6 +54055,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       num_draws == 1 && !indirect && ctx->vs && gex_wgpu_wide_lines(ctx, info);
    /* Each line's quad is an instance, which leaves none for the draw's. */
    if (wide_lines && !ctx->gs && !ctx->tcs && !ctx->tes &&
+       !gex_wgpu_draw_is_recorded(ctx) &&
        gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
    if (wide_lines && info->instance_count <= 1 &&
@@ -54042,7 +54091,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        !ctx->gs && !ctx->tcs && !ctx->tes &&
        !ctx->gs_rasterizing &&
        !ctx->passthrough_has_primitive_id &&
-       (info->index_size || draws[0].start ||
+       (info->index_size ||
+        (draws[0].start && gex_wgpu_can_renumber_vertices(ctx)) ||
         !gex_wgpu_primitive_id_verts(info->mode)) &&
        gex_wgpu_deindex_for_primitive_id(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
@@ -54051,6 +54101,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!ctx->failed && info && draws && num_draws == 1 && !indirect &&
        info->mode == MESA_PRIM_POINTS && !ctx->gs && !ctx->tcs && !ctx->tes &&
        gex_wgpu_wide_points(ctx) &&
+       gex_wgpu_can_widen_instanced_points(ctx, info) &&
        gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
 
@@ -54743,6 +54794,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          !want                       ? NULL
          : info->index_size && !gather ? "indexed"
          : info->instance_count > 1  ? "instanced"
+         : gex_wgpu_has_instanced_attribute(ctx) &&
+           !gex_wgpu_can_widen_instanced_points(ctx, info)
+                                     ? "per-instance attributes"
          : corner_location == ~0u    ? "no free vertex attribute"
          /* Two: one for the corner buffer, and one the default-attribute
           * buffer may still claim below -- whether it does is not known
