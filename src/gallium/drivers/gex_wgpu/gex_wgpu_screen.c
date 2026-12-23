@@ -9459,6 +9459,26 @@ gex_wgpu_lower_integer_gather_instr(nir_builder *b, nir_instr *instr,
    return true;
 }
 
+/* An integer cube map arrives here as one 2D image for each face. A coordinate
+ * on the far edge of a face is one texel outside of it, which is the only
+ * place where a lookup of a cube map gives the border. */
+static nir_def *
+gex_wgpu_cube_face_border(nir_builder *b,
+                          const struct gex_wgpu_slot_lowering *lower,
+                          nir_def *texel, nir_def *size, nir_def *result)
+{
+   nir_def *border = nir_imm_ivec4(b, lower->border.i[0], lower->border.i[1],
+                                   lower->border.i[2], lower->border.i[3]);
+   for (unsigned axis = 0; axis < 2; ++axis) {
+      if (lower->wrap[axis] != PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         continue;
+      nir_def *index = nir_channel(b, texel, axis);
+      nir_def *outside = nir_uge(b, index, nir_channel(b, size, axis));
+      result = nir_bcsel(b, outside, border, result);
+   }
+   return result;
+}
+
 static bool
 gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
                                     void *data)
@@ -9647,6 +9667,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_def *texel = nir_f2i32(b, nir_ffloor(b, scaled));
    if (offset_src >= 0)
       texel = nir_iadd(b, texel, tex->src[offset_src].src.ssa);
+   nir_def *unwrapped_texel = texel;
    nir_def *indices[3];
    for (unsigned axis = 0; axis < spatial_components; ++axis) {
       nir_def *index = nir_channel(b, texel, axis);
@@ -9698,7 +9719,10 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
                 tex->def.bit_size);
    fetch->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
    nir_builder_instr_insert(b, &fetch->instr);
-   nir_def *result = &fetch->def;
+   nir_def *result = lower->integer_cube
+      ? gex_wgpu_cube_face_border(b, lower, unwrapped_texel, &txs->def,
+                                  &fetch->def)
+      : &fetch->def;
    nir_def *swizzled[4];
    for (unsigned i = 0; i < 4; ++i) {
       const unsigned swizzle = lower->swizzle[i];
