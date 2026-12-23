@@ -15746,6 +15746,77 @@ scratch_target_refused(GLenum format, unsigned nth, bool clear, bool settled)
    refused_scratch_end(&r, name);
 }
 
+/* Early fragment tests beside a storage write give each triangle of a draw a pass
+ * of its own, and each pass fills the scratch and copies it back. Without one of
+ * those, a pixel may miss its triangle, but later draws go on. */
+static void
+scratch_target_split(unsigned nth)
+{
+   enum { PIXELS = 2 };
+   char name[64];
+   snprintf(name, sizeof(name), "split draw, conversion %u refused", nth);
+   const GLuint zeros[PIXELS] = {0};
+   GLuint vao, fbo, counter, textures[3], got[PIXELS] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &counter);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, counter);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, GL_DYNAMIC_DRAW);
+   p_glGenTextures(3, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, PIXELS, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, PIXELS, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, zeros);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RG16, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT32F, PIXELS, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[2], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+   const GLuint program = link_program("#version 430 core\n"
+      "void main() { int v=gl_VertexID%3; vec2 p=vec2(v==1,v==2 ? 3 : -1);\n"
+      "gl_Position=vec4(p.x+float(gl_VertexID/3)-1.0,p.y,0,1); }\n",
+      "#version 430 core\nlayout(early_fragment_tests) in; out vec4 color;\n"
+      "layout(std430,binding=0) buffer Counter { uint count; };\n"
+      "void main() { atomicAdd(count,1u); color=vec4(1,0,0,1); }\n", name);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   for (int turn = 0; turn < 2; ++turn) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glViewport(0, 0, PIXELS, 1);
+      p_glClearBufferfv(GL_DEPTH, 0, (const GLfloat[1]){1});
+      p_glEnable(GL_DEPTH_TEST);
+      p_glDepthFunc(GL_LESS);
+      p_glUseProgram(program);
+      refused_conversions = turn ? 0 : 1ull << nth;
+      p_glDrawArrays(GL_TRIANGLES, 0, 6);
+      p_glDisable(GL_DEPTH_TEST);
+      if (!turn) {
+         bystanders_end(&others, name);
+         CHECK(!refused_conversions, "%s: no conversion was asked for", name);
+         refused_conversions = 0;
+      }
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      for (int i = 0; i < PIXELS; ++i)
+         CHECK(got[i] == 0xffff || (!turn && !got[i]), "%s: pixel %d is %08x%s", name, i, got[i],
+               turn ? " after the next draw" : "");
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &counter);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(3, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* Formats that can be views of each other. The last two have an alpha, which
  * the driver can't tell from the one it adds to GL_RGB16F and GL_RGB32F. */
 static const struct clear_family {
@@ -16035,6 +16106,8 @@ scratch_target_batches(void)
 #ifdef __wasi__
    for (size_t f = 0; f < sizeof(clear_families) / sizeof(clear_families[0]); ++f)
       scratch_clears_refused(&clear_families[f]);
+   for (unsigned nth = 0; nth < 4; ++nth)
+      scratch_target_split(nth);
    for (int variant = 0; variant < 4; ++variant) {
       for (unsigned nth = 0; nth < 2; ++nth)
          scratch_target_refused(GL_R32UI, nth, variant & 1, variant & 2);

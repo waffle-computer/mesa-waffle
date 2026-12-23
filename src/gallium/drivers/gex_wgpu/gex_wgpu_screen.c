@@ -58117,6 +58117,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       }
    }
    WGPURenderPassEncoder pass = NULL;
+   bool cut_short = false;
    uint64_t ordered = 0;
    for (; ordered < ordered_draws; ++ordered) {
       const uint32_t ordered_primitive = serial_ordered ? ordered % ordered_primitives : 0;
@@ -58141,6 +58142,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          GEX_WGPU_PASS_END(ctx, serial_ordered ? GEX_WGPU_PASS_END_ORDERED : GEX_WGPU_PASS_END_TARGETS);
          gex_wgpu_end_pass(ctx);
          if (!gex_wgpu_fill_scratches(ctx, encoder, targets.scratches)) {
+            cut_short = ordered > 0;
             pass = NULL;
             break;
          }
@@ -58543,13 +58545,18 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!pipeline_cached)
       wgpuRenderPipelineRelease(pipeline);
    /* bind_groups[] and, when cached, the pipeline belong to the screen. */
-   if (!pass && ordered) {
+   /* No memory to fill the scratch of a later primitive. GL leaves the draw's
+    * result undefined then, so the recorded ones stay and are accounted for
+    * below, and the rest is left out. */
+   if (cut_short)
+      gex_decline(ctx);
+   if (!pass && ordered && !cut_short) {
       /* Earlier primitives may already have executed. Replaying them
        * would duplicate shader writes, and skipping the rest is unsafe. */
       gex_fail(ctx);
       GEX_DRAW_DROP();
    }
-   if (!pass && ordered_draws > 0) {
+   if (!pass && ordered_draws > 0 && !cut_short) {
       /* Declined, not latched -- the 23rd site to be moved across the line
        * gex_wgpu_declined draws, and for the same reason as the other 22.
        *
