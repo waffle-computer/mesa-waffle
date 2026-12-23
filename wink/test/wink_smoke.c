@@ -10509,9 +10509,18 @@ static const struct turns_case {
    {{"a level query across a mirror", TURNS_MIRROR_QUERY("0.0"), TURNS_NEAREST, TURNS_MIRROR,
      2, {{{4, 4}}, {{-2, 4}}}},
     {{0, 16, -1000, 1000, {84097, 84480}}, {0, 0, -1000, 1000, {51211, 51712}},
-     {0, -1.75, -1000, 1000, {21515, 22016}}}, .fragment_only = true},
+     {0, -1.75, -1000, 1000, {21515, 22016}}, {0, 0, -1000, 1, {50187, 50688}}}, .fragment_only = true},
    {{"a level query across a mirror, unlike filters", TURNS_MIRROR_QUERY("1.0"), GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR,
      TURNS_MIRROR, 2, {{{4, 4}}, {{-2, 4}}}}, {{0, 0, -1000, 1000, {51270, 51712}}}, .fragment_only = true},
+   /* The mirrored axis alone asks for level 3. Folded, it leaves the two texels
+    * of the other axis and level 1, which hides a missing maximum. Then the level
+    * is halfway between two, where OpenGL allows both and prefers the lower one,
+    * and the minimum lies above the maximum, where native drivers read it. */
+   {{"a level query up to the maximum", BORDER_COLOR(2D, "sampler2D",
+     "vec4(textureQueryLOD(tex,mod(gl_FragCoord.yx,2.0)*vec2(0.5,2.0)-vec2(0.0,2.0)).x*1024.0"
+     "+textureLod(tex,vec2(p.xy)/8.0,0.0).r)"), TURNS_NEAREST, TURNS_MIRROR, 2, {{{4, 4}}, {{-2, 4}}}},
+    {{0, 0, -1000, 1, {1035, 1536}}, {0, 0, -1000, 1000, {2059, 2560}}, {0, 0, 1.5, 1.5, {1094, 1536}},
+     {0, 0, 2, 1, {2177, 2560}}}, .fragment_only = true},
 };
 
 static void
