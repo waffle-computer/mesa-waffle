@@ -2945,7 +2945,8 @@ struct gex_wgpu_context {
     * refused the draw outright: "Vertex range (first: 0, count: 9) requires a
     * larger buffer (72) than the bound buffer size (40)". */
    uint32_t deindex_gather_mask;
-   /* The indexed draw that the copy was made from, while the copy is drawn. */
+   /* The indexed draw that the copy was made from, while the copy is drawn and
+    * what comes after looks at the copy's vertices. */
    const struct pipe_draw_info *deindexed_info;
    const struct pipe_draw_start_count_bias *deindexed_draw;
    /* cso_context has the application's queries paused for an internal draw;
@@ -42395,7 +42396,8 @@ gex_wgpu_bind_capture_records(struct gex_wgpu_context *ctx,
       return;
    /* Read-only, matching the NonWritable the passthrough declares. */
    gex_wgpu_bind_storage_access(group, GEX_WGPU_CAPTURE_RECORDS_BINDING,
-                                ctx->deindex_records_gathered
+                                ctx->deindexed_draw &&
+                                      ctx->deindex_records_gathered
                                    ? ctx->point_gathered_records
                                    : ctx->passthrough_records, true);
 }
@@ -42473,13 +42475,18 @@ gex_wgpu_can_renumber_vertices(const struct gex_wgpu_context *ctx)
 }
 
 /* Whether the points of an instanced draw can be drawn wide. A wide point is
- * numbered by its place in the draw, which an index may differ from. */
+ * numbered by its place in the draw, which an index may differ from.
+ * gl_CullDistance gives the points of each instance indices, but for draws
+ * with an attribute for each instance, where it drops nothing. */
 static bool
 gex_wgpu_can_widen_instanced_points(const struct gex_wgpu_context *ctx,
                                     const struct pipe_draw_info *info)
 {
+   const bool indexed =
+      info->index_size || (ctx->vs->cull_distances &&
+                           !gex_wgpu_has_instanced_attribute(ctx));
    return !gex_wgpu_draw_is_recorded(ctx) &&
-          !(info->index_size && gex_wgpu_reads_vertex_id(ctx));
+          !(indexed && gex_wgpu_reads_vertex_id(ctx));
 }
 
 /* Whether the lines of an instanced draw can be drawn wide. The outline of an
@@ -42506,6 +42513,33 @@ gex_wgpu_wide_points(const struct gex_wgpu_context *ctx)
 {
    return ctx->vs && ctx->rasterizer &&
           (gex_wgpu_points_set_size(ctx) || ctx->rasterizer->point_size > 1.0f);
+}
+
+/* Why points that may be larger than one pixel cannot be drawn as quads, or
+ * NULL. */
+static const char *
+gex_wgpu_wide_points_refusal(const struct gex_wgpu_context *ctx,
+                             const struct pipe_draw_info *info, bool gather,
+                             unsigned corner_location, unsigned vb_slot_count,
+                             float vp_width, float vp_height)
+{
+   if (info->index_size && !gather)
+      return "indexed";
+   if (info->instance_count > 1)
+      return "instanced";
+   if (gex_wgpu_has_instanced_attribute(ctx) &&
+       !gex_wgpu_can_widen_instanced_points(ctx, info))
+      return "per-instance attributes";
+   if (corner_location == ~0u)
+      return "no free vertex attribute";
+   /* Two: one for the corner buffer, and one the default-attribute buffer may
+    * still claim -- whether it does is not known until the attribute loop has
+    * run, which is after this. */
+   if (vb_slot_count + 2 > GEX_WGPU_MAX_VERTEX_BUFFERS)
+      return "no free vertex buffer slot";
+   if (vp_width <= 0.0f || vp_height <= 0.0f)
+      return "empty viewport";
+   return NULL;
 }
 
 /* Whether a draw is of lines that WebGPU's own, one pixel wide and solid,
@@ -42749,8 +42783,14 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
    ctx->point_gather_mask = 0;
    ctx->deindex_records_gathered = ctx->point_records_gathered;
    ctx->point_records_gathered = false;
+   /* A draw that gl_CullDistance leaves nothing of ends before it is counted
+    * and captured. While something records it, the primitives to drop are
+    * looked up at the start of the application's buffers, as if there was no
+    * copy. */
+   const bool recorded_cull =
+      ctx->vs->cull_distances && gex_wgpu_draw_is_recorded(ctx);
    ctx->deindexed_info = &listed;
-   ctx->deindexed_draw = &listed_draw;
+   ctx->deindexed_draw = recorded_cull ? NULL : &listed_draw;
    ctx->primitive_id_rewritten = true;
    gex_wgpu_draw_vbo(pipe, &flat, drawid_offset, NULL, &flat_draw, 1);
    ctx->primitive_id_rewritten = false;
@@ -51084,7 +51124,8 @@ gex_wgpu_capture_positions(struct gex_wgpu_context *ctx, unsigned first,
       if (i >= ctx->vertex_buffer_count || !ctx->vertex_buffers[i])
          GEX_CAPTURE_DECLINE("a vertex buffer is unbound");
       /* A draw of the copy made for gl_PrimitiveID counts the copy's vertices. */
-      const bool copied = ctx->deindex_gather_mask & (1u << i);
+      const bool copied =
+         ctx->deindexed_draw && (ctx->deindex_gather_mask & (1u << i));
       params[GEX_WGPU_PARAM_VB_OFFSET + i] =
          copied ? 0 : ctx->vertex_buffer_offsets[i];
       gex_wgpu_bind_storage_access(&group0, GEX_WGPU_VB_FIRST_BINDING + i,
@@ -54851,20 +54892,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             ctx->point_gather_stride[buffer] = ve->src_stride;
          }
       }
-      const char *why =
-         !want                       ? NULL
-         : info->index_size && !gather ? "indexed"
-         : info->instance_count > 1  ? "instanced"
-         : gex_wgpu_has_instanced_attribute(ctx) &&
-           !gex_wgpu_can_widen_instanced_points(ctx, info)
-                                     ? "per-instance attributes"
-         : corner_location == ~0u    ? "no free vertex attribute"
-         /* Two: one for the corner buffer, and one the default-attribute
-          * buffer may still claim below -- whether it does is not known
-          * until the attribute loop has run, which is after this. */
-         : vb_slot_count + 2 > GEX_WGPU_MAX_VERTEX_BUFFERS
-                                     ? "no free vertex buffer slot"
-         : vp_width <= 0.0f || vp_height <= 0.0f ? "empty viewport"
+      const char *why = want
+         ? gex_wgpu_wide_points_refusal(ctx, info, gather, corner_location,
+                                        vb_slot_count, vp_width, vp_height)
          : NULL;
       if (want && !why) {
          /* Whether anything reads the sprite coordinate. GL_COORD_REPLACE
