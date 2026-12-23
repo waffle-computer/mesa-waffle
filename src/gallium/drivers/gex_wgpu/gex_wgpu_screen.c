@@ -2753,12 +2753,10 @@ enum gex_wgpu_query_slot {
    GEX_WGPU_QUERY_SLOTS,
 };
 
-/* How many occlusion queries may be outstanding before one has to be read
- * back early. GL programs issue these in bulk -- portal culling and lens
- * flares are the classic uses -- so the number wants to be comfortably above
- * what a frame does, and a query set is eight bytes a slot. */
+/* How many render passes may count samples before their counts have to be read
+ * back early, which stalls. A draw that is counted has a pass of its own. */
 enum {
-   GEX_WGPU_OCCLUSION_SLOTS = 32,
+   GEX_WGPU_OCCLUSION_SLOTS = 1024,
 };
 
 static int
@@ -3473,18 +3471,16 @@ struct gex_wgpu_context {
    struct pipe_query *render_cond_query;
    bool render_cond_cond;
    enum pipe_render_cond_flag render_cond_mode;
-   /* The occlusion query set holds one slot per *outstanding* query, not one
-    * slot shared by all of them. With a single slot the results were only
-    * correct while one query existed at a time: the set is resolved lazily,
-    * at glGetQueryObject, so a query read after a later one had run returned
-    * the later one's count. See the handoff's conditional-dispatching note. */
+   /* The occlusion query set has a slot for each pass that counted samples
+    * since the last read. WebGPU starts a slot again from zero in each pass, so
+    * the passes of one query cannot share theirs. */
    WGPUQuerySet occlusion_set;
    WGPUBuffer occlusion_resolve;
    WGPUBuffer occlusion_readback;
-   /* Which query owns each slot, so a slot about to be reused can be read
-    * back first, and the rotating cursor that hands them out. */
+   /* The query that each used slot counts for, NULL if it no longer matters,
+    * and how many slots are used. */
    struct gex_wgpu_query *occlusion_owner[GEX_WGPU_OCCLUSION_SLOTS];
-   unsigned occlusion_next;
+   unsigned occlusion_used;
    struct gex_wgpu_sampler *samplers[GEX_WGPU_MAX_SAMPLERS];
    /* Views to bind instead of the sampler view's own, for this draw only.
     *
@@ -4789,13 +4785,8 @@ struct gex_wgpu_sampler_view {
    uint64_t decoded_serial;
 };
 
-/* One occlusion query.
- *
- * GL's occlusion queries count samples that passed the depth and stencil
- * tests, which is exactly what WebGPU's occlusion query set records.  Only one
- * slot is used: a second concurrent query would need slot allocation and a
- * per-query resolve, and GL allows only one query per target to be active
- * anyway. */
+/* One query. An occlusion query's result is what its passes have counted, and
+ * is complete once gex_wgpu_occlusion_collect has read their slots. */
 struct gex_wgpu_query {
    unsigned type;
    /* The vertex stream a transform-feedback query counts. This driver writes
@@ -4803,22 +4794,7 @@ struct gex_wgpu_query {
     * it is created -- so a query on any other stream is answered with the
     * zero that is actually true of it, rather than not answered at all. */
    unsigned index;
-   /* Which slot of the occlusion set this query was given at glBeginQuery.
-    * Meaningless for every other query type. */
-   unsigned slot;
    bool active;
-   bool have_result;
-   /* Whether a render pass carrying the occlusion query actually began while
-    * this query was active.
-    *
-    * The result is resolved from slot 0 of one WGPUQuerySet, which holds
-    * whatever the *last* pass wrote -- so a query with no draws in it read
-    * back the previous query's count. glBeginQuery/glEndQuery around nothing
-    * must answer zero, and an occlusion query used as a conditional-render
-    * predicate is exactly that case: the draw it was measuring was scissored
-    * away, and a stale 64 made every conditional draw take the wrong
-    * branch. */
-   bool counted;
    uint64_t result;
    /* TIME_ELAPSED only: CPU nanoseconds at begin_query. */
    uint64_t start;
@@ -28710,12 +28686,12 @@ gex_wgpu_create_query(struct pipe_context *pipe, unsigned query_type,
        * also be MapRead. */
       WGPUBufferDescriptor resolve_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
       resolve_desc.usage = WGPUBufferUsage_QueryResolve | WGPUBufferUsage_CopySrc;
-      resolve_desc.size = 8;
+      resolve_desc.size = GEX_WGPU_OCCLUSION_SLOTS * 8;
       ctx->occlusion_resolve = wgpuDeviceCreateBuffer(screen->device, &resolve_desc);
 
       WGPUBufferDescriptor read_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
       read_desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-      read_desc.size = 8;
+      read_desc.size = GEX_WGPU_OCCLUSION_SLOTS * 8;
       ctx->occlusion_readback = wgpuDeviceCreateBuffer(screen->device, &read_desc);
 
       if (!ctx->occlusion_set || !ctx->occlusion_resolve ||
@@ -28733,6 +28709,16 @@ gex_wgpu_create_query(struct pipe_context *pipe, unsigned query_type,
    return (struct pipe_query *)query;
 }
 
+/* Drops what the passes of a query have counted. */
+static void
+gex_wgpu_occlusion_forget(struct gex_wgpu_context *ctx,
+                          const struct gex_wgpu_query *query)
+{
+   for (unsigned i = 0; i < ctx->occlusion_used; ++i)
+      if (ctx->occlusion_owner[i] == query)
+         ctx->occlusion_owner[i] = NULL;
+}
+
 static void
 gex_wgpu_destroy_query(struct pipe_context *pipe, struct pipe_query *q)
 {
@@ -28741,11 +28727,7 @@ gex_wgpu_destroy_query(struct pipe_context *pipe, struct pipe_query *q)
       for (unsigned st = 0; st < GEX_WGPU_MAX_VERTEX_STREAMS; ++st)
          if (ctx->active_queries[i][st] == (struct gex_wgpu_query *)q)
             ctx->active_queries[i][st] = NULL;
-   /* And its occlusion slot, or the eviction path would later read back
-    * through a freed query. */
-   for (unsigned i = 0; i < GEX_WGPU_OCCLUSION_SLOTS; ++i)
-      if (ctx->occlusion_owner[i] == (struct gex_wgpu_query *)q)
-         ctx->occlusion_owner[i] = NULL;
+   gex_wgpu_occlusion_forget(ctx, (struct gex_wgpu_query *)q);
    FREE(q);
 }
 
@@ -28793,27 +28775,23 @@ gex_wgpu_query_active(const struct gex_wgpu_context *ctx,
    return false;
 }
 
-/* Read one slot of the occlusion set back to the CPU.
- *
- * This stalls: it submits a resolve and waits for the map. Everything the
- * driver has recorded is already ordered on the queue by the time it runs,
- * but anything still *pending* is not, so the caller submits first. */
+/* Reads the counts of the first `used` slots. This stalls: it submits a resolve
+ * and waits for the map. */
 static bool
-gex_wgpu_occlusion_read(struct gex_wgpu_context *ctx, unsigned slot,
-                        uint64_t *out)
+gex_wgpu_occlusion_read(struct gex_wgpu_context *ctx, unsigned used,
+                        uint64_t *counts)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   if (!ctx->occlusion_set || !ctx->occlusion_resolve ||
-       !ctx->occlusion_readback || slot >= GEX_WGPU_OCCLUSION_SLOTS)
-      return false;
+   gex_wgpu_submit_pending_named(ctx, __func__, true);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    if (!encoder)
       return false;
-   wgpuCommandEncoderResolveQuerySet(encoder, ctx->occlusion_set, slot, 1,
+   wgpuCommandEncoderResolveQuerySet(encoder, ctx->occlusion_set, 0, used,
                                      ctx->occlusion_resolve, 0);
    wgpuCommandEncoderCopyBufferToBuffer(encoder, ctx->occlusion_resolve, 0,
-                                        ctx->occlusion_readback, 0, 8);
+                                        ctx->occlusion_readback, 0,
+                                        used * sizeof(counts[0]));
    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!commands)
@@ -28822,39 +28800,32 @@ gex_wgpu_occlusion_read(struct gex_wgpu_context *ctx, unsigned slot,
    wgpuCommandBufferRelease(commands);
 
    struct gex_wgpu_map_state state = {WGPUMapAsyncStatus_Success, false};
-   gex_wgpu_map_read_blocking(ctx->occlusion_readback, 0, 8, &state);
+   gex_wgpu_map_read_blocking(ctx->occlusion_readback, 0,
+                              used * sizeof(counts[0]), &state);
    const bool mapped = state.status == WGPUMapAsyncStatus_Success &&
-                       gex_wgpu_read_mapped(ctx->occlusion_readback, 0, out, sizeof(*out));
+                       gex_wgpu_read_mapped(ctx->occlusion_readback, 0, counts,
+                                            used * sizeof(counts[0]));
    wgpuBufferUnmap(ctx->occlusion_readback);
    return mapped;
 }
 
-/* Hand this query a slot of the occlusion set.
- *
- * The cursor rotates, so a program that begins and reads one query at a time
- * -- which is most of them -- never evicts anything. When it wraps onto a
- * slot whose query has been counted but not yet read, that query is read back
- * *now*: its result is still correct at this moment and will not be once the
- * slot is written again. That is the stall the single-slot version paid on
- * every query, and here it is paid only by the thirty-third outstanding
- * one. */
-static void
-gex_wgpu_occlusion_claim(struct gex_wgpu_context *ctx,
-                         struct gex_wgpu_query *query)
+/* Adds what every pass has counted since the last time to its query, and frees
+ * the slots. If the counts cannot be read they are lost. */
+static bool
+gex_wgpu_occlusion_collect(struct gex_wgpu_context *ctx)
 {
-   const unsigned slot = ctx->occlusion_next % GEX_WGPU_OCCLUSION_SLOTS;
-   ctx->occlusion_next = slot + 1;
-   struct gex_wgpu_query *previous = ctx->occlusion_owner[slot];
-   if (previous && previous != query && previous->counted &&
-       !previous->have_result) {
-      gex_wgpu_submit_pending(ctx);
-      if (gex_wgpu_occlusion_read(ctx, slot, &previous->result))
-         previous->have_result = true;
+   const unsigned used = ctx->occlusion_used;
+   uint64_t counts[GEX_WGPU_OCCLUSION_SLOTS];
+   if (!used)
+      return true;
+   const bool read = gex_wgpu_occlusion_read(ctx, used, counts);
+   for (unsigned i = 0; i < used; ++i) {
+      if (read && ctx->occlusion_owner[i])
+         ctx->occlusion_owner[i]->result += counts[i];
+      ctx->occlusion_owner[i] = NULL;
    }
-   if (previous)
-      previous->slot = GEX_WGPU_OCCLUSION_SLOTS;
-   ctx->occlusion_owner[slot] = query;
-   query->slot = slot;
+   ctx->occlusion_used = 0;
+   return read;
 }
 
 static bool
@@ -28864,15 +28835,12 @@ gex_wgpu_begin_query(struct pipe_context *pipe, struct pipe_query *q)
    struct gex_wgpu_query *query = (struct gex_wgpu_query *)q;
    if (!query)
       return false;
-   /* A timer query does not occupy the occlusion slot: GL lets a TIME_ELAPSED
-    * query run concurrently with an occlusion query, and claiming
-    * a slot here would make each refuse the other. */
+   /* A timer query is not one of the active queries: GL lets a TIME_ELAPSED
+    * query run concurrently with any of them. */
    if (query->type == PIPE_QUERY_TIME_ELAPSED ||
        query->type == PIPE_QUERY_TIMESTAMP ||
        query->type == PIPE_QUERY_TIMESTAMP_DISJOINT) {
       query->active = true;
-      query->have_result = false;
-      query->counted = false;
       query->result = 0;
       query->start = os_time_get_nano();
       return true;
@@ -28903,11 +28871,9 @@ gex_wgpu_begin_query(struct pipe_context *pipe, struct pipe_query *q)
       return false;
    }
    query->active = true;
-   query->have_result = false;
-   query->counted = false;
    query->result = 0;
    if (slot == GEX_WGPU_QUERY_OCCLUSION)
-      gex_wgpu_occlusion_claim(ctx, query);
+      gex_wgpu_occlusion_forget(ctx, query);
    ctx->active_queries[slot][query->index] = query;
    return true;
 }
@@ -28926,11 +28892,9 @@ gex_wgpu_end_query(struct pipe_context *pipe, struct pipe_query *q)
       const uint64_t now = os_time_get_nano();
       query->result = query->active && now > query->start
                          ? now - query->start : 0;
-      query->have_result = true;
    } else if (query->type == PIPE_QUERY_TIMESTAMP ||
               query->type == PIPE_QUERY_TIMESTAMP_DISJOINT) {
       query->result = os_time_get_nano();
-      query->have_result = true;
    }
    query->active = false;
    for (unsigned i = 0; i < GEX_WGPU_QUERY_SLOTS; ++i)
@@ -28989,24 +28953,8 @@ gex_wgpu_get_query_result(struct pipe_context *pipe, struct pipe_query *q,
       return true;
    }
 
-   if (!query->have_result && !query->counted) {
-      /* No pass carried this query, so nothing was counted. Resolving the
-       * shared slot would report the previous query's total. */
-      query->result = 0;
-      query->have_result = true;
-   }
-   if (!query->have_result) {
-      /* This query's own slot. Everything the driver submits is already
-       * ordered on the queue, so the counted passes are final by now. */
-      if (!gex_wgpu_occlusion_read(ctx, query->slot, &query->result))
-         return false;
-      query->have_result = true;
-   }
-   /* Read: the slot is free for the next query to claim without a stall. */
-   if (query->slot < GEX_WGPU_OCCLUSION_SLOTS &&
-       ctx->occlusion_owner[query->slot] == query)
-      ctx->occlusion_owner[query->slot] = NULL;
-
+   if (!gex_wgpu_occlusion_collect(ctx))
+      return false;
    if (query->type == PIPE_QUERY_OCCLUSION_COUNTER)
       result->u64 = query->result;
    else
@@ -57131,7 +57079,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     *
     * Everything the pass descriptor is built from goes in the key. An
     * occlusion query is the one thing never merged: the query index is per
-    * pass, so two counting draws sharing one would both write slot zero. */
+    * pass, so two counting draws cannot share one. */
    struct gex_wgpu_pass_key wanted_pass;
    memset(&wanted_pass, 0, sizeof(wanted_pass));
    wanted_pass.color_count = ctx->color_count;
@@ -57156,7 +57104,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * microseconds of every draw. */
    const bool counting_now =
       ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0] && ctx->occlusion_set;
-   /* Before that is decided: this may submit, and with it close the pass. */
+   /* Before that is decided: these may submit, and with it close the pass. */
+   if (counting_now && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
+      gex_wgpu_occlusion_collect(ctx);
    gex_wgpu_draw_packed_image_headers(ctx);
    saved_packed_copies = ctx->packed_copy_count;
    saved_packed_serial = ctx->packed_copy_flush_serial;
@@ -58132,6 +58082,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    for (; ordered < ordered_draws; ++ordered) {
       const uint32_t ordered_primitive = serial_ordered ? ordered % ordered_primitives : 0;
       const uint32_t ordered_instance = serial_ordered ? ordered / ordered_primitives : 0;
+      const bool counting =
+         ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0] && ctx->occlusion_set;
+      if (ordered && counting && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
+         gex_wgpu_occlusion_collect(ctx);
       if (ordered)
          encoder = gex_wgpu_next_ordered_encoder(ctx, dst_mask, early_used_snapshot);
       if (!encoder) {
@@ -58139,8 +58093,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          break;
       }
       WGPURenderPipeline draw_pipeline = ordered_strip && (ordered_primitive & 1) ? odd_pipeline : pipeline;
-      const bool counting =
-         ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0] && ctx->occlusion_set;
       if (counting)
          pass_desc.occlusionQuerySet = ctx->occlusion_set;
       if (gex_timing) gex_wgpu_time_bg += (gex_wgpu_clock() - t_bg_start) * gex_wgpu_timing_every();
@@ -58217,24 +58169,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (gex_timing)
          t_set = gex_wgpu_clock();
       if (pass) {
-         /* Braced. The second `if` was indented as though it were inside the
-          * first and was not -- the shape gcc flags as -Wmisleading-indentation,
-          * and the same shape that once made a `return` unconditional here. The
-          * two conditions test almost the same thing, so the behaviour barely
-          * differed: only when an occlusion query is active and the query *set*
-          * failed to be created did this mark the query `counted` without
-          * anything having written it, after which the result path found no set
-          * and returned no result at all. Braced, that case answers the zero
-          * that is true of it. */
          if (counting) {
-            struct gex_wgpu_query *counted_query =
+            const unsigned slot = ctx->occlusion_used++;
+            ctx->occlusion_owner[slot] =
                ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0];
-            /* Its own slot, not slot zero: two queries writing one slot is what
-             * made the earlier of them read back the later one's count. */
-            if (counted_query && counted_query->slot < GEX_WGPU_OCCLUSION_SLOTS) {
-               wgpuRenderPassEncoderBeginOcclusionQuery(pass, counted_query->slot);
-               counted_query->counted = true;
-            }
+            wgpuRenderPassEncoderBeginOcclusionQuery(pass, slot);
          }
          /* The pipeline by the state that built it, not by its handle: depth,
           * cull, topology and target format are what decide whether geometry

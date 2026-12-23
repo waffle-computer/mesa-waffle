@@ -15834,6 +15834,84 @@ unfilled_points(struct state_scene *s)
    polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
 }
 
+/* What a query counted over some draws, in pixels. Each draw covers a square
+ * at the target's corner, whose side is 0 where the depth test fails. */
+static GLuint
+count_draws(GLuint query, const int *sides, unsigned count)
+{
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   for (unsigned i = 0; i < count; ++i) {
+      const int side = sides[i] ? sides[i] : STATE_SIDE;
+      p_glScissor(0, 0, side, side);
+      p_glDepthFunc(sides[i] ? GL_ALWAYS : GL_NEVER);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   GLuint samples = 0;
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   return samples;
+}
+
+/* WebGPU promises only whether a pass let any sample through, and on Metal a
+ * browser says no more than that. */
+static bool
+count_agrees(GLuint counted, GLuint want, bool exact)
+{
+   return exact ? counted == want : !counted == !want;
+}
+
+/* A query counts every draw between its begin and its end. */
+static void
+counted_draws(const struct state_scene *s)
+{
+   enum { MANY = 1100 }; /* more passes than the driver keeps counts for */
+   static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
+   static int ones[MANY];
+   for (unsigned i = 0; i < MANY; ++i)
+      ones[i] = 1;
+   const struct {
+      const char *name;
+      const int *sides;
+      unsigned count, want;
+   } sets[] = {
+      {"one draw", (const int[]){8}, 1, 64},
+      {"a miss after a pass", (const int[]){8, 0}, 2, 64},
+      {"three passes", (const int[]){8, 4, 2}, 3, 84},
+      {"only a miss", (const int[]){0}, 1, 0},
+      {"no draw", NULL, 0, 0},
+      {"many draws", ones, MANY, MANY},
+   };
+   GLuint queries[2], samples[2] = {0};
+   p_glGenQueries(2, queries);
+   state_positions(s, whole, 3);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glEnable(GL_DEPTH_TEST);
+   const bool exact = count_draws(queries[0], sets[0].sides, 1) != 1;
+   if (!exact)
+      note("draw state: samples are counted as yes or no");
+   for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
+      const GLuint counted = count_draws(queries[i % 2], sets[i].sides, sets[i].count);
+      CHECK(count_agrees(counted, sets[i].want, exact), "draw state, counted samples, %s: %u and not %u", sets[i].name, counted,
+            sets[i].want);
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBeginQuery(GL_SAMPLES_PASSED, queries[i]);
+      for (int side = 2; side < 5; ++side) {
+         p_glScissor(0, 0, side, 1 + (int)i);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+      p_glEndQuery(GL_SAMPLES_PASSED);
+   }
+   for (unsigned i = 2; i-- > 0;)
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &samples[i]);
+   CHECK(count_agrees(samples[0], 9, exact) && count_agrees(samples[1], 18, exact),
+         "draw state, counted samples, two queries: %u and %u, not 9 and 18", samples[0], samples[1]);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glDeleteQueries(2, queries);
+}
+
 static void
 draw_state(void)
 {
@@ -15865,6 +15943,7 @@ draw_state(void)
    p_glViewport(0, 0, STATE_SIDE, STATE_SIDE);
    p_glClearColor(0, 0, 0, 0);
    unfilled_points(&s);
+   counted_draws(&s);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
