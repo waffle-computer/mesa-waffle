@@ -628,6 +628,8 @@ extern void gex_wgpu_jspi_signal(void);
 /* Emulated early_fragment_tests depth/stencil read-only views in group 0. */
 #define GEX_WGPU_EARLY_DEPTH_BINDING (GEX_WGPU_LOGICOP_BINDING + 8)
 #define GEX_WGPU_EARLY_STENCIL_BINDING (GEX_WGPU_LOGICOP_BINDING + 9)
+/* The key of a split draw (gex_wgpu_depth_split.h), which reads no stencil. */
+#define GEX_WGPU_SPLIT_KEY_BINDING GEX_WGPU_EARLY_STENCIL_BINDING
 
 /* Application shader images, again in a range of their own.
  *
@@ -2138,6 +2140,47 @@ struct gex_wgpu_dispatch_module {
  * lets go of it afterwards. */
 #define GEX_WGPU_KEPT_COMPUTE 4096
 
+/* gex_wgpu_depth_split.h: storage draws with forced early depth tests, in two
+ * passes. */
+#define GEX_SCOPE_FILTERS 3
+#define GEX_SPLIT_FORMATS 2
+#define GEX_SPLIT_SCOPES 4
+#define GEX_SPLIT_GROUPS 4
+
+struct gex_wgpu_scope_answer {
+   bool done;    /* atomic, set last: another thread may answer */
+   bool clean;
+};
+
+/* An error scope of the driver's own, and what it was asked. */
+struct gex_wgpu_scope {
+   bool open;
+   WGPUFuture futures[GEX_SCOPE_FILTERS];
+   struct gex_wgpu_scope_answer *answers;
+};
+
+enum gex_wgpu_split_state {
+   GEX_SPLIT_UNKNOWN,
+   GEX_SPLIT_RUNNING,
+   GEX_SPLIT_NOT_NEEDED,
+   GEX_SPLIT_REPAIRS,
+   GEX_SPLIT_REFUSED,
+};
+
+/* For wink_smoke: how many draws were split, how many came before the device
+ * had answered, whether to leave its answer untaken, and whether the last
+ * device has the features for it. */
+uint64_t gex_wgpu_depth_splits;
+uint64_t gex_wgpu_depth_early_draws;
+bool gex_wgpu_depth_hold_answer;
+bool gex_wgpu_depth_split_supported;
+
+/* What the device answered for one depth format. */
+struct gex_wgpu_split_check {
+   enum gex_wgpu_split_state state;   /* atomic */
+   struct gex_wgpu_split_run *run;    /* under split_lock */
+};
+
 struct gex_wgpu_screen {
    struct pipe_screen base;
    /* The de-indexing gather shader, built on first use and kept: it is one
@@ -2206,6 +2249,15 @@ struct gex_wgpu_screen {
     * device, probed once on demand via raster draw for early_fragment_tests. */
    uint8_t depth24_quant[2];
    bool depth24_quant_probed[2];
+   /* Whether the device can split a storage draw, and for which depth formats
+    * it has to (gex_wgpu_depth_split.h). `scope` is open while a draw makes
+    * something it can do without. */
+   bool split_supported;
+   struct gex_wgpu_split_check split_checks[GEX_SPLIT_FORMATS];
+   mtx_t split_lock;
+   WGPUShaderModule split_key_module;
+   WGPUBindGroupLayout split_empty_layout;
+   struct gex_wgpu_scope *scope;
    bool texture_compression_bc;
    /* ASTC LDR and ETC2/EAC, which is what GL ES 3.2 names for texture
     * compression. st/mesa can decode either on the CPU, and without these it
@@ -2763,6 +2815,10 @@ struct gex_wgpu_resource {
     * reinterprets the format keeps a copy of the bytes in another format and
     * uses this to know when that copy is stale. */
    uint64_t write_serial;
+   /* The context generation in which every depth value of this texture came
+    * from a full clear or from draws that the hardware tested. Zero is
+    * unknown. See gex_wgpu_depth_is_clean. */
+   uint64_t depth_generation;
    /* The contexts (their batch_bit) whose pending batch has a staged write
     * to this buffer: a copy the batch has yet to run, which a carry ahead of
     * another batch would miss. */
@@ -2949,6 +3005,22 @@ struct gex_wgpu_packed_copy {
 struct gex_wgpu_context {
    struct pipe_context base;   /* first: a pipe_context is cast to this */
    bool failed;
+   /* Which commands a clean depth texture was recorded by. Zeroed when this
+    * context's commands are lost, so nothing it left clean stays so. */
+   uint64_t depth_generation;
+   /* The command being drawn, as the application issued it: whether it is the
+    * only one of its draw, and its size before any rewrite. */
+   struct gex_wgpu_command {
+      bool single;
+      uint32_t elements;
+      uint32_t instances;
+   } command;
+   struct gex_wgpu_split_key {
+      WGPUTexture texture;
+      WGPUTextureView view;
+      uint32_t width;
+      uint32_t height;
+   } split_key;
    /* GEX_WGPU_BG_LAST: for each of a draw's four bind groups, the cache slot
     * that answered the previous draw (gex_wgpu_cached_bind_group). */
    struct gex_wgpu_bg_cache_slot *bg_last[4];
@@ -3915,6 +3987,28 @@ struct gex_wgpu_shader {
    /* Fragment shader declares layout(early_fragment_tests) in and performs
     * storage/image/atomic side effects; see gex_wgpu_lower_early_fragment_tests. */
    bool early_fragment_tests_writes;
+   /* An object that splitting this shader's draws needs was refused. */
+   bool split_refused;
+   /* What a fragment shader does that decides whether its draws can be split
+    * and whether they leave clean depth. */
+   struct gex_wgpu_fs_effects {
+      /* The application's accesses, by buffer slot and image unit. */
+      uint32_t ssbo_read, ssbo_write;
+      uint32_t image_read, image_write;
+      /* Taken after images were lowered to buffers. */
+      bool stores;
+      bool atomics;
+      bool derivatives;
+      bool discards;
+      bool helper;
+      bool subgroup;
+      bool sample_shading;
+      bool frag_depth;
+      bool sample_mask;
+      bool stencil_export;
+      /* An access the scan cannot name a binding for. */
+      bool unknown;
+   } effects;
    /* The rasterising copy of this vertex shader computes the wrong thing --
     * an atomic it cannot perform reads as zero -- so no draw that would
     * rasterise it may run. Its stores still happen, in the capture dispatch.
@@ -4075,6 +4169,10 @@ struct gex_wgpu_early_test_key {
    bool stencil_two_sided;
    bool clamp_depth;
    bool offset_clamp;
+   /* The shading pass of a split draw, and whether its fragments are rejected
+    * last because the shader takes derivatives. */
+   bool split;
+   bool split_keeps_quads;
    uint8_t samples;
    uint8_t depth_func;
    uint8_t depth_quant;
@@ -4087,6 +4185,15 @@ struct gex_wgpu_early_test_key {
    float offset_clamp_units;
    float offset_clamp_value;
    float offset_clamp_r;
+};
+
+/* A draw's own part of the split. */
+struct gex_wgpu_split {
+   bool on;
+   bool cached;
+   unsigned scope_count;
+   struct gex_wgpu_scope scopes[GEX_SPLIT_SCOPES];
+   WGPURenderPipeline visibility;
 };
 
 struct gex_wgpu_shader_variant {
@@ -8510,6 +8617,8 @@ gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
 #define gex_wgpu_queue_submit(screen, count, buffers) \
    gex_wgpu_queue_submit_from((screen), (count), (buffers), __func__)
 
+#include "gex_wgpu_depth_split.h"
+
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
 static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
@@ -9321,6 +9430,7 @@ gex_wgpu_mark_failed(struct gex_wgpu_context *ctx, const char *fn, int line)
       }
    }
    ctx->failed = true;
+   ctx->depth_generation = 0;
 }
 
 #define gex_fail(ctx) gex_wgpu_mark_failed((ctx), __func__, __LINE__)
@@ -13919,6 +14029,7 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
     * The buffer is a local because WGPUStringView does not own its bytes and
     * wgpuDeviceCreateShaderModule copies during the call. */
    desc.label = (WGPUStringView){out.label, WGPU_STRLEN};
+   GEX_SCOPED(gex_screen(pipe->screen));
    WGPUShaderModule module = wgpuDeviceCreateShaderModule(
       gex_screen(pipe->screen)->device, &desc);
    const double t_module = os_time_get_nano() / 1000000.0;
@@ -17521,6 +17632,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          }
       }
    }
+   if (expected_stage == MESA_SHADER_FRAGMENT)
+      gex_wgpu_effects_scan(nir, &shader->effects);
    /* Before the clone, so every draw-time variant inherits the lowering and
     * none of them still declares an image variable the layout has no entry
     * for. */
@@ -17545,6 +17658,13 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          gex_wgpu_drop_frag_depth_writes(nir);
       if (gex_wgpu_has_storage_side_effects(nir))
          shader->early_fragment_tests_writes = true;
+   }
+   if (expected_stage == MESA_SHADER_FRAGMENT)
+      gex_wgpu_effects_lowered(nir, &shader->effects);
+   /* The answer is wanted at the shader's first draw. */
+   if (shader->early_fragment_tests_writes) {
+      struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
+      gex_wgpu_split_check_start(screen, screen->depth32_stencil8 ? 1 : 0);
    }
    if (expected_stage == MESA_SHADER_FRAGMENT ||
        expected_stage == MESA_SHADER_VERTEX) {
@@ -17970,6 +18090,31 @@ struct gex_wgpu_fetch_state {
    unsigned samples;
 };
 
+/* The locations that a fragment shader's inputs have. */
+static uint32_t
+gex_wgpu_input_locations(nir_shader *nir)
+{
+   uint32_t locations = 0;
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.location < VARYING_SLOT_VAR0)
+         continue;
+      const unsigned first = var->data.location - VARYING_SLOT_VAR0;
+      const unsigned slots = glsl_count_attribute_slots(var->type, false);
+      if (first < 32)
+         locations |= BITFIELD_RANGE(first, MIN2(slots, 32 - first));
+   }
+   return locations;
+}
+
+static unsigned
+gex_wgpu_last_free_location(uint32_t locations)
+{
+   unsigned location = 31;
+   while (location && (locations & BITFIELD_BIT(location)))
+      --location;
+   return location;
+}
+
 static nir_def *
 gex_wgpu_fetch_value(nir_builder *b, struct gex_wgpu_fetch_state *state, unsigned rt)
 {
@@ -17978,9 +18123,7 @@ gex_wgpu_fetch_value(nir_builder *b, struct gex_wgpu_fetch_state *state, unsigne
                                     util_format_is_pure_sint(format) ? GLSL_TYPE_INT : GLSL_TYPE_FLOAT;
    const unsigned n = state->snapshot ? 4 : gex_wgpu_fetch_components(gex_wgpu_texture_format(format));
    if (!state->inputs[rt]) {
-      unsigned location = 31;
-      while (location && (state->locations & BITFIELD_BIT(location)))
-         --location;
+      const unsigned location = gex_wgpu_last_free_location(state->locations);
       state->locations |= BITFIELD_BIT(location);
       char name[24];
       snprintf(name, sizeof(name), "wink_color_%u", rt);
@@ -18121,16 +18264,10 @@ gex_wgpu_lower_framebuffer_fetch(nir_shader *nir, const enum pipe_format *format
    nir_foreach_variable_with_modes(var, nir, nir_var_system_value)
       if (var->data.location == SYSTEM_VALUE_SAMPLE_ID)
          state.sample_id = var;
-   nir_foreach_shader_in_variable(var, nir) {
+   nir_foreach_shader_in_variable(var, nir)
       if (var->data.location == VARYING_SLOT_POS)
          state.frag_coord = var;
-      if (var->data.location >= VARYING_SLOT_VAR0) {
-         unsigned first = var->data.location - VARYING_SLOT_VAR0;
-         unsigned slots = glsl_count_attribute_slots(var->type, false);
-         if (first < 32)
-            state.locations |= BITFIELD_RANGE(first, MIN2(slots, 32 - first));
-      }
-   }
+   state.locations = gex_wgpu_input_locations(nir);
    nir_shader_intrinsics_pass(nir, gex_wgpu_framebuffer_fetch_load,
                               snapshot ? nir_metadata_control_flow : nir_metadata_none, &state);
    /* An inout colour left unwritten retains its fetched value. Filament
@@ -18731,7 +18868,7 @@ gex_wgpu_early_texel_load(nir_builder *b, nir_variable *tex_var,
       multisampled ? sample : nir_imm_int(b, 0));
    nir_def_init(&tex->instr, &tex->def, 4, 32);
    nir_builder_instr_insert(b, &tex->instr);
-   return nir_channel(b, &tex->def, 0);
+   return &tex->def;
 }
 
 static nir_def *
@@ -18753,8 +18890,8 @@ gex_wgpu_early_eval_depth(nir_builder *b,
    var->data.explicit_binding = true;
    var->data.driver_location = GEX_WGPU_MAX_SAMPLERS;
 
-   nir_def *ref_z = gex_wgpu_early_texel_load(
-      b, var, coord, sample, ms, nir_type_float32);
+   nir_def *ref_z = nir_channel(b, gex_wgpu_early_texel_load(
+      b, var, coord, sample, ms, nir_type_float32), 0);
    nir_def *z = frag_z;
    if (key->offset_clamp)
       z = gex_wgpu_compute_polygon_offset_clamp(
@@ -18806,8 +18943,8 @@ gex_wgpu_early_eval_stencil(nir_builder *b,
       var->data.binding = GEX_WGPU_EARLY_STENCIL_BINDING;
       var->data.explicit_binding = true;
       var->data.driver_location = GEX_WGPU_MAX_SAMPLERS;
-      buf = gex_wgpu_early_texel_load(
-         b, var, coord, sample, ms, nir_type_uint32);
+      buf = nir_channel(b, gex_wgpu_early_texel_load(
+         b, var, coord, sample, ms, nir_type_uint32), 0);
    }
    nir_def *front = gex_wgpu_early_eval_stencil_face(
       b, key->stencil_func[0], key->stencil_ref[0], key->stencil_mask[0], buf);
@@ -18816,6 +18953,55 @@ gex_wgpu_early_eval_stencil(nir_builder *b,
    nir_def *back = gex_wgpu_early_eval_stencil_face(
       b, key->stencil_func[1], key->stencil_ref[1], key->stencil_mask[1], buf);
    return nir_bcsel(b, nir_load_front_face(b, 1), front, back);
+}
+
+/* Whether the key of a split draw names this fragment's triangle: the lowest
+ * or highest that passed, or with three or more one between them that passes
+ * the emulated test too. Its number is @builtin(primitive_index), counted
+ * from 1. */
+static nir_def *
+gex_wgpu_split_passes(nir_builder *b, nir_def *coord, nir_def *guard)
+{
+   /* The translator makes the builtin of an input with this name. */
+   nir_variable *index = nir_variable_create(
+      b->shader, nir_var_shader_in, glsl_uint_type(), "wink_primitive_index");
+   index->data.location =
+      VARYING_SLOT_VAR0 +
+      gex_wgpu_last_free_location(gex_wgpu_input_locations(b->shader));
+   index->data.interpolation = INTERP_MODE_FLAT;
+   nir_variable *var = nir_variable_create(
+      b->shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
+      "gex_split_key");
+   var->data.descriptor_set = 0;
+   var->data.binding = GEX_WGPU_SPLIT_KEY_BINDING;
+   var->data.explicit_binding = true;
+   var->data.driver_location = GEX_WGPU_MAX_SAMPLERS;
+
+   nir_def *id = nir_u2f32(b, nir_iadd_imm(b, nir_load_var(b, index), 1));
+   nir_def *key = gex_wgpu_early_texel_load(b, var, coord, NULL, false,
+                                            nir_type_float32);
+   nir_def *highest = nir_channel(b, key, 0);
+   nir_def *lowest = nir_fsub(b, nir_imm_float(b, (float)GEX_SPLIT_TOP),
+                              nir_channel(b, key, 1));
+   nir_def *between = nir_iand(b, nir_flt(b, lowest, id),
+                               nir_flt(b, id, highest));
+   nir_def *many = nir_fge(b, nir_channel(b, key, 3), nir_imm_float(b, 3.0f));
+   nir_def *middle = nir_iand(b, nir_iand(b, many, between), guard);
+   return nir_ior(b, middle, nir_ior(b, nir_feq(b, id, highest),
+                                     nir_feq(b, id, lowest)));
+}
+
+/* A rejected fragment writes no colour either. WebGPU doesn't end it: it goes
+ * on as a helper, and its neighbours' derivatives stay right. NIR promises
+ * less, so in a shader that takes derivatives this comes last. */
+static void
+gex_wgpu_split_reject(nir_builder *b, nir_function_impl *impl, nir_def *pass,
+                      bool keeps_quads)
+{
+   if (keeps_quads)
+      b->cursor = nir_after_impl(impl);
+   nir_terminate_if(b, nir_inot(b, pass));
 }
 
 static void
@@ -18905,8 +19091,16 @@ gex_wgpu_lower_early_fragment_tests(nir_shader *nir,
       pass = nir_iand(&b, pass, sp);
    }
 
+   if (key->split)
+      pass = gex_wgpu_split_passes(&b, coord, pass);
+   const nir_cursor after_test = b.cursor;
+
    util_dynarray_foreach(&side_effects, nir_intrinsic_instr *, item)
       gex_wgpu_wrap_side_effect(&b, *item, pass);
+
+   b.cursor = after_test;
+   if (key->split)
+      gex_wgpu_split_reject(&b, impl, pass, key->split_keeps_quads);
 
    util_dynarray_fini(&side_effects);
    nir_progress(true, impl, nir_metadata_none);
@@ -26541,6 +26735,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
          wgpuCommandBufferRelease(commands);
          gex_resource(dst)->texture_written = true;
          gex_resource(dst)->write_serial++;
+         gex_wgpu_depth_unknown(dst);
       }
    }
    if (bind) wgpuBindGroupRelease(bind);
@@ -26762,6 +26957,7 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
       pass_desc.depthStencilAttachment = &attachment;
       WGPURenderPassEncoder pass =
          wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
+      gex_wgpu_depth_unknown(resource);
       /* The draw covers the whole attachment; the viewport limits it to the
        * box the caller asked about, so the rest keeps its contents. */
       wgpuRenderPassEncoderSetViewport(pass, (float)box->x, (float)box->y,
@@ -28837,10 +29033,13 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
       wgpuRenderPassEncoderEnd(pass);
       wgpuRenderPassEncoderRelease(pass);
    }
+   const bool depth_cleared = pass && (clear_flags & PIPE_CLEAR_DEPTH);
    if (batched) {
       if (view && !view_borrowed) wgpuTextureViewRelease(view);
       if (!pass)
          gex_decline(ctx);
+      if (depth_cleared)
+         gex_wgpu_depth_cleared(ctx, resource);
       return;
    }
    WGPUCommandBuffer command = pass
@@ -28854,6 +29053,8 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
    }
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
+   if (depth_cleared)
+      gex_wgpu_depth_cleared(ctx, resource);
 }
 
 /* The whole-framebuffer clear.
@@ -32931,6 +33132,7 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
     * happening. */
    gex_resource(dst)->texture_written = true;
    gex_resource(dst)->write_serial++;
+   gex_wgpu_depth_unknown(dst);
 #define GEX_COPY_DONE(result)                                                 \
    do {                                                                       \
       gex_wgpu_free_texture(scratch);                                         \
@@ -34002,6 +34204,7 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
    gex_wgpu_batch_touch(ctx, src);
    gex_wgpu_batch_touch(ctx, dst);
    gex_wgpu_batch_texture_write(ctx, dst);
+   gex_wgpu_depth_unknown(dst);
    ++gex_wgpu_copies_in_batch;
    if (ctx->batch_touched_overflowed)
       gex_wgpu_submit_pending(ctx);
@@ -47191,6 +47394,7 @@ gex_wgpu_make_bind_group_layout(struct gex_wgpu_screen *screen,
    desc.entryCount = count;
    desc.entries = entries;
    desc.label = (WGPUStringView){label, WGPU_STRLEN};
+   GEX_SCOPED(screen);
    return wgpuDeviceCreateBindGroupLayout(screen->device, &desc);
 }
 
@@ -47203,6 +47407,7 @@ gex_wgpu_make_pipeline_layout(struct gex_wgpu_screen *screen,
    desc.bindGroupLayoutCount = count;
    desc.bindGroupLayouts = layouts;
    desc.label = (WGPUStringView){label, WGPU_STRLEN};
+   GEX_SCOPED(screen);
    return wgpuDeviceCreatePipelineLayout(screen->device, &desc);
 }
 
@@ -50632,6 +50837,7 @@ gex_wgpu_cached_pipeline_slot(struct gex_wgpu_screen *screen,
    }
    ++screen->pipeline_cache_misses;
 
+   GEX_SCOPED(screen);
    WGPURenderPipeline pipeline =
       wgpuDeviceCreateRenderPipeline(screen->device, desc);
    if (!pipeline) {
@@ -50928,6 +51134,7 @@ gex_wgpu_cached_bind_group(struct gex_wgpu_screen *screen,
     * the layout plus the entries, and a group reused by another draw keeps
     * the name of the one that built it. */
    desc.label = (WGPUStringView){label, WGPU_STRLEN};
+   GEX_SCOPED(screen);
    WGPUBindGroup group = wgpuDeviceCreateBindGroup(screen->device, &desc);
    if (!group)
       { const WGPUBindGroup gex_ret = NULL;
@@ -53522,6 +53729,10 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
       gex_decline(ctx);
       return;
    }
+   if (ctx->draw_depth == 0) {
+      gex_wgpu_split_prepare(ctx);
+      ctx->command.single = !indirect && num_draws == 1;
+   }
 
    /* Bisection over a frame's draws; see gex_wgpu_frame_draw. Counted only at
     * the outermost level, so a draw split into several by the restart or
@@ -53580,6 +53791,8 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
    const bool own_draw_params =
       ctx->draw_depth == 0 || ctx->draw_depth == ctx->indirect_resolve_at;
    if (own_draw_params && info && draws) {
+      ctx->command.elements = draws[0].count;
+      ctx->command.instances = info->instance_count;
       ctx->draw_base_vertex = info->index_size ? (uint32_t)draws[0].index_bias
                                                : 0u;
       ctx->draw_first_vertex = info->index_size
@@ -54079,6 +54292,7 @@ gex_wgpu_draw_quads_indirect(struct gex_wgpu_context *ctx,
     * reissues does; see own_draw_params. */
    const unsigned saved_resolve_at = ctx->indirect_resolve_at;
    ctx->indirect_resolve_at = ctx->draw_depth;
+   ctx->command.single = live == 1;
    /* Already in GL's provoking order; see gex_wgpu_quads_provoking_first. */
    const bool saved_rewritten = ctx->provoking_rewritten;
    ctx->provoking_rewritten |= pv_first;
@@ -54167,6 +54381,7 @@ gex_wgpu_draw_indexed_indirect(struct gex_wgpu_context *ctx,
     * reissues does; see own_draw_params. */
    const unsigned saved_resolve_at = ctx->indirect_resolve_at;
    ctx->indirect_resolve_at = ctx->draw_depth;
+   ctx->command.single = live == 1;
    for (unsigned k = 0; k < live && !ctx->failed;) {
       struct pipe_draw_info ni = cmds[which[k]].info;
       struct pipe_draw_start_count_bias d = cmds[which[k]].draw;
@@ -54570,11 +54785,25 @@ gex_wgpu_next_ordered_encoder(struct gex_wgpu_context *ctx, uint8_t dst_mask,
 #define GEX_DRAW_DROP()                                                       \
    do {                                                                       \
       const bool handoff_ = gex_wgpu_draws_recorded != gex_draws_at_entry;    \
+      gex_wgpu_split_drop(ctx, &split);                                       \
       gex_wgpu_release_early_views(&early_depth_view, &early_stencil_view);   \
       if (!handoff_)                                                          \
          gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,              \
                                        saved_packed_serial);                  \
       gex_wgpu_note_draw_drop(__LINE__, handoff_);                            \
+      return;                                                                 \
+   } while (0)
+
+/* Draws again on today's path, as for `pass_retry`: an object that the split
+ * needs is not there. Nothing of the draw is recorded yet. */
+#define GEX_SPLIT_REFUSE()                                                    \
+   do {                                                                       \
+      gex_wgpu_release_early_views(&early_depth_view, &early_stencil_view);   \
+      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,                 \
+                                    saved_packed_serial);                     \
+      gex_wgpu_split_refuse(ctx, &split);                                     \
+      gex_wgpu_draw_vbo_inner(pipe, info, drawid_offset, indirect, draws,     \
+                              num_draws);                                     \
       return;                                                                 \
    } while (0)
 
@@ -54592,6 +54821,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    const uint64_t gex_draws_at_entry = gex_wgpu_draws_recorded;
    WGPUTextureView early_depth_view = NULL;
    WGPUTextureView early_stencil_view = NULL;
+   struct gex_wgpu_split split;
+   split.on = false;
+   split.scope_count = 0;
    unsigned saved_packed_copies = ctx->packed_copy_count;
    uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    /* The whole call, so that the pipeline and submit figures below can be
@@ -56194,6 +56426,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_early_test_key early_key;
    gex_wgpu_early_test_key_build(ctx, fs_drawing_triangles,
                                  window.rect[4], window.rect[5], &early_key);
+   gex_wgpu_split_begin(ctx, &split, &early_key, info, draws, num_draws,
+                        indirect != NULL);
    if (memo_skip) {
       fragment.module = memo_val.fs_module;
       omitted_texture_slots = memo_val.omitted_texture_slots;
@@ -56201,11 +56435,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       shared_samplers = memo_val.shared_samplers;
       memcpy(sampler_share, memo_val.sampler_share, sizeof(sampler_share));
    } else {
+      gex_wgpu_split_enter(screen, &split);
       fragment.module = gex_wgpu_fragment_module(
          ctx, fs_topology == WGPUPrimitiveTopology_PointList,
          fs_drawing_triangles, &early_key,
          &omitted_texture_slots, &demoted_ms_slots, &shared_samplers,
          sampler_share);
+      gex_wgpu_split_leave(screen, &split);
       if (memo_check &&
           (fragment.module != memo_val.fs_module ||
            omitted_texture_slots != memo_val.omitted_texture_slots ||
@@ -56216,6 +56452,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          gex_wgpu_pipe_memo_mismatch_note(ctx, info, "fragment module");
    }
    if (gex_timing) gex_wgpu_time_fsmod += (gex_wgpu_clock() - t_fsmod_start) * gex_wgpu_timing_every();
+   if (!fragment.module && split.on)
+      GEX_SPLIT_REFUSE();
    if (!fragment.module)
       GEX_DRAW_DROP();
    fragment.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
@@ -57015,7 +57253,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    const bool wants_dst = dst_count != 0;
    const unsigned early_tex_count =
       (early_key.needs_depth_tex ? 1u : 0u) +
-      (early_key.needs_stencil_tex ? 1u : 0u);
+      (early_key.needs_stencil_tex || split.on ? 1u : 0u);
    const bool serial_fetch = ctx->fs->fb_fetch && screen->software_framebuffer_fetch;
    const bool needs_texture =
       ctx->fs->texture_count != 0 || wants_dst || early_tex_count != 0;
@@ -57549,6 +57787,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          entry->texture.viewDimension = WGPUTextureViewDimension_2D;
          entry->texture.multisampled = early_key.samples > 1;
       }
+      if (split.on) {
+         WGPUBindGroupLayoutEntry *entry = &texture_layout_entries[dst_entry++];
+         *entry = gex_wgpu_check_layout_texture(GEX_WGPU_SPLIT_KEY_BINDING);
+      }
       if (early_key.needs_stencil_tex) {
          WGPUBindGroupLayoutEntry *entry = &texture_layout_entries[dst_entry++];
          *entry = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
@@ -57977,17 +58219,24 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             GEX_DRAW_DROP();
          }
       }
+      if (group == 0)
+         gex_wgpu_split_enter(screen, &split);
       /* Owned by the screen's cache, so nothing here releases it. */
       group_layouts[group] = memo_skip ? memo_val.group_layouts[group]
          : gex_wgpu_cached_bind_group_layout(screen, group_label[group],
                                              desc.entries, desc.entryCount);
+      if (group == 0)
+         gex_wgpu_split_leave(screen, &split);
       if (memo_check && group_layouts[group] != memo_val.group_layouts[group])
          gex_wgpu_pipe_memo_mismatch_note(ctx, info, "bind group layout");
       if (!group_layouts[group]) {
+         if (split.on)
+            GEX_SPLIT_REFUSE();
          gex_fail(ctx);
          GEX_DRAW_DROP();
       }
    }
+   gex_wgpu_split_enter(screen, &split);
    if (group_count) {
       explicit_pipeline_layout = memo_skip ? memo_val.pipeline_layout
          : gex_wgpu_cached_pipeline_layout(screen, layout_label, group_layouts,
@@ -57995,6 +58244,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (memo_check && explicit_pipeline_layout != memo_val.pipeline_layout)
          gex_wgpu_pipe_memo_mismatch_note(ctx, info, "pipeline layout");
       if (!explicit_pipeline_layout) {
+         if (split.on)
+            GEX_SPLIT_REFUSE();
          gex_fail(ctx);
          GEX_DRAW_DROP();
       }
@@ -58025,6 +58276,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       }
       simple_mtx_unlock(&screen->cache_lock);
    } else {
+      if (split.on) {
+         gex_wgpu_split_make_visibility(screen, &split, &pipeline_desc,
+                                        group_layouts, group_count);
+         gex_wgpu_split_shading_state(&depth_state);
+      }
       pipeline = gex_wgpu_cached_pipeline_slot(screen, &pipeline_desc,
                                                &pipeline_cached, &pipeline_slot);
       if (memo_check && pipeline != memo_val.pipeline)
@@ -58057,6 +58313,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
       }
    }
+   gex_wgpu_split_leave(screen, &split);
    if (gex_timing)
       gex_wgpu_time_pipeline += (gex_wgpu_clock() - t_pipeline_start) * gex_wgpu_timing_every();
    const int64_t t_record_start = gex_timing ? gex_wgpu_clock() : 0;
@@ -58083,6 +58340,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    gex_wgpu_pass_set_depth_read_only(ctx, &early_key, early_used_snapshot,
                                      pipeline_writes_depth,
                                      pipeline_writes_stencil, &wanted_pass);
+   wanted_pass.stencil_read_only |= split.on;
    /* If the open pass already has exactly these attachments, none of the
     * views, descriptors or checks below are needed: they describe a pass that
     * is not going to be begun. Creating them anyway cost two to three
@@ -58094,7 +58352,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    gex_wgpu_draw_packed_image_headers(ctx);
    saved_packed_copies = ctx->packed_copy_count;
    saved_packed_serial = ctx->packed_copy_flush_serial;
-   const bool reuse = !counting && ctx->pending_pass &&
+   const bool reuse = !counting && ctx->pending_pass && !split.on &&
       memcmp(&ctx->pending_pass_key, &wanted_pass, sizeof(wanted_pass)) == 0;
    struct gex_wgpu_pass_targets targets
       __attribute__((cleanup(gex_wgpu_pass_targets_release))) = {0};
@@ -58292,6 +58550,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          entry->binding = GEX_WGPU_EARLY_DEPTH_BINDING;
          entry->textureView = early_depth_view;
       }
+      if (split.on) {
+         WGPUBindGroupEntry *entry = &entries[dst_entry++];
+         *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+         entry->binding = GEX_WGPU_SPLIT_KEY_BINDING;
+         entry->textureView = ctx->split_key.view;
+      }
       if (early_key.needs_stencil_tex) {
          WGPUBindGroupEntry *entry = &entries[dst_entry++];
          *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
@@ -58304,10 +58568,18 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          ctx->fs->texture_count + fs_sampler_entries + dst_count +
          early_tex_count;
       bind_desc.entries = entries;
+      gex_wgpu_split_enter(screen, &split);
       bind_groups[0] = gex_wgpu_cached_bind_group(
          screen, group_label[0], bind_desc.layout, bind_desc.entries,
          bind_desc.entryCount,
          &ctx->bg_last[0]);
+      gex_wgpu_split_leave(screen, &split);
+   }
+   if (split.on && !gex_wgpu_split_ready(screen, &split,
+                                         pipeline && pipeline_cached && bind_groups[0])) {
+      if (pipeline && !pipeline_cached)
+         wgpuRenderPipelineRelease(pipeline);
+      GEX_SPLIT_REFUSE();
    }
    /* Group 0 now holds its own WebGPU references to the early views; release
     * the draw's owned refs before any drop or retry path. */
@@ -58990,6 +59262,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       }
    }
    const bool serial_ordered = serial_fetch || serial_early;
+   struct gex_wgpu_split_pass split_pass;
+   if (split.on)
+      gex_wgpu_split_pass_init(ctx, &depth_attachment, &split_pass);
    const uint32_t ordered_vertices =
       ctx->point_expand.active ? 6u : draws[0].count;
    const uint32_t ordered_instances = ctx->point_expand.active ?
@@ -59002,7 +59277,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                     1 : primitive_size;
    const uint32_t ordered_primitives = ordered_vertices >= primitive_size ?
                                        (ordered_vertices - primitive_size) / primitive_step + 1 : 0;
-   const uint64_t ordered_draws = serial_ordered ? (uint64_t)ordered_primitives * ordered_instances : 1;
+   /* A split draw is two: the visibility pass, then the shading pass. */
+   const uint64_t whole_draws = split.on ? 2 : 1;
+   const uint64_t ordered_draws = serial_ordered ? (uint64_t)ordered_primitives * ordered_instances
+                                                 : whole_draws;
    /* Multisample snapshots issue blitter draws between application
     * primitives. Keep these objects alive across blitter cache evictions. */
    if (serial_ordered) {
@@ -59053,15 +59331,20 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    for (; ordered < ordered_draws; ++ordered) {
       const uint32_t ordered_primitive = serial_ordered ? ordered % ordered_primitives : 0;
       const uint32_t ordered_instance = serial_ordered ? ordered / ordered_primitives : 0;
+      const bool visibility = split.on && !ordered;
       if (ordered && counting && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
          gex_wgpu_occlusion_collect(ctx);
-      if (ordered)
+      if (ordered && !split.on)
          encoder = gex_wgpu_next_ordered_encoder(ctx, dst_mask, early_used_snapshot);
       if (!encoder) {
          pass = NULL;
          break;
       }
       WGPURenderPipeline draw_pipeline = ordered_strip && (ordered_primitive & 1) ? odd_pipeline : pipeline;
+      if (visibility) {
+         draw_pipeline = split.visibility;
+         ++gex_wgpu_depth_splits;
+      }
       if (counting)
          pass_desc.occlusionQuerySet = ctx->occlusion_set;
       if (gex_timing) gex_wgpu_time_bg += (gex_wgpu_clock() - t_bg_start) * gex_wgpu_timing_every();
@@ -59072,15 +59355,18 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (!reuse || serial_ordered) {
          GEX_WGPU_PASS_END(ctx, serial_ordered ? GEX_WGPU_PASS_END_ORDERED : GEX_WGPU_PASS_END_TARGETS);
          gex_wgpu_end_pass(ctx);
-         if (!gex_wgpu_fill_scratches(ctx, encoder, targets.scratches)) {
+         /* A split draw's are filled ahead of its visibility pass, which does
+          * not draw into them. A refusal then finds nothing recorded yet. */
+         if ((!split.on || visibility) &&
+             !gex_wgpu_fill_scratches(ctx, encoder, targets.scratches)) {
             cut_short = ordered > 0;
             pass = NULL;
             break;
          }
          gex_wgpu_cmd_note("BEGIN-PASS");
          ctx->pending_pass =
-            wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
-         if (ctx->pending_pass)
+            wgpuCommandEncoderBeginRenderPass(encoder, visibility ? &split_pass.desc : &pass_desc);
+         if (ctx->pending_pass && !visibility)
             gex_wgpu_set_pass_scratches(ctx, targets.scratches);
          /* The descriptor, when the pass could not be begun.
           *
@@ -59121,7 +59407,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          ++screen->pass_serial;
          memset(&ctx->emitted, 0, sizeof(ctx->emitted));
-         if (!counting && ctx->pending_pass)
+         if (!counting && !visibility && ctx->pending_pass)
             ctx->pending_pass_key = wanted_pass;
       }
       /* An eviction since the last draw may have recycled a handle this state
@@ -59219,7 +59505,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             GEX_SET_CALL(GEX_SET_DYNAMIC);
          GEX_SET_MARK(GEX_SET_DYNAMIC);
          for (unsigned group = 0; group < 4; ++group) {
-            if (!bind_groups[group])
+            if (!bind_groups[group] ||
+                (visibility && !gex_wgpu_split_vertex_group(group)))
                continue;
             const size_t offset_bytes = dynamic[group].count * sizeof(uint32_t);
             /* By what the group *contains*, not by its handle. A handle is a
@@ -59438,8 +59725,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          GEX_SET_CALL(GEX_SET_DRAW);
          GEX_SET_MARK(GEX_SET_DRAW);
          const int64_t t_end_start = gex_timing ? gex_wgpu_clock() : 0;
+         gex_wgpu_depth_drawn(ctx, &pipeline_desc);
          const unsigned copies = ordered + 1 == ordered_draws ? draw_copy_count : 0;
-         if (draw_aliases.count || copies)
+         if (!visibility && (draw_aliases.count || copies))
             gex_wgpu_commit_fragment_writes(ctx, &draw_aliases, draw_copies, copies);
          /* Left open for the next draw. Whatever stops recording -- a different
           * framebuffer, a clear, a map, the submit -- closes it. */
@@ -59823,6 +60111,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    }
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    gex_wgpu_norm16_release(gex_screen(pipe->screen), &ctx->packed_norm16);
+   gex_wgpu_split_key_release(ctx);
    FREE(ctx->pipe_memo);
    for (unsigned rt = 0; rt < 8; ++rt) {
       if (ctx->fetch_views[rt])
@@ -60146,6 +60435,7 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
 #ifdef __wasi__
    wink_mip_centre_destroy(screen->mip_centre);
 #endif
+   gex_wgpu_split_screen_fini(screen);
    free(screen->persistent);
    for (unsigned i = 0; i < GEX_WGPU_PIPELINE_CACHE_SLOTS; ++i)
       free(screen->pipeline_cache[i].key);
@@ -61664,6 +61954,11 @@ gex_wgpu_screen_create(WGPUDevice device)
       wgpuDeviceHasFeature(device, WGPUFeatureName_Float32Filterable);
    screen->float32_blendable =
       wgpuDeviceHasFeature(device, WGPUFeatureName_Float32Blendable);
+   const char *depth_split = getenv("GEX_WGPU_DEPTH_SPLIT");
+   screen->split_supported =
+      screen->float32_blendable && !(depth_split && *depth_split == '0') &&
+      wgpuDeviceHasFeature(device, WGPUFeatureName_PrimitiveIndex);
+   gex_wgpu_depth_split_supported = screen->split_supported;
    screen->dual_source_blending =
       wgpuDeviceHasFeature(device, WGPUFeatureName_DualSourceBlending);
 #if !WINK_BROWSER
@@ -61738,6 +62033,7 @@ gex_wgpu_screen_create(WGPUDevice device)
    util_dynarray_init(&screen->doomed, NULL);
    list_inithead(&screen->open_encoders);
    mtx_init(&screen->device_lock, mtx_plain | mtx_recursive);
+   mtx_init(&screen->split_lock, mtx_plain);
    screen->base.destroy = gex_wgpu_screen_destroy;
    gex_wgpu_init_nir_options(screen);
    gex_wgpu_init_caps(screen);
