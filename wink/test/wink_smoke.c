@@ -13309,6 +13309,71 @@ border_sampler_object(GLuint target)
 }
 
 static void
+scaled_blit(void)
+{
+   enum { FROM = 4, TO = 8 };
+   GLuint textures[2], framebuffers[2];
+   p_glGenTextures(2, textures);
+   p_glGenFramebuffers(2, framebuffers);
+   for (int i = 0; i < 2; ++i) {
+      const int size = i ? TO : FROM;
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+      p_glBindFramebuffer(i ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, framebuffers[i]);
+      p_glFramebufferTexture2D(i ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                               GL_TEXTURE_2D, textures[i], 0);
+   }
+   p_glBlitFramebuffer(0, 0, FROM, FROM, 0, 0, TO, TO, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+   p_glDeleteFramebuffers(2, framebuffers);
+   p_glDeleteTextures(2, textures);
+}
+
+/* A float texture cannot use the sampler, so the driver reads it with another.
+ * The integer texture after it can, also when a blit has bound and restored the
+ * samplers in between. */
+static void
+sampler_after_blit(GLuint target)
+{
+   static const struct border_case cases[] = {
+      {"float before a blit", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, TURNS_EDGE},
+      {"integer after a blit", TURNS_LOD("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE},
+   };
+   const float wants[] = {11, 129};
+   GLuint sampler, textures[2], programs[2];
+   p_glGenSamplers(1, &sampler);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, 16);
+   for (int i = 0; i < 2; ++i) {
+      struct fetch_case source = cases[i].source;
+      source.name = cases[i].name;
+      textures[i] = border_texture(&cases[i]);
+      programs[i] = fetch_program(&fetch_stages[0], &source);
+   }
+   for (int i = 0; i < 2; ++i) {
+      struct fetch_case points = cases[i].source;
+      points.points[0].p[0] = points.points[0].p[1] = 4;
+      points.points[0].p[3] = i ? 0 : -4;
+      points.points[1].id = FETCH_LAST;
+      if (i)
+         scaled_blit();
+      float got[FETCH_POINTS][4];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glBindSampler(0, sampler);
+      p_glUseProgram(programs[i]);
+      fetch_draw_points(&points, programs[i], fetch_stages[0].mode, got);
+      CHECK(got[0][0] == wants[i], "%s: %g instead of %g", cases[i].name, got[0][0], wants[i]);
+   }
+   p_glUseProgram(0);
+   p_glBindSampler(0, 0);
+   p_glDeleteSamplers(1, &sampler);
+   for (int i = 0; i < 2; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glDeleteTextures(2, textures);
+}
+
+static void
 sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint target)
 {
    for (unsigned i = 0; i < FETCH_COUNT(sampled_cases); ++i)
@@ -13321,8 +13386,10 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
    for (unsigned i = 0; i < FETCH_COUNT(turns_cases); ++i)
       if (stage == fetch_stages || !turns_cases[i].fragment_only)
          turns_from_stage(stage, &turns_cases[i], target);
-   if (stage == fetch_stages)
+   if (stage == fetch_stages) {
       border_sampler_object(target);
+      sampler_after_blit(target);
+   }
    if (stage->mode)
       sampled_after_refused_draw(stage, context, target);
 }

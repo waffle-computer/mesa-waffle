@@ -33260,8 +33260,12 @@ gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
    util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
    util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
    util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
+   /* The samplers that were bound, not what the current views made of them:
+    * the blitter binds these again, and the next view may need the state that
+    * a stand-in has lost. */
    util_blitter_save_fragment_sampler_states(
-      ctx->blitter, GEX_WGPU_MAX_SAMPLERS, (void **)ctx->samplers);
+      ctx->blitter, GEX_WGPU_MAX_SAMPLERS,
+      (void **)ctx->bound_samplers[MESA_SHADER_FRAGMENT]);
    util_blitter_save_fragment_sampler_views(
       ctx->blitter, GEX_WGPU_MAX_SAMPLERS, ctx->sampler_views);
    util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
