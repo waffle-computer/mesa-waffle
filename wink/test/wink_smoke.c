@@ -17301,6 +17301,79 @@ run_pass(const char *label)
    return 0;
 }
 
+#ifdef __EMSCRIPTEN__
+/* library_wink_test.js. A page can lose its device only once, so each way has
+ * a page of its own. */
+enum loss { LOSS_NONE, LOSS_BEFORE_READ, LOSS_DURING_MAP };
+int wink_test_loss(void);
+void wink_test_lose_device(void);
+void wink_test_watch_maps(int lose);
+int wink_test_maps(void);
+
+/* The browser reports a loss some time later, and turns of the event loop can
+ * all come before that, so this waits for frames. */
+static void
+wait_for_loss(void)
+{
+   for (unsigned frames = 0; frames < 1000 && !wink_device_lost(); ++frames)
+      wink_yield_frames(1);
+   CHECK(wink_device_lost(), "lost device: the loss was not reported");
+}
+
+static void
+read_lost_device(enum loss loss)
+{
+   GLubyte px[4] = {0};
+   p_glClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(near(px, 64, 128, 191), "lost device: read %u,%u,%u before the loss", px[0], px[1], px[2]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "lost device: lost before the test");
+
+   if (loss == LOSS_BEFORE_READ) {
+      wink_test_lose_device();
+      wait_for_loss();
+   }
+   wink_test_watch_maps(loss == LOSS_DURING_MAP);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_OUT_OF_MEMORY, "lost device: the read ended with GL error 0x%x", error);
+   CHECK(wink_test_maps() == 1, "lost device: %d maps in the read", wink_test_maps());
+   wait_for_loss();
+}
+
+/* A read returns, with an error, whether the device is already lost or is lost
+ * while the read waits for its buffer. */
+static int
+lost_device(enum loss loss)
+{
+   wink_init_attribs ia;
+   wink_init_attribs_default(&ia);
+   int status = wink_init(&ia);
+   wink_surface_attribs sa;
+   wink_surface_attribs_default(&sa);
+   sa.canvas = "#canvas";
+   sa.width = W;
+   sa.height = H;
+   wink_surface *surface = wink_surface_create(&sa, &status);
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   wink_context *context = wink_context_create(&ca, &status);
+   const bool ready = surface && context && wink_make_current(context, surface, surface) == WINK_OK && load_gl() == 0;
+   CHECK(ready, "lost device: no context");
+   if (ready)
+      read_lost_device(loss);
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(context);
+   wink_surface_destroy(surface);
+   wink_shutdown();
+   note(failures ? "FAILED %d" : "PASS", failures);
+   return failures;
+}
+#endif
+
 static int
 run_all(void)
 {
@@ -17345,7 +17418,8 @@ wink_smoke_main(void)
 {
    wink_test_publish();
    mark_stack();
-   const int failed = run_all();
+   const enum loss loss = wink_test_loss();
+   const int failed = loss == LOSS_NONE ? run_all() : lost_device(loss);
    note_stack();
    return failed;
 }
