@@ -15749,13 +15749,17 @@ scratch_target_refused(GLenum format, unsigned nth, bool clear, bool settled)
 
 /* Early fragment tests beside a storage write give each triangle of a draw a pass
  * of its own, and each pass fills the scratch and copies it back. Without one of
- * those, a pixel may miss its triangle, but later draws go on. */
+ * those, a pixel may miss its triangle. The triangles before it have run, and
+ * later draws go on. */
 static void
 scratch_target_split(unsigned nth)
 {
    enum { PIXELS = 2 };
+   /* What fills or drains the scratch of which triangle is the order of these. */
+   static const GLuint shaded[] = {0, 2, 1, 2};
    char name[64];
    snprintf(name, sizeof(name), "split draw, conversion %u refused", nth);
+   GLuint count = 0;
    const GLuint zeros[PIXELS] = {0};
    GLuint vao, fbo, counter, textures[3], got[PIXELS] = {0};
    p_glGenVertexArrays(1, &vao);
@@ -15803,6 +15807,10 @@ scratch_target_split(unsigned nth)
       for (int i = 0; i < PIXELS; ++i)
          CHECK(got[i] == 0xffff || (!turn && !got[i]), "%s: pixel %d is %08x%s", name, i, got[i],
                turn ? " after the next draw" : "");
+      p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+      p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(count), &count);
+      CHECK(count == shaded[nth] + (turn ? PIXELS : 0), "%s: %u pixels shaded after draw %d, wanted %u", name, count,
+            turn, shaded[nth] + (turn ? PIXELS : 0));
    }
    p_glBindTexture(GL_TEXTURE_2D, 0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
