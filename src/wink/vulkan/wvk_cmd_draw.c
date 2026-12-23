@@ -43,9 +43,18 @@
 /* ---------------------------------------------------------------------- */
 /* Bind group layouts and pipeline layouts */
 
+static void age_bind_groups(struct wvk_device *dev, bool all);
+static uint32_t cached_group_hash(const void *key);
+static bool cached_group_equal(const void *a, const void *b);
+
 struct wvk_bgl_entry {
    struct wvk_shader_binding b;
    uint32_t visibility;   /* WGPUShaderStage */
+   /* A uniform buffer whose place is all in its dynamic offset, whether
+    * the application's is dynamic or not: sets that differ only in where
+    * in a buffer their blocks are, as with a ring of them, have one bind
+    * group. As many a layout as WebGPU lets be dynamic. */
+   uint32_t rebased;
 };
 
 struct wvk_bgl {
@@ -97,7 +106,7 @@ bgl_entry(const struct wvk_bgl_entry *e)
    switch (e->b.kind) {
    case WVK_BINDING_UNIFORM:
       out.buffer.type = WGPUBufferBindingType_Uniform;
-      out.buffer.hasDynamicOffset = e->b.dynamic;
+      out.buffer.hasDynamicOffset = e->b.dynamic || e->rebased;
       break;
    case WVK_BINDING_STORAGE:
       out.buffer.type = WGPUBufferBindingType_Storage;
@@ -271,10 +280,32 @@ get_layout(struct wvk_device *dev, struct wvk_shader *const *shaders, uint32_t s
       --dynamic_storage;
    }
 
+   uint32_t dynamic_uniform = 0;
+   for (uint32_t g = 0; g < group_count; ++g) {
+      for (uint32_t i = 0; entries[g] && i < counts[g]; ++i)
+         dynamic_uniform += entries[g][i].b.dynamic && entries[g][i].b.kind == WVK_BINDING_UNIFORM;
+   }
+
    struct wvk_layout key = { .group_count = group_count };
    bool ok = true;
    for (uint32_t g = 0; g < group_count && ok; ++g) {
       qsort(entries[g], counts[g], sizeof(struct wvk_bgl_entry), compare_entries);
+      uint32_t group_dynamic = 0;
+      for (uint32_t i = 0; i < counts[g]; ++i)
+         group_dynamic += entries[g][i].b.dynamic;
+      for (uint32_t i = 0; i < counts[g]; ++i) {
+         struct wvk_bgl_entry *e = &entries[g][i];
+         if (e->b.kind != WVK_BINDING_UNIFORM || (g == WVK_DRIVER_GROUP && e->b.binding >= WVK_DRIVER_SLOT_BASE))
+            continue;
+         if (!e->b.dynamic) {
+            if (dynamic_uniform >= limits->maxDynamicUniformBuffersPerPipelineLayout ||
+                group_dynamic >= WVK_MAX_DYNAMIC)
+               continue;
+            ++dynamic_uniform;
+            ++group_dynamic;
+         }
+         e->rebased = true;
+      }
       key.groups[g] = counts[g] ? get_bgl(dev, entries[g], counts[g]) : dev->empty_bgl;
       ok = key.groups[g] != NULL;
    }
@@ -519,6 +550,7 @@ wvk_device_init_pipeline_caches(struct wvk_device *dev)
        !dev->compute_pipelines || !dev->live_shader_ids)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   dev->bind_groups = _mesa_hash_table_create(NULL, cached_group_hash, cached_group_equal);
    dev->empty_bgl = get_bgl(dev, NULL, 0);
    if (!dev->empty_bgl)
       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
@@ -582,6 +614,10 @@ wvk_device_finish_pipeline_caches(struct wvk_device *dev)
       }
       _mesa_hash_table_destroy(dev->pipeline_layouts, NULL);
    }
+   /* Before the layouts, which say what each entry is. */
+   age_bind_groups(dev, true);
+   _mesa_hash_table_destroy(dev->bind_groups, NULL);
+   dev->bind_groups = NULL;
    if (dev->bind_group_layouts) {
       hash_table_foreach(dev->bind_group_layouts, he) {
          struct wvk_bgl *l = (void *)he->key;
@@ -713,6 +749,7 @@ void
 wvk_device_prune_pipelines(struct wvk_device *dev, uint64_t id)
 {
    simple_mtx_lock(&dev->cache_lock);
+   p_atomic_inc(&dev->pruned_pipelines);
    hash_table_foreach(dev->render_pipelines, he) {
       struct wvk_render_pipeline *p = (void *)he->key;
       if (p->key.vs != id && p->key.fs != id)
@@ -767,6 +804,7 @@ wvk_device_doom_buffer(struct wvk_device *dev, WGPUBuffer buffer)
 void
 wvk_device_replay_begin(struct wvk_device *dev)
 {
+   age_bind_groups(dev, false);
    simple_mtx_lock(&dev->doom_lock);
    dev->replaying = true;
    simple_mtx_unlock(&dev->doom_lock);
@@ -777,6 +815,7 @@ wvk_device_replay_end(struct wvk_device *dev)
 {
    simple_mtx_lock(&dev->doom_lock);
    dev->replaying = false;
+   ++dev->replays;
    util_dynarray_foreach(&dev->doomed_textures, WGPUTexture, t) {
       wgpuTextureDestroy(*t);
       wgpuTextureRelease(*t);
@@ -1041,7 +1080,7 @@ struct wvk_bound_state {
     * changed since; and whose records went with it. */
    uint32_t push_offset;
    uint32_t push_bind_point;
-   const struct wvk_shader *push_shader;
+   const struct wvk_shader *push_shaders[2];
    /* What the draw binding is: the push buffer, or (buffer set) an
     * indirect buffer from a 256-byte boundary. See set_draw_parameters. */
    struct wvk_driver_buffer draw;
@@ -1066,15 +1105,171 @@ struct wvk_bound_state {
    /* The last draw's pipeline layout. */
    struct wvk_layout *graphics_layout;
 
-   /* Of the current pass: what is set on it. */
-   uint32_t pass_serial;
-   WGPURenderPipeline pipeline;
+   /* The last draw's shaders, and what they were chosen by but for the
+    * dynamic state, which is clean while they are the ones
+    * (select_draw_shaders). */
+   struct {
+      bool valid;
+      uint8_t shape;
+      uint32_t pass_serial;
+      uint32_t samples;
+      uint32_t stats;
+      const struct wvk_shader *bound_vs, *bound_fs, *before;
+      struct wvk_shader *vs, *fs;
+      struct wvk_bound_views vs_views, fs_views;
+   } selected;
+   /* And its pipeline, as of dev->pruned_pipelines. */
+   struct wvk_render_pipeline *last_pipeline;
+   uint64_t last_pipeline_pruned;
+
+   /* Whether the draw's viewport is of positive height. */
    bool pipeline_flipped;
 };
+
+/* What the current pass has set on it. The replay's and not the bound
+ * state's, which vk_meta puts back in the middle of a pass. */
+struct wvk_emitted {
+   /* The pass (rendering.serial) it is of. */
+   uint32_t serial;
+   WGPURenderPipeline pipeline;
+   /* Referenced: a group made for one draw is released after it, and
+    * another could be where it was. */
+   struct {
+      WGPUBindGroup group;
+      uint32_t offset_count;
+      uint32_t offsets[WVK_MAX_DYNAMIC];
+   } groups[WVK_MAX_GROUPS];
+   struct {
+      WGPUBuffer buffer;
+      uint64_t offset, size;
+   } vb[MESA_VK_MAX_VERTEX_BINDINGS], ib;
+   WGPUIndexFormat index_format;
+   bool viewport_valid, scissor_valid, blend_valid, stencil_valid;
+   float viewport[6];
+   uint32_t scissor[4];
+   WGPUColor blend;
+   uint32_t stencil;
+};
+
+static void
+forget_emitted(struct wvk_emitted *e)
+{
+   for (uint32_t g = 0; g < WVK_MAX_GROUPS; ++g) {
+      if (e->groups[g].group)
+         wgpuBindGroupRelease(e->groups[g].group);
+   }
+   memset(e, 0, sizeof(*e));
+}
+
+static void
+emit_pipeline(struct wvk_replay *replay, WGPURenderPipeline pipeline)
+{
+   if (replay->emitted->pipeline == pipeline) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   replay->emitted->pipeline = pipeline;
+   wvk_count(WVK_CENSUS_SET_PIPELINE, 1);
+   wgpuRenderPassEncoderSetPipeline(replay->pass, pipeline);
+}
+
+static void
+emit_bind_group(struct wvk_replay *replay, uint32_t g, WGPUBindGroup group, uint32_t offset_count,
+                const uint32_t *offsets)
+{
+   struct wvk_emitted *e = replay->emitted;
+   if (e->groups[g].group == group && e->groups[g].offset_count == offset_count &&
+       !memcmp(e->groups[g].offsets, offsets, offset_count * sizeof(*offsets))) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   wgpuBindGroupAddRef(group);
+   if (e->groups[g].group)
+      wgpuBindGroupRelease(e->groups[g].group);
+   e->groups[g].group = group;
+   e->groups[g].offset_count = offset_count;
+   memcpy(e->groups[g].offsets, offsets, offset_count * sizeof(*offsets));
+   wvk_count(WVK_CENSUS_SET_BIND_GROUP, 1);
+   wgpuRenderPassEncoderSetBindGroup(replay->pass, g, group, offset_count, offsets);
+}
+
+static void
+emit_vertex_buffer(struct wvk_replay *replay, uint32_t slot, WGPUBuffer buffer, uint64_t offset, uint64_t size)
+{
+   struct wvk_emitted *e = replay->emitted;
+   if (e->vb[slot].buffer == buffer && e->vb[slot].offset == offset && e->vb[slot].size == size) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   e->vb[slot].buffer = buffer;
+   e->vb[slot].offset = offset;
+   e->vb[slot].size = size;
+   wvk_count(WVK_CENSUS_SET_VERTEX_BUFFER, 1);
+   wgpuRenderPassEncoderSetVertexBuffer(replay->pass, slot, buffer, offset, size);
+}
+
+static void
+emit_index_buffer(struct wvk_replay *replay, WGPUBuffer buffer, WGPUIndexFormat format, uint64_t offset,
+                  uint64_t size)
+{
+   struct wvk_emitted *e = replay->emitted;
+   if (e->ib.buffer == buffer && e->index_format == format && e->ib.offset == offset && e->ib.size == size) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return;
+   }
+   e->ib.buffer = buffer;
+   e->ib.offset = offset;
+   e->ib.size = size;
+   e->index_format = format;
+   wvk_count(WVK_CENSUS_SET_INDEX_BUFFER, 1);
+   wgpuRenderPassEncoderSetIndexBuffer(replay->pass, buffer, format, offset, size);
+}
+
+/* Whether a value of the pass's is to be set, and noted as set. */
+static bool
+emits(bool *valid, void *emitted, const void *value, size_t size)
+{
+   if (*valid && !memcmp(emitted, value, size)) {
+      wvk_count(WVK_CENSUS_KEPT, 1);
+      return false;
+   }
+   *valid = true;
+   memcpy(emitted, value, size);
+   wvk_count(WVK_CENSUS_SET_OTHER, 1);
+   return true;
+}
+
+PUBLIC uint64_t wvk_census[WVK_CENSUS_COUNT];
+
+/* A line of what the replays did a frame, of `frames`, and none of it
+ * counted any more. */
+PUBLIC void wvk_census_line(char *line, size_t size, uint32_t frames);
+
+void
+wvk_census_line(char *line, size_t size, uint32_t frames)
+{
+   double n[WVK_CENSUS_COUNT];
+   for (uint32_t i = 0; i < WVK_CENSUS_COUNT; ++i)
+      n[i] = __atomic_exchange_n(&wvk_census[i], 0, __ATOMIC_RELAXED) / (double)MAX2(frames, 1);
+   snprintf(line, size,
+            "%.1f submits replayed in %.2f ms, %.1f passes (begun again: %.1f for a query, %.1f an image, %.1f an "
+            "attachment read, %.1f a buffer copied, %.1f a buffer written), %.1f draws and %.1f repeated; set: %.1f pipelines, "
+            "%.1f bind groups, %.1f vertex buffers, %.1f index buffers, %.1f others, %.1f kept; made: %.1f bind "
+            "groups, %.2f pipelines; %.1f uploads of %.1f KiB, %.1f KiB of push data, %.1f readbacks",
+            n[WVK_CENSUS_SUBMITS], n[WVK_CENSUS_REPLAY_US] / 1e3, n[WVK_CENSUS_PASSES],
+            n[WVK_CENSUS_AGAIN_QUERY], n[WVK_CENSUS_AGAIN_IMAGE], n[WVK_CENSUS_AGAIN_ATTACHMENT],
+            n[WVK_CENSUS_AGAIN_COPY], n[WVK_CENSUS_AGAIN_BUFFER], n[WVK_CENSUS_DRAWS],
+            n[WVK_CENSUS_REPEATED_DRAWS], n[WVK_CENSUS_SET_PIPELINE], n[WVK_CENSUS_SET_BIND_GROUP],
+            n[WVK_CENSUS_SET_VERTEX_BUFFER], n[WVK_CENSUS_SET_INDEX_BUFFER], n[WVK_CENSUS_SET_OTHER],
+            n[WVK_CENSUS_KEPT], n[WVK_CENSUS_BIND_GROUPS_MADE], n[WVK_CENSUS_PIPELINES_MADE], n[WVK_CENSUS_UPLOADS],
+            n[WVK_CENSUS_UPLOAD_BYTES] / 1024, n[WVK_CENSUS_PUSH_BYTES] / 1024, n[WVK_CENSUS_READBACKS]);
+}
 
 void
 wvk_replay_reset_state(struct wvk_replay *replay)
 {
+   if (!replay->emitted)
+      replay->emitted = calloc(1, sizeof(*replay->emitted));
    if (!replay->state)
       replay->state = calloc(1, sizeof(*replay->state));
    else
@@ -1120,13 +1315,10 @@ wvk_replay_copy_saved_state(const void *saved)
 void
 wvk_replay_restore_state(struct wvk_replay *replay, void *saved)
 {
-   struct wvk_bound_state *st = replay->state;
    if (saved) {
-      *st = *(struct wvk_bound_state *)saved;
+      *replay->state = *(struct wvk_bound_state *)saved;
       free(saved);
    }
-   /* The pass saw other pipelines meanwhile. */
-   st->pipeline = NULL;
 }
 
 void
@@ -1143,6 +1335,10 @@ wvk_replay_finish_state(struct wvk_device *dev, struct wvk_replay *replay)
    util_dynarray_fini(&replay->push_buffers);
    free(replay->state);
    replay->state = NULL;
+   if (replay->emitted)
+      forget_emitted(replay->emitted);
+   free(replay->emitted);
+   replay->emitted = NULL;
 }
 
 void
@@ -1150,6 +1346,7 @@ wvk_replay_upload_push_constants(struct wvk_device *dev, struct wvk_replay *repl
 {
    const uint64_t size = replay->push_data.size;
    const uint8_t *data = util_dynarray_begin(&replay->push_data);
+   wvk_count(WVK_CENSUS_PUSH_BYTES, size);
    if (size && dev->push_buffer)
       wgpuQueueWriteBuffer(dev->queue.wgpu, dev->push_buffer, 0, data, MIN2(size, dev->push_buffer_size));
    /* Destroyed after the submit (wvk_replay_finish_state). */
@@ -1210,7 +1407,7 @@ wvk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
       case MESA_SHADER_MESH: st->bound_mesh = shader; break;
       default:
          if (shader)
-            mesa_logw_once("wvk: %s shaders are not supported", _mesa_shader_stage_to_string(stages[i]));
+            mesa_logw_once("%s shaders are not supported", _mesa_shader_stage_to_string(stages[i]));
          break;
       }
    }
@@ -1707,8 +1904,6 @@ find_buffer_swap(const struct wvk_replay *replay, uint32_t group, uint32_t bindi
    return NULL;
 }
 
-/* A bind group of the set; with `replay`, what it reads of images the
- * pass renders to read their copies instead, and of buffers it writes. */
 /* A texture of its own for a writable storage binding of what an earlier
  * one of the group writes too: WebGPU will not have both, where Vulkan
  * leaves the application to keep their writes apart. What it writes is
@@ -1759,17 +1954,16 @@ storage_views_alias(const struct wvk_descriptor *a, const struct wvk_descriptor 
    return a0 < b1 && b0 < a1;
 }
 
-static WGPUBindGroup
-make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct wvk_descriptor_set *set,
-                uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay)
+/* What a bind group of the set is of; with `replay`, what it reads of
+ * images the pass renders to read their copies instead, and of buffers it
+ * writes. `own_views` are views made for it alone, the caller's to release
+ * once it is made. False if something could not be made. */
+static bool
+bind_group_entries(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct wvk_descriptor_set *set,
+                   uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay,
+                   WGPUBindGroupEntry *entries, struct util_dynarray *own_views)
 {
    const struct wvk_physical_device *pdev = wvk_device_physical(dev);
-   WGPUBindGroupEntry *entries = calloc(MAX2(bgl->count, 1), sizeof(*entries));
-   if (!entries)
-      return NULL;
-   /* Views made for it, which it keeps. */
-   struct util_dynarray own_views;
-   util_dynarray_init(&own_views, NULL);
    for (uint32_t i = 0; i < bgl->count; ++i) {
       const struct wvk_shader_binding *b = &bgl->entries[i].b;
       WGPUBindGroupEntry *e = &entries[i];
@@ -1845,7 +2039,7 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
             break;
          }
          e->buffer = d->buffer;
-         e->offset = d->offset;
+         e->offset = bgl->entries[i].rebased ? 0 : d->offset;
          e->size = binding_size(pdev, b, d);
          break;
       }
@@ -1896,7 +2090,7 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
             WGPUTextureView v = wgpuTextureCreateView(wvk_image_texture(d->view_image, d->view_texture, &first_level),
                                                       &vd);
             if (v) {
-               util_dynarray_append(&own_views, v);
+               util_dynarray_append(own_views, v);
                e->textureView = v;
             }
          }
@@ -1924,29 +2118,182 @@ make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct 
             continue;
          WGPUTextureView v = scratch_storage_view(dev, d);
          if (v) {
-            util_dynarray_append(&own_views, v);
+            util_dynarray_append(own_views, v);
             entries[i].textureView = v;
          }
          break;
       }
    }
-   WGPUBindGroup bg = NULL;
    for (uint32_t i = 0; i < bgl->count; ++i) {
       const uint8_t kind = bgl->entries[i].b.kind;
       if ((kind == WVK_BINDING_TEXTURE || kind == WVK_BINDING_STORAGE_TEXTURE) && !entries[i].textureView)
-         goto out;
+         return false;
    }
+   return true;
+}
+
+static WGPUBindGroup
+create_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const WGPUBindGroupEntry *entries)
+{
+   wvk_count(WVK_CENSUS_BIND_GROUPS_MADE, 1);
    WGPUBindGroupDescriptor desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    desc.label = wvk_sv("wvk bind group");
    desc.layout = bgl->layout;
    desc.entryCount = bgl->count;
    desc.entries = entries;
-   bg = wgpuDeviceCreateBindGroup(dev->wgpu, &desc);
+   return wgpuDeviceCreateBindGroup(dev->wgpu, &desc);
+}
+
+/* A bind group by what is in it. It references the objects, so that no
+ * other is ever where one of them was. */
+struct wvk_cached_group {
+   uint32_t hash;
+   uint32_t count;
+   const struct wvk_bgl *bgl;
+   WGPUBindGroup group;
+   uint64_t used;   /* the last replay that did */
+   struct {
+      uint64_t offset, size;
+      const void *object;
+   } entries[];
+};
+
+static uint32_t
+cached_group_hash(const void *key)
+{
+   return ((const struct wvk_cached_group *)key)->hash;
+}
+
+static bool
+cached_group_equal(const void *a, const void *b)
+{
+   const struct wvk_cached_group *x = a, *y = b;
+   if (x->bgl != y->bgl || x->count != y->count)
+      return false;
+   for (uint32_t i = 0; i < x->count; ++i) {
+      if (x->entries[i].object != y->entries[i].object || x->entries[i].offset != y->entries[i].offset ||
+          x->entries[i].size != y->entries[i].size)
+         return false;
+   }
+   return true;
+}
+
+static void
+cached_group_objects(const WGPUBindGroupEntry *entries, uint32_t count)
+{
+   for (uint32_t i = 0; i < count; ++i) {
+      if (entries[i].buffer)
+         wgpuBufferAddRef(entries[i].buffer);
+      if (entries[i].sampler)
+         wgpuSamplerAddRef(entries[i].sampler);
+      if (entries[i].textureView)
+         wgpuTextureViewAddRef(entries[i].textureView);
+   }
+}
+
+static void
+free_cached_group(struct wvk_cached_group *c)
+{
+   for (uint32_t i = 0; i < c->count; ++i) {
+      void *object = (void *)c->entries[i].object;
+      if (!object)
+         continue;
+      switch (c->bgl->entries[i].b.kind) {
+      case WVK_BINDING_UNIFORM:
+      case WVK_BINDING_STORAGE:
+      case WVK_BINDING_STORAGE_READ:
+         wgpuBufferRelease(object);
+         break;
+      case WVK_BINDING_SAMPLER:
+      case WVK_BINDING_SAMPLER_COMPARE:
+      case WVK_BINDING_SAMPLER_NONFILTERING:
+         wgpuSamplerRelease(object);
+         break;
+      default:
+         wgpuTextureViewRelease(object);
+         break;
+      }
+   }
+   wgpuBindGroupRelease(c->group);
+   free(c);
+}
+
+/* Groups no submit used for a while go, and where there are very many,
+ * all that the last did not. After a replay. */
+#define WVK_CACHED_GROUPS 4096
+#define WVK_CACHED_GROUP_AGE 256
+
+static void
+age_bind_groups(struct wvk_device *dev, bool all)
+{
+   if (!dev->bind_groups)
+      return;
+   const bool full = _mesa_hash_table_num_entries(dev->bind_groups) > WVK_CACHED_GROUPS;
+   if (!all && !full && dev->replays % 64)
+      return;
+   const uint64_t age = full ? 0 : WVK_CACHED_GROUP_AGE;
+   hash_table_foreach(dev->bind_groups, he) {
+      struct wvk_cached_group *c = he->data;
+      if (all || c->used + age < dev->replays) {
+         _mesa_hash_table_remove(dev->bind_groups, he);
+         free_cached_group(c);
+      }
+   }
+}
+
+/* A bind group of the set, the caller's to release: the one there is of
+ * the same things, but where it has views made for it alone. */
+static WGPUBindGroup
+make_bind_group(struct wvk_device *dev, const struct wvk_bgl *bgl, const struct wvk_descriptor_set *set,
+                uint32_t group, const struct wvk_bound_state *st, struct wvk_replay *replay)
+{
+   WGPUBindGroupEntry *entries = calloc(MAX2(bgl->count, 1), sizeof(*entries));
+   struct wvk_cached_group *c = calloc(1, sizeof(*c) + bgl->count * sizeof(c->entries[0]));
+   struct util_dynarray own_views;
+   util_dynarray_init(&own_views, NULL);
+   WGPUBindGroup bg = NULL;
+   if (!entries || !c || !bind_group_entries(dev, bgl, set, group, st, replay, entries, &own_views))
+      goto out;
+   /* What replays read copies of is new every time; and without a set are
+    * the driver's (dev->driver_groups). */
+   if (replay || !set || own_views.size || !dev->bind_groups) {
+      bg = create_bind_group(dev, bgl, entries);
+      goto out;
+   }
+   c->bgl = bgl;
+   c->count = bgl->count;
+   for (uint32_t i = 0; i < bgl->count; ++i) {
+      c->entries[i].object = entries[i].buffer    ? (const void *)entries[i].buffer
+                             : entries[i].sampler ? (const void *)entries[i].sampler
+                                                  : (const void *)entries[i].textureView;
+      c->entries[i].offset = entries[i].buffer ? entries[i].offset : 0;
+      c->entries[i].size = entries[i].buffer ? entries[i].size : 0;
+   }
+   c->hash = _mesa_hash_data(c->entries, bgl->count * sizeof(c->entries[0])) ^ bgl->hash;
+   struct hash_entry *he = _mesa_hash_table_search_pre_hashed(dev->bind_groups, c->hash, c);
+   if (he) {
+      struct wvk_cached_group *found = he->data;
+      found->used = dev->replays;
+      bg = found->group;
+      wgpuBindGroupAddRef(bg);
+      goto out;
+   }
+   bg = create_bind_group(dev, bgl, entries);
+   if (!bg)
+      goto out;
+   c->used = dev->replays;
+   c->group = bg;
+   if (_mesa_hash_table_insert_pre_hashed(dev->bind_groups, c->hash, c, c)) {
+      wgpuBindGroupAddRef(bg);
+      cached_group_objects(entries, bgl->count);
+      c = NULL;
+   }
 out:
    util_dynarray_foreach(&own_views, WGPUTextureView, v)
       wgpuTextureViewRelease(*v);
    util_dynarray_fini(&own_views);
    free(entries);
+   free(c);
    return bg;
 }
 
@@ -2176,7 +2523,7 @@ snapshot_feedback(struct wvk_cmd_buffer *cmd, const struct wvk_layout *layout)
          else
             copy = wvk_image_snapshot(dev->wgpu, d->view_image, d->view_texture, replay->encoder);
          if (!copy) {
-            mesa_logw_once("wvk: a pass reads a multisampled depth image it renders to");
+            mesa_logw_once("a pass reads a multisampled depth image it renders to");
             continue;
          }
          const struct wvk_snapshot snapshot = { d->view_image, key, copy };
@@ -2250,48 +2597,63 @@ get_bind_group(struct wvk_device *dev, struct wvk_bgl *bgl, struct wvk_descripto
    return bg;
 }
 
+/* A shader's records, of the sets bound at `bind_point`, at `out`. */
+static void
+write_records(const struct wvk_bound_state *st, uint32_t bind_point, const struct wvk_shader *shader, uint32_t *out,
+              uint32_t max)
+{
+   for (uint32_t i = 0; i < MIN2(shader->records.count, max); ++i) {
+      const struct wvk_bound_set *bound = &st->sets[bind_point][shader->records.slots[i] >> 10];
+      const uint32_t at = shader->records.slots[i] & 1023;
+      const struct wvk_descriptor_set *set = bound->set;
+      uint32_t *record = out + i * WVK_META_WORDS;
+      if (!set || at >= set->layout->slot_count)
+         continue;
+      wvk_descriptor_set_record(set, at, record);
+      /* Where a dynamic buffer is, as the bind's offset moves it. */
+      const struct wvk_descriptor_slot *ds = &set->layout->slots[at];
+      const struct wvk_descriptor_set_binding_layout *bl = &set->layout->bindings[ds->binding];
+      if (bl->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+         const uint32_t index = bl->dynamic_index + ds->element;
+         if (index < WVK_MAX_DYNAMIC)
+            record[WVK_META_BUF_BASE] += bound->dynamic_offsets[index];
+      }
+   }
+}
+
 /* The push constants' place in the submit's push data: them, the driver's
- * data, and the records of the sets bound at `bind_point`, as far as the
- * shaders' pipeline layout has them. */
+ * data, and the records the shaders read of the sets bound at
+ * `bind_point`: the draw's fragment shader's, or those of the one shader
+ * of a dispatch, then the vertex shader's (struct wvk_records). */
 static uint32_t
-push_offset(struct wvk_device *dev, struct wvk_replay *replay, uint32_t bind_point)
+push_offset(struct wvk_device *dev, struct wvk_replay *replay, uint32_t bind_point, const struct wvk_shader *first,
+            const struct wvk_shader *vertex)
 {
    struct wvk_bound_state *st = replay->state;
-   const struct wvk_shader *shader = bind_point == WVK_BIND_COMPUTE ? st->cs : st->vs;
-   if (st->push_offset != UINT32_MAX && st->push_bind_point == bind_point && st->push_shader == shader)
+   if (st->push_offset != UINT32_MAX && st->push_bind_point == bind_point && st->push_shaders[0] == first &&
+       st->push_shaders[1] == vertex)
       return st->push_offset;
-   const uint32_t meta_words = shader ? MIN2(shader->meta_words, (WVK_PUSH_WINDOW - WVK_META_OFFSET) / 4) : 0;
-   const uint32_t size = align(WVK_PUSH_DATA_SIZE + meta_words * 4, WVK_PUSH_STRIDE);
+   const uint32_t max = (WVK_PUSH_WINDOW - WVK_META_OFFSET) / (WVK_META_WORDS * 4);
+   const uint32_t first_count = first ? MIN2(first->records.count, max) : 0;
+   const uint32_t vertex_count = vertex ? MIN2(vertex->records.count, max - first_count) : 0;
+   const uint32_t size = align(WVK_PUSH_DATA_SIZE + (first_count + vertex_count) * WVK_META_WORDS * 4, WVK_PUSH_STRIDE);
    const uint32_t offset = replay->push_data.size;
    uint8_t *slot = util_dynarray_grow_bytes(&replay->push_data, 1, size);
    if (!slot)
       return 0;
+   const uint32_t vertex_records = WVK_META_OFFSET / 4 + first_count * WVK_META_WORDS;
+   memcpy(st->push + WVK_DRIVER_RECORDS, &vertex_records, 4);
    memcpy(slot, st->push, WVK_PUSH_DATA_SIZE);
    memset(slot + WVK_PUSH_DATA_SIZE, 0, size - WVK_PUSH_DATA_SIZE);
-   uint32_t *records = (uint32_t *)(slot + WVK_META_OFFSET);
-   for (uint32_t g = 0; shader && g < WVK_MAX_GROUPS; ++g) {
-      const struct wvk_descriptor_set *set = st->sets[bind_point][g].set;
-      const uint32_t end = g + 1 < WVK_MAX_GROUPS ? shader->meta_base[g + 1] : shader->meta_words;
-      if (set && shader->meta_base[g] < meta_words) {
-         const uint32_t words = MIN2(end, meta_words) - shader->meta_base[g];
-         wvk_descriptor_set_meta(set, records + shader->meta_base[g], words);
-         /* Where a dynamic buffer is, as the bind's offset moves it. */
-         const struct wvk_bound_set *bound = &st->sets[bind_point][g];
-         for (uint32_t slot = 0; slot < set->layout->slot_count && (slot + 1) * WVK_META_WORDS <= words; ++slot) {
-            const struct wvk_descriptor_slot *ds = &set->layout->slots[slot];
-            const struct wvk_descriptor_set_binding_layout *bl = &set->layout->bindings[ds->binding];
-            if (bl->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC &&
-                bl->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
-               continue;
-            const uint32_t index = bl->dynamic_index + ds->element;
-            if (index < WVK_MAX_DYNAMIC)
-               records[shader->meta_base[g] + slot * WVK_META_WORDS + WVK_META_BUF_BASE] += bound->dynamic_offsets[index];
-         }
-      }
-   }
+   if (first)
+      write_records(st, bind_point, first, (uint32_t *)(slot + WVK_META_OFFSET), first_count);
+   if (vertex)
+      write_records(st, bind_point, vertex, (uint32_t *)slot + vertex_records, vertex_count);
    st->push_offset = offset;
    st->push_bind_point = bind_point;
-   st->push_shader = shader;
+   st->push_shaders[0] = first;
+   st->push_shaders[1] = vertex;
    return offset;
 }
 
@@ -2478,7 +2840,9 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
    }
    uint32_t push_at = 0;
    if (uses_push) {
-      push_at = push_offset(dev, replay, bind_point);
+      /* A graphics stage run as compute is st->vs (dispatch_graphics_groups). */
+      push_at = pass ? push_offset(dev, replay, bind_point, st->fs, st->vs)
+                     : push_offset(dev, replay, bind_point, bind_point == WVK_BIND_COMPUTE ? st->cs : st->vs, NULL);
       if (!reserve_push_buffer(dev, replay, replay->push_data.size + WVK_PUSH_WINDOW))
          return false;
    }
@@ -2502,6 +2866,7 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
                                  reads_snapshot(replay, bgl, bound->set));
       WGPUBindGroup bg;
       if (reads_copies) {
+         replay->plain_draw = false;
          /* A group of the driver's bindings alone has no set. */
          if (bound->set)
             upload_inline_blocks(dev, bound->set);
@@ -2543,10 +2908,14 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
          uint32_t dynamic_index = 0;
          const struct wvk_descriptor *d = slot_descriptor(bound->set, b->binding, &sampler, &dynamic_index);
          uint32_t dynamic = 0;
-         if (b->dynamic && offset_count < WVK_MAX_DYNAMIC) {
-            dynamic = dynamic_index < WVK_MAX_DYNAMIC ? bound->dynamic_offsets[dynamic_index] : 0;
+         const bool rebased = bgl->entries[i].rebased;
+         if ((b->dynamic || rebased) && offset_count < WVK_MAX_DYNAMIC) {
+            if (b->dynamic && dynamic_index < WVK_MAX_DYNAMIC)
+               dynamic = bound->dynamic_offsets[dynamic_index];
             /* A copy starts where its range did. */
-            offsets[offset_count++] = swapped && find_buffer_swap(replay, g, b->binding) ? 0 : dynamic;
+            offsets[offset_count++] = swapped && find_buffer_swap(replay, g, b->binding) ? 0
+                                      : rebased && d && d->buffer ? (uint32_t)d->offset + dynamic
+                                                                  : dynamic;
          }
          if (d && d->mem) {
             struct wvk_descriptor at = *d;
@@ -2555,7 +2924,7 @@ bind_groups(struct wvk_device *dev, struct wvk_replay *replay, struct wvk_layout
          }
       }
       if (pass)
-         wgpuRenderPassEncoderSetBindGroup(pass, g, bg, offset_count, offsets);
+         emit_bind_group(replay, g, bg, offset_count, offsets);
       else
          wgpuComputePassEncoderSetBindGroup(compute, g, bg, offset_count, offsets);
       if (reads_copies)
@@ -2606,7 +2975,7 @@ build_render_key(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_render_key
          ++slot;
       if (slot == k->vb_count) {
          if (slot == ARRAY_SIZE(k->vb_bindings)) {
-            mesa_logw_once("wvk: a pipeline reads more vertex buffers than WebGPU has");
+            mesa_logw_once("a pipeline reads more vertex buffers than WebGPU has");
             continue;
          }
          k->vb_bindings[k->vb_count] = a->binding;
@@ -2750,17 +3119,22 @@ static struct wvk_render_pipeline *
 get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool indexed)
 {
    struct wvk_bound_state *st = cmd->replay->state;
-   struct wvk_render_pipeline *key = calloc(1, sizeof(*key));
-   if (!key)
-      return NULL;
-   build_render_key(cmd, indexed, &key->key);
-   if (key->key.unfetchable) {
-      mesa_logw_once("wvk: a draw of a vertex format neither WebGPU nor the vertex shader can read");
-      free(key);
+   struct wvk_render_key now;
+   build_render_key(cmd, indexed, &now);
+   if (now.unfetchable) {
+      mesa_logw_once("a draw of a vertex format neither WebGPU nor the vertex shader can read");
       return NULL;
    }
    struct wvk_shader *const stages[] = { st->vs, st->fs };
-   key->key.bindings = binding_variant(dev, st, WVK_BIND_GRAPHICS, stages, 2);
+   now.bindings = binding_variant(dev, st, WVK_BIND_GRAPHICS, stages, 2);
+   if (st->last_pipeline && st->last_pipeline_pruned == p_atomic_read(&dev->pruned_pipelines) &&
+       !memcmp(&st->last_pipeline->key, &now, sizeof(now)))
+      return st->last_pipeline;
+   st->last_pipeline_pruned = p_atomic_read(&dev->pruned_pipelines);
+   struct wvk_render_pipeline *key = calloc(1, sizeof(*key));
+   if (!key)
+      return NULL;
+   memcpy(&key->key, &now, sizeof(now));
    key->hash = _mesa_hash_data(&key->key, sizeof(key->key));
 
    simple_mtx_lock(&dev->cache_lock);
@@ -2768,7 +3142,8 @@ get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool ind
    if (he) {
       simple_mtx_unlock(&dev->cache_lock);
       free(key);
-      return (struct wvk_render_pipeline *)he->key;
+      st->last_pipeline = (struct wvk_render_pipeline *)he->key;
+      return st->last_pipeline;
    }
    struct wvk_shader *const shaders[] = { st->vs, st->fs };
    key->layout = get_layout(dev, shaders, 2, key->key.bindings);
@@ -2779,8 +3154,10 @@ get_render_pipeline(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, bool ind
       free(key);
       return NULL;
    }
+   wvk_count(WVK_CENSUS_PIPELINES_MADE, 1);
    _mesa_hash_table_insert(dev->render_pipelines, key, key);
    simple_mtx_unlock(&dev->cache_lock);
+   st->last_pipeline = key;
    return key;
 }
 
@@ -2801,6 +3178,7 @@ set_viewport_scissor(struct wvk_cmd_buffer *cmd, WGPURenderPassEncoder pass)
    struct wvk_bound_state *st = cmd->replay->state;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    const VkExtent2D extent = cmd->replay->rendering.extent;
+   struct wvk_emitted *e = cmd->replay->emitted;
    /* The draw's viewport, of those a vertex shader chooses among. */
    const uint32_t index = cmd->replay->draw_viewport;
    if (memcmp(st->push + WVK_DRIVER_VIEWPORT, &index, 4)) {
@@ -2877,7 +3255,9 @@ set_viewport_scissor(struct wvk_cmd_buffer *cmd, WGPURenderPassEncoder pass)
          memcpy(st->push + WVK_DRIVER_DEPTH_OFFSET, depth, sizeof(depth));
          st->push_offset = UINT32_MAX;
       }
-      wgpuRenderPassEncoderSetViewport(pass, x0, y0, x1 - x0, y1 - y0, range_min, range_max);
+      const float set[6] = { x0, y0, x1 - x0, y1 - y0, range_min, range_max };
+      if (emits(&e->viewport_valid, e->viewport, set, sizeof(set)))
+         wgpuRenderPassEncoderSetViewport(pass, set[0], set[1], set[2], set[3], set[4], set[5]);
    }
    if (dyn->vp.scissor_count) {
       const VkRect2D s = dyn->vp.scissors[MIN2(index, dyn->vp.scissor_count - 1)];
@@ -2885,8 +3265,9 @@ set_viewport_scissor(struct wvk_cmd_buffer *cmd, WGPURenderPassEncoder pass)
       const int64_t y0 = CLAMP((int64_t)s.offset.y, 0, (int64_t)extent.height);
       const int64_t x1 = CLAMP((int64_t)s.offset.x + s.extent.width, 0, (int64_t)extent.width);
       const int64_t y1 = CLAMP((int64_t)s.offset.y + s.extent.height, 0, (int64_t)extent.height);
-      wgpuRenderPassEncoderSetScissorRect(pass, (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0),
-                                          (uint32_t)(y1 - y0));
+      const uint32_t set[4] = { (uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) };
+      if (emits(&e->scissor_valid, e->scissor, set, sizeof(set)))
+         wgpuRenderPassEncoderSetScissorRect(pass, set[0], set[1], set[2], set[3]);
    }
 }
 
@@ -2914,7 +3295,7 @@ set_pulled_buffers(struct wvk_device *dev, struct wvk_cmd_buffer *cmd, struct wv
       const uint64_t size = MIN2(whole, pdev->limits.maxStorageBufferBindingSize) & ~3ull;
       const uint64_t offset = MIN2(vb->offset, whole - size) & ~255ull;
       if (vb->offset + vb->size > offset + size)
-         mesa_logw_once("wvk: a vertex buffer the shader pulls reaches past what a binding can");
+         mesa_logw_once("a vertex buffer the shader pulls reaches past what a binding can");
       *d = (struct wvk_driver_buffer){ vb->mem->buffer, vb->mem->serial, (uint32_t)offset, size };
       starts[i] = (uint32_t)(vb->offset - offset);
       wvk_replay_read(replay, vb->mem, vb->offset, vb->size);
@@ -2962,7 +3343,7 @@ blend_constant(struct wvk_bound_state *st, const struct vk_dynamic_graphics_stat
    }
    const uint32_t written = st->fs ? st->fs->io_mask & dyn->cb.color_write_enables : 0;
    if (wvk_shader_blend_mask(dyn, written)) {
-      mesa_logw_once("wvk: colour blend factors with both CONSTANT_COLOR and CONSTANT_ALPHA, not blended");
+      mesa_logw_once("colour blend factors with both CONSTANT_COLOR and CONSTANT_ALPHA, not blended");
       return (WGPUColor){ bc[0], bc[1], bc[2], bc[3] };
    }
    if (alpha)
@@ -3158,6 +3539,15 @@ prepare_depth_bounds(struct wvk_cmd_buffer *cmd)
    wvk_replay_restart_pass(cmd, replay->pass_layer);
 }
 
+/* Counts the pass for `why` if it was begun since `serial`. */
+static void
+count_again(const struct wvk_replay *replay, uint64_t *serial, enum wvk_census_count why)
+{
+   if (*serial != replay->rendering.serial)
+      wvk_count(why, 1);
+   *serial = replay->rendering.serial;
+}
+
 /* Everything a draw needs set on the pass. False skips the draw. */
 static bool
 flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
@@ -3167,20 +3557,22 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    struct wvk_bound_state *st = replay->state;
    WGPURenderPassEncoder pass = replay->pass;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   uint64_t serial = replay->rendering.serial;
 
    /* Reduce between draws so the float attachment never accumulates a
     * long query's overdraw. Its integer query result accumulates in u64. */
    if (replay->precise_view && replay->precise_dirty && !replay->query_held) {
       wvk_replay_restart_pass(cmd, replay->pass_layer);
       pass = replay->pass;
+      count_again(replay, &serial, WVK_CENSUS_AGAIN_QUERY);
    }
 
    if (!pass) {
-      mesa_logw_once("wvk: a draw outside a render pass");
+      mesa_logw_once("a draw outside a render pass");
       return false;
    }
    if (!st->vs) {
-      mesa_logw_once("wvk: a draw without a vertex shader");
+      mesa_logw_once("a draw without a vertex shader");
       return false;
    }
    /* A pass of several layers, but for its views, is one per layer: what
@@ -3192,7 +3584,7 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    if (dyn->rs.rasterizer_discard_enable || dyn->rs.cull_mode == VK_CULL_MODE_FRONT_AND_BACK)
       return false;
    if (dyn->ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN && !replay->list_topology) {
-      mesa_logw_once("wvk: an indirect draw of a triangle fan");
+      mesa_logw_once("an indirect draw of a triangle fan");
       return false;
    }
 
@@ -3209,11 +3601,14 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    if (!p)
       return false;
    sync_image_textures(cmd, p->layout, WVK_BIND_GRAPHICS);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_IMAGE);
    sync_atomic_buffers(cmd, p->layout, WVK_BIND_GRAPHICS);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_BUFFER);
    snapshot_feedback(cmd, p->layout);
    snapshot_logic_op(cmd);
    prepare_depth_bounds(cmd);
    prepare_discard_rects(cmd);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_ATTACHMENT);
 
    /* A render pass is one usage scope: what the draw reads of buffers it
     * writes, copies; and a draw at odds with what the pass used before, a
@@ -3222,6 +3617,7 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    uint32_t n = gather_buffer_uses(dev, replay, p->layout, WVK_BIND_GRAPHICS, uses, ARRAY_SIZE(uses));
    if (swap_conflicting_reads(dev, replay, uses, n))
       wvk_replay_restart_pass(cmd, replay->pass_layer);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_COPY);
    /* The rest of what it reads: vertex, index and pulled buffers. */
    for (uint32_t slot = 0; slot < p->key.vb_count && n < ARRAY_SIZE(uses); ++slot) {
       const struct wvk_bound_buffer *vb = &st->vb[p->key.vb_bindings[slot]];
@@ -3243,11 +3639,12 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
       if (copied)
          continue;
       if (!uses[i].write && uses[i].group == UINT32_MAX && writes_buffer(uses, n, uses[i].buffer))
-         mesa_logw_once("wvk: a draw writes a buffer it reads vertices, indices or its command from");
+         mesa_logw_once("a draw writes a buffer it reads vertices, indices or its command from");
       restart |= pass_conflicts(replay, uses[i].buffer, uses[i].write);
    }
    if (restart)
       wvk_replay_restart_pass(cmd, replay->pass_layer);
+   count_again(replay, &serial, WVK_CENSUS_AGAIN_BUFFER);
    for (uint32_t i = 0; i < n; ++i) {
       if (uses[i].group == UINT32_MAX || !find_buffer_swap(replay, uses[i].group, uses[i].binding))
          note_pass_use(replay, uses[i].buffer, uses[i].write);
@@ -3257,20 +3654,27 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
    if (!pass)
       return false;
 
-   if (st->pass_serial != replay->rendering.serial) {
-      st->pass_serial = replay->rendering.serial;
-      st->pipeline = NULL;
+   struct wvk_emitted *e = replay->emitted;
+   if (!e)
+      return false;
+   if (e->serial != replay->rendering.serial) {
+      forget_emitted(e);
+      e->serial = replay->rendering.serial;
+      wvk_count(WVK_CENSUS_PASSES, 1);
    }
-   if (st->pipeline != p->pipeline) {
-      wgpuRenderPassEncoderSetPipeline(pass, p->pipeline);
-      st->pipeline = p->pipeline;
-   }
+   emit_pipeline(replay, p->pipeline);
    st->pipeline_flipped = !(dyn->vp.viewport_count && dyn->vp.viewports[0].height < 0);
    /* Before the bind groups: they write the driver's data among the push
     * constants. */
    set_viewport_scissor(cmd, pass);
    const WGPUColor blend = blend_constant(st, dyn, replay->rendering.color_count);
    st->graphics_layout = p->layout;
+   /* Not a draw that writes buffers, which the next might read, nor one
+    * whose parameters its shader reads. */
+   replay->plain_draw = !st->vs->uses_draw_parameters && !(replay->precise_view && !replay->query_held) &&
+                        !wvk_replay_stats(replay);
+   for (uint32_t i = 0; i < n; ++i)
+      replay->plain_draw &= !uses[i].write;
    if (st->vs->pulled_count)
       set_pulled_buffers(dev, cmd, replay, st->vs);
    const bool bound = bind_groups(dev, replay, p->layout, WVK_BIND_GRAPHICS, pass, NULL, false);
@@ -3282,23 +3686,26 @@ flush_draw(struct wvk_cmd_buffer *cmd, bool indexed)
       const struct wvk_bound_buffer *vb = &st->vb[p->key.vb_bindings[slot]];
       const uint64_t start = p->key.vb_offsets[slot];
       if (!vb->buffer || start >= vb->size) {
-         wgpuRenderPassEncoderSetVertexBuffer(pass, slot, dev->null_buffer, 0, WGPU_WHOLE_SIZE);
+         emit_vertex_buffer(replay, slot, dev->null_buffer, 0, WGPU_WHOLE_SIZE);
          continue;
       }
-      wgpuRenderPassEncoderSetVertexBuffer(pass, slot, vb->buffer, vb->offset + start, vb->size - start);
+      emit_vertex_buffer(replay, slot, vb->buffer, vb->offset + start, vb->size - start);
       wvk_replay_read(replay, vb->mem, vb->offset, vb->size);
    }
    if (indexed) {
       const struct wvk_bound_buffer *ib = &st->ib;
       if (!ib->buffer)
          return false;
-      wgpuRenderPassEncoderSetIndexBuffer(pass, ib->buffer, index_format(st->index_type),
-                                          ib->offset, ib->size);
+      emit_index_buffer(replay, ib->buffer, index_format(st->index_type), ib->offset, ib->size);
       wvk_replay_read(replay, ib->mem, ib->offset, ib->size);
    }
 
-   wgpuRenderPassEncoderSetBlendConstant(pass, &blend);
-   wgpuRenderPassEncoderSetStencilReference(pass, draw_stencil_face(replay, dyn)->reference);
+   if (emits(&e->blend_valid, &e->blend, &blend, sizeof(blend)))
+      wgpuRenderPassEncoderSetBlendConstant(pass, &blend);
+   const uint32_t stencil = draw_stencil_face(replay, dyn)->reference;
+   if (emits(&e->stencil_valid, &e->stencil, &stencil, sizeof(stencil)))
+      wgpuRenderPassEncoderSetStencilReference(pass, stencil);
+   wvk_count(WVK_CENSUS_DRAWS, 1);
    if (replay->precise_view && !replay->query_held)
       replay->precise_dirty = true;
    return true;
@@ -3376,6 +3783,14 @@ next_viewport(struct wvk_cmd_buffer *cmd, uint32_t v, uint32_t n, uint32_t faces
    cmd->replay->draw_viewport = v < n ? v / faces : 0;
    cmd->replay->draw_face = v < n && faces > 1 ? 1 + v % faces : 0;
    return v < n;
+}
+
+/* Whether a draw is one WebGPU draw, that runs nothing before it. */
+static bool
+draws_once(const struct wvk_cmd_buffer *cmd)
+{
+   const struct wvk_shader *vs = cmd->replay->state->bound_vs;
+   return draw_faces(cmd) * draw_viewports(cmd) == 1 && !(vs && vs->writes_storage);
 }
 
 #define foreach_viewport(cmd)                                                                          \
@@ -3976,6 +4391,21 @@ is_merged_type(VkDescriptorType type)
           type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
 }
 
+/* Whether a buffer of the bound sets is one the merges are of: any of a
+ * draw's, and those of a dispatch that its shader has, of sets that may
+ * have hundreds more. */
+static bool
+may_merge(const struct wvk_bound_state *st, uint32_t bind_point, uint32_t group, uint32_t slot)
+{
+   if (bind_point != WVK_BIND_COMPUTE || !st->bound_cs)
+      return true;
+   for (uint32_t i = 0; i < st->bound_cs->binding_count; ++i) {
+      if (st->bound_cs->bindings[i].group == group && st->bound_cs->bindings[i].binding == slot)
+         return true;
+   }
+   return false;
+}
+
 /* The WGPUBuffers of the storage and texel buffers bound at `bind_point`,
  * in the order the sets have them: each one's merged binding, alike for
  * every stage of the draw. Their memory in `mems`. */
@@ -3988,7 +4418,7 @@ merge_buffers(const struct wvk_bound_state *st, uint32_t bind_point, WGPUBuffer 
       const struct wvk_descriptor_set *set = st->sets[bind_point][g].set;
       for (uint32_t slot = 0; set && slot < set->layout->slot_count; ++slot) {
          const struct wvk_descriptor_slot *ds = &set->layout->slots[slot];
-         if (!is_merged_type(set->layout->bindings[ds->binding].type))
+         if (!is_merged_type(set->layout->bindings[ds->binding].type) || !may_merge(st, bind_point, g, slot))
             continue;
          bool sampler;
          uint32_t dynamic_index;
@@ -4025,7 +4455,7 @@ note_merged(struct wvk_replay *replay, const struct wvk_bound_state *st, uint32_
       const struct wvk_descriptor_set *set = bound->set;
       for (uint32_t slot = 0; set && slot < set->layout->slot_count; ++slot) {
          const VkDescriptorType type = set->layout->bindings[set->layout->slots[slot].binding].type;
-         if (!is_merged_type(type))
+         if (!is_merged_type(type) || !may_merge(st, bind_point, g, slot))
             continue;
          bool sampler;
          uint32_t dynamic_index;
@@ -4084,6 +4514,8 @@ bound_merges(const struct wvk_device *dev, const struct wvk_bound_state *st, uin
             if (type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
                 type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
                continue;
+            if (!may_merge(st, bind_point, g, slot))
+               continue;
             bool sampler;
             uint32_t dynamic_index;
             const struct wvk_descriptor *d = slot_descriptor(set, slot, &sampler, &dynamic_index);
@@ -4113,7 +4545,8 @@ bound_merges(const struct wvk_device *dev, const struct wvk_bound_state *st, uin
    for (uint32_t g = 0; g < WVK_MAX_GROUPS; ++g) {
       const struct wvk_descriptor_set *set = st->sets[bind_point][g].set;
       for (uint32_t slot = 0; set && slot < set->layout->slot_count && slot < 1024; ++slot) {
-         if (!is_merged_type(set->layout->bindings[set->layout->slots[slot].binding].type))
+         if (!is_merged_type(set->layout->bindings[set->layout->slots[slot].binding].type) ||
+             !may_merge(st, bind_point, g, slot))
             continue;
          bool sampler;
          uint32_t dynamic_index;
@@ -4159,12 +4592,26 @@ bound_views(const struct wvk_device *dev, const struct wvk_bound_state *st, uint
 
 static bool lines_placed(const struct wvk_cmd_buffer *cmd);
 
+/* Whether any dynamic state changed since the last draw's shaders were
+ * chosen, but what never chooses one. */
+static bool
+draw_state_dirty(const struct vk_dynamic_graphics_state *dyn)
+{
+   BITSET_DECLARE(dirty, MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX);
+   BITSET_COPY(dirty, dyn->dirty);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_DS_STENCIL_REFERENCE);
+   BITSET_CLEAR(dirty, MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+   return !BITSET_IS_EMPTY(dirty);
+}
+
 static void
 select_draw_shaders(struct wvk_cmd_buffer *cmd)
 {
    struct wvk_replay *replay = cmd->replay;
    struct wvk_bound_state *st = replay->state;
-   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
    struct wvk_device *dev = wvk_cmd_buffer_device(cmd);
    const unsigned samples = replay->rendering.empty && dyn->ms.rasterization_samples
                                ? dyn->ms.rasterization_samples
@@ -4193,10 +4640,20 @@ select_draw_shaders(struct wvk_cmd_buffer *cmd)
                                      : st->bound_gs  ? st->bound_gs
                                      : st->bound_tes ? st->bound_tes
                                                      : st->bound_vs;
+   const uint32_t stats = wvk_replay_stats(replay) | (replay->precise_view && !replay->query_held
+                                                         ? WVK_PRECISE_QUERY_SLOT(replay->precise_slot) : 0);
+   if (st->selected.valid && st->selected.pass_serial == replay->rendering.serial &&
+       st->selected.bound_vs == st->bound_vs && st->selected.bound_fs == st->bound_fs &&
+       st->selected.before == before && st->selected.shape == shape && st->selected.samples == samples &&
+       st->selected.stats == stats && !draw_state_dirty(dyn) &&
+       !memcmp(&st->selected.fs_views, &fs_images, sizeof(fs_images)) &&
+       !memcmp(&st->selected.vs_views, &vs_images, sizeof(vs_images))) {
+      st->vs = st->selected.vs;
+      st->fs = st->selected.fs;
+      return;
+   }
    st->fs = wvk_shader_draw_variant(dev, st->bound_fs, before, dyn, samples, has_depth, color_formats, &fs_images,
-                                    shape, 0, wvk_replay_stats(replay) |
-                                    (replay->precise_view && !replay->query_held
-                                       ? WVK_PRECISE_QUERY_SLOT(replay->precise_slot) : 0));
+                                    shape, 0, stats);
    st->vs = wvk_shader_draw_variant(dev, st->bound_vs, st->fs, dyn, samples, has_depth, color_formats, &vs_images,
                                     shape, 0, 0);
    /* No fragment shader to do the depth bounds test: the driver's. And the
@@ -4205,6 +4662,20 @@ select_draw_shaders(struct wvk_cmd_buffer *cmd)
       st->fs = dev->depth_bounds_fs;
    else if (!st->fs && dyn->dr.enable)
       st->fs = dev->discard_fs;
+
+   st->selected.valid = true;
+   st->selected.pass_serial = replay->rendering.serial;
+   st->selected.bound_vs = st->bound_vs;
+   st->selected.bound_fs = st->bound_fs;
+   st->selected.before = before;
+   st->selected.shape = shape;
+   st->selected.samples = samples;
+   st->selected.stats = stats;
+   st->selected.vs = st->vs;
+   st->selected.fs = st->fs;
+   st->selected.vs_views = vs_images;
+   st->selected.fs_views = fs_images;
+   vk_dynamic_graphics_state_clear_dirty(dyn);
 }
 
 /* Whether a draw's points are quads of the size the vertex shader gives
@@ -4227,13 +4698,13 @@ pulls_every_attribute(const struct wvk_cmd_buffer *cmd, const char *what)
    u_foreach_bit(location, dyn->vi->attributes_valid & st->bound_vs->attribs_read) {
       const struct vk_vertex_attribute_state *a = &dyn->vi->attributes[location];
       if (!wvk_format_vertex_pullable(a->format)) {
-         mesa_logw_once("wvk: %s of an attribute the shader cannot read itself, drawn a pixel wide", what);
+         mesa_logw_once("%s of an attribute the shader cannot read itself, drawn a pixel wide", what);
          return false;
       }
       bindings |= BITFIELD_BIT(a->binding);
    }
    if (util_bitcount(bindings) > WVK_MAX_PULLED_BINDINGS) {
-      mesa_logw_once("wvk: %s of more than %u vertex buffers, drawn a pixel wide", what, WVK_MAX_PULLED_BINDINGS);
+      mesa_logw_once("%s of more than %u vertex buffers, drawn a pixel wide", what, WVK_MAX_PULLED_BINDINGS);
       return false;
    }
    return true;
@@ -4307,7 +4778,7 @@ draw_lines(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t co
    if (!segments || !instances)
       return;
    if ((uint64_t)segments * 6 > UINT32_MAX || bytes > pdev->limits.maxStorageBufferBindingSize) {
-      mesa_logw_once("wvk: a draw of more wide lines than their positions fit a binding");
+      mesa_logw_once("a draw of more wide lines than their positions fit a binding");
       return;
    }
    WGPUBuffer capture = wvk_replay_temp_buffer(dev, replay, MAX2(bytes, 16), WGPUBufferUsage_Storage, NULL);
@@ -4315,7 +4786,7 @@ draw_lines(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t co
       return;
    st->capture = (struct wvk_driver_buffer){ capture, ++dev->temp_serial | (1ull << 62), 0, MAX2(bytes, 16) };
    if (!run_vertices(cmd, 2, indexed, first, count, instances, base_vertex, first_instance, draw_id)) {
-      mesa_logw_once("wvk: wide lines whose vertex shader could not be made a compute shader");
+      mesa_logw_once("wide lines whose vertex shader could not be made a compute shader");
       return;
    }
    const float width = dyn->rs.line.width;
@@ -4410,11 +4881,11 @@ run_vertex_writes(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint
       return;
    const uint64_t total = (uint64_t)count * instances;
    if (total > UINT32_MAX) {
-      mesa_logw_once("wvk: a vertex shader's storage writes for more vertices than can be numbered");
+      mesa_logw_once("a vertex shader's storage writes for more vertices than can be numbered");
       return;
    }
    if (!run_vertices(cmd, 1, indexed, first, count, instances, base_vertex, first_instance, draw_id))
-      mesa_logw_once("wvk: a vertex shader's storage writes, which could not be made a compute shader");
+      mesa_logw_once("a vertex shader's storage writes, which could not be made a compute shader");
 }
 
 /* The draw's vertex shader run as compute (run_vertices in wvk_shader.c),
@@ -4516,7 +4987,7 @@ draw_points(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t c
    if (!count || !instances)
       return;
    if ((uint64_t)first * 6 + (uint64_t)count * 6 > UINT32_MAX) {
-      mesa_logw_once("wvk: a draw of more points than six vertices each can number");
+      mesa_logw_once("a draw of more points than six vertices each can number");
       return;
    }
    if (!bind_index_storage(cmd, indexed))
@@ -4547,7 +5018,7 @@ draw_point_list(struct wvk_cmd_buffer *cmd, const struct wvk_driver_buffer *list
    struct wvk_replay *replay = cmd->replay;
    struct wvk_bound_state *st = replay->state;
    if ((uint64_t)count * 6 > UINT32_MAX) {
-      mesa_logw_once("wvk: a draw of more points than six vertices each can number");
+      mesa_logw_once("a draw of more points than six vertices each can number");
       return;
    }
    st->index = *list;
@@ -4961,11 +5432,11 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
    const uint32_t prims = geometry_primitives(topology, gs->gs_input, count);
    if (!prims) {
       if (!geometry_primitives(topology, gs->gs_input, 1024))
-         mesa_logw_once("wvk: a draw of a topology its geometry shader does not take");
+         mesa_logw_once("a draw of a topology its geometry shader does not take");
       return;
    }
    if (indexed && dyn->ia.primitive_restart_enable)
-      mesa_logw_once("wvk: an indexed draw with a geometry shader, whose primitives do not restart");
+      mesa_logw_once("an indexed draw with a geometry shader, whose primitives do not restart");
    const uint64_t total = (uint64_t)prims * instances * gs->gs_invocations;
    const uint32_t per = wvk_geometry_indices(gs->gs_output, gs->gs_max_vertices);
    const uint64_t limit = pdev->limits.maxStorageBufferBindingSize;
@@ -4976,7 +5447,7 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
    struct wvk_shader *vs =
       wvk_shader_draw_variant(dev, st->bound_vs, NULL, dyn, 1, false, NULL, &images, WVK_DRAW_PRIMITIVES, 3, 0);
    if (!vs || vs->vk.stage != MESA_SHADER_COMPUTE) {
-      mesa_logw_once("wvk: a vertex shader before a geometry shader, which could not be made a compute shader");
+      mesa_logw_once("a vertex shader before a geometry shader, which could not be made a compute shader");
       return;
    }
    const uint64_t records = (uint64_t)count * instances * wvk_record_stride(vs->record_vars);
@@ -4986,7 +5457,7 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
                                                        gs == st->bound_gs ? wvk_replay_stats(replay) : 0);
    struct wvk_shader *passthrough = wvk_shader_geometry_variant(dev, gs, 2, 0, st->fs, dyn, false, quads, 0);
    if (!cs || !passthrough) {
-      mesa_logw_once("wvk: a geometry shader that could not be made compute");
+      mesa_logw_once("a geometry shader that could not be made compute");
       return;
    }
    /* A pass drawn a layer at a time draws in its others only what chooses
@@ -4998,7 +5469,7 @@ draw_geometry(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint32_t
    const uint64_t vertices = (1 + total * streams * gs->gs_max_vertices) * wvk_record_stride(gs->record_vars);
    const uint64_t indices = total * per;
    if (records > limit || vertices > limit || indices * streams * 4 > limit || total > UINT32_MAX) {
-      mesa_logw_once("wvk: a draw with a geometry shader of more than its buffers can bind");
+      mesa_logw_once("a draw with a geometry shader of more than its buffers can bind");
       return;
    }
    /* The submit's, draw after draw (scratch). */
@@ -5238,7 +5709,7 @@ draw_mesh(struct wvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz, WGP
    struct wvk_shader *task_cs =
       task ? wvk_shader_mesh_variant(dev, task, 1, false, NULL, dyn, stats, &task_views) : NULL;
    if (!mesh_cs || !mesh_vs || (task && !task_cs) || !mesh_pipelines(dev)) {
-      mesa_logw_once("wvk: mesh or task shaders that could not be made compute");
+      mesa_logw_once("mesh or task shaders that could not be made compute");
       return;
    }
 
@@ -5260,12 +5731,12 @@ draw_mesh(struct wvk_cmd_buffer *cmd, uint32_t gx, uint32_t gy, uint32_t gz, WGP
    if (task) {
       task_capacity = MIN3(indirect ? 65536 : direct, limit / payload, limit / 16);
       if (!indirect && direct > task_capacity)
-         mesa_logw_once("wvk: a mesh draw of more task workgroups than its buffers hold, drawn as many as they do");
+         mesa_logw_once("a mesh draw of more task workgroups than its buffers hold, drawn as many as they do");
    } else if (!indirect) {
       mesh_capacity = MIN2(mesh_capacity, direct);
       rounds = DIV_ROUND_UP(direct, mesh_capacity);
       if (rounds > WVK_MESH_MAX_ROUNDS) {
-         mesa_logw_once("wvk: a mesh draw of more workgroups than its rounds hold, drawn as many as they do");
+         mesa_logw_once("a mesh draw of more workgroups than its rounds hold, drawn as many as they do");
          rounds = WVK_MESH_MAX_ROUNDS;
       }
    }
@@ -5542,7 +6013,7 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    struct wvk_shader *vs =
       wvk_shader_draw_variant(dev, st->bound_vs, NULL, dyn, 1, false, NULL, &images, WVK_DRAW_PRIMITIVES, 3, 0);
    if (!vs || vs->vk.stage != MESA_SHADER_COMPUTE) {
-      mesa_logw_once("wvk: a vertex shader before tessellation, which could not be made a compute shader");
+      mesa_logw_once("a vertex shader before tessellation, which could not be made a compute shader");
       return;
    }
    struct wvk_shader *control = wvk_shader_tess_variant(dev, tcs, 1, vs->record_vars, 0, 0, NULL, false);
@@ -5552,7 +6023,7 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    const bool quads = replay->draw_points;
    struct wvk_shader *passthrough = wvk_shader_tess_variant(dev, tes, 2, 0, 0, 0, st->fs, quads && !draw_gs(cmd));
    if (!control || !evaluation || !passthrough || !tessellator_pipelines(dev)) {
-      mesa_logw_once("wvk: tessellation shaders that could not be made compute");
+      mesa_logw_once("tessellation shaders that could not be made compute");
       return;
    }
    if (replay->pass_layered && !replay->pass_multiview && replay->pass_layer && !passthrough->writes_layer)
@@ -5574,7 +6045,7 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    const uint64_t indices_capacity = MIN3(patches * WVK_TESS_MAX_INDICES, budget / 4, 1u << 24);
    const uint64_t counts_bytes = (patches * 4 + 28) * 4;
    if (records > limit || control_bytes > limit || patch_bytes > limit) {
-      mesa_logw_once("wvk: a tessellated draw of more than its buffers can bind");
+      mesa_logw_once("a tessellated draw of more than its buffers can bind");
       return;
    }
    /* The submit's, draw after draw: each a worst case, which new ones for
@@ -5602,14 +6073,14 @@ draw_tessellated(struct wvk_cmd_buffer *cmd, bool indexed, uint32_t first, uint3
    WGPUBuffer gs_out = NULL, gs_list = NULL;
    if (gs) {
       if (mesa_vertices_per_prim(gs->gs_input) != prim_vertices) {
-         mesa_logw_once("wvk: a geometry shader of other primitives than tessellation makes");
+         mesa_logw_once("a geometry shader of other primitives than tessellation makes");
          return;
       }
       gs_cs = wvk_shader_geometry_variant(dev, gs, 1, evaluation->record_vars, NULL, dyn, true, false,
                                           gs == st->bound_gs ? wvk_replay_stats(replay) : 0);
       gs_draw = wvk_shader_geometry_variant(dev, gs, 2, 0, st->fs, dyn, false, quads, 0);
       if (!gs_cs || !gs_draw) {
-         mesa_logw_once("wvk: a geometry shader after tessellation that could not be made compute");
+         mesa_logw_once("a geometry shader after tessellation that could not be made compute");
          return;
       }
       gs_per = wvk_geometry_indices(gs->gs_output, gs->gs_max_vertices);
@@ -5841,7 +6312,7 @@ count_indirect_draws(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_
    if (!wvk_replay_stats(cmd->replay))
       return;
    if (!b.mem || !b.mem->host) {
-      mesa_logw_once("wvk: an indirect draw in memory the host has no copy of, which pipeline statistics miss");
+      mesa_logw_once("an indirect draw in memory the host has no copy of, which pipeline statistics miss");
       return;
    }
    for (uint32_t i = 0; i < draws; ++i) {
@@ -5889,6 +6360,8 @@ draw_arrays(struct wvk_cmd_buffer *cmd, uint32_t vertexCount, uint32_t instanceC
    }
    WGPUBuffer predicated =
       predicated_draw(cmd, (const uint32_t[4]){ vertexCount, instanceCount, firstVertex, firstInstance }, 4);
+   const bool once = !predicated && draws_once(cmd);
+   bool repeatable = false;
    foreach_viewport(cmd) {
       set_draw_parameters(cmd->replay->state, NULL, 0, false, (int32_t)firstVertex, firstInstance, draw_id);
       if (!flush_draw(cmd, false))
@@ -5897,7 +6370,9 @@ draw_arrays(struct wvk_cmd_buffer *cmd, uint32_t vertexCount, uint32_t instanceC
          wgpuRenderPassEncoderDrawIndirect(cmd->replay->pass, predicated, 0);
       else
          wgpuRenderPassEncoderDraw(cmd->replay->pass, vertexCount, instanceCount, firstVertex, firstInstance);
+      repeatable = once && cmd->replay->plain_draw;
    }
+   cmd->replay->repeatable = repeatable;
 }
 
 static void draw_elements_widened(struct wvk_cmd_buffer *cmd, uint32_t indexCount, uint32_t instanceCount,
@@ -6030,6 +6505,8 @@ draw_elements_listed(struct wvk_cmd_buffer *cmd, uint32_t indexCount, uint32_t i
    }
    WGPUBuffer predicated = predicated_draw(
       cmd, (const uint32_t[5]){ indexCount, instanceCount, firstIndex, (uint32_t)vertexOffset, firstInstance }, 5);
+   const bool once = !predicated && draws_once(cmd);
+   bool repeatable = false;
    foreach_viewport(cmd) {
       set_draw_parameters(cmd->replay->state, NULL, 0, true, vertexOffset, firstInstance, draw_id);
       if (!flush_draw(cmd, true))
@@ -6039,7 +6516,9 @@ draw_elements_listed(struct wvk_cmd_buffer *cmd, uint32_t indexCount, uint32_t i
       else
          wgpuRenderPassEncoderDrawIndexed(cmd->replay->pass, indexCount, instanceCount, firstIndex,
                                           vertexOffset, firstInstance);
+      repeatable = once && cmd->replay->plain_draw;
    }
+   cmd->replay->repeatable = repeatable;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -6232,8 +6711,17 @@ wvk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount, const VkM
    if (cond == WVK_CONDITION_SKIP)
       return;
    cmd->replay->cond_gpu = cond == WVK_CONDITION_GPU;
+   cmd->replay->repeatable = false;
    for (uint32_t i = 0; i < drawCount; ++i) {
       const VkMultiDrawInfoEXT *d = (const VkMultiDrawInfoEXT *)((const uint8_t *)pVertexInfo + (size_t)i * stride);
+      if (cmd->replay->repeatable) {
+         if (d->vertexCount) {
+            wgpuRenderPassEncoderDraw(cmd->replay->pass, d->vertexCount, instanceCount, d->firstVertex,
+                                      firstInstance);
+            wvk_count(WVK_CENSUS_REPEATED_DRAWS, 1);
+         }
+         continue;
+      }
       draw_arrays(cmd, d->vertexCount, instanceCount, d->firstVertex, firstInstance, i);
    }
    cmd->replay->cond_gpu = false;
@@ -6249,9 +6737,18 @@ wvk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
    if (cond == WVK_CONDITION_SKIP)
       return;
    cmd->replay->cond_gpu = cond == WVK_CONDITION_GPU;
+   cmd->replay->repeatable = false;
    for (uint32_t i = 0; i < drawCount; ++i) {
       const VkMultiDrawIndexedInfoEXT *d =
          (const VkMultiDrawIndexedInfoEXT *)((const uint8_t *)pIndexInfo + (size_t)i * stride);
+      if (cmd->replay->repeatable) {
+         if (d->indexCount) {
+            wgpuRenderPassEncoderDrawIndexed(cmd->replay->pass, d->indexCount, instanceCount, d->firstIndex,
+                                             pVertexOffset ? *pVertexOffset : d->vertexOffset, firstInstance);
+            wvk_count(WVK_CENSUS_REPEATED_DRAWS, 1);
+         }
+         continue;
+      }
       draw_elements(cmd, d->indexCount, instanceCount, d->firstIndex, pVertexOffset ? *pVertexOffset : d->vertexOffset,
                     firstInstance, i);
    }
@@ -6271,7 +6768,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
     * counts: as the host has the draws. */
    if (st->bound_tes || draw_gs(cmd)) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw with tessellation or a geometry shader, in memory the host has no "
+         mesa_logw_once("an indirect draw with tessellation or a geometry shader, in memory the host has no "
                         "copy of");
          return;
       }
@@ -6294,7 +6791,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
    /* Lists that restart, each draw as the host has it (draw_list_restarts). */
    if (indexed && restarts_list(cmd)) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw of a list that restarts, in memory the host has no copy of");
+         mesa_logw_once("an indirect draw of a list that restarts, in memory the host has no copy of");
          return;
       }
       const bool points = replay->draw_points, lines = replay->draw_lines;
@@ -6311,7 +6808,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
    /* The vertex shader's storage writes, of each draw as the host has it. */
    if (st->bound_vs && st->bound_vs->writes_storage) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw's vertex shader storage writes, in memory the host has no copy of");
+         mesa_logw_once("an indirect draw's vertex shader storage writes, in memory the host has no copy of");
       } else {
          for (uint32_t i = 0; i < drawCount; ++i) {
             const uint8_t *at = (const uint8_t *)b.mem->host + b.offset + (uint64_t)i * stride;
@@ -6355,7 +6852,7 @@ draw_indirect_bound(struct wvk_cmd_buffer *cmd, bool indexed, struct wvk_bound_b
    const bool polygon = polygon_list(cmd, &mode, &list, b.mem && b.mem->host);
    if (polygon || cmd->vk.dynamic_graphics_state.ia.primitive_topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
       if (!b.mem || !b.mem->host) {
-         mesa_logw_once("wvk: an indirect draw of a triangle fan, or not filled, in memory the host has no copy of");
+         mesa_logw_once("an indirect draw of a triangle fan, or not filled, in memory the host has no copy of");
          return;
       }
       for (uint32_t i = 0; i < drawCount; ++i) {
@@ -6773,11 +7270,11 @@ flush_dispatch(struct wvk_cmd_buffer *cmd, struct wvk_bound_buffer *indirect)
    bound_views(wvk_cmd_buffer_device(cmd), st, WVK_BIND_COMPUTE, st->bound_cs, &images);
    st->cs = wvk_shader_dispatch_variant(dev, st->bound_cs, &images);
    if (!st->cs) {
-      mesa_logw_once("wvk: a dispatch without a compute shader");
+      mesa_logw_once("a dispatch without a compute shader");
       return NULL;
    }
    if (replay->pass) {
-      mesa_logw_once("wvk: a dispatch inside a render pass");
+      mesa_logw_once("a dispatch inside a render pass");
       return NULL;
    }
    struct wvk_compute_pipeline *p = get_compute_pipeline(dev, st, st->cs, WVK_BIND_COMPUTE);
@@ -6886,7 +7383,7 @@ wvk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer, VkDevice
          memcpy(groups, (const uint8_t *)src->mem->host + src->offset + offset, sizeof(groups));
          count_dispatch(cmd, groups[0], groups[1], groups[2]);
       } else {
-         mesa_logw_once("wvk: an indirect dispatch in memory the host has no copy of, which pipeline statistics "
+         mesa_logw_once("an indirect dispatch in memory the host has no copy of, which pipeline statistics "
                         "miss");
       }
    }
@@ -7016,7 +7513,7 @@ wvk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t instance
       if (c.mem && c.mem->host)
          memcpy(&bytes, (const uint8_t *)c.mem->host + c.offset, 4);
       else
-         mesa_logw_once("wvk: a draw by a counter's byte count in memory the host has no copy of");
+         mesa_logw_once("a draw by a counter's byte count in memory the host has no copy of");
       const uint32_t vertices = bytes > counterOffset ? (bytes - counterOffset) / MAX2(vertexStride, 1) : 0;
       cmd->replay->cond_gpu = cond == WVK_CONDITION_GPU;
       draw_arrays(cmd, vertices, instanceCount, 0, firstInstance, 0);

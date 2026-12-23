@@ -61,6 +61,8 @@ struct wvk_device {
    struct hash_table *pipeline_layouts;     /* struct wvk_layout */
    struct hash_table *render_pipelines;     /* struct wvk_render_pipeline */
    struct hash_table *compute_pipelines;    /* struct wvk_compute_pipeline */
+   /* Counts the times some were let go of. */
+   uint64_t pruned_pipelines;
    uint64_t next_shader_id;
    /* How many live shaders have each id (a variant cache's hit has the
     * cached one's), under cache_lock: the render and compute pipelines of
@@ -91,6 +93,11 @@ struct wvk_device {
       WGPUBindGroup group;
    } driver_groups[8];
    uint32_t driver_group_next;
+   /* Bind groups of sets, by layout and what is bound, whichever set it is
+    * of: struct wvk_cached_group (wvk_cmd_draw.c). And the submits
+    * replayed, which say how old one is. */
+   struct hash_table *bind_groups;
+   uint64_t replays;
    /* The shaders of copies WebGPU does not do: query results, bytes
     * between buffer layouts, and depth out of a texture. */
    WGPUComputePipeline copy_query_pipeline;

@@ -139,9 +139,9 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(wvk_descriptor_set_layout, vk.base, VkDescriptorS
 /* What WebGPU's objects cannot hold of a set's descriptors, and shaders
  * need -- a view's swizzle, a sampler's border colour, a texel buffer's
  * format: a record of WVK_META_WORDS words per WebGPU binding of the set.
- * The records of every bound set follow the driver's data in the push
- * binding, from WVK_META_OFFSET, set after set as the pipeline layout
- * has them: no binding of their own, of which WebGPU has few. See
+ * Those the draw's shaders read follow the driver's data in the push
+ * binding, from WVK_META_OFFSET, one shader's after another's (struct
+ * wvk_records): no binding of their own, of which WebGPU has few. See
  * wvk_nir_descriptors.c. */
 #define WVK_META_WORDS 8
 
@@ -291,7 +291,9 @@ enum wvk_texel_type {
 #define WVK_DRIVER_DISCARD (WVK_DRIVER_DATA_OFFSET + 240)
 #define WVK_DRIVER_FSR (WVK_DRIVER_DISCARD + 8)
 #define WVK_MAX_DISCARD_RECTANGLES 8
-#define WVK_PUSH_DATA_SIZE (WVK_PUSH_SIZE + 240 + 16 + 16 * WVK_MAX_DISCARD_RECTANGLES)
+/* Where the vertex shader's records start, in words of the push binding. */
+#define WVK_DRIVER_RECORDS (WVK_PUSH_SIZE + 240 + 16 + 16 * WVK_MAX_DISCARD_RECTANGLES)
+#define WVK_PUSH_DATA_SIZE (WVK_DRIVER_RECORDS + 16)
 #define WVK_META_OFFSET WVK_PUSH_DATA_SIZE
 /* How much of the push buffer the push binding shows: its data, and as
  * many records as that leaves room for. */

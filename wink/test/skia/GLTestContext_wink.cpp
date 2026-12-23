@@ -77,7 +77,8 @@ public:
         gl->fExtensions.add("EGL_KHR_gl_texture_2D_image");
         const char* renderer = reinterpret_cast<const char*>(
                 gl->fFunctions.fGetString(GR_GL_RENDERER));
-        if (!renderer || !strstr(renderer, "gex")) SK_ABORT("Unexpected GLES renderer");
+        constexpr char kRenderer[] = "wink OpenGL ES ";
+        if (!renderer || std::strncmp(renderer, kRenderer, sizeof(kRenderer) - 1)) SK_ABORT("Unexpected GLES renderer");
         std::fprintf(stderr, "WINK_SKIA_BACKEND\tgles\t%s\n", renderer);
         this->init(std::move(gl));
     }

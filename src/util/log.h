@@ -25,6 +25,7 @@
 #define MESA_LOG_H
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 
 #include "util/macros.h"
@@ -46,7 +47,8 @@ enum mesa_log_level {
    MESA_NUM_LOG_LEVELS,
 };
 
-#if MESA_DEBUG
+/* A browser's console has levels of its own, to hide debug messages by. */
+#if MESA_DEBUG || defined(__EMSCRIPTEN__)
 #define MESA_DEFAULT_LOG_LEVEL MESA_LOG_DEBUG
 #else
 #define MESA_DEFAULT_LOG_LEVEL MESA_LOG_INFO
@@ -56,6 +58,12 @@ enum mesa_log_level {
 
 FILE *
 mesa_log_get_file(void);
+
+/* Whether a message of this level is printed, to ask before making one that
+ * takes work.
+ */
+bool
+mesa_log_enabled(enum mesa_log_level level);
 
 void PRINTFLIKE(3, 4)
 mesa_log(enum mesa_log_level, const char *tag, const char *format, ...);

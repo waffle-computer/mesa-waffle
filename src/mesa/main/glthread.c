@@ -48,6 +48,7 @@
 #include "util/u_cpu_detect.h"
 #include "util/u_debug.h"
 #include "util/thread_sched.h"
+#include "util/log.h"
 #include "util/os_time.h"
 #include "main/syncobj.h"
 
@@ -627,8 +628,8 @@ glthread_remote_note_wait(struct glthread_state *glthread, int64_t since)
 }
 
 void
-_mesa_glthread_remote_census(char *out, size_t len, uint64_t *waits,
-                             uint64_t *copies)
+_mesa_glthread_remote_census(char *out, size_t len, unsigned frames,
+                             uint64_t *waits, uint64_t *copies)
 {
    uint64_t total = 0;
    size_t used = 0;
@@ -651,10 +652,10 @@ _mesa_glthread_remote_census(char *out, size_t len, uint64_t *waits,
          if (pass == 0) {
             total += glthread_remote_reasons[best].count;
          } else if (used + 48 < len) {
-            int w = snprintf(out + used, len - used, "%s%" PRIu64 " %s %.1f ms",
-                             used ? ", " : "", glthread_remote_reasons[best].count,
-                             glthread_remote_reasons[best].why,
-                             glthread_remote_reasons[best].ns / 1e6);
+            int w = snprintf(out + used, len - used, "%s%s %.2f, %.2f ms",
+                             used ? "; " : "", glthread_remote_reasons[best].why,
+                             (double)glthread_remote_reasons[best].count / frames,
+                             glthread_remote_reasons[best].ns / 1e6 / frames);
             if (w > 0)
                used += (size_t)w;
          }
@@ -973,8 +974,8 @@ _mesa_glthread_remote_ClientWaitSync(struct gl_context *ctx, GLsync sync,
  * and the first one after the GPU ran out of memory asks the driver thread.
  * What this does not foresee is an
  * allocation failing there (GL_OUT_OF_MEMORY): gex_wgpu_resource_create
- * refuses no buffer of 1 GiB or less, but its calloc and WebGPU's buffer can
- * fail. */
+ * refuses no buffer the device takes, 256 MiB at least, but its calloc and
+ * WebGPU's buffer can fail. */
 uint64_t _mesa_glthread_remote_answers[9];
 
 static bool
@@ -1020,7 +1021,7 @@ glthread_geterror_run(struct gl_context *ctx, void *data)
    if (error == GL_NO_ERROR)
       return;
    if (_mesa_glthread_remote_answers[8]++ < 8)
-      fprintf(stderr, "wink: GL error 0x%x was raised before a GetError "
+      mesa_log(MESA_LOG_WARN, "wink", "GL error 0x%x was raised before a GetError "
               "answered GL_NO_ERROR without waiting (WINK_GETERROR_NOWAIT)\n",
               error);
 }
@@ -1212,7 +1213,7 @@ glthread_adopt_refused(const char *why, GLuint name)
    _mesa_glthread_remote_answers[6]++;
    if (!said) {
       said = true;
-      fprintf(stderr, "wink: buffer %u's CPU copy, handed out on the GL "
+      mesa_log(MESA_LOG_DEBUG, "wink", "buffer %u's CPU copy, handed out on the GL "
               "thread, was %s (WINK_ASYNC_MAP)\n", name, why);
    }
 }

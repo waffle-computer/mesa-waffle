@@ -199,7 +199,10 @@ WINK_EXPORT int wink_swap_buffers(wink_surface *surface);
  * where the main thread paces with a default of 1 and UNPACED means 0.
  * On Waffle, with 1 or more a swap first waits until the window has shown the
  * frame before it, for at most a second, as a hidden window shows none. With
- * 0 or UNPACED it does not wait for the window, and the newest frame wins. */
+ * 0 or UNPACED it does not wait for the window, and the newest frame wins.
+ *
+ * In a browser, a swap that waits at all also waits until the GPU has finished
+ * the frame before it, for at most a second, so that frames do not pile up. */
 #define WINK_SWAP_UNPACED (-1)
 WINK_EXPORT int wink_swap_interval(wink_surface *surface, int interval);
 

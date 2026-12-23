@@ -27,6 +27,7 @@
 #include "vk_shader_module.h"
 
 #include "git_sha1.h"
+#include "wink_device_name.h"
 #include "util/u_atomic.h"
 #include "util/u_debug.h"
 
@@ -857,8 +858,10 @@ get_device_properties(const struct wvk_physical_device *pdev,
       .maxDescriptorSetStorageImages = 6 * l->maxStorageTexturesPerShaderStage,
       .maxDescriptorSetInputAttachments = MIN2(l->maxSampledTexturesPerShaderStage, 8),
 
-      /* Descriptor indexing: WebGPU's limits are the limits after binding
-       * too, which is less than Vulkan asks of them. */
+      /* Descriptor indexing: a set may have as many as there are bindings
+       * for (WVK_MAX_SET_SLOTS), as only those a shader names are bound: by
+       * constants, or by an index that is one of a few (wvk_shader.c). A
+       * shader of more than WebGPU binds a stage fails its pipeline. */
       .maxUpdateAfterBindDescriptorsInAllPools = 1u << 20,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
       .shaderSampledImageArrayNonUniformIndexingNative = false,
@@ -867,22 +870,20 @@ get_device_properties(const struct wvk_physical_device *pdev,
       .shaderInputAttachmentArrayNonUniformIndexingNative = false,
       .robustBufferAccessUpdateAfterBind = true,
       .quadDivergentImplicitLod = false,
-      .maxPerStageDescriptorUpdateAfterBindSamplers = l->maxSamplersPerShaderStage,
-      .maxPerStageDescriptorUpdateAfterBindUniformBuffers = ubos,
-      .maxPerStageDescriptorUpdateAfterBindStorageBuffers = ssbos,
-      .maxPerStageDescriptorUpdateAfterBindSampledImages = l->maxSampledTexturesPerShaderStage,
-      .maxPerStageDescriptorUpdateAfterBindStorageImages = l->maxStorageTexturesPerShaderStage,
+      .maxPerStageDescriptorUpdateAfterBindSamplers = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindUniformBuffers = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindStorageBuffers = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindSampledImages = WVK_MAX_SET_SLOTS,
+      .maxPerStageDescriptorUpdateAfterBindStorageImages = WVK_MAX_SET_SLOTS,
       .maxPerStageDescriptorUpdateAfterBindInputAttachments = MIN2(l->maxSampledTexturesPerShaderStage, 8),
-      .maxPerStageUpdateAfterBindResources = l->maxSamplersPerShaderStage + ubos + ssbos +
-                                             l->maxSampledTexturesPerShaderStage +
-                                             l->maxStorageTexturesPerShaderStage + l->maxColorAttachments,
-      .maxDescriptorSetUpdateAfterBindSamplers = 6 * l->maxSamplersPerShaderStage,
-      .maxDescriptorSetUpdateAfterBindUniformBuffers = 6 * ubos,
+      .maxPerStageUpdateAfterBindResources = l->maxBindGroups * WVK_MAX_SET_SLOTS,
+      .maxDescriptorSetUpdateAfterBindSamplers = WVK_MAX_SET_SLOTS,
+      .maxDescriptorSetUpdateAfterBindUniformBuffers = WVK_MAX_SET_SLOTS,
       .maxDescriptorSetUpdateAfterBindUniformBuffersDynamic = l->maxDynamicUniformBuffersPerPipelineLayout,
-      .maxDescriptorSetUpdateAfterBindStorageBuffers = 6 * ssbos,
+      .maxDescriptorSetUpdateAfterBindStorageBuffers = WVK_MAX_SET_SLOTS,
       .maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = l->maxDynamicStorageBuffersPerPipelineLayout,
-      .maxDescriptorSetUpdateAfterBindSampledImages = 6 * l->maxSampledTexturesPerShaderStage,
-      .maxDescriptorSetUpdateAfterBindStorageImages = 6 * l->maxStorageTexturesPerShaderStage,
+      .maxDescriptorSetUpdateAfterBindSampledImages = WVK_MAX_SET_SLOTS,
+      .maxDescriptorSetUpdateAfterBindStorageImages = WVK_MAX_SET_SLOTS,
       .maxDescriptorSetUpdateAfterBindInputAttachments = MIN2(l->maxSampledTexturesPerShaderStage, 8),
       .maxVertexInputAttributes = l->maxVertexAttributes,
       /* Binding numbers up to Vulkan's minimum, onto WebGPU's slots: a
@@ -1106,7 +1107,6 @@ get_device_properties(const struct wvk_physical_device *pdev,
       .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
       .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE,
       .shaderSignedZeroInfNanPreserveFloat32 = false,
-      .maxUpdateAfterBindDescriptorsInAllPools = 0,
       .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
       .independentResolveNone = true,
@@ -1199,33 +1199,11 @@ get_device_properties(const struct wvk_physical_device *pdev,
          l->maxDynamicUniformBuffersPerPipelineLayout + l->maxDynamicStorageBuffersPerPipelineLayout,
    };
 
-   /* "wink on Apple M2 (Metal)": what the device is, and what it is on. */
-   const char *backend;
-   switch (pdev->info.backendType) {
-   case WGPUBackendType_Metal: backend = "Metal"; break;
-   case WGPUBackendType_Vulkan: backend = "Vulkan"; break;
-   case WGPUBackendType_D3D12: backend = "D3D12"; break;
-   case WGPUBackendType_D3D11: backend = "D3D11"; break;
-   case WGPUBackendType_OpenGL: backend = "OpenGL"; break;
-   case WGPUBackendType_OpenGLES: backend = "OpenGL ES"; break;
-   case WGPUBackendType_WebGPU: backend = "browser"; break;
-   default: backend = "WebGPU"; break;
-   }
-   /* A browser keeps the device's name to itself, and says at most the
-    * vendor and the architecture. */
-   const WGPUAdapterInfo *info = &pdev->info;
-   char what[128];
-   if (wvk_sv_len(info->device) || wvk_sv_len(info->description)) {
-      const WGPUStringView name = wvk_sv_len(info->device) ? info->device : info->description;
-      snprintf(what, sizeof(what), "%.*s", wvk_sv_len(name), name.data);
-   } else if (wvk_sv_len(info->vendor)) {
-      snprintf(what, sizeof(what), "%.*s%s%.*s", wvk_sv_len(info->vendor), info->vendor.data,
-               wvk_sv_len(info->architecture) ? " " : "", wvk_sv_len(info->architecture),
-               info->architecture.data ? info->architecture.data : "");
-   } else {
-      snprintf(what, sizeof(what), "WebGPU");
-   }
-   snprintf(p->deviceName, sizeof(p->deviceName), "wink on %s (%s)", what, backend);
+   /* "wink Vulkan 1.3 on WebGPU (Apple M2, Metal)". */
+   char api[32];
+   snprintf(api, sizeof(api), "Vulkan %u.%u", VK_API_VERSION_MAJOR(p->apiVersion),
+            VK_API_VERSION_MINOR(p->apiVersion));
+   wink_driver_name(p->deviceName, sizeof(p->deviceName), api, &pdev->info);
 
    memcpy(p->pipelineCacheUUID, instance->driver_uuid, VK_UUID_SIZE);
    memcpy(p->driverUUID, instance->driver_uuid, VK_UUID_SIZE);
@@ -1268,8 +1246,7 @@ get_device_properties(const struct wvk_physical_device *pdev,
    memcpy(p->optimalTilingLayoutUUID, instance->driver_uuid, VK_UUID_SIZE);
    p->identicalMemoryTypeRequirements = true;
    snprintf(p->driverName, VK_MAX_DRIVER_NAME_SIZE, "wink");
-   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1
-            ", Vulkan on WebGPU (%s)", backend);
+   snprintf(p->driverInfo, VK_MAX_DRIVER_INFO_SIZE, "Mesa " PACKAGE_VERSION MESA_GIT_SHA1);
 }
 
 static void
@@ -1331,9 +1308,12 @@ wvk_enumerate_physical_devices(struct vk_instance *_instance)
    pdev->adapter = adapter;
    pdev->info = (WGPUAdapterInfo)WGPU_ADAPTER_INFO_INIT;
    wgpuAdapterGetInfo(adapter, &pdev->info);
+   char details[512];
+   wink_adapter_details(details, sizeof(details), &pdev->info);
+   log_dbg("WebGPU adapter: %s", details);
    pdev->limits = (WGPULimits)WGPU_LIMITS_INIT;
    if (wgpuAdapterGetLimits(adapter, &pdev->limits) != WGPUStatus_Success) {
-      mesa_logw("wvk: the adapter reports no limits");
+      mesa_logw("the adapter reports no limits");
       pdev->limits = (WGPULimits)WGPU_LIMITS_INIT;
    }
    /* Vulkan has no limit of colour attachments' bytes per sample, so as
