@@ -10835,6 +10835,10 @@ static const struct border_case {
     GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
     5, {{{8, -1, -1, 4}, BORDER_ALL(11)}, {{1, 1, -8, 6}, BORDER_ALL(182)}, {{8, -1, -1, 14}, BORDER_ALL(107)},
         {{1, 1, -8, -10}, BORDER_ALL(86)}, {{8, -1, -1, 90}, BORDER_ALL(107)}}},
+   /* Each point lies beside an edge, so two of its texels are on the next face. */
+   {"no border, integer cube gather over an edge", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureGather(tex,vec3(p.xyz))"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    3, {{{8, -1, 7}, {76, 9, 5, 72}}, {{8, 7, -1}, {2, 3, 40, 44}}, {{-7, -1, -8}, {92, 25, 21, 88}}}},
 };
 
 static void
@@ -10923,6 +10927,8 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
    points.name = c->name;
    const GLuint prog = fetch_program(stage, &points);
    float got[FETCH_POINTS][4];
+   /* Wink knows no other cube maps. */
+   p_glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
    p_glBindFramebuffer(GL_FRAMEBUFFER, target);
    p_glUseProgram(prog);
    if (stage->mode)
@@ -10937,6 +10943,7 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
       CHECK(same, "border %s, %s, point %d: %g,%g,%g,%g instead of %g,%g,%g,%g", c->name, stage->name, i,
             got[i][0], got[i][1], got[i][2], got[i][3], want[0], want[1], want[2], want[3]);
    }
+   p_glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
    p_glUseProgram(0);
    p_glDeleteProgram(prog);
    p_glDeleteTextures(1, &texture);

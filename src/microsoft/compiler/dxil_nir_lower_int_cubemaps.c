@@ -276,8 +276,9 @@ handle_cube_edge(nir_builder *b, nir_def *x, nir_def *y, nir_def *face, nir_def 
 
    nir_def *zero = nir_imm_int(b, 0);
    
-   /* Doesn't matter since the texture is square */
-   tex_size = nir_channel(b, tex_size, 0);
+   /* The last texel of a row, which is that of a column too: a face is square.
+    * What lies past it is off the face, and it is where the tables point. */
+   tex_size = nir_iadd_imm(b, nir_channel(b, tex_size, 0), -1);
 
    nir_def *x_on = nir_iand(b, nir_ige(b, x, zero), nir_ige(b, tex_size, x));
    nir_def *y_on = nir_iand(b, nir_ige(b, y, zero), nir_ige(b, tex_size, y));
@@ -316,9 +317,14 @@ handle_cube_edge(nir_builder *b, nir_def *x, nir_def *y, nir_def *face, nir_def 
 
          x_result = nir_bcsel(b, predicate, remap_array[remap_table[j].remap_x], x_result);
          y_result = nir_bcsel(b, predicate, remap_array[remap_table[j].remap_y], y_result);
-         face_result = nir_bcsel(b, predicate, remap_array[remap_table[j].remap_face], face_result);
+         face_result = nir_bcsel(b, predicate, nir_imm_int(b, remap_table[j].remap_face), face_result);
       }
    }
+
+   /* Three faces meet in a corner, so there is no fourth texel. OpenGL leaves
+    * its value open; take the nearest one on this face. */
+   x_result = nir_iclamp(b, x_result, zero, tex_size);
+   y_result = nir_iclamp(b, y_result, zero, tex_size);
 
    return nir_vec3(b, x_result, y_result, nir_iadd(b, face_result, array_slice_cube_base));
 }
@@ -364,10 +370,11 @@ handle_cube_gather(nir_builder *b, nir_tex_instr *tex, nir_def *coord)
    nir_def *x_orig = nir_channel(b, texel_coords, 0);
    nir_def *y_orig = nir_channel(b, texel_coords, 1);
 
-   nir_def *x_pos = nir_f2i32(b, nir_fadd(b, x_orig, const_05));
-   nir_def *x_neg = nir_f2i32(b, nir_fsub(b, x_orig, const_05));
-   nir_def *y_pos = nir_f2i32(b, nir_fadd(b, y_orig, const_05));
-   nir_def *y_neg = nir_f2i32(b, nir_fsub(b, y_orig, const_05));
+   /* Rounded down: before the first texel comes -1, not another 0. */
+   nir_def *x_pos = nir_f2i32(b, nir_ffloor(b, nir_fadd(b, x_orig, const_05)));
+   nir_def *x_neg = nir_f2i32(b, nir_ffloor(b, nir_fsub(b, x_orig, const_05)));
+   nir_def *y_pos = nir_f2i32(b, nir_ffloor(b, nir_fadd(b, y_orig, const_05)));
+   nir_def *y_neg = nir_f2i32(b, nir_ffloor(b, nir_fsub(b, y_orig, const_05)));
    nir_def *coords[4][2] = {
       { x_neg, y_pos },
       { x_pos, y_pos },
