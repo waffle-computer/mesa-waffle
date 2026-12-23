@@ -2974,7 +2974,7 @@ fallback_copy_texsubimage(struct gl_context *ctx,
           * try to avoid that someday.
           */
          pipe_get_tile_rgba(src_trans, map, 0, 0, width, height,
-                            util_format_linear(rb->texture->format),
+                            rb->format_linear,
                             tempSrc);
 
          /* Store into texture memory.

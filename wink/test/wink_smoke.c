@@ -13597,7 +13597,8 @@ struct view_conversion {
    GLenum parent, parent_layout, parent_type; /* the last two read its bits */
    int words;                                 /* 32-bit words in a texel */
    GLenum view, layout, type;
-   GLenum source; /* holds the pixels as they are, for a copy */
+   GLenum source;      /* holds the pixels as they are, for a copy */
+   GLenum source_view; /* the copy reads them through a view of this format */
    size_t size;
    const void *pixels;     /* 2x2 texels */
    GLuint expected[16];    /* the same in the view's format */
@@ -13609,11 +13610,11 @@ view_conversion(const struct view_conversion *c, enum view_write how)
    enum { SIZE = 8, LEVELS = 2, LAYERS = 3, LEVEL = 1, LAYER = 2, AT = 1, RECT = 2, WORDS = SIZE * SIZE * LAYERS * 4 };
    static const char *const writes[VIEW_WRITES] = {"an upload", "an upload from a buffer", "a copy"};
    const GLuint before = 0x12345678;
-   GLuint old[WORDS], textures[3], buffer, fbo;
+   GLuint old[WORDS], textures[4], buffer, fbo;
    for (int i = 0; i < WORDS; ++i)
       old[i] = before;
    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-   p_glGenTextures(3, textures);
+   p_glGenTextures(4, textures);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
    p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, LEVELS, c->parent, SIZE, SIZE, LAYERS);
    for (int level = 0; level < LEVELS; ++level)
@@ -13637,8 +13638,13 @@ view_conversion(const struct view_conversion *c, enum view_write how)
       p_glBindTexture(GL_TEXTURE_2D, textures[2]);
       p_glTexStorage2D(GL_TEXTURE_2D, 1, c->source, RECT, RECT);
       p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, RECT, RECT, c->layout, c->type, c->pixels);
+      GLuint source = textures[2];
+      if (c->source_view) {
+         source = textures[3];
+         p_glTextureView(source, GL_TEXTURE_2D, textures[2], c->source_view, 0, 1, 0, 1);
+      }
       p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[2], 0);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
       CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", c->name);
       p_glBindTexture(GL_TEXTURE_2D, textures[1]);
       p_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, AT, AT, 0, 0, RECT, RECT);
@@ -13663,7 +13669,7 @@ view_conversion(const struct view_conversion *c, enum view_write how)
    p_glBindTexture(GL_TEXTURE_2D, 0);
    p_glDeleteFramebuffers(1, &fbo);
    p_glDeleteBuffers(1, &buffer);
-   p_glDeleteTextures(3, textures);
+   p_glDeleteTextures(4, textures);
    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s into %s: context failed", writes[how], c->name);
 }
@@ -13678,23 +13684,30 @@ view_conversions(void)
    static const GLubyte bytes[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 0}, {0, 0, 255, 255}, {255, 255, 0, 0}};
    enum { ONE = 0x3f800000, MINUS_TWO = 0xc0000000, HALF = 0x3f000000, FOUR = 0x40800000 };
    static const struct view_conversion cases[] = {
-      {"rgba8 over r32ui", GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, 1, GL_RGBA8, GL_RGBA, GL_FLOAT, GL_RGBA32F,
+      {"rgba8 over r32ui", GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, 1, GL_RGBA8, GL_RGBA, GL_FLOAT, GL_RGBA32F, 0,
        sizeof(colors), colors, {0x663300ff, 0xff00ff00, 0x00ffcc99, 0x33000000}},
-      {"r32f over rgba8", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, GL_R32F, GL_RED, GL_HALF_FLOAT, GL_R16F,
+      {"r32f over rgba8", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, GL_R32F, GL_RED, GL_HALF_FLOAT, GL_R16F, 0,
        sizeof(halves), halves, {ONE, MINUS_TWO, HALF, FOUR}},
-      {"r32ui over rg16f", GL_RG16F, GL_RG, GL_HALF_FLOAT, 1, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_SHORT, GL_R16UI,
+      {"r32ui over rg16f", GL_RG16F, GL_RG, GL_HALF_FLOAT, 1, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_SHORT, GL_R16UI, 0,
        sizeof(shorts), shorts, {0xbeef, 0x3c00, 0x1234, 0x7001}},
-      {"rg32f over rgba16f", GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 2, GL_RG32F, GL_RG, GL_HALF_FLOAT, GL_RG16F,
+      {"rg32f over rgba16f", GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 2, GL_RG32F, GL_RG, GL_HALF_FLOAT, GL_RG16F, 0,
        sizeof(pairs), pairs, {ONE, MINUS_TWO, HALF, FOUR, FOUR, ONE, MINUS_TWO, HALF}},
       {"rgba32f over rgba32ui", GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT, 4, GL_RGBA32F, GL_RGBA,
-       GL_UNSIGNED_BYTE, GL_RGBA8, sizeof(bytes), bytes,
+       GL_UNSIGNED_BYTE, GL_RGBA8, 0, sizeof(bytes), bytes,
        {ONE, 0, 0, ONE, 0, ONE, 0, 0, 0, 0, ONE, ONE, ONE, ONE, 0, 0}},
    };
+   /* RGB9_E5 can't be drawn to, so the copy into it converts on the CPU. As RGBA8 the pixels are black, red, green and
+    * blue, with 0x3f for alpha. */
+   static const GLuint words[4] = {0x3f000000, 0x3f0000ff, 0x3f00ff00, 0x3fff0000};
+   static const struct view_conversion two_views = {
+      "rgb9_e5 over rg16f from rgba8 over r32f", GL_RG16F, GL_RG, GL_HALF_FLOAT, 1, GL_RGB9_E5, GL_RED, GL_FLOAT,
+      GL_R32F, GL_RGBA8, sizeof(words), words, {0, 0x80000100, 0x80020000, 0x84000000}};
    if (!offers_gl(43))
       return;
    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
       for (int how = 0; how < VIEW_WRITES; ++how)
          view_conversion(&cases[i], how);
+   view_conversion(&two_views, VIEW_COPY);
 }
 
 /* A renderbuffer that gets its storage from an sRGB texture, as its first or in place of another format's. It is only read
