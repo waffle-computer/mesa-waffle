@@ -9898,7 +9898,8 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
    /* Gallium sampler bias does not affect textureGather. */
    if (tex->op == nir_texop_tg4)
       return true;
-   /* WGSL has no comparison with a bias, so a shadow lookup ignores it. */
+   /* That of a cube map; the others are lowered by now. WGSL has no comparison
+    * with a bias, and no way to fetch the texels of a cube map. */
    if (tex->is_shadow)
       return false;
 
@@ -9919,10 +9920,10 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
       nir_tex_instr_add_src(
          tex, source, nir_fadd_imm(b, original, bias));
    } else if (tex->op == nir_texop_txd) {
-      /* Gallium's explicit-gradient control path does not apply sampler
-       * LOD bias. */
-      if (mip_centre != 0.0f)
-         gex_wgpu_scale_gradients(b, tex, nir_imm_float(b, exp2f(mip_centre)));
+      /* WebGPU takes no bias with gradients, but scaling them shifts the
+       * level by as much. */
+      const float shift = gex_wgpu_limit_bias(state_bias) + mip_centre;
+      gex_wgpu_scale_gradients(b, tex, nir_imm_float(b, exp2f(shift)));
    } else {
       gex_tex_lower_fail(table, "sampler LOD bias on an unexpected texture op");
       return false;
@@ -10466,6 +10467,16 @@ gex_wgpu_reaches_border(const nir_tex_instr *tex,
    return false;
 }
 
+/* A comparison whose level only the sampler shifts. WGSL takes no bias with
+ * one either; see gex_wgpu_compares_at_level. A gather has no bias in GL. */
+static bool
+gex_wgpu_compares_with_bias(const nir_tex_instr *tex,
+                            const struct gex_wgpu_slot_lowering *lower)
+{
+   return tex->is_shadow && tex->op != nir_texop_tg4 &&
+          lower->lod_bias != 0.0f;
+}
+
 static bool
 gex_wgpu_is_border_lookup(const nir_instr *instr, const void *data)
 {
@@ -10478,7 +10489,8 @@ gex_wgpu_is_border_lookup(const nir_instr *instr, const void *data)
       return false;
    const struct gex_wgpu_slot_lowering *lower = gex_wgpu_lookup_slot(tex, data);
    return lower && (gex_wgpu_reaches_border(tex, lower) ||
-                    gex_wgpu_compares_at_level(tex));
+                    gex_wgpu_compares_at_level(tex) ||
+                    gex_wgpu_compares_with_bias(tex, lower));
 }
 
 static nir_def *
@@ -13877,6 +13889,10 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
                      enum mesa_shader_stage stage, bool flip_y,
                      bool clip_halfz, char **error_out)
 {
+   /* What still declares a multisample array has none bound: a bound one is
+    * the reason for a variant, which has lowered it. */
+   static struct pipe_sampler_view *const unbound[GEX_WGPU_MAX_SAMPLERS];
+   NIR_PASS(_, nir, gex_wgpu_flatten_ms_array, unbound);
    NIR_PASS(_, nir, nir_shader_tex_pass, gex_wgpu_apply_fetch_bounds,
             nir_metadata_control_flow, NULL);
    if (stage == MESA_SHADER_VERTEX)
@@ -29570,7 +29586,7 @@ gex_wgpu_collect_stage_textures(nir_shader *nir,
       const bool is_array = glsl_sampler_type_is_array(type);
       const bool multisampled = dim == GLSL_SAMPLER_DIM_MS;
       const WGPUTextureViewDimension view_dimension =
-         multisampled && !is_array   ? WGPUTextureViewDimension_2D
+         multisampled                ? WGPUTextureViewDimension_2D
          : dim == GLSL_SAMPLER_DIM_1D
             ? (is_array ? WGPUTextureViewDimension_2DArray
                         : WGPUTextureViewDimension_2D)
@@ -30073,7 +30089,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
          const bool is_array = glsl_sampler_type_is_array(type);
          const bool multisampled = dim == GLSL_SAMPLER_DIM_MS;
          const WGPUTextureViewDimension view_dimension =
-            multisampled && !is_array ? WGPUTextureViewDimension_2D
+            multisampled ? WGPUTextureViewDimension_2D
             : dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_2D ||
               dim == GLSL_SAMPLER_DIM_RECT
                ? (is_array ? WGPUTextureViewDimension_2DArray
@@ -34196,6 +34212,53 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
    return true;
 }
 
+/* u_blitter creates the source view itself and does not check the result.
+ * This driver *can* refuse one -- a shape or a format WebGPU has no view
+ * for -- and a NULL src then reaches util_blitter_blit_generic, which
+ * dereferences it and kills the process inside Mesa, several frames below
+ * anything this driver wrote. A glGetTexImage of level 1 of a 3D texture
+ * was enough to do it.
+ *
+ * So the very view it is about to build is built here first, purely to
+ * find out. The template is u_blitter's own -- taken from its own helper
+ * rather than reconstructed, so the two cannot drift -- and the cost is
+ * one view creation on a path that is already a textured draw. A blit
+ * declined by name is a wrong picture; a dead process is every case after
+ * it as well. */
+static bool
+gex_wgpu_blit_source_has_view(struct gex_wgpu_context *ctx,
+                              const struct pipe_blit_info *info)
+{
+   struct pipe_sampler_view probe;
+   util_blitter_default_src_texture(ctx->blitter, &probe,
+                                    info->src.resource, info->src.level);
+   probe.format = info->src.format;
+   if (info->swizzle_enable) {
+      probe.swizzle_r = info->swizzle[0];
+      probe.swizzle_g = info->swizzle[1];
+      probe.swizzle_b = info->swizzle[2];
+      probe.swizzle_a = info->swizzle[3];
+   }
+   struct pipe_sampler_view *reachable =
+      ctx->base.create_sampler_view(&ctx->base, info->src.resource, &probe);
+   if (reachable) {
+      pipe_sampler_view_reference(&reachable, NULL);
+      return true;
+   }
+   GEX_SAY_ONCE_PER((uint32_t)info->src.resource->format * 131u +
+                    (uint32_t)info->src.format * 17u +
+                    (uint32_t)info->src.resource->target * 7u +
+                    info->src.level) {
+      log_wrn("blit declined (no sampler view for the source: "
+              "%s as %s, target %d, level %u of %u)\n",
+              util_format_short_name(info->src.resource->format),
+              util_format_short_name(info->src.format),
+              (int)info->src.resource->target, info->src.level,
+              info->src.resource->last_level);
+   }
+   return false;
+}
+
 /* A blit the copy path cannot serve -- a format conversion, a scale, a flip, a
  * partial write mask -- becomes a textured draw.
  *
@@ -34211,6 +34274,9 @@ gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
       gex_fail(ctx);
       return;
    }
+   /* Before anything is saved: only a blit lets go of the saved views. */
+   if (!gex_wgpu_blit_source_has_view(ctx, info))
+      return;
    util_blitter_save_blend(ctx->blitter, ctx->blend);
    util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
    util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
@@ -34236,48 +34302,6 @@ gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
       ctx->blitter, GEX_WGPU_MAX_SAMPLERS, ctx->sampler_views);
    util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
                                 ctx->so_targets, MESA_PRIM_TRIANGLES);
-   /* u_blitter creates the source view itself and does not check the result.
-    * This driver *can* refuse one -- a shape or a format WebGPU has no view
-    * for -- and a NULL src then reaches util_blitter_blit_generic, which
-    * dereferences it and kills the process inside Mesa, several frames below
-    * anything this driver wrote. A glGetTexImage of level 1 of a 3D texture
-    * was enough to do it.
-    *
-    * So the very view it is about to build is built here first, purely to
-    * find out. The template is u_blitter's own -- taken from its own helper
-    * rather than reconstructed, so the two cannot drift -- and the cost is
-    * one view creation on a path that is already a textured draw. A blit
-    * declined by name is a wrong picture; a dead process is every case after
-    * it as well. */
-   {
-      struct pipe_sampler_view probe;
-      util_blitter_default_src_texture(ctx->blitter, &probe,
-                                       info->src.resource, info->src.level);
-      probe.format = info->src.format;
-      if (info->swizzle_enable) {
-         probe.swizzle_r = info->swizzle[0];
-         probe.swizzle_g = info->swizzle[1];
-         probe.swizzle_b = info->swizzle[2];
-         probe.swizzle_a = info->swizzle[3];
-      }
-      struct pipe_sampler_view *reachable =
-         ctx->base.create_sampler_view(&ctx->base, info->src.resource, &probe);
-      if (!reachable) {
-         GEX_SAY_ONCE_PER((uint32_t)info->src.resource->format * 131u +
-                          (uint32_t)info->src.format * 17u +
-                          (uint32_t)info->src.resource->target * 7u +
-                          info->src.level) {
-            log_wrn("blit declined (no sampler view for the source: "
-                    "%s as %s, target %d, level %u of %u)\n",
-                    util_format_short_name(info->src.resource->format),
-                    util_format_short_name(info->src.format),
-                    (int)info->src.resource->target, info->src.level,
-                    info->src.resource->last_level);
-         }
-         return;
-      }
-      pipe_sampler_view_reference(&reachable, NULL);
-   }
    util_blitter_blit(ctx->blitter, info, NULL);
 }
 
