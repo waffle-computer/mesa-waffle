@@ -184,6 +184,14 @@ st_convert_sampler(const struct st_context *st,
           (texBaseFormat == GL_DEPTH_STENCIL && !texobj->StencilSampling))
          sampler->compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
    }
+
+   /* A shadow lookup in an incomplete texture gives 0. The sampler may compare
+    * with any function, or not at all, so that is not left to the depth of the
+    * texture that stands in for it. */
+   if (texobj == st->ctx->Shared->FallbackTex[texobj->TargetIndex][true]) {
+      sampler->compare_mode = PIPE_TEX_COMPARE_R_TO_TEXTURE;
+      sampler->compare_func = PIPE_FUNC_NEVER;
+   }
 }
 
 /**

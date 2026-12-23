@@ -648,7 +648,7 @@ update_texgen(struct gl_context *ctx)
 
 static struct gl_texture_object *
 update_single_program_texture(struct gl_context *ctx, struct gl_program *prog,
-                              int unit)
+                              int unit, bool is_shadow)
 {
    gl_texture_index target_index;
    struct gl_texture_unit *texUnit;
@@ -698,7 +698,7 @@ update_single_program_texture(struct gl_context *ctx, struct gl_program *prog,
     */
    if (MESA_DEBUG_FLAGS & DEBUG_FALLBACK_TEXTURE)
       _mesa_debug(NULL, "Using fallback texture for target %u\n", target_index);
-   texObj = _mesa_get_fallback_texture(ctx, target_index, !!(prog->ShadowSamplers & BITFIELD_BIT(unit)));
+   texObj = _mesa_get_fallback_texture(ctx, target_index, is_shadow);
    assert(texObj);
 
    return texObj;
@@ -707,12 +707,12 @@ update_single_program_texture(struct gl_context *ctx, struct gl_program *prog,
 static inline void
 update_single_program_texture_state(struct gl_context *ctx,
                                     struct gl_program *prog,
-                                    int unit,
+                                    int unit, bool is_shadow,
                                     BITSET_WORD *enabled_texture_units)
 {
    struct gl_texture_object *texObj;
 
-   texObj = update_single_program_texture(ctx, prog, unit);
+   texObj = update_single_program_texture(ctx, prog, unit, is_shadow);
 
    _mesa_reference_texobj(&ctx->Texture.Unit[unit]._Current, texObj);
    BITSET_SET(enabled_texture_units, unit);
@@ -740,6 +740,7 @@ update_program_texture_state(struct gl_context *ctx, struct gl_program **prog,
 
          update_single_program_texture_state(ctx, prog[i],
                                              prog[i]->SamplerUnits[s],
+                                             prog[i]->ShadowSamplers & BITFIELD_BIT(s),
                                              enabled_texture_units);
       }
 
@@ -754,7 +755,7 @@ update_program_texture_state(struct gl_context *ctx, struct gl_program **prog,
                continue;
 
             update_single_program_texture_state(ctx, prog[i], sampler->unit,
-                                                enabled_texture_units);
+                                                false, enabled_texture_units);
          }
       }
    }
