@@ -2945,6 +2945,9 @@ struct gex_wgpu_context {
     * refused the draw outright: "Vertex range (first: 0, count: 9) requires a
     * larger buffer (72) than the bound buffer size (40)". */
    uint32_t deindex_gather_mask;
+   /* The indexed draw that the copy was made from, while the copy is drawn. */
+   const struct pipe_draw_info *deindexed_info;
+   const struct pipe_draw_start_count_bias *deindexed_draw;
    /* cso_context has the application's queries paused for an internal draw;
     * see gex_wgpu_set_active_query_state. */
    bool queries_paused;
@@ -42215,17 +42218,41 @@ gex_wgpu_read_indices(struct pipe_context *pipe,
    return out;
 }
 
+/* The application's vertices that a draw's indices name. The indices of a draw
+ * of the copy made for gl_PrimitiveID name the copy's vertices. */
+static uint32_t *
+gex_wgpu_read_original_indices(struct gex_wgpu_context *ctx,
+                               const struct pipe_draw_info *info,
+                               const struct pipe_draw_start_count_bias *draw,
+                               unsigned count)
+{
+   uint32_t *indices = gex_wgpu_read_indices(&ctx->base, info, draw, count);
+   if (!indices || !ctx->deindexed_draw)
+      return indices;
+   const unsigned copied = ctx->deindexed_draw->count;
+   uint32_t *originals = gex_wgpu_read_indices(
+      &ctx->base, ctx->deindexed_info, ctx->deindexed_draw, copied);
+   for (unsigned i = 0; originals && i < count; ++i)
+      indices[i] = indices[i] < copied ? originals[indices[i]] : 0;
+   if (!originals) {
+      FREE(indices);
+      return NULL;
+   }
+   FREE(originals);
+   return indices;
+}
+
 static bool
 gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
                                  const struct pipe_draw_info *info,
                                  const struct pipe_draw_start_count_bias *draw,
                                  unsigned count)
 {
-   struct pipe_context *pipe = &ctx->base;
    WGPUShaderModule module = gex_wgpu_gather_module(ctx);
    if (!module)
       return false;
-   uint32_t *indices = gex_wgpu_read_indices(pipe, info, draw, count);
+   uint32_t *indices =
+      gex_wgpu_read_original_indices(ctx, info, draw, count);
    if (!indices)
       return false;
    if (GEX_GETENV_ONCE("GEX_WGPU_POINT_LOG")) {
@@ -42368,7 +42395,9 @@ gex_wgpu_bind_capture_records(struct gex_wgpu_context *ctx,
       return;
    /* Read-only, matching the NonWritable the passthrough declares. */
    gex_wgpu_bind_storage_access(group, GEX_WGPU_CAPTURE_RECORDS_BINDING,
-                                ctx->passthrough_records, true);
+                                ctx->deindex_records_gathered
+                                   ? ctx->point_gathered_records
+                                   : ctx->passthrough_records, true);
 }
 
 /* Whether each instance can be a draw of its own that starts at it. The draw
@@ -42492,6 +42521,19 @@ gex_wgpu_wide_lines(const struct gex_wgpu_context *ctx,
    return rasterizer->line_width > 1.0f || rasterizer->line_smooth ||
           (rasterizer->line_stipple &&
            rasterizer->line_stipple_pattern != 0xffffu);
+}
+
+/* Whether a list that starts later is to be numbered in a copy. Wide points
+ * are numbered by their place in the draw, so the ones that gl_CullDistance
+ * leaves over are to be found before there is a copy. */
+static bool
+gex_wgpu_can_number_later_start(const struct gex_wgpu_context *ctx,
+                                const struct pipe_draw_info *info)
+{
+   const bool drops_wide_points = info->mode == MESA_PRIM_POINTS &&
+                                  ctx->vs && ctx->vs->cull_distances &&
+                                  gex_wgpu_wide_points(ctx);
+   return !drops_wide_points && gex_wgpu_can_renumber_vertices(ctx);
 }
 
 /* De-index a draw so that its vertex order is its primitive order, which is
@@ -42707,9 +42749,13 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
    ctx->point_gather_mask = 0;
    ctx->deindex_records_gathered = ctx->point_records_gathered;
    ctx->point_records_gathered = false;
+   ctx->deindexed_info = &listed;
+   ctx->deindexed_draw = &listed_draw;
    ctx->primitive_id_rewritten = true;
    gex_wgpu_draw_vbo(pipe, &flat, drawid_offset, NULL, &flat_draw, 1);
    ctx->primitive_id_rewritten = false;
+   ctx->deindexed_info = NULL;
+   ctx->deindexed_draw = NULL;
    ctx->deindex_gather_mask = 0;
    ctx->deindex_records_gathered = false;
    FREE(out);
@@ -51037,9 +51083,13 @@ gex_wgpu_capture_positions(struct gex_wgpu_context *ctx, unsigned first,
          continue;
       if (i >= ctx->vertex_buffer_count || !ctx->vertex_buffers[i])
          GEX_CAPTURE_DECLINE("a vertex buffer is unbound");
-      params[GEX_WGPU_PARAM_VB_OFFSET + i] = ctx->vertex_buffer_offsets[i];
+      /* A draw of the copy made for gl_PrimitiveID counts the copy's vertices. */
+      const bool copied = ctx->deindex_gather_mask & (1u << i);
+      params[GEX_WGPU_PARAM_VB_OFFSET + i] =
+         copied ? 0 : ctx->vertex_buffer_offsets[i];
       gex_wgpu_bind_storage_access(&group0, GEX_WGPU_VB_FIRST_BINDING + i,
-                                   ctx->vertex_buffers[i], true);
+                                   copied ? ctx->point_gathered[i]
+                                          : ctx->vertex_buffers[i], true);
    }
    struct pipe_resource *param_buffer =
       gex_wgpu_capture_params_buffer(ctx, params);
@@ -54103,7 +54153,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        !ctx->gs_rasterizing &&
        !ctx->passthrough_has_primitive_id &&
        (info->index_size ||
-        (draws[0].start && gex_wgpu_can_renumber_vertices(ctx)) ||
+        (draws[0].start && gex_wgpu_can_number_later_start(ctx, info)) ||
         !gex_wgpu_primitive_id_verts(info->mode)) &&
        gex_wgpu_deindex_for_primitive_id(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
