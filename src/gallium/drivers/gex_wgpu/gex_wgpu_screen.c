@@ -25596,13 +25596,16 @@ gex_wgpu_requested_level(const struct pipe_sampler_state *state)
    };
 }
 
-/* What serves a refused state: the state of gex_wgpu_default_sampler. It is a
- * sampler like any other and not an empty slot. An empty slot lost the draws
- * of the geometry and tessellation stages, and those of integer cube maps. */
+/* What serves a refused state: the state of gex_wgpu_default_sampler, with the
+ * comparison of the refused one. It is a sampler like any other and not an
+ * empty slot. An empty slot lost the draws of the geometry and tessellation
+ * stages, and those of integer cube maps. */
 static void *
 gex_wgpu_create_stand_in_sampler(struct pipe_context *pipe,
                                  const struct pipe_sampler_state *requested)
 {
+   const bool compares =
+      requested->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE;
    const struct pipe_sampler_state state = {
       .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
       .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
@@ -25615,7 +25618,8 @@ gex_wgpu_create_stand_in_sampler(struct pipe_context *pipe,
       .unnormalized_coords = requested->unnormalized_coords,
       .seamless_cube_map = requested->seamless_cube_map,
       .compare_mode = PIPE_TEX_COMPARE_NONE,
-      .compare_func = PIPE_FUNC_LEQUAL,
+      /* A shadow lookup binds the twin that compares. */
+      .compare_func = compares ? requested->compare_func : PIPE_FUNC_LEQUAL,
       .max_lod = PIPE_MAX_TEXTURE_LEVELS,
    };
    struct gex_wgpu_sampler *sampler = gex_wgpu_create_sampler_state(pipe, &state);
