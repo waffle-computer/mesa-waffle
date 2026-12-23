@@ -2571,6 +2571,174 @@ view_target_after_draw(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+#ifdef __wasi__
+extern uint64_t wink_test_refused_conversions;
+
+/* The driver converts a view between a 16-bit normalized format and another in
+ * a pass of its own, one or two for each level, and WebGPU can refuse each. */
+struct converted_view {
+   const char *name;
+   GLenum stored, format, type, view;
+   const char *channels; /* the two with the words' high bytes */
+   int scale, passes;
+};
+
+enum { CONVERTED_LEVELS = 2, CONVERTED_OLD = 0, CONVERTED_NEW };
+
+/* The high bytes of the two words, by state and level. */
+static const uint8_t converted_high[][CONVERTED_LEVELS][2] = {
+   [CONVERTED_OLD] = {{0x10, 0x20}, {0x30, 0x40}},
+   [CONVERTED_NEW] = {{0x60, 0x18}, {0x08, 0x50}},
+};
+
+static void
+converted_view_upload(const struct converted_view *v, const GLuint textures[2], int state)
+{
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   for (int level = 0; level < CONVERTED_LEVELS; ++level) {
+      const uint8_t *high = converted_high[state][level];
+      uint8_t bytes[16];
+      for (int i = 0; i < 16; ++i)
+         bytes[i] = i % 2 ? high[i / 2 % 2] : 0;
+      p_glTexSubImage2D(GL_TEXTURE_2D, level, 0, 0, 2 >> level, 2 >> level, v->format, v->type, bytes);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+}
+
+/* Draws both levels of the bound view while WebGPU refuses the passes in the
+ * mask, and compares with the texels of `state`. */
+static void
+converted_view_shows(const struct converted_view *v, uint64_t refused, int state, const char *when)
+{
+   wink_test_refused_conversions = refused;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   CHECK(!wink_test_refused_conversions, "%s %s: no conversion was asked for", v->name, when);
+   wink_test_refused_conversions = 0;
+   uint8_t px[4] = {0};
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   int want[4], wrong = 0;
+   for (int i = 0; i < 4; ++i) {
+      want[i] = converted_high[state][i / 2][i % 2] * v->scale;
+      wrong += abs(px[i] - want[i]) > 2;
+   }
+   CHECK(!wrong, "%s %s (passes %llx): %02x,%02x and %02x,%02x, wanted %02x,%02x and %02x,%02x", v->name, when,
+         (unsigned long long)refused, px[0], px[1], px[2], px[3], want[0], want[1], want[2], want[3]);
+}
+
+/* Without one of its passes the view keeps all its last texels. The next draw
+ * has to show the new ones, although nothing was written in between. */
+static void
+converted_view_refused(const struct converted_view *v, int pass)
+{
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, CONVERTED_LEVELS, v->stored, 2, 2);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], v->view, 0, CONVERTED_LEVELS, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   converted_view_upload(v, textures, CONVERTED_OLD);
+   converted_view_shows(v, 0, CONVERTED_OLD, "at first");
+   converted_view_upload(v, textures, CONVERTED_NEW);
+   converted_view_shows(v, 1ull << pass, CONVERTED_OLD, "without a pass");
+   converted_view_shows(v, 0, CONVERTED_NEW, "after that");
+   p_glDeleteTextures(2, textures);
+}
+
+static void
+norm16_views_refused(void)
+{
+   static const struct converted_view views[] = {
+      {"rgba8 as rg16", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16, "rg", 1, 1},
+      {"rg16 as rgba8", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RGBA8, "ga", 1, 1},
+      {"rg16 as rg16_snorm", GL_RG16, GL_RG, GL_UNSIGNED_SHORT, GL_RG16_SNORM, "rg", 2, 2},
+   };
+   GLuint vao, target, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, 1, 1);
+   for (size_t i = 0; i < sizeof(views) / sizeof(views[0]); ++i) {
+      const struct converted_view *v = &views[i];
+      char fs[256];
+      snprintf(fs, sizeof(fs), "#version 430 core\nuniform sampler2D tex; out vec4 color;\n"
+               "void main() { color=vec4(texelFetch(tex,ivec2(0),0).%s,texelFetch(tex,ivec2(0),1).%s); }\n",
+               v->channels, v->channels);
+      const GLuint program = link_program("#version 430 core\n"
+         "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+         "gl_Position=vec4(p*2.0-1.0,0,1); }\n", fs, v->name);
+      p_glUseProgram(program);
+      for (int pass = 0; pass < CONVERTED_LEVELS * v->passes; ++pass)
+         converted_view_refused(v, pass);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "refused views: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A store to the first texel of the bound view while WebGPU refuses the passes
+ * in the mask, over new texels. It is lost without one of its two passes, and
+ * the second texel keeps what it has either way. */
+static void
+converted_store(uint64_t refused, unsigned base, const char *when)
+{
+   uint16_t want[8], got[8] = {0};
+   for (int i = 0; i < 8; ++i)
+      want[i] = (uint16_t)(base + i);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, want);
+   wink_test_refused_conversions = refused;
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, got);
+   CHECK(!wink_test_refused_conversions, "a store %s: no conversion was asked for", when);
+   wink_test_refused_conversions = 0;
+   if (!refused)
+      memcpy(want, (uint16_t[4]){65535, 0, 65535, 0}, 4 * sizeof(want[0]));
+   CHECK(!memcmp(got, want, sizeof(got)),
+         "a store %s (passes %llx): %u,%u,%u,%u and %u,%u,%u,%u, wanted %u,%u,%u,%u and %u,%u,%u,%u", when,
+         (unsigned long long)refused, got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7], want[0],
+         want[1], want[2], want[3], want[4], want[5], want[6], want[7]);
+}
+
+static void
+norm16_stores_refused(void)
+{
+   const GLuint program = view_compute_program(
+      "#version 430 core\nlayout(local_size_x=1) in;\nlayout(rgba16) uniform writeonly image2D image;\n"
+      "void main() { imageStore(image,ivec2(0),vec4(1,0,1,0)); }\n");
+   p_glUseProgram(program);
+   for (int pass = 0; pass < 2; ++pass) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16UI, 2, 1);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16, 0, 1, 0, 1);
+      p_glBindImageTexture(0, textures[1], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+      converted_store(0, 1000, "at first");
+      converted_store(1ull << pass, 2000, "without a pass");
+      converted_store(0, 3000, "after that");
+      p_glDeleteTextures(2, textures);
+   }
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RGBA16);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "refused stores: context failed");
+}
+#endif
+
 /* A float texture, drawn into through a view of another format class and then
  * read as itself, with a barrier and nothing else in between: by an image load
  * and a texel fetch in a dispatch and in the next draw to the view, by a copy
@@ -11909,6 +12077,10 @@ exercise(const char *label, int api, wink_surface *surface)
          snorm16_view_loads();
          norm16_open_store_backings();
          norm16_view_samples();
+#ifdef __wasi__
+         norm16_views_refused();
+         norm16_stores_refused();
+#endif
          large_view_samples();
          /* Both patterns and their doubles are normal floats. The low
           * bytes give the first two channels of each view. */
