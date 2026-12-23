@@ -1047,7 +1047,9 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
 #define GEX_WGPU_GS_PARAM_STREAM_VERTS 2
 #define GEX_WGPU_GS_PARAM_STREAM_PRIMS 3
 #define GEX_WGPU_GS_PARAM_PER_INSTANCE 4
-#define GEX_WGPU_GS_PARAM_WORDS (GEX_WGPU_GS_PARAM_PER_INSTANCE + 1)
+/* Whether a primitive takes its flat values from its first vertex. */
+#define GEX_WGPU_GS_PARAM_PROVOKING_FIRST 5
+#define GEX_WGPU_GS_PARAM_WORDS (GEX_WGPU_GS_PARAM_PROVOKING_FIRST + 1)
 /* GL 4.0 requires at least this many and no GL version asks for more. */
 #define GEX_WGPU_MAX_VERTEX_STREAMS 4
 #define GEX_WGPU_GS_GROUP 32
@@ -36425,7 +36427,8 @@ gex_wgpu_gs_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    /* The strip closes a triangle from this vertex and the previous two, with
-    * the winding flipped on every other one. Before there are two previous
+    * the winding flipped on every other one by swapping the two that are not
+    * the provoking vertex. Before there are two previous
     * vertices there is no triangle, and the three indices collapse to one, so
     * the slot holds a degenerate triangle until a real one overwrites it. */
    nir_def *in_prim = nir_load_var(b, verts_in_prim);
@@ -36434,9 +36437,18 @@ gex_wgpu_gs_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *first = nir_iadd(b, base, nir_iadd_imm(b, emitted, -2));
    nir_def *second = nir_iadd(b, base, nir_iadd_imm(b, emitted, -1));
    nir_def *third = slot;
-   nir_def *a = nir_bcsel(b, closes, nir_bcsel(b, odd, second, first), base);
-   nir_def *c = nir_bcsel(b, closes, nir_bcsel(b, odd, first, second), base);
-   nir_def *e = nir_bcsel(b, closes, third, base);
+   nir_def *keeps_first = nir_i2b(b, nir_load_deref(b, nir_build_deref_array_imm(
+      b, gex_wgpu_block_words(b, state->params),
+      GEX_WGPU_GS_PARAM_PROVOKING_FIRST)));
+   nir_def *flip_first = nir_iand(b, odd, nir_inot(b, keeps_first));
+   nir_def *flip_last = nir_iand(b, odd, keeps_first);
+   nir_def *middle = nir_bcsel(b, flip_last, third, second);
+   nir_def *a = nir_bcsel(b, closes, nir_bcsel(b, flip_first, second, first),
+                          base);
+   nir_def *c = nir_bcsel(b, closes, nir_bcsel(b, flip_first, first, middle),
+                          base);
+   nir_def *e = nir_bcsel(b, closes, nir_bcsel(b, flip_last, second, third),
+                          base);
 
    nir_def *triangle =
       nir_iadd(b, prim_base,
@@ -44610,6 +44622,8 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    gs_params[GEX_WGPU_GS_PARAM_ID_BASE] =
       (ctx->gs_primitive_base_active ? ctx->gs_primitive_base : 0u) +
       prim_start;
+   gs_params[GEX_WGPU_GS_PARAM_PROVOKING_FIRST] =
+      ctx->rasterizer && ctx->rasterizer->flatshade_first;
    struct gex_wgpu_bindings gs_group0 = {0}, gs_group1 = {0};
    struct pipe_resource *gs_param_buffer =
       gex_wgpu_params_buffer(ctx, gs_params, GEX_WGPU_GS_PARAM_WORDS);

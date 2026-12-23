@@ -16806,6 +16806,7 @@ struct flat_case {
 static const struct flat_case flat_cases[] = {
    {"triangles", "triangle_strip", FLAT_TRIANGLE, 1, false, {{12, 8, 0, 2}}},
    {"triangles, unread", "triangle_strip", FLAT_TRIANGLE, 1, true, {{12, 8, 0, 0}}},
+   {"strips", "triangle_strip", 4, 1, false, {{12, 8, 0, 2}, {20, 16, 1, 3}}},
    {"wide lines", "line_strip", 2, 3, false, {{16, 5, 0, 1}}},
    {"wide points", "points", 1, 3, false, {{9, 5, 0, 0}}},
 };
