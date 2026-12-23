@@ -274,6 +274,14 @@ gex_wgpu_lower_query_lod_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+bool
+gex_wgpu_lower_query_lod(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(
+      nir, gex_wgpu_lower_query_lod_instr,
+      nir_metadata_control_flow | nir_metadata_loop_analysis, NULL);
+}
+
 /* Give a lone index-1 fragment output the index-0 partner WGSL insists on.
  *
  * WGSL allows `@blend_src` only on a *pair*, so an output at index 1 with no
@@ -1459,9 +1467,7 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
     * so a shader whose only unusual feature was the query went straight to
     * SPIR-V and Tint refused its OpImageQueryLod. Nothing in the lowering
     * depends on the bound view, so the base shader is the right place. */
-   NIR_PASS(_, nir, nir_shader_instructions_pass,
-            gex_wgpu_lower_query_lod_instr,
-            nir_metadata_control_flow | nir_metadata_loop_analysis, NULL);
+   NIR_PASS(_, nir, gex_wgpu_lower_query_lod);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass,
             gex_wgpu_lower_point_coord_instr,
             nir_metadata_control_flow | nir_metadata_loop_analysis, NULL);

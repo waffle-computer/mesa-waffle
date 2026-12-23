@@ -13345,6 +13345,9 @@ cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
                  "vec4(dot(floor(textureQueryLOD(tex," at ")*4.0+0.5),vec2(1024,65536))"  \
                  "+float(textureLod(tex," lookup ",0.0).r))")
 #define TURNS_FACE "vec3(4.0,mod(gl_FragCoord.xy,2.0)*4.0-4.0)"
+/* A face whose place depends on both parts of the direction. In the first pixel
+ * of a quad it moves by two texels, and over the whole quad by a quarter. */
+#define TURNS_STEEP "vec3(mod(gl_FragCoord.x,2.0)*7.0-2.5,mod(gl_FragCoord.x,2.0)-0.5,0.0)"
 #define TURNS_LEVEL_RANGES                                                     \
    {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
     {0, 1, -1000, 1, {528454}}, {0, -0.75, -1000, 1000, {65547}}}
@@ -13468,6 +13471,18 @@ static const struct turns_case {
    {{"no border, a level query of an integer cube array",
      TURNS_LEVELS(CUBE_MAP_ARRAY, "isamplerCubeArray", WHOLE, TURNS_FACE, "vec4(p.xyz,0)"),
      TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_WHOLE_RANGES, .fragment_only = true},
+   {{"no border, a steep level query of an integer cube",
+     TURNS_LEVELS(CUBE_MAP, "isamplerCube", WHOLE, TURNS_STEEP, "vec3(p.xyz)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_WHOLE_RANGES, .fragment_only = true},
+   {{"no border, a steep level query of an integer cube array",
+     TURNS_LEVELS(CUBE_MAP_ARRAY, "isamplerCubeArray", WHOLE, TURNS_STEEP, "vec4(p.xyz,0)"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{8, -1, -1}}}}, TURNS_WHOLE_RANGES, .fragment_only = true},
+   /* WebGPU has no sampler for these, and the lookup takes one without bias. */
+   {{"no border, a level query with a bias past the limit",
+     TURNS_LEVELS(2D, "sampler2D", COLOR, "gl_FragCoord.xy*0.5", "vec2(p.xy)/8.0"),
+     TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}},
+    {{0, 16, -1000, 1000, {794635}}, {0, 16, -1000, 1, {790539}}, {0, 0, -1000, 1000, {266251}},
+     {0, -16, -1000, 1000, {-262133}}, {0, 0, -1000, -1, {262155}}}, .fragment_only = true},
    {{"no border, a level query alone", BORDER_WHOLE(2D, "isampler2D", "vec4(textureQueryLOD(tex,gl_FragCoord.xy*0.5).x)"),
      TURNS_NEAREST, TURNS_EDGE, 1, {{{0}}}}, {{0, 0, -1000, 1000, {1}}, {0, 1, -1000, 1000, {2}}}, .fragment_only = true},
    {{"no border, a level query of a shadow sampler", BORDER_DEPTH(GL_DEPTH_COMPONENT24,
@@ -13482,11 +13497,11 @@ static const struct turns_case {
    {{"no border, a level query between levels",
      BORDER_COLOR(2D, "sampler2D", "vec4(dot(floor(textureQueryLOD(tex,gl_FragCoord.xy*0.5)*4.0+0.5),vec2(1024,65536)))"),
      GL_NEAREST_MIPMAP_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{0}}}},
-    {{0, 0.25, -1000, 1000, {332800}}, {0, 0.25, -1000, 1, {331776}}}, .fragment_only = true},
+    {{0, 0.25, -1000, 1000, {332800}}, {0, 0.25, -1000, 1, {331776}}, {0, 16, -1000, 1.5, {792576}}}, .fragment_only = true},
    {{"no border, a level query without levels",
      TURNS_LEVELS(2D, "sampler2D", COLOR, "gl_FragCoord.xy*0.5", "vec2(p.xy)/8.0"),
      GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}},
-    {{0, 0, -1000, 1000, {262155}}, {0, 1, 1, 1000, {524299}}}, .fragment_only = true},
+    {{0, 0, -1000, 1000, {262155}}, {0, 1, 1, 1000, {524299}}, {0, 16, -1000, 1000, {786443}}}, .fragment_only = true},
    {{"no border, a level query across a mirror", TURNS_MIRROR_QUERY("0.0"), TURNS_NEAREST,
      {GL_CLAMP_TO_EDGE, GL_MIRROR_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}, 2, {{{4, 4}}, {{-2, 4}}}},
     {{0, 0, -1000, 1000, {51211, 51209}}, {0, -1.75, -1000, 1000, {21515, 21513}},
