@@ -12965,6 +12965,122 @@ sampled_from_stage(const struct fetch_stage *stage, const struct sampled_case *c
    CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c->source.name, stage->name, error);
 }
 
+/* A lookup in an incomplete texture gives 0, whatever the reference. The
+ * program declares another sampler first, so that the number of the shadow
+ * sampler is not that of its unit. */
+static const struct incomplete_shadow_case {
+   struct fetch_case source;
+   GLenum wrap;
+} incomplete_shadow_cases[] = {
+#define INCOMPLETE_SHADOW(kind, sampler_type, dimensions, call, wrap_mode)     \
+   {{.name = kind, .sampler = sampler_type, .target = GL_TEXTURE_##dimensions, \
+     .format = GL_DEPTH_COMPONENT32F, .fetch = call}, wrap_mode}
+   INCOMPLETE_SHADOW("2d", "sampler2DShadow", 2D, "texture(tex,vec3(0.5,0.5,p.w/10.0))", GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("2d level", "sampler2DShadow", 2D, "textureLod(tex,vec3(0.5,0.5,p.w/10.0),1.0)",
+                     GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("2d gradients", "sampler2DShadow", 2D,
+                     "textureGrad(tex,vec3(0.5,0.5,p.w/10.0),vec2(0.1),vec2(0.1))", GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("2d gather", "sampler2DShadow", 2D, "textureGather(tex,vec2(0.5),p.w/10.0)",
+                     GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("2d border", "sampler2DShadow", 2D, "textureLod(tex,vec3(1.5,0.5,p.w/10.0),0.0)",
+                     GL_CLAMP_TO_BORDER),
+   INCOMPLETE_SHADOW("1d", "sampler1DShadow", 1D, "texture(tex,vec3(0.5,0.0,p.w/10.0))", GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("1d level", "sampler1DShadow", 1D, "textureLod(tex,vec3(0.5,0.0,p.w/10.0),1.0)",
+                     GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("1d array", "sampler1DArrayShadow", 1D_ARRAY,
+                     "textureLod(tex,vec3(0.5,0.0,p.w/10.0),0.0)", GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("2d array", "sampler2DArrayShadow", 2D_ARRAY,
+                     "texture(tex,vec4(0.5,0.5,0.0,p.w/10.0))", GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("2d array gradients", "sampler2DArrayShadow", 2D_ARRAY,
+                     "textureGrad(tex,vec4(0.5,0.5,0.0,p.w/10.0),vec2(0.1),vec2(0.1))", GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("cube", "samplerCubeShadow", CUBE_MAP, "texture(tex,vec4(1.0,0.1,0.1,p.w/10.0))",
+                     GL_CLAMP_TO_EDGE),
+   INCOMPLETE_SHADOW("cube array", "samplerCubeArrayShadow", CUBE_MAP_ARRAY,
+                     "texture(tex,vec4(1.0,0.1,0.1,0.0),p.w/10.0)", GL_CLAMP_TO_EDGE),
+#undef INCOMPLETE_SHADOW
+};
+
+/* One level of 4 by 4 with a filter that asks for more, or the whole chain. */
+static GLuint
+incomplete_shadow_texture(GLenum target, bool complete)
+{
+   float depth[4 * 4 * 12];
+   for (unsigned i = 0; i < FETCH_COUNT(depth); ++i)
+      depth[i] = 0.75f;
+   GLuint name;
+   p_glGenTextures(1, &name);
+   p_glBindTexture(target, name);
+   const GLenum format = GL_DEPTH_COMPONENT32F, layout = GL_DEPTH_COMPONENT;
+   for (int level = 0; level < (complete ? 3 : 1); ++level) {
+      const int size = 4 >> level;
+      if (target == GL_TEXTURE_1D)
+         p_glTexImage1D(target, level, format, size, 0, layout, GL_FLOAT, depth);
+      else if (target == GL_TEXTURE_1D_ARRAY)
+         p_glTexImage2D(target, level, format, size, 4, 0, layout, GL_FLOAT, depth);
+      else if (target == GL_TEXTURE_2D)
+         p_glTexImage2D(target, level, format, size, size, 0, layout, GL_FLOAT, depth);
+      else if (target == GL_TEXTURE_CUBE_MAP)
+         for (int face = 0; face < 6; ++face)
+            p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, format, size, size, 0, layout,
+                           GL_FLOAT, depth);
+      else
+         p_glTexImage3D(target, level, format, size, size, target == GL_TEXTURE_CUBE_MAP_ARRAY ? 12 : 4,
+                        0, layout, GL_FLOAT, depth);
+   }
+   return name;
+}
+
+static void
+incomplete_shadow_from_stage(const struct fetch_stage *stage, const struct incomplete_shadow_case *c,
+                             const char *context, GLuint framebuffer)
+{
+   const GLenum target = c->source.target;
+   char sampler_types[64], lookup[160];
+   snprintf(sampler_types, sizeof(sampler_types), "sampler2D other; uniform %s", c->source.sampler);
+   snprintf(lookup, sizeof(lookup), "%s+textureLod(other,vec2(0.5),0.0).r", c->source.fetch);
+   struct fetch_case one = c->source;
+   one.sampler = sampler_types;
+   one.fetch = lookup;
+   one.points[0].p[3] = 2;
+   one.points[1].p[3] = 0;
+   one.points[2].id = FETCH_LAST;
+   const GLuint prog = fetch_program(stage, &one);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+   p_glUseProgram(prog);
+   p_glUniform1i(p_glGetUniformLocation(prog, "other"), 1);
+   for (int turn = 0; turn < 3; ++turn) {
+      const bool complete = turn == 1;
+      const GLuint texture = incomplete_shadow_texture(target, complete);
+      p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+      p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glTexParameteri(target, GL_TEXTURE_WRAP_S, c->wrap);
+      p_glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+      /* The last turn takes its state from a sampler object. */
+      GLuint sampler;
+      p_glGenSamplers(1, &sampler);
+      p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+      p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+      p_glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+      p_glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_FUNC, GL_GEQUAL);
+      p_glBindSampler(0, turn == 2 ? sampler : 0);
+      float got[FETCH_POINTS][4];
+      if (stage->mode)
+         fetch_draw_points(&one, prog, stage->mode, got);
+      else
+         fetch_dispatch_points(&one, prog, got);
+      const float low = complete && c->wrap == GL_CLAMP_TO_EDGE;
+      CHECK(got[0][0] == low && got[1][0] == complete,
+            "incomplete shadow %s, %s, %s, turn %d: %g and %g instead of %g and %d", c->source.name,
+            stage->name, context, turn, got[0][0], got[1][0], low, complete);
+      p_glDeleteSamplers(1, &sampler);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "incomplete shadow %s, %s: GL error 0x%x", c->source.name, stage->name, error);
+}
+
 /* The offset of a lookup, in texels of the level it reads, comes before the
  * wrap. A coordinate outside the texture can so read a texel, and one inside
  * it the border. Coordinates are in eighths and the reference is 0.9, which
@@ -13884,6 +14000,8 @@ texel_fetch_bounds(const char *context, bool robust)
       if (robust)
          continue;
       sampled_stage_cases(&fetch_stages[i], context, fbo);
+      for (unsigned c = 0; c < FETCH_COUNT(incomplete_shadow_cases); ++c)
+         incomplete_shadow_from_stage(&fetch_stages[i], &incomplete_shadow_cases[c], context, fbo);
    }
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
    p_glDeleteFramebuffers(1, &fbo);
