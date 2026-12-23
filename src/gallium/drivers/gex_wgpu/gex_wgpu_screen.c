@@ -517,6 +517,7 @@ gex_wgpu_queue_write(WGPUQueue queue, WGPUBuffer buffer, uint64_t offset,
    (gex_wgpu_coalesce_flush(), wgpuBufferMapAsync(__VA_ARGS__))
 
 #ifdef __wasi__
+#include "wink_mip_centre.h"
 extern bool wink_waffle_map_buffer_read(void *buffer, size_t offset, size_t size,
                                         uint32_t *out_status, char *out_message,
                                         size_t out_message_cap);
@@ -2284,6 +2285,7 @@ struct gex_wgpu_screen {
    mtx_t device_lock;
    bool device_lock_needed;
    unsigned context_count;
+   struct WinkMipCentre *mip_centre;
    /* Contexts not yet destroyed (context_count never goes down). */
    unsigned live_contexts;
    /* Every context is driven from one thread (gex_wgpu_screen_one_thread):
@@ -3843,6 +3845,8 @@ struct gex_wgpu_sampler_key {
    /* GL clamps what a fixed-point depth is compared with. False when no
     * lookup is lowered that would have to know. */
    bool unorm_depth;
+   /* gex_wgpu_slot_mip_centre. */
+   float mip_centre;
 };
 
 struct gex_wgpu_interp_variant {
@@ -4698,6 +4702,9 @@ struct gex_wgpu_sampler {
     * case this twin serves is one GL leaves undefined, so a filter downgrade
     * cannot be observed as wrong. */
    WGPUSampler flipped_comparison;
+   /* gex_wgpu_sampler_mip_centre. Kept here so that no draw has to ask for
+    * it. A shader variant uses gex_wgpu_slot_mip_centre. */
+   float mip_centre;
    struct pipe_sampler_state state;
 };
 
@@ -9282,6 +9289,30 @@ gex_wgpu_sampler_anisotropy(const struct pipe_sampler_state *state)
       ? (uint16_t)MIN2(16u, (unsigned)state->max_anisotropy) : 1;
 }
 
+/* What to add to the LOD of a sample so that this sampler blends two mip
+ * levels in the middle between them, as GL does: some drivers move that blend
+ * to one side when anisotropy is on (wink_mip_centre.h). The first sampler
+ * that can need it waits for the measurement.
+ *
+ * A comparing sampler gets none. WGSL has no biased comparison, and a shader
+ * that does not compare is served by the nearest twin. */
+static float
+gex_wgpu_sampler_mip_centre(struct gex_wgpu_screen *screen,
+                            const struct pipe_sampler_state *state)
+{
+   const unsigned limit = gex_wgpu_sampler_anisotropy(state);
+   if (limit < 2 || state->min_mip_filter != PIPE_TEX_MIPFILTER_LINEAR ||
+       state->compare_mode != PIPE_TEX_COMPARE_NONE)
+      return 0.0f;
+#ifdef __wasi__
+   return (float)wink_mip_centre_steps(screen->mip_centre, limit) /
+          WINK_MIP_CENTRE_STEPS;
+#else
+   (void)screen;
+   return 0.0f;
+#endif
+}
+
 /* A comparison whose level the shader chooses or shifts. WGSL compares at the
  * implicit level or at the base level only, and Tint refuses the module, so
  * the lookup is lowered against the bound sampler like one with a border. A
@@ -9321,6 +9352,7 @@ struct gex_wgpu_slot_lowering {
    bool integer_3d;
    bool integer_cube;
    float lod_bias;
+   float mip_centre;
    float min_lod;
    float max_lod;
    union pipe_color_union border;
@@ -9387,6 +9419,26 @@ gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
    }
 }
 
+static bool
+gex_wgpu_view_has_mips(const struct pipe_sampler_view *view)
+{
+   return view->target != PIPE_BUFFER &&
+          view->u.tex.last_level > view->u.tex.first_level;
+}
+
+/* The offset a shader applies to this texture. A view with one level has no
+ * blend to move, and an offset would only change the size of the area that
+ * explicit gradients cover. Depth read as colour binds the nearest twin, which
+ * blends no levels (gex_wgpu_depth_as_float). */
+static float
+gex_wgpu_slot_mip_centre(const struct gex_wgpu_sampler *sampler,
+                         const struct pipe_sampler_view *view)
+{
+   return gex_wgpu_view_has_mips(view) &&
+          !util_format_is_depth_or_stencil(view->format)
+      ? sampler->mip_centre : 0.0f;
+}
+
 /* `lowered` says that the shader has lookups in this slot that are lowered
  * whatever the sampler state is, and without any: then they take that of the
  * default sampler. A lookup that keeps WebGPU's own comparison does not depend
@@ -9400,6 +9452,7 @@ gex_wgpu_slot_sampler_key(const struct gex_wgpu_sampler *sampler,
       return key;
    if (sampler) {
       key.state = sampler->state;
+      key.mip_centre = gex_wgpu_slot_mip_centre(sampler, view);
       lowered |= gex_wgpu_sampler_has_border(&sampler->state);
    }
    key.unorm_depth = lowered && gex_wgpu_samples_unorm_depth(view);
@@ -9420,7 +9473,8 @@ gex_wgpu_slot_sampler_key_matches(const struct gex_wgpu_sampler_key *cached_key,
       return false;
    const struct gex_wgpu_sampler_key key =
       gex_wgpu_slot_sampler_key(sampler, view, lowered_slots & (1u << slot));
-   if (cached_key->unorm_depth != key.unorm_depth)
+   if (cached_key->unorm_depth != key.unorm_depth ||
+       cached_key->mip_centre != key.mip_centre)
       return false;
    return !want_present ||
           memcmp(&cached_key->state, &key.state, sizeof(key.state)) == 0;
@@ -9492,6 +9546,47 @@ gex_wgpu_effective_view_swizzle(const struct pipe_sampler_view *view,
  * gathers from the base level, whatever the bias and the LOD range are. */
 #define GEX_WGPU_TEX_PASS_GATHERED 2u
 
+/* The largest limit at which a gradient sample is moved. WGSL can only scale
+ * its derivatives, which also shortens the footprint. Compared with native GL
+ * that is closer up to this limit, and further off above it. */
+#define GEX_WGPU_MIP_CENTRE_MAX_GRADIENT_LIMIT 3u
+
+/* gex_wgpu_sampler::mip_centre, for the operations that blend mip levels.
+ * Lookups with a border do not get here: their filter blends in the shader.
+ * A LOD query returns the level GL asks for, not where the hardware blends. */
+static float
+gex_wgpu_tex_mip_centre(const nir_tex_instr *tex,
+                        const struct gex_wgpu_texture_lowering *table,
+                        unsigned slot)
+{
+   const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
+   if (lower->mip_centre == 0.0f || tex->is_shadow)
+      return 0.0f;
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txl:
+      return lower->mip_centre;
+   case nir_texop_txd:
+      return lower->max_anisotropy <= GEX_WGPU_MIP_CENTRE_MAX_GRADIENT_LIMIT
+         ? lower->mip_centre : 0.0f;
+   default:
+      return 0.0f;
+   }
+}
+
+static void
+gex_wgpu_scale_gradients(nir_builder *b, nir_tex_instr *tex, float factor)
+{
+   static const nir_tex_src_type gradients[] = {
+      nir_tex_src_ddx, nir_tex_src_ddy,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(gradients); ++i) {
+      nir_src *src = &tex->src[nir_tex_instr_src_index(tex, gradients[i])].src;
+      nir_src_rewrite(src, nir_fmul_imm(b, src->ssa, factor));
+   }
+}
+
 static bool
 gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
                                       void *data)
@@ -9514,8 +9609,9 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
       gex_tex_lower_fail(table, "a LOD-bias slot with no sampler state");
       return false;
    }
-   const float bias = table->slots[slot].lod_bias;
-   if (bias == 0.0f)
+   const float state_bias = table->slots[slot].lod_bias;
+   const float mip_centre = gex_wgpu_tex_mip_centre(tex, table, slot);
+   if (state_bias == 0.0f && mip_centre == 0.0f)
       return false;
    /* gex_wgpu_lower_border_query_instr has added it. */
    if (tex->op == nir_texop_lod &&
@@ -9528,6 +9624,7 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
    if (tex->is_shadow)
       return false;
 
+   const float bias = state_bias + mip_centre;
    b->cursor = nir_before_instr(instr);
    if (tex->op == nir_texop_tex) {
       tex->op = nir_texop_txb;
@@ -9545,8 +9642,9 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
          tex, source, nir_fadd_imm(b, original, bias));
    } else if (tex->op == nir_texop_txd) {
       /* Gallium's explicit-gradient control path does not apply sampler
-       * LOD bias.  Leave both derivatives unchanged. */
-      return true;
+       * LOD bias. */
+      if (mip_centre != 0.0f)
+         gex_wgpu_scale_gradients(b, tex, exp2f(mip_centre));
    } else {
       gex_tex_lower_fail(table, "sampler LOD bias on an unexpected texture op");
       return false;
@@ -12494,6 +12592,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
          .integer_cube = view->target == PIPE_TEXTURE_CUBE ||
                          view->target == PIPE_TEXTURE_CUBE_ARRAY,
          .lod_bias = state->lod_bias,
+         .mip_centre = gex_wgpu_slot_mip_centre(samplers[slot], view),
          .min_lod = state->min_lod,
          .max_lod = state->max_lod,
          .border = state->border_color,
@@ -18975,6 +19074,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
             sampler->state.wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
             sampler->state.wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
             sampler->state.lod_bias != 0.0f ||
+            sampler->mip_centre != 0.0f ||
             swizzled;
       }
    }
@@ -25652,6 +25752,8 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    sampler->flipped_comparison =
       wgpuDeviceCreateSampler(gex_screen(pipe->screen)->device, &desc);
    sampler->state = *state;
+   sampler->mip_centre =
+      gex_wgpu_sampler_mip_centre(gex_screen(pipe->screen), state);
    sampler->border_only = border_only;
    return sampler;
 }
@@ -35134,7 +35236,7 @@ gex_wgpu_stage_wants_texture_variant(
           sampler->state.wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
           sampler->state.wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
           sampler->state.wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
-          sampler->state.lod_bias != 0.0f)
+          sampler->state.lod_bias != 0.0f || sampler->mip_centre != 0.0f)
          return true;
    }
    return false;
@@ -45682,7 +45784,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
             sampler->state.wrap_s == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
             sampler->state.wrap_t == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
             sampler->state.wrap_r == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
-            sampler->state.lod_bias != 0.0f;
+            sampler->state.lod_bias != 0.0f ||
+            sampler->mip_centre != 0.0f;
    }
    if (!lower_textures)
       sampler_mask = 0;
@@ -59086,6 +59189,9 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
    simple_mtx_destroy(&gex_screen(base)->queue_lock);
    mtx_destroy(&gex_screen(base)->device_lock);
    struct gex_wgpu_screen *screen = gex_screen(base);
+#ifdef __wasi__
+   wink_mip_centre_destroy(screen->mip_centre);
+#endif
    free(screen->persistent);
    for (unsigned i = 0; i < GEX_WGPU_PIPELINE_CACHE_SLOTS; ++i)
       free(screen->pipeline_cache[i].key);
@@ -60224,6 +60330,19 @@ gex_wgpu_init_nir_options(struct gex_wgpu_screen *screen)
       screen->base.nir_options[stage] = gex_wgpu_nir_options();
 }
 
+#ifdef __wasi__
+/* GEX_WGPU_MIP_CENTRE=<n> replaces the measurement by n / 256 of a level:
+ * 0 turns the correction off, and another number shows it at work where the
+ * driver blends in the middle already. */
+static struct WinkMipCentre *
+gex_wgpu_begin_mip_centre(WGPUDevice device)
+{
+   const char *fixed = getenv("GEX_WGPU_MIP_CENTRE");
+   return fixed ? wink_mip_centre_fixed(atoi(fixed))
+                : wink_mip_centre_begin(device);
+}
+#endif
+
 struct pipe_screen *
 gex_wgpu_screen_create(WGPUDevice device)
 {
@@ -60612,5 +60731,9 @@ gex_wgpu_screen_create(WGPUDevice device)
    /* Set even though it can only say no: Mesa calls it without checking. */
    screen->base.resource_get_handle = gex_wgpu_resource_get_handle;
    screen->base.resource_destroy = gex_wgpu_resource_destroy;
+#ifdef __wasi__
+   /* Last, so that no query above waits behind its draw. */
+   screen->mip_centre = gex_wgpu_begin_mip_centre(device);
+#endif
    return &screen->base;
 }
