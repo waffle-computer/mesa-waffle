@@ -53536,12 +53536,13 @@ gex_wgpu_clip_polygon(const struct gex_wgpu_context *ctx,
       clipped[k].t = 0.0f;
    }
    for (unsigned c = 0; ok && c < components; ++c) {
-      if (!count && ctx->gs_rasterizing)
+      if (!count)
          break;   /* another plane left nothing */
       ok = gex_wgpu_clip_ring(clipped, &count, captured, low, stride_floats,
                               clip_offset, c, &cut);
    }
-   if (!ok || (!cut && !ctx->gs_rasterizing) ||
+   const bool whole = count && !cut;
+   if (!ok || (whole && !ctx->gs_rasterizing) ||
        !gex_wgpu_clip_edges_reserve(edges, edges->count + 2 * count))
       return false;
    const bool lines = ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE;
