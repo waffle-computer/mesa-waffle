@@ -2484,17 +2484,16 @@ view_compute_program(const char *source)
 }
 
 /* A float texture, drawn into through a view of another format class and then
- * read as itself, with a barrier and nothing else in between: by a shader's
- * image load and texel fetch, by a copy and into a buffer. The view stays
- * bound, or the window is bound instead. */
+ * read as itself, with a barrier and nothing else in between: by an image load
+ * and a texel fetch in a dispatch and in the next draw to the view, by a copy
+ * and into a buffer. The view stays bound, or the window was bound meanwhile.
+ * The draw's image is writable, which is the one read that joins the batch. */
 static void
 view_target_barriers(void)
 {
-   enum { LOADED, FETCHED, COPIED, PACKED, READS };
-   static const char *const reads[READS] = {"loaded", "fetched", "copied", "packed"};
-   static const GLbitfield bits[READS] = {
-      GL_SHADER_IMAGE_ACCESS_BARRIER_BIT, GL_TEXTURE_FETCH_BARRIER_BIT,
-      GL_SHADER_IMAGE_ACCESS_BARRIER_BIT, GL_SHADER_IMAGE_ACCESS_BARRIER_BIT};
+   enum { LOADED, FETCHED, COPIED, PACKED, DRAW_LOADED, DRAW_FETCHED, READS };
+   static const char *const reads[READS] = {"loaded", "fetched", "copied", "packed",
+                                            "loaded by a draw", "fetched by a draw"};
    static const struct {
       GLenum format;
       const char *name, *output, *value;
@@ -2508,35 +2507,43 @@ view_target_barriers(void)
       "uniform sampler2D tex; uniform bool fetched;\n"
       "layout(std430,binding=0) buffer Result { float result; };\n"
       "void main() { result=fetched?texelFetch(tex,ivec2(0),0).r:imageLoad(image,ivec2(0)).r; }\n";
-   const float zero = 0;
-   GLuint vao, fbo, result, textures[2 + VIEWS], draws[VIEWS];
+   const float zeros[2] = {0, 0};
+   GLuint vao, fbo, result, textures[2 + VIEWS], draws[VIEWS][2];
    p_glGenVertexArrays(1, &vao);
    p_glBindVertexArray(vao);
    p_glGenBuffers(1, &result);
    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, result);
-   p_glBufferData(GL_SHADER_STORAGE_BUFFER, 4, &zero, GL_DYNAMIC_COPY);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zeros), zeros, GL_DYNAMIC_COPY);
    p_glGenTextures(2 + VIEWS, textures);
    for (int i = 1; i >= 0; --i) {
       p_glBindTexture(GL_TEXTURE_2D, textures[i]);
-      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 1, 1);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 2, 1);
       p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RED, GL_FLOAT, &zero);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED, GL_FLOAT, zeros);
    }
    for (unsigned v = 0; v < VIEWS; ++v) {
-      char fs[256];
-      snprintf(fs, sizeof(fs), "#version 430 core\nuniform uint bits; out %s color;\n"
-               "void main() { color=%s; }\n", views[v].output, views[v].value);
-      draws[v] = link_program("#version 430 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
-                              "gl_Position=vec4(p*2.0-1.0,0,1); }\n", fs, "view target barriers");
+      static const char *const sources[2] = {
+         "layout(r32f,binding=0) uniform image2D image;\n"
+         "float value() { imageStore(image,ivec2(-1),vec4(0)); return imageLoad(image,ivec2(0)).r; }\n",
+         "uniform sampler2D tex; float value() { return texelFetch(tex,ivec2(0),0).r; }\n"};
+      for (int i = 0; i < 2; ++i) {
+         char fs[600];
+         snprintf(fs, sizeof(fs), "#version 430 core\nuniform uint given; uniform bool read; out %s color;\n%s"
+                  "void main() { uint bits=read?floatBitsToUint(value()):given; color=%s; }\n",
+                  views[v].output, sources[i], views[v].value);
+         draws[v][i] = link_program("#version 430 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+                                    "gl_Position=vec4(p*2.0-1.0,0,1); }\n", fs, "view target barriers");
+      }
       p_glTextureView(textures[2 + v], GL_TEXTURE_2D, textures[0], views[v].format, 0, 1, 0, 1);
    }
    const GLuint reader = view_compute_program(cs);
-   p_glBindImageTexture(0, textures[0], 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindImageTexture(0, textures[0], 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32F);
    p_glGenFramebuffers(1, &fbo);
    for (unsigned n = 0; n < VIEWS * READS * 2; ++n) {
       const unsigned v = n / (READS * 2), read = n / 2 % READS;
       const bool bound = n % 2 == 0;
       const float want = n + 1;
+      const GLuint draw = draws[v][read == DRAW_FETCHED];
       uint32_t word;
       memcpy(&word, &want, 4);
       p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -2544,19 +2551,30 @@ view_target_barriers(void)
       CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
             "view target barriers: %s incomplete", views[v].name);
       p_glViewport(0, 0, 1, 1);
-      p_glUseProgram(draws[v]);
-      p_glUniform1ui(p_glGetUniformLocation(draws[v], "bits"), word);
+      p_glUseProgram(draw);
+      p_glUniform1ui(p_glGetUniformLocation(draw, "given"), word);
+      p_glUniform1i(p_glGetUniformLocation(draw, "read"), 0);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
       if (!bound)
          p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      p_glMemoryBarrier(bits[read]);
-      float got = -1;
+      p_glMemoryBarrier(read == FETCHED || read == DRAW_FETCHED ? GL_TEXTURE_FETCH_BARRIER_BIT
+                                                                : GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+      float got = -1, texels[2] = {-1, -1};
       if (read == COPIED) {
          p_glCopyImageSubData(textures[0], GL_TEXTURE_2D, 0, 0, 0, 0, textures[1],
                               GL_TEXTURE_2D, 0, 0, 0, 0, 1, 1, 1);
          p_glBindTexture(GL_TEXTURE_2D, textures[1]);
-         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, &got);
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, texels);
          p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+         got = texels[0];
+      } else if (read >= DRAW_LOADED) {
+         /* Writes what it read from the first texel to the second. */
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+         p_glViewport(1, 0, 1, 1);
+         p_glUniform1i(p_glGetUniformLocation(draw, "read"), 1);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, texels);
+         got = texels[1];
       } else {
          if (read == PACKED) {
             p_glBindBuffer(GL_PIXEL_PACK_BUFFER, result);
@@ -2580,8 +2598,8 @@ view_target_barriers(void)
    p_glViewport(0, 0, W, H);
    p_glUseProgram(0);
    p_glDeleteProgram(reader);
-   for (unsigned v = 0; v < VIEWS; ++v)
-      p_glDeleteProgram(draws[v]);
+   for (unsigned v = 0; v < 2 * VIEWS; ++v)
+      p_glDeleteProgram(draws[v / 2][v % 2]);
    p_glDeleteFramebuffers(1, &fbo);
    p_glDeleteTextures(2 + VIEWS, textures);
    p_glDeleteBuffers(1, &result);
