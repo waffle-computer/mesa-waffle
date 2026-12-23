@@ -9922,13 +9922,21 @@ gs_viewports_channels(GLenum texture)
 {
    if (texture == GL_RG8)
       return GL_RG;
-   return texture == GL_R32F ? GL_RED : GL_RGBA;
+   return texture == GL_R32F || texture == GL_R16 ? GL_RED : GL_RGBA;
 }
 
 static GLenum
 gs_viewports_component(GLenum texture)
 {
+   if (texture == GL_R16)
+      return GL_UNSIGNED_SHORT;
    return texture == GL_R32F ? GL_FLOAT : GL_UNSIGNED_BYTE;
+}
+
+static unsigned
+gs_viewports_texel_bytes(GLenum texture)
+{
+   return texture == GL_RG8 || texture == GL_R16 ? 2 : 4;
 }
 
 enum { GS_UNSEEN_SIDE = 4, GS_UNSEEN_BYTES = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * 4 };
@@ -9936,24 +9944,54 @@ enum { GS_UNSEEN_SIDE = 4, GS_UNSEEN_BYTES = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * 4
 static unsigned
 gs_viewports_image_wrong(GLenum texture, uint8_t want)
 {
+   const unsigned size = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * gs_viewports_texel_bytes(texture);
    uint8_t got[GS_UNSEEN_BYTES];
    unsigned wrong = 0;
-   memset(got, want, sizeof(got));
+   /* A read that writes nothing has to show. */
+   memset(got, (uint8_t)~want, sizeof(got));
    p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
    p_glGetTexImage(GL_TEXTURE_2D, 0, gs_viewports_channels(texture), gs_viewports_component(texture), got);
-   for (unsigned i = 0; i < sizeof(got); ++i)
+   for (unsigned i = 0; i < size; ++i)
       wrong += got[i] != want;
    return wrong;
+}
+
+static void
+gs_viewports_image_upload(GLenum texture)
+{
+   uint8_t upload[GS_UNSEEN_BYTES];
+   memset(upload, 0x37, sizeof(upload));
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE,
+                     gs_viewports_channels(texture), gs_viewports_component(texture), upload);
+}
+
+/* One point becomes a triangle over the viewport in the first uniform, or
+ * nothing if that is negative. */
+static GLuint
+gs_viewports_image_program(const struct gs_viewports_image *image)
+{
+   char fs[700];
+   snprintf(fs, sizeof(fs), "#version 450 core\n%s\nout vec4 color;\n"
+            "void main() { ivec2 at = ivec2(gl_FragCoord.xy) & 3; %s color = vec4(1); }\n",
+            image->declares, image->stores);
+   return link_gs_program(
+      "#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
+      "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
+      "layout(location=0) uniform int viewport;\n"
+      "void main() {\n"
+      "  if (viewport < 0) return;\n"
+      "  for (int i = 0; i < 3; ++i) {\n"
+      "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
+      "    gl_ViewportIndex = viewport; EmitVertex();\n"
+      "  }\n"
+      "}\n", fs, image->label);
 }
 
 static void
 gs_viewports_unseen_draw(struct gs_viewports *t, const struct gs_viewports_image *image,
                          const char *how, GLint viewport)
 {
-   uint8_t upload[GS_UNSEEN_BYTES];
-   memset(upload, 0x37, sizeof(upload));
-   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE,
-                     gs_viewports_channels(image->texture), gs_viewports_component(image->texture), upload);
+   gs_viewports_image_upload(image->texture);
    gs_viewports_begin();
    p_glUniform1i(0, viewport);
    p_glDrawArrays(GL_POINTS, 0, 1);
@@ -9987,21 +10025,7 @@ gs_viewports_unseen(struct gs_viewports *t)
    p_glClearColor(0.502f, 0.502f, 0.502f, 0.502f);
    for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
       const struct gs_viewports_image *image = &images[i];
-      char fs[512];
-      snprintf(fs, sizeof(fs), "#version 450 core\n%s\nout vec4 color;\n"
-               "void main() { ivec2 at = ivec2(gl_FragCoord.xy) & 3; %s color = vec4(1); }\n",
-               image->declares, image->stores);
-      const GLuint prog = link_gs_program(
-         "#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
-         "#version 450 core\nlayout(points) in; layout(triangle_strip, max_vertices=3) out;\n"
-         "layout(location=0) uniform int viewport;\n"
-         "void main() {\n"
-         "  if (viewport < 0) return;\n"
-         "  for (int i = 0; i < 3; ++i) {\n"
-         "    gl_Position = vec4(vec2((i << 1) & 2, i & 2) * 2.0 - 1.0, 0, 1);\n"
-         "    gl_ViewportIndex = viewport; EmitVertex();\n"
-         "  }\n"
-         "}\n", fs, image->label);
+      const GLuint prog = gs_viewports_image_program(image);
       GLuint texture;
       p_glGenTextures(1, &texture);
       p_glBindTexture(GL_TEXTURE_2D, texture);
@@ -10027,6 +10051,92 @@ gs_viewports_unseen(struct gs_viewports *t)
    p_glClearColor(0, 0, 0, 0);
    gs_viewports_place();
 }
+
+#ifdef __wasi__
+/* A draw with two images, views of textures in another format. The driver
+ * converts both before the pass and both again after it. */
+struct gs_viewports_refusal {
+   const char *how;
+   uint64_t passes;                    /* WebGPU refuses, the lowest bit first */
+   bool copied[2];                     /* back to the texture */
+};
+
+static void
+gs_viewports_refused_draw(const struct gs_viewports_image *image, const struct gs_viewports_refusal *refusal,
+                          const GLuint textures[2], GLint viewport)
+{
+   uint64_t serials[2];
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      gs_viewports_image_upload(image->texture);
+      serials[i] = wink_test_written_serial(textures[i]);
+   }
+   gs_viewports_begin();
+   p_glUniform1i(0, viewport);
+   refused_conversions = refusal->passes;
+   p_glDrawArrays(GL_POINTS, 0, 1);
+   gs_routes_expect(image->label, GS_PULLED, 1);
+   CHECK(!refused_conversions, "gs viewports, %s, %s: not all conversions were asked for", image->label, refusal->how);
+   refused_conversions = 0;
+   for (int i = 0; i < 2; ++i) {
+      const bool copied = wink_test_written_serial(textures[i]) != serials[i];
+      CHECK(copied == refusal->copied[i], "gs viewports, %s, %s, viewport %d: image %d was%s copied back",
+            image->label, refusal->how, viewport, i, copied ? "" : " not");
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      const uint8_t want = copied && viewport >= 0 ? 0xff : 0x37;
+      const unsigned wrong = gs_viewports_image_wrong(image->texture, want);
+      CHECK(!wrong, "gs viewports, %s, %s, viewport %d: %u bytes of image %d are not %02x",
+            image->label, refusal->how, viewport, wrong, i, want);
+   }
+}
+
+/* Without a conversion before the pass the draw is lost, and without one after
+ * it what the draw stored to that image. The rest goes on: the other image,
+ * the texels both had, and the draws that follow. */
+static void
+gs_viewports_refused(struct gs_viewports *t)
+{
+   static const struct gs_viewports_image images[] = {
+      {"reads two converted images", GL_R16, GL_RG8,
+       "layout(rg8, binding=0) uniform image2D marks; layout(rg8, binding=1) uniform image2D others;",
+       "{ imageStore(marks, at, imageLoad(marks, at) + vec4(1));"
+       " imageStore(others, at, imageLoad(others, at) + vec4(1)); }", GS_PULLED},
+   };
+   static const struct gs_viewports_refusal refusals[] = {
+      {"nothing refused", 0, {true, true}},
+      {"the first not loaded", 1, {false, false}},
+      {"the second not loaded", 2, {false, false}},
+      {"the first not copied back", 4, {false, true}},
+      {"the second not copied back", 8, {true, false}},
+      {"neither copied back", 12, {false, false}},
+   };
+   const GLuint plain = storing_program(&storing_stages[STORING_FRAGMENT], "", "");
+   for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
+      const struct gs_viewports_image *image = &images[i];
+      const GLuint prog = gs_viewports_image_program(image);
+      GLuint textures[2], views[2];
+      p_glGenTextures(2, textures);
+      p_glGenTextures(2, views);
+      for (unsigned n = 0; n < 2; ++n) {
+         p_glBindTexture(GL_TEXTURE_2D, textures[n]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, image->texture, GS_UNSEEN_SIDE, GS_UNSEEN_SIDE);
+         p_glTextureView(views[n], GL_TEXTURE_2D, textures[n], image->image, 0, 1, 0, 1);
+         p_glBindImageTexture(n, views[n], 0, GL_FALSE, 0, GL_READ_WRITE, image->image);
+      }
+      /* Nothing emitted, and then a triangle. */
+      for (unsigned n = 0; n < 2 * sizeof(refusals) / sizeof(refusals[0]); ++n) {
+         p_glUseProgram(prog);
+         gs_viewports_refused_draw(image, &refusals[n / 2], textures, n % 2 ? 2 : -1);
+         plain_draw_shows(plain, "routed");
+      }
+      p_glDeleteTextures(2, views);
+      p_glDeleteTextures(2, textures);
+      p_glUseProgram(t->prog);
+      p_glDeleteProgram(prog);
+   }
+   p_glDeleteProgram(plain);
+}
+#endif
 
 /* A polygon mode for each face takes a pass for each. Only a compatibility
  * context has it, and the primitives have to be triangles already. */
@@ -10073,6 +10183,9 @@ gs_viewports(void)
    gs_viewports_order(t);
    gs_viewports_each(t);
    gs_viewports_unseen(t);
+#ifdef __wasi__
+   gs_viewports_refused(t);
+#endif
    gs_viewports_free(t);
 }
 

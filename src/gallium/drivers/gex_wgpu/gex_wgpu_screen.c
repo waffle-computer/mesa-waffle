@@ -48140,6 +48140,18 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    return alias->texture;
 }
 
+/* A texture keeps the texels it has if WebGPU refuses to convert the ones that
+ * a shader stored. */
+static void
+gex_wgpu_say_store_lost(void)
+{
+   static bool said;
+   if (p_atomic_xchg(&said, true))
+      return;
+   log_wrn("an image store is lost: its 16-bit normalized texels "
+           "could not be converted\n");
+}
+
 static void
 gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
                                WGPUCommandEncoder encoder,
@@ -48166,11 +48178,7 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
    if (alias->norm16.mode) {
       if (!gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging,
                                    encoder, true)) {
-         static bool said;
-         if (!p_atomic_xchg(&said, true)) {
-            log_wrn("an image store is lost: its 16-bit normalized texels "
-                    "could not be converted\n");
-         }
+         gex_wgpu_say_store_lost();
          return;
       }
       through.buffer = alias->norm16.staging;
@@ -48248,8 +48256,8 @@ gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
       if (!gex->texture || !ctx->packed_copies[i].store)
          continue;
       if (!gex_wgpu_transfer_packed_image(ctx, &ctx->packed_copies[i], encoder, true)) {
-         gex_fail(ctx);
-         break;
+         gex_wgpu_say_store_lost();
+         continue;
       }
       /* So a sampler view reinterpreting this texture, or a read map, knows
        * it holds something newer than it last saw. */
