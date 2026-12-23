@@ -12247,6 +12247,7 @@ struct fetch_case {
       FETCH_WHOLE,
       FETCH_BASE_LEVEL,
       FETCH_VIEW,
+      FETCH_VIEW_OF_PLAIN,   /* a multisample array view of a texture without layers */
       FETCH_SMALL,        /* two rows and two layers, or half the buffer */
       FETCH_ONE_TEXEL,
       FETCH_INCOMPLETE,   /* lacks the levels its filter asks for */
@@ -12325,6 +12326,21 @@ static const struct fetch_case fetch_cases[] = {
     GL_RGBA16F, FETCH_WHOLE, 4,
     {FETCH_PLANE, {{7, 3, 2, 3}, 480}, {{8, 0, 1, 0}, 0}, {{0, 0, 3, 0}, 0}, {{0, 0, -1, 0}, 0},
      {{0, 0, 2, 4}, 0}, {{0, 0, 2, -1}, 0}, FETCH_END}},
+   {"multisample array view", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)", GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+    GL_RGBA16F, FETCH_VIEW, 4,
+    {{{0}, 33}, {{7, 3, 1, 3}, 480}, {{0, 0, 2}, 0}, {{0, 0, -1}, 0}, {{8, 0}, 0}, {{0, 4}, 0}, FETCH_END}},
+   {"multisample array view size", "sampler2DMSArray", "textureSize(tex)==ivec3(8,4,2),2,3,4",
+    GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_VIEW, 4, {{{0}, 1}, FETCH_END}},
+   {"multisample view of a layer", "sampler2DMS", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_2D_MULTISAMPLE,
+    GL_RGBA16F, FETCH_VIEW, 4,
+    {{{0}, 33}, {{7, 3, 0, 3}, 448}, {{8, 0}, 0}, {{-1, 0}, 0}, {{0, 4}, 0}, FETCH_END}},
+   {"multisample view of a layer size", "sampler2DMS", "textureSize(tex)==ivec2(8,4),2,3,4",
+    GL_TEXTURE_2D_MULTISAMPLE, GL_RGBA16F, FETCH_VIEW, 4, {{{0}, 1}, FETCH_END}},
+   {"multisample array view of one texture", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)",
+    GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_VIEW_OF_PLAIN, 4,
+    {{{0}, 1}, {{7, 3, 0, 3}, 416}, {{0, 0, 1}, 0}, {{8, 0}, 0}, FETCH_END}},
+   {"multisample array view of one texture size", "sampler2DMSArray", "textureSize(tex)==ivec3(8,4,1),2,3,4",
+    GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_VIEW_OF_PLAIN, 4, {{{0}, 1}, FETCH_END}},
    {"buffer", "samplerBuffer", "texelFetch(tex,p.x)", GL_TEXTURE_BUFFER, GL_RGBA32F, FETCH_WHOLE, 0, {FETCH_LINE(32), FETCH_END}},
    {"buffer red", "samplerBuffer", "texelFetch(tex,p.x)", GL_TEXTURE_BUFFER, GL_R32F, FETCH_WHOLE, 0,
     {FETCH_LINE(32), FETCH_END}},
@@ -12355,6 +12371,16 @@ static const struct fetch_case fetch_rebinds[][2] = {
     {"multisample array large", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)",
      GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_WHOLE, 4,
      {{{7, 1, 1, 3}, 432}, {{7, 2, 1}, 56}, {{7, 1, 2}, 80}, {{7, 1, 3}, 0}, FETCH_END}}},
+   {{"multisample layers 1 and 2", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)",
+     GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_VIEW, 4,
+     {{{7, 1, 1, 3}, 464}, {{0, 0, 2}, 0}, FETCH_END}},
+    {"multisample layers 0 to 2", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)",
+     GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_WHOLE, 4,
+     {{{7, 1, 1, 3}, 432}, {{0, 0, 2}, 65}, FETCH_END}}},
+   {{"multisample layer 1", "sampler2DMS", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_2D_MULTISAMPLE,
+     GL_RGBA16F, FETCH_VIEW, 4, {{{7, 1, 0, 3}, 432}, {{8, 1}, 0}, FETCH_END}},
+    {"multisample of one layer", "sampler2DMS", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_2D_MULTISAMPLE,
+     GL_RGBA16F, FETCH_WHOLE, 4, {{{7, 1, 0, 3}, 400}, {{8, 1}, 0}, FETCH_END}}},
 };
 
 static unsigned
@@ -12433,7 +12459,7 @@ fetch_upload_level(const struct fetch_case *c, unsigned level)
 
 /* Writes every sample of every layer by drawing. */
 static void
-fetch_draw_samples(const struct fetch_case *c, GLuint texture)
+fetch_draw_samples(const struct fetch_case *c, GLenum target, GLuint texture)
 {
    const char *vec = c->format == GL_RGBA16UI ? "uvec4" : "vec4";
    char fs[512];
@@ -12445,7 +12471,7 @@ fetch_draw_samples(const struct fetch_case *c, GLuint texture)
    p_glGenFramebuffers(1, &fbo);
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    p_glViewport(0, 0, FETCH_WIDTH, fetch_height(c));
-   const bool array = c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+   const bool array = target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
    for (int layer = 0; layer < (array ? (int)fetch_layers(c) : 1); ++layer) {
       if (array)
          p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
@@ -12482,24 +12508,46 @@ fetch_fill_buffer(const struct fetch_case *c, GLuint buffer)
    p_glTexBuffer(GL_TEXTURE_BUFFER, c->format, buffer);
 }
 
+/* names[1] holds the samples when names[0] is a view: of every layer but the
+ * first, of the second layer alone, or of a texture without layers. */
+static void
+fetch_create_samples(const struct fetch_case *c, GLuint names[2])
+{
+   const bool view = c->shape == FETCH_VIEW || c->shape == FETCH_VIEW_OF_PLAIN;
+   const GLuint storage = names[view];
+   GLenum target = c->target;
+   if (c->shape == FETCH_VIEW)
+      target = GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+   if (c->shape == FETCH_VIEW_OF_PLAIN)
+      target = GL_TEXTURE_2D_MULTISAMPLE;
+   p_glBindTexture(target, storage);
+   if (target == GL_TEXTURE_2D_MULTISAMPLE)
+      p_glTexStorage2DMultisample(target, c->samples, c->format, FETCH_WIDTH, FETCH_HEIGHT, GL_TRUE);
+   else
+      p_glTexStorage3DMultisample(target, c->samples, c->format, FETCH_WIDTH, fetch_height(c),
+                                  fetch_layers(c), GL_TRUE);
+   fetch_draw_samples(c, target, storage);
+   if (!view)
+      return;
+   const bool layers = c->shape == FETCH_VIEW && c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+   p_glTextureView(names[0], c->target, storage, c->format, 0, 1, c->shape == FETCH_VIEW,
+                   layers ? fetch_layers(c) - 1 : 1);
+}
+
 /* names[0] is the texture to fetch from. */
 static void
 fetch_create(const struct fetch_case *c, GLuint names[2], GLuint buffer)
 {
    const GLenum target = c->target;
+   if (c->samples) {
+      fetch_create_samples(c, names);
+      p_glBindTexture(target, names[0]);
+      return;
+   }
    const GLuint storage = names[c->shape == FETCH_VIEW];
    p_glBindTexture(target, storage);
    if (target == GL_TEXTURE_BUFFER) {
       fetch_fill_buffer(c, buffer);
-      return;
-   }
-   if (c->samples) {
-      if (target == GL_TEXTURE_2D_MULTISAMPLE)
-         p_glTexStorage2DMultisample(target, c->samples, c->format, FETCH_WIDTH, FETCH_HEIGHT, GL_TRUE);
-      else
-         p_glTexStorage3DMultisample(target, c->samples, c->format, FETCH_WIDTH, fetch_height(c),
-                                     fetch_layers(c), GL_TRUE);
-      fetch_draw_samples(c, storage);
       return;
    }
    const int levels = fetch_levels(c);
@@ -12724,7 +12772,18 @@ static bool
 fetch_in_every_stage(const struct fetch_case *c)
 {
    return c == fetch_cases || c->shape == FETCH_ONE_TEXEL ||
+          (c->shape == FETCH_VIEW && c->target == GL_TEXTURE_2D_MULTISAMPLE) ||
           (c->shape == FETCH_INCOMPLETE && c->target == GL_TEXTURE_2D);
+}
+
+/* Multisample storage and views need GL 4.3, and only two stages can read a
+ * multisample array in WebGPU. */
+static bool
+fetch_supported(const struct fetch_stage *stage, const struct fetch_case *c, bool all)
+{
+   if (c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY && stage > fetch_stages + 1)
+      return false;
+   return all || (c->shape != FETCH_VIEW && !c->samples);
 }
 
 static void
@@ -12733,15 +12792,11 @@ fetch_stage_cases(const struct fetch_stage *stage, bool all, const char *context
    const bool fragment = stage == fetch_stages;
    for (unsigned i = 0; i < FETCH_COUNT(fetch_cases); ++i) {
       const struct fetch_case *c = &fetch_cases[i];
-      if (!all && (c->shape == FETCH_VIEW || c->samples))
-         continue;
-      if (fragment || fetch_in_every_stage(c))
+      if (fetch_supported(stage, c, all) && (fragment || fetch_in_every_stage(c)))
          fetch_from_stage(stage, c, 1, context, target);
    }
-   /* Only these two stages can read a multisample array in WebGPU. */
-   const bool samples = all && (fragment || stage == fetch_stages + 1);
    for (unsigned i = 0; i < FETCH_COUNT(fetch_rebinds); ++i)
-      if (samples || !fetch_rebinds[i][0].samples)
+      if (fetch_supported(stage, fetch_rebinds[i], all) && fetch_supported(stage, &fetch_rebinds[i][1], all))
          fetch_from_stage(stage, fetch_rebinds[i], 2, context, target);
 }
 

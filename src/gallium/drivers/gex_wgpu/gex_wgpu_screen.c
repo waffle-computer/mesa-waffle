@@ -3846,6 +3846,16 @@ struct gex_wgpu_shader {
    struct gex_wgpu_interp_variant *interp_variants;
 };
 
+/* The layers a multisampled view reads of a texture that holds them side by
+ * side; see gex_wgpu_resource::ms_tile_layers. All zero when the shader can
+ * read the texture as it is. */
+struct gex_wgpu_ms_tile {
+   uint32_t width;
+   uint32_t height;
+   uint32_t layers;
+   uint32_t first_layer;
+};
+
 /* The sampler state and view a module's texture lookups were lowered for. The
  * swizzle is kept beside it. */
 struct gex_wgpu_sampler_key {
@@ -3855,6 +3865,7 @@ struct gex_wgpu_sampler_key {
    bool unorm_depth;
    /* gex_wgpu_slot_mip_centre. */
    float mip_centre;
+   struct gex_wgpu_ms_tile tile;
 };
 
 struct gex_wgpu_interp_variant {
@@ -3889,8 +3900,6 @@ struct gex_wgpu_interp_variant {
    /* Query answers are compiled into the module and change with the view. */
    uint32_t query_only_slots;
    uint32_t query_only_geom[GEX_WGPU_MAX_SAMPLERS][5];
-   /* So is the tile width and the size of a tiled multisampled array. */
-   uint32_t tiled_ms_geom[GEX_WGPU_MAX_SAMPLERS][3];
    /* Sampler state this variant's texture lowering was built against, for a
     * vertex shader that samples an integer texture. The lowering reads
     * filters, wrap modes and view swizzles, so two draws with different
@@ -4029,13 +4038,6 @@ struct gex_wgpu_shader_variant {
     * key: the same shader against a real multisample texture is a different
     * module. */
    uint32_t demoted_ms_slots;
-   /* Slots this variant read as a tiled multisampled array, and the geometry
-    * it baked in as immediates. Both are part of the key: the width decides
-    * every rewritten coordinate and the layer count decides what textureSize
-    * answers, so the same shader against a differently shaped array is a
-    * different module. */
-   uint32_t tiled_ms_slots;
-   uint32_t tiled_ms_geom[GEX_WGPU_MAX_SAMPLERS][3];
    /* The tile offset this variant subtracted from gl_FragCoord, baked in as
     * an immediate and so part of the key. */
    uint32_t frag_tile_x;
@@ -9418,6 +9420,24 @@ struct gex_wgpu_texture_lowering {
       (table)->failed = true;                                                 \
    } while (0)
 
+static struct gex_wgpu_ms_tile
+gex_wgpu_view_ms_tile(const struct pipe_sampler_view *view)
+{
+   if (!view || !view->texture || view->texture->nr_samples <= 1)
+      return (struct gex_wgpu_ms_tile){0};
+   const struct pipe_resource *texture = view->texture;
+   const bool layered =
+      gex_resource((struct pipe_resource *)texture)->ms_tile_layers > 1;
+   if (!layered && view->target != PIPE_TEXTURE_2D_ARRAY)
+      return (struct gex_wgpu_ms_tile){0};
+   return (struct gex_wgpu_ms_tile){
+      .width = texture->width0,
+      .height = texture->height0,
+      .layers = view->u.tex.last_layer - view->u.tex.first_layer + 1,
+      .first_layer = view->u.tex.first_layer,
+   };
+}
+
 static bool
 gex_wgpu_samples_unorm_depth(const struct pipe_sampler_view *view)
 {
@@ -9505,6 +9525,7 @@ gex_wgpu_slot_sampler_key(const struct gex_wgpu_sampler *sampler,
       lowered |= gex_wgpu_sampler_has_border(&sampler->state);
    }
    key.unorm_depth = lowered && gex_wgpu_samples_unorm_depth(view);
+   key.tile = gex_wgpu_view_ms_tile(view);
    return key;
 }
 
@@ -9523,7 +9544,8 @@ gex_wgpu_slot_sampler_key_matches(const struct gex_wgpu_sampler_key *cached_key,
    const struct gex_wgpu_sampler_key key =
       gex_wgpu_slot_sampler_key(sampler, view, lowered_slots & (1u << slot));
    if (cached_key->unorm_depth != key.unorm_depth ||
-       cached_key->mip_centre != key.mip_centre)
+       cached_key->mip_centre != key.mip_centre ||
+       memcmp(&cached_key->tile, &key.tile, sizeof(key.tile)) != 0)
       return false;
    return !want_present ||
           memcmp(&cached_key->state, &key.state, sizeof(key.state)) == 0;
@@ -12363,13 +12385,15 @@ gex_wgpu_lower_frag_coord_tile(nir_shader *nir, uint32_t tile_x)
  * shader half, and it is a coordinate rewrite plus a declaration rewrite,
  * exactly the shape gex_wgpu_demote_ms_textures already has.
  *
+ * A view may start at any layer, and a `sampler2DMS` may read one layer of an
+ * array through a view: both are the same offset.
+ *
  * The geometry is baked in as immediates rather than read from the texture,
  * because it cannot be read: the flattened texture reports its *tiled* width
  * and a single layer, so textureSize would answer for the wrong thing. That
  * makes it part of the variant key. */
 struct gex_wgpu_tiled_ms {
-   uint32_t slots;
-   const uint32_t (*geom)[3];   /* width, height, layers -- per slot */
+   struct pipe_sampler_view *const *views;
    bool progress;
 };
 
@@ -12380,14 +12404,20 @@ gex_wgpu_flatten_ms_array_instr(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->sampler_dim != GLSL_SAMPLER_DIM_MS || !tex->is_array)
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_MS)
       return false;
-   if (tex->texture_index >= GEX_WGPU_MAX_SAMPLERS ||
-       !(state->slots & (uint32_t)(1u << tex->texture_index)))
+   const int texture_src =
+      nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (texture_src < 0)
       return false;
-   const uint32_t width = state->geom[tex->texture_index][0];
-   const uint32_t height = state->geom[tex->texture_index][1];
-   const uint32_t layers = state->geom[tex->texture_index][2];
+   const nir_variable *var = nir_deref_instr_get_variable(
+      nir_src_as_deref(tex->src[texture_src].src));
+   if (!var || var->data.driver_location >= GEX_WGPU_MAX_SAMPLERS)
+      return false;
+   const struct gex_wgpu_ms_tile tile =
+      gex_wgpu_view_ms_tile(state->views[var->data.driver_location]);
+   if (!tex->is_array && !tile.width)
+      return false;
 
    /* textureSize has to keep answering in GL's terms -- the layer's own size
     * and the layer count -- so it is replaced outright. Reading it off the
@@ -12395,8 +12425,10 @@ gex_wgpu_flatten_ms_array_instr(nir_builder *b, nir_instr *instr, void *data)
     * count at all. */
    if (tex->op == nir_texop_txs) {
       b->cursor = nir_before_instr(instr);
-      nir_def *size = nir_imm_ivec3(b, (int)width, (int)height, (int)layers);
-      nir_def_replace(&tex->def, size);
+      nir_def *size = nir_imm_ivec3(b, (int)tile.width, (int)tile.height,
+                                    (int)tile.layers);
+      nir_def_replace(&tex->def,
+                      nir_trim_vector(b, size, tex->def.num_components));
       state->progress = true;
       return true;
    }
@@ -12404,14 +12436,17 @@ gex_wgpu_flatten_ms_array_instr(nir_builder *b, nir_instr *instr, void *data)
       return false;   /* the sample count is unchanged by the tiling */
 
    const int coord_index = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   if (coord_index < 0 || tex->coord_components != 3)
+   if (coord_index < 0)
       return false;
    b->cursor = nir_before_instr(instr);
    nir_def *coord = tex->src[coord_index].src.ssa;
+   nir_def *layer = nir_imm_int(b, (int)tile.first_layer);
+   if (tex->is_array)
+      layer = nir_iadd(b, layer, nir_channel(b, coord, 2));
    nir_def *flat = nir_vec2(
       b,
       nir_iadd(b, nir_channel(b, coord, 0),
-               nir_imul_imm(b, nir_channel(b, coord, 2), width)),
+               nir_imul_imm(b, layer, tile.width)),
       nir_channel(b, coord, 1));
    nir_src_rewrite(&tex->src[coord_index].src, flat);
    tex->is_array = false;
@@ -12420,14 +12455,13 @@ gex_wgpu_flatten_ms_array_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* Every arrayed declaration, whether or not something is bound to it: Tint
+ * refuses the module for the declaration alone. */
 static bool
-gex_wgpu_flatten_ms_array(nir_shader *nir, uint32_t slots,
-                          const uint32_t (*geom)[3])
+gex_wgpu_flatten_ms_array(nir_shader *nir,
+                          struct pipe_sampler_view *const *views)
 {
-   struct gex_wgpu_tiled_ms state = {.slots = slots, .geom = geom};
-   if (getenv("GEX_WGPU_MSA_LOG"))
-      log_dbg("gex-msa: flatten slots=0x%x geom0=%ux%ux%u\n",
-              slots, geom[0][0], geom[0][1], geom[0][2]);
+   struct gex_wgpu_tiled_ms state = {.views = views};
    nir_shader_instructions_pass(nir, gex_wgpu_flatten_ms_array_instr,
                                 nir_metadata_control_flow, &state);
    /* And the declarations, which is what the emitter reads to decide between
@@ -12442,9 +12476,6 @@ gex_wgpu_flatten_ms_array(nir_shader *nir, uint32_t slots,
       if ((!sampler && !texture) ||
           glsl_get_sampler_dim(type) != GLSL_SAMPLER_DIM_MS ||
           !glsl_sampler_type_is_array(type))
-         continue;
-      const unsigned at = var->data.driver_location;
-      if (at >= GEX_WGPU_MAX_SAMPLERS || !(slots & (uint32_t)(1u << at)))
          continue;
       const struct glsl_type *flat = sampler
          ? glsl_sampler_type(GLSL_SAMPLER_DIM_MS, false, false,
@@ -12585,7 +12616,7 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
        * integer gather pass below only ever sees one offset because of it. */
       .lower_tg4_offsets = true,
    };
-   bool progress = false;
+   bool progress = gex_wgpu_flatten_ms_array(nir, views);
    uint32_t float_slots = 0;
    nir_shader_tex_pass(nir, gex_wgpu_add_float_slot, nir_metadata_all,
                        &float_slots);
@@ -18106,37 +18137,6 @@ gex_wgpu_unusable_texture_slots(struct gex_wgpu_context *ctx)
    return mask;
 }
 
-/* Slots whose bound texture is a multisampled array held as one wide
- * multisampled 2D texture, with the geometry the shader has to bake in.
- * See gex_wgpu_flatten_ms_array. */
-static uint32_t
-gex_wgpu_tiled_ms_slots_for(const struct gex_wgpu_shader *fs,
-                            struct pipe_sampler_view *const *views,
-                            uint32_t geom[GEX_WGPU_MAX_SAMPLERS][3])
-{
-   memset(geom, 0, sizeof(uint32_t) * GEX_WGPU_MAX_SAMPLERS * 3);
-   uint32_t mask = 0;
-   if (!fs)
-      return 0;
-   for (unsigned i = 0; i < fs->texture_count; ++i) {
-      const unsigned slot = fs->texture_slots[i];
-      if (slot >= GEX_WGPU_MAX_SAMPLERS)
-         continue;
-      const struct pipe_sampler_view *view = views[slot];
-      if (!view || !view->texture)
-         continue;
-      const struct gex_wgpu_resource *res =
-         gex_resource((struct pipe_resource *)view->texture);
-      if (!res->ms_tile_layers)
-         continue;
-      geom[slot][0] = res->ms_tile_width;
-      geom[slot][1] = view->texture->height0;
-      geom[slot][2] = res->ms_tile_layers;
-      mask |= (uint32_t)(1u << slot);
-   }
-   return mask;
-}
-
 /* The answers a query-only slot needs, read off the bound view. Only slots
  * that actually have one: with nothing bound there is no answer to bake in,
  * and the unusable-slot machinery already covers that case. */
@@ -18174,13 +18174,6 @@ gex_wgpu_query_only_geom(const struct gex_wgpu_shader *sh,
       mask |= (uint32_t)(1u << slot);
    }
    return mask;
-}
-
-static uint32_t
-gex_wgpu_tiled_ms_slots(struct gex_wgpu_context *ctx,
-                        uint32_t geom[GEX_WGPU_MAX_SAMPLERS][3])
-{
-   return gex_wgpu_tiled_ms_slots_for(ctx->fs, ctx->sampler_views, geom);
 }
 
 /* Slots the shader declared multisampled where the bound texture has exactly
@@ -18799,9 +18792,6 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       *shared_out = want_shared;
    if (share_out)
       memcpy(share_out, want_share, sizeof(want_share));
-   uint32_t want_tiled_geom[GEX_WGPU_MAX_SAMPLERS][3];
-   const uint32_t want_tiled_ms =
-      gex_wgpu_tiled_ms_slots(ctx, want_tiled_geom);
    /* Only when something is actually rendering into a tile. A pass whose
     * attachments are ordinary leaves gl_FragCoord alone, which is every pass
     * that is not writing a multisampled array. */
@@ -19049,8 +19039,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
        !want_sample_positions && !want_clip_dist && !want_logicop && !want_norm &&
        !want_ignore_sample_mask && !want_drop_color &&
        !fs->reads_interp_offset && !fs->reads_primitive_id &&
-       !want_omit_slots && !want_demote_ms && !want_tiled_ms &&
-       !fs->ms_array_slots && !want_frag_tile_x && !want_query_only &&
+       !want_omit_slots && !want_demote_ms && !want_frag_tile_x && !want_query_only &&
        !want_offset_clamp && !want_early.active &&
        !fs->unformatted_images)
       {
@@ -19062,7 +19051,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    /* Kept apart on purpose: a retype needs a *variant*, but it does not need
     * the texture specialization. Folding the two together made every retyped
     * shader run sampler lowering it never asked for, which then refused. */
-   bool needs_sampler_variant = false;
+   bool needs_sampler_variant = fs->ms_array_slots != 0;
    for (unsigned i = 0; i < fs->texture_count; ++i) {
       const unsigned slot = fs->texture_slots[i];
       const struct gex_wgpu_sampler *sampler = ctx->samplers[slot];
@@ -19093,7 +19082,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
        * WebGPU reads a depth aspect as (d, 0, 0, 1) and GL's
        * GL_DEPTH_TEXTURE_MODE wants (d, d, d, 1), which is exactly a view
        * swizzle -- because st/mesa binds no sampler state for that unit. */
-      if (swizzled)
+      if (swizzled || gex_wgpu_view_ms_tile(view).width)
          needs_sampler_variant = true;
       /* Every slot the lowering looks at belongs in the variant's key, not
        * just the ones with a sampler. This used to be set only inside the
@@ -19182,8 +19171,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       want_ignore_sample_mask || want_drop_color ||
       fs->reads_interp_offset || fs->reads_primitive_id ||
       want_omit_slots != 0 ||
-      want_demote_ms != 0 || want_tiled_ms != 0 || fs->ms_array_slots != 0 ||
-      want_frag_tile_x != 0 || want_query_only != 0 || want_offset_clamp ||
+      want_demote_ms != 0 || want_frag_tile_x != 0 || want_query_only != 0 || want_offset_clamp ||
       want_early.active ||
       fs->unformatted_images != 0 || want_shared != 0;
    if (!needs_variant && !fs->buftex_count)
@@ -19221,7 +19209,6 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                    cached->drop_color == want_drop_color &&
                    cached->omitted_slots == want_omit_slots &&
                    cached->demoted_ms_slots == want_demote_ms &&
-                   cached->tiled_ms_slots == want_tiled_ms &&
                    cached->frag_tile_x == want_frag_tile_x &&
                    cached->query_only_slots == want_query_only &&
                    cached->shared_samplers == want_shared &&
@@ -19230,8 +19217,6 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                            sizeof(want_share)) == 0) &&
                    memcmp(cached->query_only_geom, want_query_geom,
                           sizeof(cached->query_only_geom)) == 0 &&
-                   memcmp(cached->tiled_ms_geom, want_tiled_geom,
-                          sizeof(cached->tiled_ms_geom)) == 0 &&
                    memcmp(cached->image_formats, want_image_formats,
                           sizeof(cached->image_formats)) == 0 &&
                    cached->offset_clamp == want_offset_clamp &&
@@ -19381,10 +19366,6 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * to decide what to build for it. */
    if (want_demote_ms)
       gex_wgpu_demote_ms_textures(variant, want_demote_ms);
-   /* The declared mask, for the reason the vertex path above spells out: an
-    * arrayed multisampled declaration is what Tint refuses, bound or not. */
-   if (fs->ms_array_slots)
-      gex_wgpu_flatten_ms_array(variant, fs->ms_array_slots, want_tiled_geom);
    gex_wgpu_lower_frag_coord_tile(variant, want_frag_tile_x);
    /* Before the texture lowering, which reads gl_FragCoord for nothing and
     * would otherwise see the load this adds. */
@@ -19486,15 +19467,12 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    cached->drop_color = want_drop_color;
    cached->omitted_slots = want_omit_slots;
    cached->demoted_ms_slots = want_demote_ms;
-   cached->tiled_ms_slots = want_tiled_ms;
    cached->frag_tile_x = want_frag_tile_x;
    cached->query_only_slots = want_query_only;
    cached->shared_samplers = want_shared;
    memcpy(cached->sampler_share, want_share, sizeof(want_share));
    memcpy(cached->query_only_geom, want_query_geom,
           sizeof(cached->query_only_geom));
-   memcpy(cached->tiled_ms_geom, want_tiled_geom,
-          sizeof(cached->tiled_ms_geom));
    memcpy(cached->image_formats, want_image_formats,
           sizeof(cached->image_formats));
    cached->offset_clamp = want_offset_clamp;
@@ -25263,7 +25241,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
     * range GL asked for would exceed the one layer the texture has, and the
     * 2DArray dimension is a different WGSL type from the
     * texture_multisampled_2d gex_wgpu_flatten_ms_array leaves behind. */
-   if (gex_resource(texture)->ms_tile_layers) {
+   if (texture->nr_samples > 1) {
       desc.dimension = WGPUTextureViewDimension_2D;
       desc.baseArrayLayer = 0;
       desc.arrayLayerCount = 1;
@@ -35327,6 +35305,8 @@ gex_wgpu_stage_wants_texture_variant(
       if (integer_sampled_slots & (1u << slot))
          return true;
       const struct pipe_sampler_view *view = views[slot];
+      if (gex_wgpu_view_ms_tile(view).width)
+         return true;
       /* st/mesa gives every depth texture a non-identity swizzle, so this is
        * every depth sample -- which is exactly the point: the swizzle has to
        * be applied somewhere, and nothing else in these stages applies it. */
@@ -46095,7 +46075,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
     * channel unswizzled. Silently wrong is worse than refused, and it is the
     * reason every fragment-stage reduction of that failure passed. */
    uint32_t sampler_mask = 0;
-   bool lower_textures = false;
+   bool lower_textures = vs->ms_array_slots != 0;
    for (unsigned i = 0; i < vs->texture_count; ++i) {
       const unsigned slot = vs->texture_slots[i];
       const struct gex_wgpu_sampler *sampler = ctx->vertex_samplers[slot];
@@ -46125,7 +46105,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
          gex_wgpu_effective_view_swizzle(view, 2) != PIPE_SWIZZLE_Z ||
          gex_wgpu_effective_view_swizzle(view, 3) != PIPE_SWIZZLE_W;
       lower_textures |= (vs->integer_sampled_slots & (1u << slot)) != 0 ||
-                        swizzled;
+                        swizzled || gex_wgpu_view_ms_tile(view).width;
       if (uses_sampler && sampler)
          lower_textures |=
             sampler->state.wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER ||
@@ -46181,7 +46161,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
     * to NULL above, which without this returns NULL and drops the draw with
     * nothing on screen but the depth clear. */
    if (!differs && !fold_viewport && !unpack_attribs && !lower_textures &&
-       !wide && !has_buftex && !vs->ms_array_slots && !want_halfz &&
+       !wide && !has_buftex && !want_halfz &&
        !vs->has_double_inputs &&
        !vs->query_only_slots && !ctx->primitive_id_verts)
    {
@@ -46216,9 +46196,6 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
    uint32_t want_query_geom[GEX_WGPU_MAX_SAMPLERS][5];
    const uint32_t want_query_only = gex_wgpu_query_only_geom(
       vs, ctx->vertex_sampler_views, want_query_geom);
-   uint32_t want_tiled_geom[GEX_WGPU_MAX_SAMPLERS][3];
-   (void)gex_wgpu_tiled_ms_slots_for(vs, ctx->vertex_sampler_views,
-                                     want_tiled_geom);
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(vs->buftex_count, vs->buftex_slots,
                          ctx->vertex_sampler_views, want_buftex);
@@ -46229,8 +46206,6 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
                    v->query_only_slots == want_query_only &&
                    memcmp(v->query_only_geom, want_query_geom,
                           sizeof(v->query_only_geom)) == 0 &&
-                   memcmp(v->tiled_ms_geom, want_tiled_geom,
-                          sizeof(v->tiled_ms_geom)) == 0 &&
                    v->clip_halfz == want_halfz &&
                    v->clip_dist_for == want_clip_dist &&
                    v->inv_w_location == want_inv_w &&
@@ -46302,8 +46277,6 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
       variant->query_only_slots = want_query_only;
       memcpy(variant->query_only_geom, want_query_geom,
              sizeof(variant->query_only_geom));
-      memcpy(variant->tiled_ms_geom, want_tiled_geom,
-             sizeof(variant->tiled_ms_geom));
       for (unsigned slot = 0; slot < GEX_WGPU_MAX_SAMPLERS; ++slot) {
          if (!(sampler_mask & (UINT64_C(1) << slot)))
             continue;
@@ -46410,24 +46383,6 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
        * that is ever compiled. */
       if (vs->has_double_inputs)
          gex_wgpu_lower_vertex_attrib_double(clone, vs->double_inputs);
-      /* The vertex stage samples multisampled arrays too, and Tint is exact
-       * about it -- "WGSL multisampled textures must be 2d and non-arrayed"
-       * -- so the same flattening the fragment variant does has to happen
-       * here. KHR-GL45.texture_swizzle's 2DMSArray cases read the texture
-       * from *both* stages. */
-      /* Every *declared* multisampled array, not only the bound ones. The
-       * declaration is what Tint refuses -- "WGSL multisampled textures must
-       * be 2d and non-arrayed" names the variable, not a fetch -- so a slot
-       * the shader declares and nothing has been bound to still has to be
-       * flattened or the module will not compile at all. texture_swizzle
-       * declares its sampler in both stages and binds a vertex view for
-       * neither, which is exactly that case.
-       *
-       * The geometry comes from the binding where there is one and is zero
-       * where there is not; a slot with nothing bound samples nothing that
-       * anything reads. */
-      if (vs->ms_array_slots)
-         gex_wgpu_flatten_ms_array(clone, vs->ms_array_slots, want_tiled_geom);
       /* And the vertex stage's query-only slots, for the same reason: three
        * of texture_query_levels' six shadow cases read the level count from
        * the vertex stage. */
@@ -56749,7 +56704,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * this declined every draw by name with
           * "view dimension differs from the shader's". */
          if (ctx->sampler_views[slot]->texture &&
-             gex_resource(ctx->sampler_views[slot]->texture)->ms_tile_layers)
+             ctx->sampler_views[slot]->texture->nr_samples > 1)
             actual_dimension = WGPUTextureViewDimension_2D;
          if ((actual_dimension == WGPUTextureViewDimension_Cube ||
               actual_dimension == WGPUTextureViewDimension_CubeArray) &&
