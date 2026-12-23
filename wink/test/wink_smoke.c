@@ -12964,6 +12964,7 @@ static const struct border_case {
    struct { int p[4]; float want[4]; } points[6];
    bool swizzled;   /* to alpha, one, red, green */
    bool one_level;
+   float bias;
 } border_cases[] = {
    {"linear with an offset", BORDER_COLOR(2D, "sampler2D", "textureLodOffset(tex,vec2(p.xy)/8.0,0.0,ivec2(1,0)).rrrr"),
     GL_LINEAR, GL_LINEAR, BORDER_EDGE,
@@ -13008,6 +13009,12 @@ static const struct border_case {
    {"no border, swizzled 3d", BORDER_COLOR(3D, "sampler3D", "textureLod(tex,vec3(p.xyz)/8.0,0.0)"),
     GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
     1, {{{5, 3, 3}, {4, 1, 23, 2}}}, .swizzled = true},
+   {"no border, one mirror", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_MIRROR_CLAMP_TO_EDGE, GL_MIRROR_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{-5, 3}, BORDER_ALL(7)}, {{5, -11}, BORDER_ALL(15)}}},
+   {"no border, biased", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/8.0,float(p.w)/2.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3, 0, 0}, BORDER_ALL(66)}, {{5, 3, 0, 2}, BORDER_ALL(129)}}, .bias = 1},
    {"gradients", BORDER_COLOR(2D, "sampler2D", "textureGrad(tex,vec2(p.xy)/8.0,vec2(0.5,0),vec2(0)).rrrr"),
     GL_LINEAR_MIPMAP_NEAREST, GL_LINEAR, BORDER_EDGE, 1, {{{0, 4}, BORDER_ALL(289.5f)}}},
    {"gather", BORDER_COLOR(2D, "sampler2D", "textureGather(tex,vec2(p.xy)/8.0)"),
@@ -13144,6 +13151,7 @@ border_texture(const struct border_case *c)
       p_glTexParameteri(target, GL_TEXTURE_WRAP_T, c->wrap[1]);
    if (c->wrap[2])
       p_glTexParameteri(target, GL_TEXTURE_WRAP_R, c->wrap[2]);
+   p_glTexParameterf(target, GL_TEXTURE_LOD_BIAS, c->bias);
    for (int i = 0; c->swizzled && i < 4; ++i)
       p_glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + i, swizzle[i]);
    if (c->source.format == GL_RGBA32I)
