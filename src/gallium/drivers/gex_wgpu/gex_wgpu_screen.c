@@ -10451,49 +10451,6 @@ gex_wgpu_lower_border_lookup(nir_builder *b, nir_instr *instr, void *data)
       b, &lookup, gex_wgpu_border_filter(b, &lookup, coord, lod));
 }
 
-/* The view swizzle of an ordinary float lookup without a border. */
-static bool
-gex_wgpu_lower_sample_swizzle_instr(nir_builder *b, nir_instr *instr,
-                                    void *data)
-{
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
-        tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
-       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D &&
-        tex->sampler_dim != GLSL_SAMPLER_DIM_3D) ||
-       tex->is_shadow || tex->dest_type != nir_type_float32)
-      return false;
-   struct gex_wgpu_texture_lowering *table = data;
-   const int sampler_src =
-      nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
-   if (sampler_src < 0) {
-      gex_tex_lower_fail(table, "a float sample with no sampler");
-      return false;
-   }
-   nir_variable *sampler_var = nir_deref_instr_get_variable(
-      nir_src_as_deref(tex->src[sampler_src].src));
-   const unsigned slot = sampler_var
-      ? sampler_var->data.driver_location : GEX_WGPU_MAX_SAMPLERS;
-   if (slot >= GEX_WGPU_MAX_SAMPLERS || !table->active[slot]) {
-      gex_tex_lower_fail(table, "a float sample on a slot with no sampler state");
-      return false;
-   }
-   b->cursor = nir_after_instr(instr);
-   nir_def *channels[4];
-   for (unsigned i = 0; i < 4; ++i) {
-      const unsigned swizzle = table->slots[slot].swizzle[i];
-      if (swizzle > PIPE_SWIZZLE_1)
-         return false;
-      channels[i] = swizzle <= PIPE_SWIZZLE_W
-         ? nir_channel(b, &tex->def, swizzle)
-         : gex_wgpu_swizzle_constant(b, tex, swizzle);
-   }
-   nir_def_rewrite_uses_after(&tex->def, nir_vec(b, channels, 4));
-   return true;
-}
-
 static bool gex_wgpu_is_location_varying(int location);
 
 /* Drop fragment inputs the bound vertex shader does not write.
@@ -11475,15 +11432,13 @@ gex_wgpu_shader_sample_type_for_slot(const struct gex_wgpu_shader *shader,
 /* The view swizzle for the texture instructions the border and integer passes
  * do not reach.
  *
- * Those two apply the swizzle themselves, but each only over what it handles:
- * integer sampling of any dimension, and ordinary 2D float sampling. A
- * swizzled 1D, 3D, cube, array or shadow texture -- and a texelFetch of any of
- * them -- fell through both, so the swizzle was silently dropped and the pass
- * reported "no progress", which the caller could not tell from "cannot do it"
- * and latched the context on. st/mesa gives every depth texture a non-identity
- * swizzle, so that was every depth sample: KHR-GL32.texture_repeat_mode lost
- * 97 of its 162 cases to the resulting GL_OUT_OF_MEMORY, which dEQP treats as
- * fatal and which ends the entire run.
+ * Those two apply the swizzle themselves and mark what they wrote. All else
+ * is lowered here and only here: a second pass for some of the lookups once
+ * swizzled those on 2D arrays and 3D textures twice.
+ *
+ * st/mesa gives every depth texture a non-identity swizzle, so this is every
+ * depth sample too. While it was missing, KHR-GL32.texture_repeat_mode lost 97
+ * of its 162 cases.
  */
 static bool
 gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
@@ -11524,16 +11479,6 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
     * whole integer half on the two multisample targets. */
    if (instr->pass_flags & GEX_WGPU_TEX_PASS_LOWERED)
       return false;
-   /* The sample swizzle pass owns ordinary 2D float sampling; its guard is
-    * repeated here rather than shared because it is the definition of what
-    * this pass must not touch, and a divergence would double-swizzle. */
-   if ((tex->op == nir_texop_tex || tex->op == nir_texop_txl ||
-        tex->op == nir_texop_txb || tex->op == nir_texop_txd) &&
-       tex->sampler_dim == GLSL_SAMPLER_DIM_2D && !tex->is_array &&
-       !tex->is_shadow && tex->dest_type == nir_type_float32 &&
-       tex->coord_components == 2 &&
-       nir_tex_instr_src_index(tex, nir_tex_src_coord) >= 0)
-      return false;
    if (lower->swizzle[0] == PIPE_SWIZZLE_X &&
        lower->swizzle[1] == PIPE_SWIZZLE_Y &&
        lower->swizzle[2] == PIPE_SWIZZLE_Z &&
@@ -11571,13 +11516,8 @@ gex_wgpu_lower_view_swizzle_instr(nir_builder *b, nir_instr *instr, void *data)
     * it, so the shader compile hung, the GL device stopped answering, and the
     * guest sat in its ioctl until the runtime gave up thirty seconds later.
     *
-    * The sample swizzle pass above already does it this way for the
-    * same reason. The tg4 path a few lines up may keep nir_def_replace: its
-    * replacement is an immediate and never reads tex->def.
-    *
-    * Reached only by the cases the sample swizzle pass excludes -- texelFetch
-    * most of all -- which is why an R8 texture read with texelFetch wedged
-    * while ordinary sampling of the same texture was fine. */
+    * The tg4 path a few lines up may keep nir_def_replace: its replacement is
+    * an immediate and never reads tex->def. */
    nir_def_rewrite_uses_after(&tex->def,
                               nir_vec4(b, channels[0], channels[1],
                                        channels[2], channels[3]));
@@ -12453,9 +12393,6 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_mirror_clamp_instr,
-      nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
-   progress |= nir_shader_instructions_pass(
-      nir, gex_wgpu_lower_sample_swizzle_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_view_swizzle_instr,
