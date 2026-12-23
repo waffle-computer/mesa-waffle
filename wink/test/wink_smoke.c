@@ -14651,6 +14651,87 @@ rgb10_a2ui_clear(enum rgb10_target kind, const GLuint value[4])
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "rgb10_a2ui clear, %s: context failed", name);
 }
 
+/* Mesa draws a clear with a scissor or a colour mask, one instance for each
+ * layer. */
+static void
+layered_depth_clears(void)
+{
+   enum { SIDE = 4, LAYERS = 3, TEXELS = SIDE * SIDE * LAYERS };
+   static const GLfloat before = 0.75f, value = 0.25f;
+   GLfloat got[TEXELS] = {0};
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_DEPTH_COMPONENT32F, SIDE, SIDE, LAYERS);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, texture, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "layered depth clear: incomplete");
+   p_glClearBufferfv(GL_DEPTH, 0, &before);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(1, 0, 2, 3);
+   p_glClearBufferfv(GL_DEPTH, 0, &value);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, got);
+   for (int i = 0; i < TEXELS; ++i) {
+      const int x = i % SIDE, y = i / SIDE % SIDE;
+      const GLfloat want = x >= 1 && x < 3 && y < 3 ? value : before;
+      CHECK(got[i] == want, "layered depth clear: layer %d, %d, %d has %g, not %g", i / (SIDE * SIDE), x, y, got[i], want);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR, "layered depth clear: GL error");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+}
+
+static void
+layered_clears(void)
+{
+   enum { SIDE = 4, LAYERS = 3, TEXELS = SIDE * SIDE * LAYERS };
+   static const GLuint before[4] = {5, 6, 7, 1}, value[4] = {40, 50, 60, 3};
+   static const char *const ways[] = {"a scissor", "a colour mask", "both"};
+   if (!offers_gl(43))
+      return;
+   void (*color_mask)(GLboolean, GLboolean, GLboolean, GLboolean) =
+      (void (*)(GLboolean, GLboolean, GLboolean, GLboolean))wink_get_proc_address("glColorMask");
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8UI, SIDE, SIDE, LAYERS);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0);
+   for (int way = 0; way < 3; ++way) {
+      const bool scissored = way != 1, masked = way != 0;
+      GLubyte got[TEXELS][4] = {{0}};
+      p_glClearBufferuiv(GL_COLOR, 0, before);
+      if (scissored)
+         p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(1, 0, 2, 3);
+      color_mask(GL_TRUE, !masked, GL_TRUE, GL_TRUE);
+      p_glClearBufferuiv(GL_COLOR, 0, value);
+      color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      p_glDisable(GL_SCISSOR_TEST);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, got);
+      for (int i = 0; i < TEXELS; ++i) {
+         const int x = i % SIDE, y = i / SIDE % SIDE;
+         const bool cleared = !scissored || (x >= 1 && x < 3 && y < 3);
+         for (int c = 0; c < 4; ++c) {
+            const GLuint want = cleared && !(masked && c == 1) ? value[c] : before[c];
+            CHECK(got[i][c] == want, "layered clear with %s: layer %d, %d, %d has %u in channel %d, not %u", ways[way],
+                  i / (SIDE * SIDE), x, y, got[i][c], c, want);
+         }
+      }
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR, "layered clears: GL error");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   layered_depth_clears();
+}
+
 static void
 rgb10_a2ui_clears(void)
 {
@@ -23531,6 +23612,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, uniform_set_once);
    newest_core_context(label, surface, multisample_array_clears);
    newest_core_context(label, surface, rgb10_a2ui_clears);
+   newest_core_context(label, surface, layered_clears);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
