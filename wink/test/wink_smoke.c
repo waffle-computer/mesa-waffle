@@ -244,7 +244,12 @@ note(const char *fmt, ...)
    X(void, SamplerParameteri, (GLuint, GLenum, GLint))                           \
    X(void, SamplerParameterf, (GLuint, GLenum, GLfloat))                         \
    X(void, SamplerParameterfv, (GLuint, GLenum, const GLfloat *))                \
-   X(void, SamplerParameterIuiv, (GLuint, GLenum, const GLuint *))
+   X(void, SamplerParameterIuiv, (GLuint, GLenum, const GLuint *))               \
+   X(void, GenRenderbuffers, (GLsizei, GLuint *))                                \
+   X(void, DeleteRenderbuffers, (GLsizei, const GLuint *))                       \
+   X(void, BindRenderbuffer, (GLenum, GLuint))                                   \
+   X(void, RenderbufferStorage, (GLenum, GLenum, GLsizei, GLsizei))              \
+   X(void, FramebufferRenderbuffer, (GLenum, GLenum, GLenum, GLuint))
 
 #define DECLARE(ret, name, args) static ret (*p_gl##name) args;
 GL_FUNCS(DECLARE)
@@ -13692,6 +13697,68 @@ view_conversions(void)
          view_conversion(&cases[i], how);
 }
 
+/* A renderbuffer that gets its storage from an sRGB texture, as its first or in place of another format's. It is only read
+ * from, so no draw looks at it before the copy. Taken for R32F, the pixel would be a large negative number. */
+static void
+image_renderbuffers(void)
+{
+   static const struct {
+      const char *name;
+      GLenum format, layout, type;
+      GLuint expected[2];
+   } targets[] = {
+      {"rgba16f", GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, {0x00003c00, 0x3c000000}},
+      {"rgb9_e5", GL_RGB9_E5, GL_RGB, GL_UNSIGNED_INT_5_9_9_9_REV, {0x80000100}}, /* converted on the CPU */
+   };
+   static const GLubyte red[4] = {255, 0, 0, 255};
+   enum { TARGETS = sizeof(targets) / sizeof(targets[0]), FIRST = 0, REPLACED = 1, WAYS };
+   static const char *const ways[WAYS] = {"first storage", "new storage"};
+   typedef void (*Import)(GLenum, void *);
+   Import import = (Import)wink_get_proc_address("glEGLImageTargetRenderbufferStorageOES");
+   GLuint source, fbo;
+   p_glGenTextures(1, &source);
+   p_glBindTexture(GL_TEXTURE_2D, source);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_SRGB8_ALPHA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+   int status = 0;
+   wink_image *image = wink_image_create_texture_2d(source, &status);
+   CHECK(import && image, "image renderbuffer: no image, %d", status);
+   if (!import || !image) {
+      p_glDeleteTextures(1, &source);
+      return;
+   }
+   p_glGenFramebuffers(1, &fbo);
+   for (int n = 0; n < TARGETS * WAYS; ++n) {
+      const int t = n / WAYS, way = n % WAYS;
+      GLuint renderbuffer, target, got[2] = {0};
+      p_glGenRenderbuffers(1, &renderbuffer);
+      p_glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
+      if (way == REPLACED)
+         p_glRenderbufferStorage(GL_RENDERBUFFER, GL_R32F, 1, 1);
+      import(GL_RENDERBUFFER, image);
+      p_glGenTextures(1, &target);
+      p_glBindTexture(GL_TEXTURE_2D, target);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, targets[t].format, 1, 1, 0, targets[t].layout, targets[t].type, NULL);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+      p_glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
+      CHECK(p_glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "image renderbuffer, %s: incomplete", ways[way]);
+      p_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, targets[t].layout, targets[t].type, got);
+      CHECK(!memcmp(got, targets[t].expected, sizeof(got)), "image renderbuffer, %s, copied to %s: %08x %08x", ways[way],
+            targets[t].name, got[0], got[1]);
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+      p_glDeleteTextures(1, &target);
+      p_glBindRenderbuffer(GL_RENDERBUFFER, 0);
+      p_glDeleteRenderbuffers(1, &renderbuffer);
+   }
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &source);
+   wink_image_destroy(image);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "image renderbuffer: context failed");
+}
+
 static void
 newest_core_context(const char *label, wink_surface *surface, void (*check)(void))
 {
@@ -16149,6 +16216,7 @@ run_pass(const char *label)
    texel_fetch_contexts(label, surface);
    newest_core_context(label, surface, uniform_set_once);
    newest_core_context(label, surface, view_conversions);
+   newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
 
    /* A version that does not exist is refused, not quietly lowered. */

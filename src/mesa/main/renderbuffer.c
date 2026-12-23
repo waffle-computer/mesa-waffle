@@ -519,6 +519,23 @@ _mesa_unmap_renderbuffer(struct gl_context *ctx,
    rb->transfer = NULL;
 }
 
+/**
+ * Keep the format in which the renderbuffer is read and drawn to, with and
+ * without sRGB conversion. Whatever replaces its storage has to call this.
+ */
+void
+_mesa_renderbuffer_set_format(struct gl_renderbuffer *rb,
+                              enum pipe_format format)
+{
+   if (util_format_is_depth_or_stencil(format)) {
+      rb->format_srgb = format;
+      rb->format_linear = format;
+      return;
+   }
+   rb->format_srgb = util_format_srgb(format);
+   rb->format_linear = util_format_linear(format);
+}
+
 enum pipe_format
 _mesa_renderbuffer_get_format(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
@@ -538,14 +555,7 @@ _mesa_renderbuffer_get_format(struct gl_context *ctx, struct gl_renderbuffer *rb
          format = stTexObj->surface_format;
    }
 
-   if (util_format_is_depth_or_stencil(format)) {
-      rb->format_srgb = format;
-      rb->format_linear = format;
-   } else {
-      rb->format_srgb = util_format_srgb(format);
-      rb->format_linear = util_format_linear(format);
-   }
-
+   _mesa_renderbuffer_set_format(rb, format);
    return enable_srgb ? rb->format_srgb : rb->format_linear;
 }
 
