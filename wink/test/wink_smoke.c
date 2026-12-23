@@ -10970,6 +10970,16 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
 #define TURNS_BIASES                                                           \
    {{0, 0, -1000, 1000, {512, 129}}, {0, 3, -1000, 1000, {129, 129}}, {0, -3, -1000, 1000, {512, 65}}, \
     {0, 16, -1000, 1000, {129, 129}}, {0, -16, -1000, 1000, {512, 1}}}
+/* The four texels of a gather, two digits each, or the texel of a lookup. Only
+ * the lookup follows the bias and the range. */
+#define TURNS_GATHER(dimensions, sampler, at)                                  \
+   BORDER_WHOLE(dimensions, sampler,                                           \
+                "p.w==1?textureLod(tex," at ",0.0).rrrr:"                      \
+                "ivec4(dot(vec4(textureGather(tex," at ")),vec4(1,100,10000,1000000)))")
+#define TURNS_GATHERED 6071110
+#define TURNS_GATHERS                                                          \
+   {{0, 0, -1000, 1000, {TURNS_GATHERED, 11}}, {0, 0, 1, 1000, {TURNS_GATHERED, 70}},  \
+    {0, 1, -1000, 1000, {TURNS_GATHERED, 70}}}
 
 static const struct turns_case {
    struct border_case base;
@@ -10997,6 +11007,10 @@ static const struct turns_case {
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
    {{"two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+   {{"no border, integer gathers and a level range", TURNS_GATHER(2D, "isampler2D", "vec2(p.xy)/8.0"), TURNS_NEAREST,
+     TURNS_EDGE, 2, {{{4, 4, 0, 0}}, {{4, 4, 0, 1}}}}, TURNS_GATHERS},
+   {{"integer gathers and a level range", TURNS_GATHER(2D, "isampler2D", "vec2(p.xy)/8.0"), TURNS_NEAREST,
+     BORDER_EDGE, 2, {{{4, 4, 0, 0}}, {{4, 4, 0, 1}}}}, TURNS_GATHERS},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
     * a nearest one without bias. That is no answer in general, but it is the
     * right one here. The geometry and tessellation stages fail instead. */

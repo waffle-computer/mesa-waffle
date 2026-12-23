@@ -9341,6 +9341,9 @@ gex_wgpu_effective_view_swizzle(const struct pipe_sampler_view *view,
  * swizzle applied by the pass that made it, so the swizzle pass -- which runs
  * last, over everything -- must leave it alone or the swizzle lands twice. */
 #define GEX_WGPU_TEX_PASS_LOWERED 1u
+/* One texel of an integer gather, on its way to the integer sample pass. OpenGL
+ * gathers from the base level, whatever the bias and the LOD range are. */
+#define GEX_WGPU_TEX_PASS_GATHERED 2u
 
 static bool
 gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
@@ -9548,7 +9551,7 @@ gex_wgpu_lower_integer_gather_instr(nir_builder *b, nir_instr *instr,
       one->src[3] =
          nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0.0f));
       nir_def_init(&one->instr, &one->def, 4, tex->def.bit_size);
-      one->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
+      one->instr.pass_flags = GEX_WGPU_TEX_PASS_GATHERED;
       nir_builder_instr_insert(b, &one->instr);
       gathered[k] = nir_channel(b, &one->def, tex->component);
    }
@@ -9684,7 +9687,8 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_builder_instr_insert(b, &base_txs->instr);
 
    nir_def *selected_lod = zero_lod;
-   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST) {
+   const bool gathered = instr->pass_flags & GEX_WGPU_TEX_PASS_GATHERED;
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST && !gathered) {
       /* Sampler state and swizzles can stay unchanged when GL changes a
        * texture's base/max level. Query the bound view rather than baking
        * its original mip count into a cached module, even for one level. */
