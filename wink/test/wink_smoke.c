@@ -11508,6 +11508,32 @@ store_in_turn(struct store_scene *s, bool counted)
    p_glDeleteProgram(prog);
 }
 
+/* An image barrier ends the pass and leaves the batch open. The next store
+ * still loads what the first one left. */
+static void
+store_after_image_barrier(struct store_scene *s, enum store_stage stage)
+{
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, after an image barrier", "RG16F"))
+      return;
+   s->f = STORE_RG16F;
+   const GLuint first = store_program(STORE_FRAGMENT, s->f, "image2D", "p");
+   const GLuint second = store_program(stage, s->f, "image2D", "p");
+   s->t = store_texture(s->f, 1);
+   store_upload(s, s->t, 0.25f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   store_draw(first, STORE_FRAGMENT, 0.75f, STORE_EVEN, STORE_W, STORE_H);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+   store_draw(second, stage, 0.5f, STORE_ODD, STORE_W, STORE_H);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   char name[64];
+   snprintf(name, sizeof(name), "%s, after an image barrier", store_stages[stage].name);
+   store_expect(name, GL_TEXTURE_2D, s, 0, 0.75f, 0.5f);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteProgram(second);
+   p_glDeleteProgram(first);
+}
+
 /* A vertex shader's stores run as a dispatch, which the driver refuses when
  * WebGPU can't express its bindings: feedback targets in one aligned range of
  * a buffer, or more buffers than a stage takes. The level keeps its texels. */
@@ -11681,6 +11707,8 @@ partial_stores(void)
    store_in_one_pass(&s, false);
    store_in_one_pass(&s, true);
    store_two_images(&s);
+   for (enum store_stage stage = 0; stage < STORE_STAGES; ++stage)
+      store_after_image_barrier(&s, stage);
    for (int variant = 0; variant < 2; ++variant) {
       store_atomics(&s, variant ? STORE_FRAGMENT : STORE_COMPUTE);
       store_read_write(&s, variant ? STORE_FRAGMENT : STORE_COMPUTE);
