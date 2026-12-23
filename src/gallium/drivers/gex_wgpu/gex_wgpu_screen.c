@@ -27920,15 +27920,35 @@ gex_wgpu_clear_value(enum pipe_format format, const union pipe_color_union *colo
 }
 
 /* Whether a texel of `format` is just its red, green, blue and alpha, as many
- * as it has: none that is padding, and none that is a copy of another. */
+ * as it has, and padding: none that is a copy of another. */
 static bool
 gex_wgpu_channels_are_plain(enum pipe_format format)
 {
    const struct util_format_description *desc = util_format_description(format);
+   unsigned channels = 0;
+   for (unsigned i = 0; i < desc->nr_channels; ++i)
+      channels += desc->channel[i].type != UTIL_FORMAT_TYPE_VOID;
    for (unsigned c = 0; c < 4; ++c)
-      if ((c < desc->nr_channels) != (desc->swizzle[c] <= PIPE_SWIZZLE_W))
+      if ((c < channels) != (desc->swizzle[c] <= PIPE_SWIZZLE_W))
          return false;
    return true;
+}
+
+/* Whether two texels of `format` hold the same bits in that component. One
+ * that the format does not have differs in nothing. */
+static bool
+gex_wgpu_component_bits_equal(enum pipe_format format, unsigned component,
+                              const uint32_t *a, const uint32_t *b)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   const unsigned swizzle = desc->swizzle[component];
+   if (swizzle > PIPE_SWIZZLE_W)
+      return true;
+   const struct util_format_channel_description *channel =
+      &desc->channel[swizzle];
+   const unsigned word = channel->shift / 32;
+   return !((a[word] ^ b[word]) >> channel->shift % 32 &
+            BITFIELD_MASK(channel->size));
 }
 
 /* Whether WebGPU stores that component of a clear as it is given, bit for bit.
@@ -27962,16 +27982,22 @@ gex_wgpu_clear_component_is_exact(enum pipe_format format, unsigned component,
 
 /* Whether clearing `resource` as what it is leaves the bits that a clear of a
  * `format` surface of it to `color` leaves, and with what value. Such a clear
- * needs no scratch: no copies, and no memory that there may not be. */
+ * needs no scratch: no copies, and no memory that there may not be.
+ *
+ * GL_RGB16F and others are stored with an alpha that GL cannot see, and the
+ * format does not tell. Without `with_alpha`, the bits of an alpha that both
+ * formats have do not matter, and `value` keeps the one it came with. */
 static bool
 gex_wgpu_clear_reinterpreted(struct pipe_resource *resource,
                              enum pipe_format format,
                              const union pipe_color_union *color,
-                             WGPUColor *value)
+                             bool with_alpha, WGPUColor *value)
 {
    const enum pipe_format own = resource->format;
    if (!(gex_resource(resource)->texture_usage & WGPUTextureUsage_RenderAttachment) ||
        gex_wgpu_stored_format(own) != own || !gex_wgpu_channels_are_plain(own))
+      return false;
+   if (!with_alpha && util_format_get_nr_components(format) < 4)
       return false;
    uint32_t wanted[4] = {0}, left[4] = {0};
    assert(util_format_get_blocksize(format) <= sizeof(wanted) &&
@@ -27979,13 +28005,15 @@ gex_wgpu_clear_reinterpreted(struct pipe_resource *resource,
    util_format_pack_rgba(format, wanted, color, 1);
    union pipe_color_union own_color;
    util_format_unpack_rgba(own, &own_color, wanted, 1);
-   for (unsigned c = 0; c < 4; ++c)
-      if (!gex_wgpu_clear_component_is_exact(own, c, &own_color))
-         return false;
    util_format_pack_rgba(own, left, &own_color, 1);
-   if (memcmp(wanted, left, sizeof(wanted)))
-      return false;
+   for (unsigned c = 0; c < (with_alpha ? 4 : 3); ++c)
+      if (!gex_wgpu_clear_component_is_exact(own, c, &own_color) ||
+          !gex_wgpu_component_bits_equal(own, c, wanted, left))
+         return false;
+   const double alpha = value->a;
    *value = gex_wgpu_clear_value(own, &own_color);
+   if (!with_alpha)
+      value->a = alpha;
    return true;
 }
 
@@ -28113,7 +28141,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
     * same, or else the surface's. */
    const enum pipe_format format =
       gex_wgpu_color_needs_scratch(dst->format, resource) &&
-      gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, &value)
+      gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, true, &value)
          ? resource->format : dst->format;
    const bool clear_three_d = resource->target == PIPE_TEXTURE_3D;
    WGPUTextureViewDescriptor clear_view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
@@ -28149,7 +28177,10 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    const enum gex_wgpu_scratch_answer answer =
       gex_wgpu_scratch_acquire(ctx, &targets.scratches[0], resource, format,
                                level, dst->first_layer);
-   if (answer == GEX_WGPU_SCRATCH_IMPOSSIBLE) {
+   /* Without a scratch, an alpha that GL may not have does not stop a clear
+    * whose other channels come out right. */
+   if (answer == GEX_WGPU_SCRATCH_IMPOSSIBLE &&
+       !gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, false, &value)) {
       gex_decline(ctx);
       return;
    }

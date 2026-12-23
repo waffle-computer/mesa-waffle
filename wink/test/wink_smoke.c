@@ -233,6 +233,7 @@ note(const char *fmt, ...)
    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
    X(void, ClearBufferiv, (GLenum, GLint, const GLint *))                        \
+   X(void, GetInternalformativ, (GLenum, GLenum, GLenum, GLsizei, GLint *))      \
    X(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                      \
    X(void, DisableVertexAttribArray, (GLuint))                                   \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))         \
@@ -15240,6 +15241,79 @@ scratch_clear_bits(void)
    p_glDeleteFramebuffers(1, &fbo);
 }
 
+/* Whether each channel of two texels is the same or the next value up or down. */
+static bool
+scratch_neighbours(const int bits[4], GLuint a, GLuint b)
+{
+   for (int c = 0; c < 4; a >>= bits[c], b >>= bits[c], ++c) {
+      const GLuint mask = (1u << bits[c]) - 1;
+      if (abs((int)(a & mask) - (int)(b & mask)) > 1)
+         return false;
+   }
+   return true;
+}
+
+/* A clear through a float or normalized view of an R32UI texture leaves what a
+ * draw through it leaves, up to the rounding: GL allows either neighbour. It
+ * needs no memory. The draw is a scissored clear. */
+static void
+scratch_clear_rounds(void)
+{
+   enum { SIZE = 4, LEFT = 0, RIGHT = 3 };
+   static const struct {
+      GLenum format;
+      const char *name;
+      int bits[4];
+   } views[] = {
+      {GL_RGBA8, "rgba8", {8, 8, 8, 8}}, {GL_SRGB8_ALPHA8, "srgb8_alpha8", {8, 8, 8, 8}},
+      {GL_RGBA8_SNORM, "rgba8_snorm", {8, 8, 8, 8}}, {GL_RGB10_A2, "rgb10_a2", {10, 10, 10, 2}},
+      {GL_R11F_G11F_B10F, "r11f_g11f_b10f", {11, 11, 10}}, {GL_RG16F, "rg16f", {16, 16}},
+      {GL_RG16, "rg16", {16, 16}}, {GL_RG16_SNORM, "rg16_snorm", {16, 16}},
+   };
+   static const GLfloat values[][4] = {
+      {0, 0, 0, 0}, {1, 1, 1, 1}, {0.7f, 0.1f, 0.7f, 0.1f}, {0.3f, 0.5f, 0.3f, 0.5f},
+      {0.9f, 1 / 3.0f, 0.9f, 1 / 3.0f}, {0.2f, 0.45f, 0.2f, 0.45f},
+   };
+   GLuint fbo;
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glEnable(GL_FRAMEBUFFER_SRGB);
+   for (size_t v = 0; v < sizeof(views) / sizeof(views[0]); ++v) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, SIZE, SIZE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], views[v].format, 0, 1, 0, 1);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "rounded clear, %s: incomplete", views[v].name);
+      for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+#ifdef __wasi__
+         wink_test_refused_creations = ~0ull;
+#endif
+         p_glClearBufferfv(GL_COLOR, 0, values[i]);
+#ifdef __wasi__
+         wink_test_refused_creations = 0;
+#endif
+         p_glEnable(GL_SCISSOR_TEST);
+         p_glScissor(SIZE / 2, 0, SIZE / 2, SIZE);
+         p_glClearBufferfv(GL_COLOR, 0, values[i]);
+         p_glDisable(GL_SCISSOR_TEST);
+         GLuint got[SIZE * SIZE] = {0};
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+         CHECK(scratch_neighbours(views[v].bits, got[LEFT], got[RIGHT]) && !got[LEFT] == !i && !got[RIGHT] == !i,
+               "rounded clear, %s to %g,%g: a clear leaves %08x and a draw %08x", views[v].name, values[i][0],
+               values[i][1], got[LEFT], got[RIGHT]);
+      }
+      p_glDeleteTextures(2, textures);
+   }
+   p_glDisable(GL_FRAMEBUFFER_SRGB);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "rounded clear: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
+}
+
 #ifdef __wasi__
 /* A texture of R32F, and two targets that see it in other formats. */
 struct refused_scratch {
@@ -15340,6 +15414,128 @@ scratch_target_refused(GLenum format, unsigned nth, bool clear, bool settled)
    refused_scratch_end(&r, name);
 }
 
+/* Formats that can be views of each other. The last two have an alpha, which
+ * the driver can't tell from the one it adds to GL_RGB16F and GL_RGB32F. */
+static const struct clear_family {
+   const char *name;
+   GLenum bits, numbers; /* the views that are cleared: unsigned integers, and floats or normalized */
+   GLenum layout;
+   int channels, bytes; /* bytes of a channel */
+   GLenum parents[9];
+} clear_families[] = {
+   {"rgb8", GL_RGB8UI, GL_RGB8, GL_RGB_INTEGER, 3, 1, {GL_RGB8, GL_SRGB8, GL_RGB8_SNORM, GL_RGB8UI, GL_RGB8I}},
+   {"rgb16", GL_RGB16UI, GL_RGB16F, GL_RGB_INTEGER, 3, 2, {GL_RGB16F, GL_RGB16, GL_RGB16_SNORM, GL_RGB16UI, GL_RGB16I}},
+   {"rgb32", GL_RGB32UI, GL_RGB32F, GL_RGB_INTEGER, 3, 4, {GL_RGB32F, GL_RGB32UI, GL_RGB32I}},
+   {"r8", GL_R8UI, GL_R8, GL_RED_INTEGER, 1, 1, {GL_R8, GL_R8_SNORM, GL_R8UI, GL_R8I}},
+   {"r16", GL_R16UI, GL_R16F, GL_RED_INTEGER, 1, 2,
+    {GL_R16F, GL_R16, GL_R16_SNORM, GL_R16UI, GL_R16I, GL_RG8, GL_RG8_SNORM, GL_RG8UI, GL_RG8I}},
+   {"r32", GL_R32UI, GL_R32F, GL_RED_INTEGER, 1, 4,
+    {GL_R32F, GL_R32UI, GL_R32I, GL_RG16F, GL_RG16, GL_RG16_SNORM, GL_RG16UI, GL_RG16I, GL_R11F_G11F_B10F}},
+   {"rg32", GL_RG32UI, GL_RG32F, GL_RG_INTEGER, 2, 4, {GL_RG32F, GL_RG32UI, GL_RG32I}},
+   {"rgba16", GL_RGBA16UI, GL_RGBA16F, GL_RGBA_INTEGER, 4, 2, {GL_RGBA16F}},
+   {"rgba32", GL_RGBA32UI, GL_RGBA32F, GL_RGBA_INTEGER, 4, 4, {GL_RGBA32F}},
+};
+
+static void
+clear_to_numbers(GLenum format, const GLfloat value[4])
+{
+   GLint type = 0;
+   p_glGetInternalformativ(GL_TEXTURE_2D, format, GL_INTERNALFORMAT_RED_TYPE, 1, &type);
+   if (type == GL_UNSIGNED_INT)
+      p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){value[0], value[1], value[2], value[3]});
+   else if (type == GL_INT)
+      p_glClearBufferiv(GL_COLOR, 0, (const GLint[4]){value[0], value[1], value[2], value[3]});
+   else
+      p_glClearBufferfv(GL_COLOR, 0, value);
+}
+
+/* These can be stored with 32-bit channels, and then they are no targets in
+ * another format, with a scratch or without. */
+static bool
+may_be_stored_wider(GLenum format)
+{
+   return format == GL_R16 || format == GL_RG16 || format == GL_RGB16 ||
+          format == GL_R16_SNORM || format == GL_RG16_SNORM || format == GL_RGB16_SNORM;
+}
+
+/* One clear through a view, without memory for a scratch and with it, and one
+ * of the texture itself to the same numbers, which is all there was without a
+ * scratch before. Where those numbers have the right bits, the clear must not
+ * need the memory. Elsewhere it may leave the texture alone. */
+static bool
+scratch_clear_refused(const struct clear_family *f, GLenum parent, GLenum format, const GLfloat value[4])
+{
+   /* In this order, because a scratch that was made is kept. */
+   enum { WITHOUT, WITH, ITSELF, WAYS, SIZE = 4, WORDS = SIZE * SIZE * 4 };
+   GLuint textures[3], fbos[2], old[WORDS], got[WAYS][WORDS] = {{0}};
+   /* The upload has the view's own type. Mesa converts any other to the
+    * texture's format instead of the view's. */
+   static const GLenum types[] = {[1] = GL_UNSIGNED_BYTE, [2] = GL_UNSIGNED_SHORT, [4] = GL_UNSIGNED_INT};
+   GLubyte upload[sizeof(old)];
+   for (int i = 0; i < WORDS; ++i) {
+      old[i] = 0x40;
+      memcpy(upload + i * f->bytes, &old[i], f->bytes);
+   }
+   p_glGenTextures(3, textures);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, parent, SIZE, SIZE);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], format, 0, 1, 0, 1);
+   p_glTextureView(textures[2], GL_TEXTURE_2D, textures[0], f->bits, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   bool complete = true;
+   for (int i = 0; i < 2; ++i) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+      complete &= p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+   }
+   for (int way = 0; complete && way < WAYS; ++way) {
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIZE, SIZE, f->layout, types[f->bytes], upload);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[way != ITSELF]);
+      wink_test_refused_creations = way == WITHOUT ? ~0ull : 0;
+      clear_to_numbers(way == ITSELF ? parent : format, value);
+      wink_test_refused_creations = 0;
+      p_glGetTexImage(GL_TEXTURE_2D, 0, f->layout, GL_UNSIGNED_INT, got[way]);
+   }
+   const int channels = SIZE * SIZE * f->channels;
+   bool cleared = format != f->bits || may_be_stored_wider(parent);
+   for (int i = 0; complete && !cleared && got[WITH][i] == (GLuint)value[i % f->channels]; ++i)
+      cleared = i == channels - 1;
+   CHECK(cleared || !complete, "%s 0x%04x cleared through 0x%04x to %g,%g,%g,%g with a scratch: %x,%x,%x,%x", f->name,
+         parent, format, value[0], value[1], value[2], value[3], got[WITH][0], got[WITH][1], got[WITH][2],
+         got[WITH][3]);
+   const size_t bytes = channels * sizeof(GLuint);
+   const bool numbers_right = !memcmp(got[ITSELF], got[WITH], bytes);
+   const bool as_before = !memcmp(got[WITHOUT], old, bytes) || !memcmp(got[WITHOUT], got[ITSELF], bytes);
+   CHECK(!memcmp(got[WITHOUT], got[WITH], bytes) || (as_before && !numbers_right),
+         "%s 0x%04x cleared through 0x%04x to %g,%g,%g,%g: %x,%x,%x without a scratch and %x,%x,%x with one",
+         f->name, parent, format, value[0], value[1], value[2], value[3], got[WITHOUT][0], got[WITHOUT][1],
+         got[WITHOUT][2], got[WITH][0], got[WITH][1], got[WITH][2]);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(3, textures);
+   return complete;
+}
+
+static void
+scratch_clears_refused(const struct clear_family *f)
+{
+   static const GLfloat values[][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}, {0.5f, 5, 7, 0}};
+   enum { PAIRS = 2 * sizeof(f->parents) / sizeof(f->parents[0]), VALUES = sizeof(values) / sizeof(values[0]) };
+   p_glEnable(GL_FRAMEBUFFER_SRGB);
+   for (int pair = 0; pair < PAIRS && f->parents[pair / 2]; ++pair) {
+      const GLenum parent = f->parents[pair / 2], format = pair & 1 ? f->numbers : f->bits;
+      bool complete = true;
+      for (int v = 0; complete && v < VALUES; ++v)
+         complete = scratch_clear_refused(f, parent, format, values[v]);
+      if (!complete)
+         note("skipped, not a render target on this device: %s 0x%04x cleared through 0x%04x", f->name, parent, format);
+   }
+   p_glDisable(GL_FRAMEBUFFER_SRGB);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s cleared without a scratch: context failed", f->name);
+}
+
 /* Attempts that fail leave nothing behind, not even while another context has a
  * batch open that is older than they are. */
 static void
@@ -15402,7 +15598,10 @@ scratch_target_batches(void)
    scratch_target_multisampled(true);
    scratch_target_large();
    scratch_clear_bits();
+   scratch_clear_rounds();
 #ifdef __wasi__
+   for (size_t f = 0; f < sizeof(clear_families) / sizeof(clear_families[0]); ++f)
+      scratch_clears_refused(&clear_families[f]);
    for (int variant = 0; variant < 4; ++variant) {
       for (unsigned nth = 0; nth < 2; ++nth)
          scratch_target_refused(GL_R32UI, nth, variant & 1, variant & 2);
