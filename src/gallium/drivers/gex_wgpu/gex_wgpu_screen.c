@@ -3840,6 +3840,8 @@ struct gex_wgpu_shader {
     * reads only `.xyz` of something the vertex shader writes as a vec4 is
     * ordinary GLSL and an invalid WebGPU pipeline. */
    uint8_t varying_components[GEX_WGPU_MAX_VARYING_LOCATIONS];
+   /* And its type, as gex_wgpu_varying_layout names it. */
+   uint8_t varying_base_type[GEX_WGPU_MAX_VARYING_LOCATIONS];
    uint64_t varying_interp_mask;
    struct gex_wgpu_interp_variant *interp_variants;
 };
@@ -4161,6 +4163,16 @@ struct gex_wgpu_varying_layout {
    uint8_t base_type[GEX_WGPU_MAX_VARYINGS];
    uint8_t interpolation[GEX_WGPU_MAX_VARYINGS];
 };
+
+static uint8_t
+gex_wgpu_varying_base_type(const struct glsl_type *type)
+{
+   switch (glsl_get_base_type(type)) {
+   case GLSL_TYPE_INT:  return GEX_WGPU_VARYING_INT;
+   case GLSL_TYPE_UINT: return GEX_WGPU_VARYING_UINT;
+   default:             return GEX_WGPU_VARYING_FLOAT;
+   }
+}
 
 static unsigned
 gex_wgpu_varying_stride(const struct gex_wgpu_varying_layout *layout)
@@ -16183,6 +16195,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
                       (var->data.sample ? 2u : 0u));
          shader->varying_components[var->data.location] =
             (uint8_t)glsl_get_vector_elements(type);
+         shader->varying_base_type[var->data.location] =
+            gex_wgpu_varying_base_type(type);
          shader->varying_interp_mask |= 1ull << var->data.location;
       }
    }
@@ -36583,10 +36597,7 @@ gex_wgpu_collect_varyings(nir_shader *nir, nir_variable_mode mode,
          --at;
       }
       layout->location[at] = var->data.location;
-      layout->base_type[at] =
-         glsl_get_base_type(type) == GLSL_TYPE_INT    ? GEX_WGPU_VARYING_INT
-         : glsl_get_base_type(type) == GLSL_TYPE_UINT ? GEX_WGPU_VARYING_UINT
-                                                      : GEX_WGPU_VARYING_FLOAT;
+      layout->base_type[at] = gex_wgpu_varying_base_type(type);
       layout->interpolation[at] = (uint8_t)var->data.interpolation;
       ++layout->count;
       /* A merged clip/cull array occupies *two* varying slots.
@@ -36689,6 +36700,16 @@ gex_wgpu_varying_slot_type(unsigned base_type)
    case GEX_WGPU_VARYING_INT:  return glsl_ivec4_type();
    case GEX_WGPU_VARYING_UINT: return glsl_uvec4_type();
    default:                    return glsl_vec4_type();
+   }
+}
+
+static enum pipe_format
+gex_wgpu_varying_slot_format(unsigned base_type)
+{
+   switch (base_type) {
+   case GEX_WGPU_VARYING_INT:  return PIPE_FORMAT_R32G32B32A32_SINT;
+   case GEX_WGPU_VARYING_UINT: return PIPE_FORMAT_R32G32B32A32_UINT;
+   default:                    return PIPE_FORMAT_R32G32B32A32_FLOAT;
    }
 }
 
@@ -36850,8 +36871,9 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
       snprintf(name, sizeof(name), "gex_gs_varying%u", i);
       nir_variable *in = NULL;
       if (!storage) {
-         in = nir_variable_create(b.shader, nir_var_shader_in,
-                                  glsl_vec4_type(), name);
+         in = nir_variable_create(
+            b.shader, nir_var_shader_in,
+            gex_wgpu_varying_slot_type(outputs->base_type[i]), name);
          in->data.location = VERT_ATTRIB_GENERIC0 + i;
          in->data.driver_location = element_of[i];
       }
@@ -37302,8 +37324,8 @@ gex_wgpu_line_quad_get(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < n; ++i, ++at) {
          elements[at].src_offset = i * 16;
          elements[at].src_stride = segment_records * record;
-         elements[at].src_format = layout->base_type[i] == GEX_WGPU_VARYING_INT
-            ? PIPE_FORMAT_R32G32B32A32_SINT : PIPE_FORMAT_R32G32B32A32_FLOAT;
+         elements[at].src_format =
+            gex_wgpu_varying_slot_format(layout->base_type[i]);
          elements[at].vertex_buffer_index = which;
          /* One segment per instance, which is what puts the two endpoints in
           * one invocation: the corners have to vary along the vertex index,
@@ -37388,8 +37410,9 @@ gex_wgpu_clip_replay_nir(struct pipe_context *pipe,
    for (unsigned i = 0; i < n; ++i) {
       char name[32];
       snprintf(name, sizeof(name), "gex_clip_a%u", i);
-      first[i] = nir_variable_create(b.shader, nir_var_shader_in,
-                                     glsl_vec4_type(), name);
+      first[i] = nir_variable_create(
+         b.shader, nir_var_shader_in,
+         gex_wgpu_varying_slot_type(outputs->base_type[i]), name);
       first[i]->data.location = VERT_ATTRIB_GENERIC0 + at;
       first[i]->data.driver_location = at;
       ++at;
@@ -37412,8 +37435,9 @@ gex_wgpu_clip_replay_nir(struct pipe_context *pipe,
    for (unsigned i = 0; i < n; ++i) {
       char name[32];
       snprintf(name, sizeof(name), "gex_clip_out%u", i);
-      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                              glsl_vec4_type(), name);
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         gex_wgpu_varying_slot_type(outputs->base_type[i]), name);
       out->data.location = outputs->location[i];
       out->data.driver_location = i;
       nir_def *a = nir_load_var(&b, first[i]);
@@ -37495,7 +37519,8 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
       const bool is_flat = (flat_mask >> i) & 1u;
       elements[at].src_offset = i * 16;
       elements[at].src_stride = record;
-      elements[at].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      elements[at].src_format =
+         gex_wgpu_varying_slot_format(layout->base_type[i]);
       /* Without mixing, binding zero is the vertex's own record and binding
        * one the provoking vertex's. With it, bindings zero and one are the
        * two ends of the original edge, two is the mix factor and *three* is
@@ -37551,7 +37576,8 @@ gex_wgpu_line_varyings(struct gex_wgpu_context *ctx,
          continue;
       if (layout->count >= GEX_WGPU_MAX_VARYINGS)
          break;
-      layout->location[layout->count++] = i;
+      layout->location[layout->count] = i;
+      layout->base_type[layout->count++] = ctx->fs->varying_base_type[i];
    }
    if (gex_wgpu_draw_has_primitive_id(ctx) &&
        layout->count < GEX_WGPU_MAX_VARYINGS) {
@@ -42628,6 +42654,16 @@ gex_wgpu_points_set_size(const struct gex_wgpu_context *ctx)
 {
    return ctx->rasterizer->point_size_per_vertex && ctx->vs->original_nir &&
           (ctx->vs->original_nir->info.outputs_written & VARYING_BIT_PSIZ);
+}
+
+/* Whether a polygon's corners can be drawn from a capture, which has no clip
+ * distances and is made by running the vertex shader once more. */
+static bool
+gex_wgpu_can_replay_corners(const struct gex_wgpu_context *ctx)
+{
+   return !gex_wgpu_draw_is_recorded(ctx) && !ctx->vs->cull_distances &&
+          ctx->vs->original_nir &&
+          !ctx->vs->original_nir->info.clip_distance_array_size;
 }
 
 /* Whether points may be larger than the one pixel that WebGPU draws. */
@@ -52039,7 +52075,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
                             const struct pipe_draw_start_count_bias *draw,
                             const uint32_t *edges, const uint32_t *second,
                             const float *factors, const uint32_t *provoking,
-                            unsigned count)
+                            unsigned count, enum mesa_prim mode)
 {
    /* With `second` and `factors` the draw is a clipped polygon's outline:
     * each vertex is a point along the original edge edges[i] -> second[i] at
@@ -52056,14 +52092,19 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
       return false;                                                           \
    } while (0)
 
-   if (!count || (count & 1))
+   if (!count || (mode == MESA_PRIM_LINES && (count & 1)))
       GEX_FLAT_DECLINE("not a whole number of edges");
    if (ctx->failed || ctx->flat_unfilled_rewritten)
       GEX_FLAT_DECLINE("already rewritten");
-   if (!ctx->vs || !ctx->fs || !ctx->vertex_elements)
-      GEX_FLAT_DECLINE("no shader or no vertex elements");
+   if (!ctx->vs || !ctx->fs)
+      GEX_FLAT_DECLINE("no shader");
+   /* What passes an emulated stage's records on reads no vertex elements. */
+   if (!ctx->vertex_elements && !ctx->vs->reads_passthrough_records)
+      GEX_FLAT_DECLINE("no vertex elements");
    if (ctx->gs || ctx->tes || ctx->tcs)
       GEX_FLAT_DECLINE("another stage is bound");
+   if (mode == MESA_PRIM_POINTS && !gex_wgpu_can_replay_corners(ctx))
+      GEX_FLAT_DECLINE("corners that are clipped, culled or recorded");
    if (ctx->so_target_count)
       GEX_FLAT_DECLINE("transform feedback is recording");
    if (info->instance_count > 1)
@@ -52078,8 +52119,14 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    gex_wgpu_line_varyings(ctx, &varyings);
    uint32_t flat_mask = 0;
    for (unsigned i = 1; i < varyings.count; ++i)
-      if (ctx->fs->varying_interp[varyings.location[i]] == INTERP_MODE_FLAT)
+      if (varyings.location[i] == VARYING_SLOT_PRIMITIVE_ID ||
+          ctx->fs->varying_interp[varyings.location[i]] == INTERP_MODE_FLAT)
          flat_mask |= 1u << i;
+   if (mode == MESA_PRIM_POINTS && gex_wgpu_points_set_size(ctx)) {
+      if (varyings.count == GEX_WGPU_MAX_VARYINGS)
+         GEX_FLAT_DECLINE("no slot for the point size");
+      varyings.location[varyings.count++] = VARYING_SLOT_PSIZ;
+   }
    /* Nothing flat means nothing to move, and the ordinary draw is already
     * right -- which is the common case and must stay free. A clipped outline
     * is different: its geometry is what the replay is for, so it runs whether
@@ -52095,7 +52142,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    struct gex_wgpu_capture_layout layout;
    memset(&layout, 0, sizeof(layout));
    layout.index_table = 1;
-   layout.count = ctx->vertex_elements->count;
+   layout.count = ctx->vertex_elements ? ctx->vertex_elements->count : 0;
    for (unsigned i = 0; i < layout.count; ++i) {
       const struct pipe_vertex_element *ve = &ctx->vertex_elements->elements[i];
       if (ve->instance_divisor)
@@ -52259,7 +52306,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    ctx->flat_unfilled_rewritten = true;
 
    struct pipe_draw_info raster = *info;
-   raster.mode = MESA_PRIM_LINES;
+   raster.mode = mode;
    raster.index_size = 0;
    raster.has_user_indices = false;
    raster.index.user = NULL;
@@ -52576,6 +52623,60 @@ gex_wgpu_drop_unused_triangles(void *indices, unsigned index_size,
    return kept;
 }
 
+/* How many consecutive indices a polygon has in an unfilled list, or 0 if they
+ * do not say which polygon a vertex is for: points of a strip or a fan are its
+ * vertices, once each. */
+static unsigned
+gex_wgpu_unfilled_polygon_indices(enum mesa_prim polygons, enum mesa_prim mode,
+                                  unsigned count)
+{
+   struct gex_wgpu_polygon_walk walk;
+   if (!gex_wgpu_polygon_walk(polygons, &walk))
+      return 0;
+   if (walk.single)
+      return count;
+   if (mode == MESA_PRIM_LINES)
+      return 2 * walk.verts;
+   return walk.step == walk.verts ? walk.verts : 0;
+}
+
+/* Draws the edges or corners in `list` with the flat values of their polygons.
+ * False if it cannot or need not. */
+static bool
+gex_wgpu_draw_unfilled_flat(struct pipe_context *pipe,
+                            const struct pipe_draw_info *info,
+                            unsigned drawid_offset,
+                            const struct pipe_draw_start_count_bias *draw,
+                            const struct pipe_draw_info *list, unsigned count)
+{
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   const unsigned size =
+      gex_wgpu_unfilled_polygon_indices(info->mode, list->mode, count);
+   if (!size || count % size || ctx->flat_unfilled_rewritten || !ctx->fs)
+      return false;
+   uint32_t *vertices = MALLOC(2 * (size_t)count * sizeof(*vertices));
+   if (!vertices)
+      return false;
+   uint32_t *provoking = vertices + count;
+   for (unsigned i = 0; i < count; ++i)
+      vertices[i] = list->index_size == 2
+         ? ((const uint16_t *)list->index.user)[i]
+         : ((const uint32_t *)list->index.user)[i];
+   /* The last vertex begins the last edge. GL_POLYGON takes vertex one, not
+    * its last; see the note in gex_wgpu_cull_polygons. */
+   const unsigned last = size - (list->mode == MESA_PRIM_LINES ? 2 : 1);
+   const unsigned at =
+      info->mode == MESA_PRIM_POLYGON || ctx->rasterizer->flatshade_first
+         ? 0 : last;
+   for (unsigned i = 0; i < count; ++i)
+      provoking[i] = vertices[i - i % size + at];
+   const bool drawn =
+      gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset, draw, vertices,
+                                  NULL, NULL, provoking, count, list->mode);
+   FREE(vertices);
+   return drawn;
+}
+
 static bool
 gex_wgpu_draw_unfilled(struct pipe_context *pipe,
                        const struct pipe_draw_info *info,
@@ -52716,46 +52817,10 @@ gex_wgpu_draw_unfilled(struct pipe_context *pipe,
     * topology needs a case of its own here, and none needs the source index
     * list resolved a second time.
     */
-   if (out_prim == MESA_PRIM_LINES && !ctx->flat_unfilled_rewritten &&
-       ctx->rasterizer && ctx->fs && (out_nr & 1) == 0) {
-      struct gex_wgpu_polygon_walk walk;
-      if (gex_wgpu_polygon_walk(info->mode, &walk)) {
-         const unsigned ring = walk.single ? out_nr / 2 : walk.verts;
-         if (ring >= 3 && out_nr % (2 * ring) == 0) {
-            const unsigned polygons = out_nr / (2 * ring);
-            uint32_t *edges = MALLOC((size_t)out_nr * sizeof(*edges));
-            uint32_t *provoking =
-               MALLOC((size_t)out_nr * sizeof(*provoking));
-            if (edges && provoking) {
-               const unsigned width = rewritten.index_size;
-               for (unsigned i = 0; i < out_nr; ++i)
-                  edges[i] = width == 2 ? ((const uint16_t *)out)[i]
-                                        : ((const uint32_t *)out)[i];
-               for (unsigned p = 0; p < polygons; ++p) {
-                  const unsigned base = p * 2 * ring;
-                  /* GL_POLYGON takes vertex one, not its last; see the note
-                   * in gex_wgpu_cull_polygons. */
-                  const unsigned at =
-                     (walk.single || ctx->rasterizer->flatshade_first)
-                     ? base : base + 2 * (ring - 1);
-                  for (unsigned k = 0; k < 2 * ring; ++k)
-                     provoking[base + k] = edges[at];
-               }
-               if (gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset,
-                                               draw, edges, NULL, NULL,
-                                               provoking, out_nr)) {
-                  FREE(edges);
-                  FREE(provoking);
-                  FREE(out);
-                  return true;
-               }
-            }
-            FREE(edges);
-            FREE(provoking);
-         }
-      }
-   }
-   gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw, 1);
+   if (!gex_wgpu_draw_unfilled_flat(pipe, info, drawid_offset, draw, &rewritten,
+                                    out_nr))
+      gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw,
+                        1);
    FREE(out);
    return true;
 }
@@ -54241,7 +54306,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                                 &draws[0], clip_edges.a,
                                                 clip_edges.b, clip_edges.t,
                                                 clip_edges.flat,
-                                                clip_edges.count) &&
+                                                clip_edges.count,
+                                                MESA_PRIM_LINES) &&
                    GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
                   log_wrn("%u clipped outline vertices "
                           "went undrawn\n", clip_edges.count);
@@ -54286,15 +54352,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             if (culled_mode == MESA_PRIM_LINES ||
                 culled_mode == MESA_PRIM_POINTS) {
                /* A flat-shaded wireframe needs the polygon's own colour on
-                * every edge, which this list cannot express -- the same
-                * reason the translator route needs the replay. Points are
-                * left alone: a point is one vertex, so its own value is
-                * already its provoking one. */
-               if (culled_mode != MESA_PRIM_LINES || !culled_flat ||
+                * every edge and corner, which this list cannot express --
+                * the same reason the translator route needs the replay. */
+               if (!culled_flat ||
                    !gex_wgpu_flat_unfilled_draw(pipe, &culled_info,
                                                 drawid_offset, &culled_draw,
                                                 culled_indices, NULL, NULL,
-                                                culled_flat, culled_count))
+                                                culled_flat, culled_count,
+                                                culled_mode))
                   gex_wgpu_draw_vbo(pipe, &culled_info, drawid_offset, NULL,
                                     &culled_draw, 1);
                FREE(culled_indices);
