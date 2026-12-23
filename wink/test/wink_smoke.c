@@ -67,6 +67,7 @@ note(const char *fmt, ...)
    X(void, DeleteSync, (GLsync))                                                 \
    X(GLboolean, IsSync, (GLsync))                                                \
    X(void, GetSynciv, (GLsync, GLenum, GLsizei, GLsizei *, GLint *))             \
+   X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))              \
    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                           \
    X(void, ViewportArrayv, (GLuint, GLsizei, const GLfloat *))                   \
    X(GLuint, CreateShaderProgramv, (GLenum, GLsizei, const GLchar *const *))     \
@@ -15913,6 +15914,48 @@ counted_draws(const struct state_scene *s)
    p_glDeleteQueries(2, queries);
 }
 
+/* A clear adds nothing to a query, however Mesa draws it. */
+static void
+cleared_in_query(const struct state_scene *s)
+{
+   enum { SIDE = 8 };
+   static const struct { const char *name; bool masked, cut; } clears[] = {
+      {"a whole clear", false, false}, {"a masked clear", true, false}, {"a clear of a part", false, true}};
+   static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
+   GLuint queries[2];
+   p_glGenQueries(2, queries);
+   state_positions(s, whole, 3);
+   p_glEnable(GL_DEPTH_TEST);
+   const bool exact = count_draws(queries[0], (const int[]){SIDE}, 1) != 1;
+   for (unsigned i = 0; i < 2 * sizeof(clears) / sizeof(clears[0]); ++i) {
+      const GLenum target = i % 2 ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
+      for (GLuint hit = 0; hit < 2; ++hit) {
+         p_glBeginQuery(target, queries[i % 2]);
+         if (clears[i / 2].masked)
+            p_glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+         p_glScissor(0, 0, SIDE / 2, SIDE / 2);
+         if (clears[i / 2].cut)
+            p_glEnable(GL_SCISSOR_TEST);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         p_glEnable(GL_SCISSOR_TEST);
+         p_glScissor(0, 0, SIDE, SIDE);
+         p_glDepthFunc(hit ? GL_ALWAYS : GL_NEVER);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glDisable(GL_SCISSOR_TEST);
+         p_glEndQuery(target);
+         const GLuint want = hit * (i % 2 ? 1 : SIDE * SIDE);
+         GLuint counted = 0;
+         p_glGetQueryObjectuiv(queries[i % 2], GL_QUERY_RESULT, &counted);
+         CHECK(count_agrees(counted, want, exact || i % 2), "draw state, %s after %s in a query: %s is %u and not %u",
+               hit ? "a draw" : "a miss", clears[i / 2].name, i % 2 ? "any sample" : "samples", counted, want);
+      }
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDeleteQueries(2, queries);
+}
+
 /* Primitives count from zero wherever in the buffers a draw starts. */
 static void
 first_primitive(struct state_scene *s)
@@ -16105,6 +16148,7 @@ draw_state(void)
    p_glClearColor(0, 0, 0, 0);
    unfilled_points(&s);
    counted_draws(&s);
+   cleared_in_query(&s);
    first_primitive(&s);
    wide_point_instances(&s, false);
    wide_point_instances(&s, true);

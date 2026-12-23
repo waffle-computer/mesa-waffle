@@ -28781,6 +28781,14 @@ gex_wgpu_query_active(const struct gex_wgpu_context *ctx,
    return false;
 }
 
+/* Whether the samples of the next draw count for the application. */
+static bool
+gex_wgpu_counts_samples(const struct gex_wgpu_context *ctx)
+{
+   return !ctx->queries_paused && ctx->occlusion_set &&
+          ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0];
+}
+
 /* Reads the counts of the first `used` slots. This stalls: it submits a resolve
  * and waits for the map. */
 static bool
@@ -29039,9 +29047,8 @@ gex_wgpu_get_query_result_resource(struct pipe_context *pipe,
  * inflated its count, silently. Stale premises are how these survive: the
  * comment reads as a decision rather than an omission, so nobody looks again.
  *
- * Only the *counting* queries need this. The samples-passed query is a real
- * WebGPU occlusion query attached to a render pass descriptor, and an
- * internal blit opens its own pass without one, so it cannot contribute. */
+ * The same goes for samples: st/mesa draws a masked or scissored clear as a
+ * quad, which would pass every sample it covers. */
 static void
 gex_wgpu_set_active_query_state(struct pipe_context *pipe, bool enable)
 {
@@ -57192,15 +57199,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * views, descriptors or checks below are needed: they describe a pass that
     * is not going to be begun. Creating them anyway cost two to three
     * microseconds of every draw. */
-   const bool counting_now =
-      ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0] && ctx->occlusion_set;
+   const bool counting = gex_wgpu_counts_samples(ctx);
    /* Before that is decided: these may submit, and with it close the pass. */
-   if (counting_now && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
+   if (counting && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
       gex_wgpu_occlusion_collect(ctx);
    gex_wgpu_draw_packed_image_headers(ctx);
    saved_packed_copies = ctx->packed_copy_count;
    saved_packed_serial = ctx->packed_copy_flush_serial;
-   const bool reuse = !counting_now && ctx->pending_pass &&
+   const bool reuse = !counting && ctx->pending_pass &&
       memcmp(&ctx->pending_pass_key, &wanted_pass, sizeof(wanted_pass)) == 0;
    struct gex_wgpu_pass_targets targets
       __attribute__((cleanup(gex_wgpu_pass_targets_release))) = {0};
@@ -58172,8 +58178,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    for (; ordered < ordered_draws; ++ordered) {
       const uint32_t ordered_primitive = serial_ordered ? ordered % ordered_primitives : 0;
       const uint32_t ordered_instance = serial_ordered ? ordered / ordered_primitives : 0;
-      const bool counting =
-         ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0] && ctx->occlusion_set;
       if (ordered && counting && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
          gex_wgpu_occlusion_collect(ctx);
       if (ordered)
