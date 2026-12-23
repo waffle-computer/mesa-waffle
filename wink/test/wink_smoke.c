@@ -13733,8 +13733,10 @@ array_levels(bool smallest_first, GLuint target)
    CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c.name, order, error);
 }
 
+/* Only a lookup that can leave its texture is worth repeating in a robust
+ * context. The rest would compile the same shaders again. */
 static void
-texel_fetch_bounds(const char *context)
+texel_fetch_bounds(const char *context, bool robust)
 {
    GLint major = 0, minor = 0;
    p_glGetIntegerv(GL_MAJOR_VERSION, &major);
@@ -13751,12 +13753,16 @@ texel_fetch_bounds(const char *context)
    p_glGenFramebuffers(1, &fbo);
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
-   array_levels(false, fbo);
-   array_levels(true, fbo);
+   if (!robust) {
+      array_levels(false, fbo);
+      array_levels(true, fbo);
+   }
    for (unsigned i = 0; i < FETCH_COUNT(fetch_stages); ++i) {
       if (!all && fetch_stages[i].mode != GL_TRIANGLES)
          continue;
       fetch_stage_cases(&fetch_stages[i], all, context, fbo);
+      if (robust)
+         continue;
       sampled_stage_cases(&fetch_stages[i], context, fbo);
    }
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -13864,7 +13870,7 @@ texel_fetch_contexts(const char *label, wink_surface *surface)
       if (!ctx)
          return;
       wink_make_current(ctx, surface, surface);
-      texel_fetch_bounds(robust ? "robust context" : "ordinary context");
+      texel_fetch_bounds(robust ? "robust context" : "ordinary context", robust);
       wink_make_current(NULL, NULL, NULL);
       wink_context_destroy(ctx);
    }
@@ -18124,8 +18130,9 @@ __wrap_pthread_create(pthread_t *t, const pthread_attr_t *a, void *(*fn)(void *)
 /* library_wink_test.js: linking this in is what publishes the raw export. */
 void wink_test_publish(void);
 
+/* The texture lookups use no compressed format, so one pass with them is enough. */
 static int
-run_pass(const char *label)
+run_pass(const char *label, bool texture_lookups)
 {
    wink_init_attribs ia;
    wink_init_attribs_default(&ia);
@@ -18181,8 +18188,10 @@ run_pass(const char *label)
    sync_objects(label, surface);
    client_textures(label, surface);
    alphaless_targets(label, surface);
-   texel_fetch_contexts(label, surface);
-   rectangle_program_context(label, surface);
+   if (texture_lookups) {
+      texel_fetch_contexts(label, surface);
+      rectangle_program_context(label, surface);
+   }
    newest_core_context(label, surface, uniform_set_once);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
@@ -18277,12 +18286,12 @@ lost_device(enum loss loss)
 static int
 run_all(void)
 {
-   run_pass("native compression");
+   run_pass("native compression", true);
    /* And again from a fresh device with ASTC and ETC2 hidden from the
     * driver: st/mesa must still expose GL ES 3.2, decoding on the CPU. */
    wink_setenv("GEX_WGPU_NO_ASTC", "1");
    wink_setenv("GEX_WGPU_NO_ETC2", "1");
-   run_pass("cpu-decoded compression");
+   run_pass("cpu-decoded compression", false);
    wink_setenv("GEX_WGPU_NO_ASTC", NULL);
    wink_setenv("GEX_WGPU_NO_ETC2", NULL);
    note(failures ? "FAILED %d" : "PASS", failures);
