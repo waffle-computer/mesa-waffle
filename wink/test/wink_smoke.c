@@ -16000,6 +16000,48 @@ wide_lines(struct state_scene *s, unsigned instances)
    state_compare(s, instances > 1 ? "wide lines of instances" : "wide lines");
 }
 
+/* Not in the core headers. */
+enum { STATE_LINE_STIPPLE = 0x0B24 };
+
+static void
+state_stipple(GLint repeat, GLushort pattern)
+{
+   void (*line_stipple)(GLint, GLushort) = (void (*)(GLint, GLushort))wink_get_proc_address("glLineStipple");
+   if (repeat)
+      line_stipple(repeat, pattern);
+   if (repeat)
+      p_glEnable(STATE_LINE_STIPPLE);
+   else
+      p_glDisable(STATE_LINE_STIPPLE);
+}
+
+/* Whether the pattern has the pixel this many pixels into a line. */
+static bool
+stipple_has(int along, int repeat, GLushort pattern)
+{
+   return pattern >> (along / repeat % 16) & 1;
+}
+
+/* Each bit of a stipple counts for as many pixels as the program asks for. */
+static void
+stipple_repeats(struct state_scene *s)
+{
+   static const GLfloat ends[2][2] = {{4.25f, 8.5f}, {60.25f, 8.5f}};
+   static const int repeats[] = {1, 2, 5, 256};
+   state_positions(s, ends, 2);
+   for (unsigned i = 0; i < sizeof(repeats) / sizeof(repeats[0]); ++i) {
+      char what[40];
+      snprintf(what, sizeof(what), "stipple with each bit %d times", repeats[i]);
+      state_clear(s, 0);
+      for (int x = 4; x < 60; ++x)
+         state_expect(s, x, 8, 1, 1, stipple_has(x - 4, repeats[i], 0x5335));
+      state_stipple(repeats[i], 0x5335);
+      p_glDrawArrays(GL_LINES, 0, 2);
+      state_stipple(0, 0);
+      state_compare(s, what);
+   }
+}
+
 static void
 draw_state(void)
 {
@@ -16043,6 +16085,7 @@ draw_state(void)
    wide_point_instances(&s, true);
    wide_lines(&s, 1);
    wide_lines(&s, 3);
+   stipple_repeats(&s);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);

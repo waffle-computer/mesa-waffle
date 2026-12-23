@@ -3995,7 +3995,7 @@ struct gex_wgpu_shader_variant {
     * ~0u, and the stipple pattern it baked in. */
    unsigned line_edge_location;
    uint16_t line_stipple_pattern;
-   uint8_t line_stipple_factor;
+   uint16_t line_stipple_factor;
    /* The polygon stipple this variant baked in as immediates. Not the
     * framebuffer height: the row index does not depend on it, see
     * gex_wgpu_lower_poly_stipple. */
@@ -4112,7 +4112,7 @@ struct gex_wgpu_rasterizer {
     * stipple's thirty-two words. */
    bool line_stipple;
    uint16_t line_stipple_pattern;
-   uint8_t line_stipple_factor;
+   uint16_t line_stipple_factor;
    /* glPolygonMode, as PIPE_POLYGON_MODE_*. FILL is the ordinary case; LINE
     * and POINT are drawn by rewriting the primitive, since WebGPU has no
     * polygon mode.
@@ -13035,7 +13035,7 @@ gex_wgpu_lower_line_smooth(nir_shader *nir, unsigned location)
  */
 static bool
 gex_wgpu_lower_line_stipple(nir_shader *nir, unsigned location,
-                            uint16_t pattern, uint8_t factor)
+                            uint16_t pattern, uint16_t factor)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    if (!impl)
@@ -18777,8 +18777,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       ctx->rasterizer->line_stipple;
    const uint16_t line_stipple_pattern =
       want_line_stipple ? ctx->rasterizer->line_stipple_pattern : 0xffffu;
-   const uint8_t line_stipple_factor =
-      want_line_stipple ? MAX2(ctx->rasterizer->line_stipple_factor, 1) : 1;
+   const uint16_t line_stipple_factor =
+      want_line_stipple ? ctx->rasterizer->line_stipple_factor : 1;
    /* GL_POINT_SMOOTH, which needs the sprite coordinate whether or not the
     * shader itself reads it -- the decision in draw_vbo_inner asks for the
     * varying on its behalf. */
@@ -19661,7 +19661,8 @@ gex_wgpu_create_rasterizer_state(struct pipe_context *pipe,
       rasterizer->line_smooth = state->line_smooth;
       rasterizer->line_stipple = state->line_stipple_enable;
       rasterizer->line_stipple_pattern = state->line_stipple_pattern;
-      rasterizer->line_stipple_factor = state->line_stipple_factor;
+      /* Gallium keeps one less than the times each bit repeats. */
+      rasterizer->line_stipple_factor = state->line_stipple_factor + 1u;
       rasterizer->sprite_coord_mode = state->sprite_coord_mode;
       rasterizer->poly_stipple = state->poly_stipple_enable;
       rasterizer->flatshade_first = state->flatshade_first;
