@@ -48760,6 +48760,11 @@ gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
          gex_wgpu_say_store_lost();
          continue;
       }
+      /* A copy in the batch gets to the texture when that is submitted. */
+      if (encoder == ctx->pending_encoder) {
+         gex_wgpu_batch_texture_write(ctx, &gex->base);
+         continue;
+      }
       /* So a sampler view reinterpreting this texture, or a read map, knows
        * it holds something newer than it last saw. */
       gex->texture_written = true;

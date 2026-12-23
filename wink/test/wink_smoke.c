@@ -6995,14 +6995,86 @@ shared_persistent_map(wink_context *original, wink_surface *surface)
    wink_context_destroy(other);
 }
 
-/* Read layer 1 while the other context has a draw or a copy to layer 0 pending.
+/* How the other context writes layer 0. The store goes through an image that is
+ * packed into a buffer, in a draw to a target of its own that needs a scratch. */
+enum other_write { OTHER_DRAW, OTHER_COPY, OTHER_STORE, OTHER_WRITES };
+
+/* What a turn of view_follows_other_context makes in the other context. */
+struct other_writer {
+   GLuint vao, fbo, source, target, image;
+};
+
+static void
+other_context_writes(struct other_writer *w, enum other_write how, GLuint program,
+                     GLuint array, float value, const char *label)
+{
+   float texels[16];
+   for (unsigned i = 0; i < 16; ++i)
+      texels[i] = value;
+   *w = (struct other_writer){0};
+   p_glGenTextures(1, &w->source);
+   p_glBindTexture(GL_TEXTURE_2D, w->source);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 4, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RED, GL_FLOAT, texels);
+   if (how == OTHER_STORE) {
+      p_glGenTextures(1, &w->target);
+      p_glTextureView(w->target, GL_TEXTURE_2D, w->source, GL_R32UI, 0, 1, 0, 1);
+      p_glGenTextures(1, &w->image);
+      p_glTextureView(w->image, GL_TEXTURE_2D_ARRAY, array, GL_RG16, 0, 1, 0, 2);
+      p_glBindImageTexture(0, w->image, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RG16);
+   }
+   /* So that only the write is pending. */
+   p_glFinish();
+   p_glGenVertexArrays(1, &w->vao);
+   p_glBindVertexArray(w->vao);
+   p_glGenFramebuffers(1, &w->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, w->fbo);
+   if (how == OTHER_STORE)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, w->target, 0);
+   else
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, array, 0, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+         "%s: framebuffer incomplete", label);
+   p_glViewport(0, 0, 4, 4);
+   p_glUseProgram(program);
+   p_glUniform4f(p_glGetUniformLocation(program, "value"), value, 0, 0, 0);
+   if (how == OTHER_COPY) {
+      p_glCopyImageSubData(w->source, GL_TEXTURE_2D, 0, 0, 0, 0, array,
+                           GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1);
+      return;
+   }
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   if (how == OTHER_STORE)
+      p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+}
+
+static void
+other_context_finishes(struct other_writer *w, enum other_write how, const char *label)
+{
+   p_glFinish();
+   CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &w->fbo);
+   p_glDeleteVertexArrays(1, &w->vao);
+   if (how == OTHER_STORE) {
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+      p_glDeleteTextures(1, &w->image);
+      p_glDeleteTextures(1, &w->target);
+   }
+   p_glDeleteTextures(1, &w->source);
+}
+
+/* Read layer 1 while the other context has a write to layer 0 pending.
  * This converts both layers but never samples the one being written until
  * its writer finishes. The next sample must see what was submitted. */
 static void
-view_follows_other_context(wink_context *original, wink_surface *surface, bool copied)
+view_follows_other_context(wink_context *original, wink_surface *surface, enum other_write how)
 {
-   const char *label = copied ? "view follows another context's copy"
-                              : "view follows another context";
+   static const char *const labels[OTHER_WRITES] = {
+      "view follows another context", "view follows another context's copy",
+      "view follows another context's store",
+   };
+   const char *label = labels[how];
    wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
    if (!other)
       return;
@@ -7011,13 +7083,19 @@ view_follows_other_context(wink_context *original, wink_surface *surface, bool c
       "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
    const char *write = "#version 150 core\n"
       "uniform vec4 value; out vec4 color; void main() { color=value; }\n";
+   const char *store = "#version 430 core\n"
+      "layout(rg16,binding=0) writeonly uniform image2D stored;\n"
+      "uniform vec4 value; out uvec4 color;\n"
+      "void main() { color=uvec4(1);\n"
+      "imageStore(stored,ivec2(1),vec4(unpackUnorm2x16(floatBitsToUint(value.x)),0,1)); }\n";
    const char *show = "#version 150 core\n"
       "uniform sampler2DArray tex; uniform int layer; out vec4 color;\n"
       "void main() { color=vec4(texelFetch(tex,ivec3(1,1,layer),0).ba,0,1); }\n";
    GLuint vao, textures[2];
    p_glGenVertexArrays(1, &vao);
    p_glBindVertexArray(vao);
-   const GLuint shown = link_program(vs, show, label), writer = link_program(vs, write, label);
+   const GLuint shown = link_program(vs, show, label);
+   const GLuint writer = link_program(vs, how == OTHER_STORE ? store : write, label);
    p_glGenTextures(2, textures);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
    p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32F, 4, 4, 2);
@@ -7031,33 +7109,10 @@ view_follows_other_context(wink_context *original, wink_surface *surface, bool c
    p_glViewport(0, 0, W, H);
    p_glFinish();
    for (int turn = 0; turn < 4; ++turn) {
-      GLuint fbo, other_vao, source;
+      struct other_writer w;
       wink_make_current(other, surface, surface);
-      /* Sent before the copy, so that only the copy is pending. */
-      float texels[16];
-      for (unsigned i = 0; i < 16; ++i)
-         texels[i] = turn & 1 ? 2 : 1;
-      p_glGenTextures(1, &source);
-      p_glBindTexture(GL_TEXTURE_2D, source);
-      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 4, 4);
-      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RED, GL_FLOAT, texels);
-      p_glFinish();
-      p_glGenVertexArrays(1, &other_vao);
-      p_glBindVertexArray(other_vao);
-      p_glGenFramebuffers(1, &fbo);
-      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[0], 0, 0);
-      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
-            "%s: framebuffer incomplete", label);
-      p_glViewport(0, 0, 4, 4);
-      p_glUseProgram(writer);
       /* 0x3f800000 or 0x40000000. */
-      p_glUniform4f(p_glGetUniformLocation(writer, "value"), turn & 1 ? 2 : 1, 0, 0, 0);
-      if (copied)
-         p_glCopyImageSubData(source, GL_TEXTURE_2D, 0, 0, 0, 0, textures[0],
-                              GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 1);
-      else
-         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      other_context_writes(&w, how, writer, textures[0], turn & 1 ? 2 : 1, label);
       wink_make_current(original, surface, surface);
       p_glUniform1i(layer, 1);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -7066,12 +7121,7 @@ view_follows_other_context(wink_context *original, wink_surface *surface, bool c
       CHECK(near(px, 128, 63, 0), "%s: untouched layer reads %u,%u", label, px[0], px[1]);
 
       wink_make_current(other, surface, surface);
-      p_glFinish();
-      CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
-      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-      p_glDeleteFramebuffers(1, &fbo);
-      p_glDeleteVertexArrays(1, &other_vao);
-      p_glDeleteTextures(1, &source);
+      other_context_finishes(&w, how, label);
       wink_make_current(original, surface, surface);
       p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
       p_glUniform1i(layer, 0);
@@ -15869,8 +15919,8 @@ exercise(const char *label, int api, wink_surface *surface)
          view_follows_writes(GL_RGBA8, 0x3e802010, 16, 32);
          view_follows_writes(GL_RG16, 0x20001000, 16, 32);
          multimip_reinterpret_views();
-         view_follows_other_context(ctx, surface, false);
-         view_follows_other_context(ctx, surface, true);
+         for (enum other_write how = OTHER_DRAW; how < OTHER_WRITES; ++how)
+            view_follows_other_context(ctx, surface, how);
          swizzled_compute();
          compute_sampler_state_lowering();
          packed_image_headers();
