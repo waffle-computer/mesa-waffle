@@ -516,6 +516,9 @@ gex_wgpu_queue_write(WGPUQueue queue, WGPUBuffer buffer, uint64_t offset,
 #define wgpuBufferMapAsync(...) \
    (gex_wgpu_coalesce_flush(), wgpuBufferMapAsync(__VA_ARGS__))
 
+/* main/errors.c: GL_OUT_OF_MEMORY in the context whose call is running. */
+extern void _mesa_error_no_memory(const char *caller);
+
 #ifdef __wasi__
 #include "wink_mip_centre.h"
 extern bool wink_waffle_map_buffer_read(void *buffer, size_t offset, size_t size,
@@ -2436,6 +2439,9 @@ struct gex_wgpu_screen {
     * sampler bindings, after reserving textures for images and copies. */
    uint32_t max_fs_samplers;
    uint32_t max_storage_buffer_size;
+   /* The device's own limit, for storage buffers that GL never sees. The one
+    * above is what GL is told, and no more than a GL buffer can hold. */
+   uint64_t max_storage_binding_size;
    /* Maximum GPU buffer allocation size from limits.maxBufferSize. */
    uint64_t max_buffer_size;
    /* Per-dimension compute workgroup cap from limits.maxComputeWorkgroupsPerDimension. */
@@ -8520,6 +8526,8 @@ uint64_t gex_wgpu_readbacks;
 /* For wink_smoke: which of the next checked creations WebGPU refuses, the
  * lowest bit being the next one. */
 uint64_t wink_test_refused_creations;
+/* And the limit on storage bindings, which it reads and lowers. */
+uint64_t *wink_test_storage_binding_size;
 
 static bool
 gex_wgpu_refused_by_test(void)
@@ -40479,7 +40487,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       if (!packed || !header) {
          log_wrn("vertex capture declined (no buffer for "
                  "packed image %u)\n", slot);
-         gex_fail(ctx);
+         gex_decline(ctx);
          goto cleanup;
       }
       for (unsigned half = 0; half < 2; ++half) {
@@ -41055,6 +41063,7 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
                  "%u)\n", stage_name, slot);
          gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
                                        saved_packed_serial);
+         ctx->dispatch_declined = true;
          return false;
       }
       for (unsigned half = 0; half < 2; ++half) {
@@ -47729,6 +47738,21 @@ gex_wgpu_unwind_packed_copies(struct gex_wgpu_context *ctx,
    gex_wgpu_discard_packed_copies(ctx, target);
 }
 
+/* The rows of a packed image are padded to 256 bytes, so a narrow texture that
+ * the device takes can need a larger buffer, or a larger binding, than it
+ * allows. The driver asks for neither, so the device can't say that it ran
+ * out. */
+static bool
+gex_wgpu_packed_size_fits(const struct gex_wgpu_screen *screen,
+                          uint64_t level_bytes, uint64_t bound_bytes)
+{
+   if (level_bytes <= screen->max_buffer_size &&
+       bound_bytes <= screen->max_storage_binding_size)
+      return true;
+   _mesa_error_no_memory("a shader image");
+   return false;
+}
+
 /* The buffer to bind for a packed image, and the copies it needs. A buffer
  * image is written directly and needs none, so its copy has no resource. */
 static WGPUBuffer
@@ -47782,6 +47806,8 @@ gex_wgpu_prepare_packed_image(struct gex_wgpu_context *ctx,
    const uint64_t buffer_offset =
       (uint64_t)MIN2(iv->u.tex.first_layer, level_layers - 1) * slice_bytes;
    const uint64_t total = slice_bytes * MAX2(level_layers, layers);
+   if (!gex_wgpu_packed_size_fits(screen, total, slice_bytes * layers))
+      return NULL;
 
    if (gex->packed_image_buffers[level] &&
        gex->packed_image_bytes[level] < total) {
@@ -60972,6 +60998,10 @@ gex_wgpu_screen_create(WGPUDevice device)
    screen->max_samplers = GEX_WGPU_MAX_STAGE_SAMPLERS;
    screen->max_fs_samplers = GEX_WGPU_MAX_STAGE_SAMPLERS;
    screen->max_storage_buffer_size = 0;
+   screen->max_storage_binding_size = WGPU_LIMIT_U64_UNDEFINED;
+#ifdef __wasi__
+   wink_test_storage_binding_size = &screen->max_storage_binding_size;
+#endif
    screen->max_buffer_size = GEX_WGPU_MAX_BUFFER_BYTES;
    screen->max_compute_workgroups_per_dimension =
       GEX_WGPU_DEFAULT_MAX_WORKGROUPS_PER_DIM;
@@ -61089,6 +61119,7 @@ gex_wgpu_screen_create(WGPUDevice device)
       screen->max_storage_buffer_size =
          limits.maxStorageBufferBindingSize == WGPU_LIMIT_U64_UNDEFINED
             ? 0 : (uint32_t)MIN2(limits.maxStorageBufferBindingSize, largest_buffer);
+      screen->max_storage_binding_size = limits.maxStorageBufferBindingSize;
       if (limits.maxComputeWorkgroupsPerDimension != WGPU_LIMIT_U32_UNDEFINED &&
           limits.maxComputeWorkgroupsPerDimension > 0)
          screen->max_compute_workgroups_per_dimension =

@@ -31,6 +31,9 @@
 #endif
 
 #include "wink.h"
+#ifdef __wasi__
+#include <webgpu/webgpu.h>
+#endif
 
 #define W 64
 #define H 48
@@ -18668,6 +18671,224 @@ draw_state(void)
    CHECK(error == GL_NO_ERROR, "draw state: GL error 0x%x", error);
 }
 
+/* GL_OUT_OF_MEMORY once, and nothing after it. */
+static bool
+ran_out_of_memory(void)
+{
+   const GLenum first = p_glGetError();
+   return first == GL_OUT_OF_MEMORY && p_glGetError() == GL_NO_ERROR;
+}
+
+/* What the framebuffer shows after a draw with `program` over green. */
+static bool
+draw_shows(GLuint program, const uint8_t want[4])
+{
+   uint8_t px[4] = {0};
+   p_glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   return !memcmp(px, want, sizeof(px));
+}
+
+static GLuint
+word_array(int height, int layers, uint32_t first, uint32_t last)
+{
+   GLuint texture = 0;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R32UI, 1, height, layers);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, height - 1, layers - 1, 1, 1, 1,
+                     GL_RED_INTEGER, GL_UNSIGNED_INT, &last);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 1, 1, 1,
+                     GL_RED_INTEGER, GL_UNSIGNED_INT, &first);
+   return texture;
+}
+
+static uint32_t
+word_at(GLuint texture, int y, int layer)
+{
+   uint32_t word = 0;
+   GLuint framebuffer = 0;
+   p_glGenFramebuffers(1, &framebuffer);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
+   p_glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+   p_glReadPixels(0, y, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &word);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &framebuffer);
+   return word;
+}
+
+/* An image a shader has atomics on goes through a buffer with its rows padded
+ * to 256 bytes. For this one, a texel wide, all layers together are more than
+ * any device binds, and even a single layer needs the whole buffer, which no
+ * device makes. The dispatch or draw is dropped with GL_OUT_OF_MEMORY, and
+ * whatever comes next still runs. A vertex shader's stores run on their own, and
+ * the draw goes ahead without them. */
+static void
+packed_buffer_past_the_limit(void)
+{
+#define ATOMIC "layout(r32ui, binding = 0) uniform uimage2DArray words;\n"
+#define ADD "imageAtomicAdd(words, ivec3(0), 5u);"
+#define TRIANGLE "vec4(vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2)) * 2.0 - 1.0, 0.0, 1.0)"
+   static const char plain_vs[] = "#version 430 core\nvoid main() { gl_Position = " TRIANGLE "; }\n";
+   static const char plain_fs[] =
+      "#version 430 core\nout vec4 color;\nvoid main() { color = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+   static const char atomic_vs[] =
+      "#version 430 core\n" ATOMIC "void main() { " ADD " gl_Position = " TRIANGLE "; }\n";
+   static const char atomic_gs[] =
+      "#version 430 core\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\n" ATOMIC
+      "void main() { " ADD " for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; EmitVertex(); } }\n";
+   static const char atomic_fs[] =
+      "#version 430 core\n" ATOMIC "out vec4 color;\n"
+      "void main() { " ADD " color = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+   static const char atomic_cs[] =
+      "#version 430 core\nlayout(local_size_x = 1) in;\n" ATOMIC "void main() { " ADD " }\n";
+   static const char layer_cs[] =
+      "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(r32ui, binding = 0) uniform uimage2D words;\n"
+      "void main() { imageAtomicAdd(words, ivec2(0), 5u); }\n";
+   static const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 255};
+   enum { ROW = 256, HEIGHT_MAX = 16384 };
+
+   GLint height = 0, layers_max = 0;
+   p_glGetIntegerv(GL_MAX_TEXTURE_SIZE, &height);
+   p_glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &layers_max);
+   height = height < HEIGHT_MAX ? height : HEIGHT_MAX;
+   const int layers = (int)((UINT64_C(1) << 32) / ((uint64_t)ROW * height)) + 1;
+   CHECK(layers <= layers_max, "packed limit: %d layers of %d, but the most is %d", layers, height, layers_max);
+   if (layers > layers_max)
+      return;
+
+   const GLuint huge = word_array(height, layers, 7, 9), small = word_array(1, 1, 7, 7);
+   const GLuint compute = view_compute_program(atomic_cs), one_layer = view_compute_program(layer_cs);
+   const struct {
+      const char *stage;
+      GLuint program;
+      const uint8_t *shows;
+   } draws[] = {
+      {"fragment", link_program(plain_vs, atomic_fs, "packed limit fragment"), green},
+      {"vertex", link_program(atomic_vs, plain_fs, "packed limit vertex"), red},
+      {"geometry", link_program(plain_vs, plain_fs, "packed limit geometry"), green},
+   };
+   const GLuint geometry = compile(GL_GEOMETRY_SHADER, atomic_gs);
+   p_glAttachShader(draws[2].program, geometry);
+   p_glLinkProgram(draws[2].program);
+   p_glDeleteShader(geometry);
+   const GLuint plain = link_program(plain_vs, plain_fs, "packed limit plain");
+   GLuint vao = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR, "packed limit: the texture itself was refused");
+
+   p_glBindImageTexture(0, huge, 0, GL_TRUE, 0, GL_READ_WRITE, GL_R32UI);
+   for (int turn = 0; turn < 2; ++turn) {
+      p_glUseProgram(compute);
+      p_glDispatchCompute(1, 1, 1);
+      CHECK(ran_out_of_memory(), "packed limit: dispatch %d raised no single GL_OUT_OF_MEMORY", turn);
+   }
+   for (unsigned i = 0; i < sizeof(draws) / sizeof(draws[0]); ++i) {
+      CHECK(draw_shows(draws[i].program, draws[i].shows), "packed limit: the %s draw shows the wrong color",
+            draws[i].stage);
+      CHECK(ran_out_of_memory(), "packed limit: the %s draw raised no single GL_OUT_OF_MEMORY", draws[i].stage);
+      CHECK(draw_shows(plain, red), "packed limit: nothing draws after the %s draw", draws[i].stage);
+   }
+
+   p_glBindImageTexture(0, huge, 0, GL_FALSE, layers - 1, GL_READ_WRITE, GL_R32UI);
+   p_glUseProgram(one_layer);
+   p_glDispatchCompute(1, 1, 1);
+   CHECK(ran_out_of_memory(), "packed limit: one layer raised no single GL_OUT_OF_MEMORY");
+
+   p_glBindImageTexture(0, small, 0, GL_TRUE, 0, GL_READ_WRITE, GL_R32UI);
+   p_glUseProgram(compute);
+   p_glDispatchCompute(1, 1, 1);
+   p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+   CHECK(word_at(small, 0, 0) == 12, "packed limit: a small image holds %u, not 12", word_at(small, 0, 0));
+   CHECK(word_at(huge, 0, 0) == 7 && word_at(huge, height - 1, layers - 1) == 9 && word_at(huge, 0, layers - 1) == 0,
+         "packed limit: the image holds %u, %u and %u, not 7, 9 and 0", word_at(huge, 0, 0),
+         word_at(huge, height - 1, layers - 1), word_at(huge, 0, layers - 1));
+   CHECK(p_glGetError() == GL_NO_ERROR, "packed limit: a GL error was left");
+
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteTextures(1, &huge);
+   p_glDeleteTextures(1, &small);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glUseProgram(0);
+   p_glDeleteProgram(compute);
+   p_glDeleteProgram(one_layer);
+   p_glDeleteProgram(plain);
+   for (unsigned i = 0; i < sizeof(draws) / sizeof(draws[0]); ++i)
+      p_glDeleteProgram(draws[i].program);
+#undef TRIANGLE
+#undef ADD
+#undef ATOMIC
+}
+
+#ifdef __wasi__
+extern uint64_t *wink_test_storage_binding_size;
+
+/* What the device binds is the limit for a packed image, and not what GL is told
+ * about its own buffers. It counts for the layers that are bound, and their
+ * buffer can be larger. Only the context that asked for more hears of it. */
+static void
+packed_binding_at_the_limit(wink_context *original, wink_surface *surface)
+{
+#define ADD_TO(kind, at)                                                                                  \
+   "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(r32ui, binding = 0) uniform " kind " words;\n" \
+   "void main() { imageAtomicAdd(words, " at ", 5u); }\n"
+   enum { ROW = 256, HEIGHT = 16, LAYERS = 4, LAYER = ROW * HEIGHT };
+   static const struct {
+      uint64_t limit;
+      bool whole, fits;
+   } cases[] = {
+      {LAYERS * LAYER, true, true}, {LAYERS * LAYER - 1, true, false}, {LAYER, false, true}, {LAYER - 1, false, false},
+   };
+   WGPULimits limits = WGPU_LIMITS_INIT;
+   const uint64_t own = *wink_test_storage_binding_size;
+   CHECK(wgpuDeviceGetLimits(wink_webgpu_device(), &limits) == WGPUStatus_Success &&
+         own == limits.maxStorageBufferBindingSize, "packed binding: the driver allows %llu bytes and the device %llu",
+         (unsigned long long)own, (unsigned long long)limits.maxStorageBufferBindingSize);
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, "packed binding");
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   CHECK(p_glGetError() == GL_NO_ERROR, "packed binding: the other context starts with an error");
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      wink_make_current(original, surface, surface);
+      const GLuint program = view_compute_program(cases[i].whole ? ADD_TO("uimage2DArray", "ivec3(0)")
+                                                                : ADD_TO("uimage2D", "ivec2(0)"));
+      const GLuint words = word_array(HEIGHT, LAYERS, 7, 9);
+      p_glBindImageTexture(0, words, 0, cases[i].whole, 0, GL_READ_WRITE, GL_R32UI);
+      p_glUseProgram(program);
+      *wink_test_storage_binding_size = cases[i].limit;
+      p_glDispatchCompute(1, 1, 1);
+      p_glFinish();
+      *wink_test_storage_binding_size = own;
+      wink_make_current(other, surface, surface);
+      CHECK(p_glGetError() == GL_NO_ERROR && p_glGetError() == GL_NO_ERROR,
+            "packed binding %u: another context got the error", i);
+      wink_make_current(original, surface, surface);
+      CHECK(cases[i].fits ? p_glGetError() == GL_NO_ERROR : ran_out_of_memory(), "packed binding %u: %s", i,
+            cases[i].fits ? "an error for one that fits" : "not one GL_OUT_OF_MEMORY");
+      p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+      const uint32_t first = word_at(words, 0, 0), last = word_at(words, HEIGHT - 1, LAYERS - 1);
+      CHECK(first == (cases[i].fits ? 12 : 7) && last == 9, "packed binding %u: the image holds %u and %u", i, first,
+            last);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &words);
+   }
+   wink_context_destroy(other);
+#undef ADD_TO
+}
+#endif
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -18831,6 +19052,10 @@ exercise(const char *label, int api, wink_surface *surface)
          norm16_open_store_backings();
          scratch_target_writes();
          scratch_target_copies();
+         packed_buffer_past_the_limit();
+#ifdef __wasi__
+         packed_binding_at_the_limit(ctx, surface);
+#endif
          scratch_target_layers();
          scratch_target_replaced(ctx, surface);
          scratch_target_batches();
