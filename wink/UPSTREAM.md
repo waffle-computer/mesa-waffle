@@ -20,6 +20,8 @@ creating 32 objects at a time in the table that the application's calls read.
 * A deletion of such a name can be overtaken by the refill that hands it out.
 * A context that is destroyed leaves its unused objects to the contexts it
   shares with.
+* The smoke test `made_up_names` went with them. It came in with `16399676671`,
+  whose other changes stay.
 
 **`03a349d29a1`.** The reordered copy of a whole index buffer is kept until the
 count of bytes written to the source moves.
@@ -39,9 +41,9 @@ batch, which saves two submits for each copy.
   the old texels back over it.
 * So the scratch texels have to move at the edges of the pass that draws to
   them, on the encoder of the batch. A scratch that cannot be had, or whose
-  copies are refused, must then not cost the other draws on that encoder. The
-  branch `fix/scratch-targets` has that work. It is not finished: a failed
-  allocation still loses a clear that works today, can spoil a later batch, and
-  can hold memory for as long as another context has a batch open.
+  copies are refused, must then not cost the other draws on that encoder. A
+  first try at that is not in this repository. After a failed allocation it
+  still lost a clear that works today, could spoil a later batch, and could hold
+  memory for as long as another context had a batch open.
 * A copy in the batch is also a write of its context, for views that another
-  context makes of the same texture. That branch has this too.
+  context makes of the same texture.

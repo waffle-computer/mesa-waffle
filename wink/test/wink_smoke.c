@@ -2483,6 +2483,87 @@ view_compute_program(const char *source)
    return program;
 }
 
+/* A float texture, drawn to or cleared as itself and then drawn to through a
+ * view of another format class, over one of its two texels: the other keeps what
+ * came first. OpenGL needs no barrier for that, and one for shaders may stand in
+ * between. */
+static void
+view_target_after_draw(void)
+{
+   enum { DRAWN, CLEARED, FIRSTS };
+   static const char *const firsts[FIRSTS] = {"drawn", "cleared"};
+   static const struct {
+      const char *name;
+      GLbitfield bits;
+   } barriers[] = {
+      {"no", 0},
+      {"a fetch", GL_TEXTURE_FETCH_BARRIER_BIT},
+      {"an image", GL_SHADER_IMAGE_ACCESS_BARRIER_BIT},
+      {"a storage", GL_SHADER_STORAGE_BARRIER_BIT},
+   };
+   enum { BARRIERS = sizeof(barriers) / sizeof(barriers[0]) };
+   static const char *vs =
+      "#version 150\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const GLuint five = link_program(vs, "#version 150\n"
+      "out vec4 color; void main() { color=vec4(5); }\n", "view target after draw");
+   const GLuint seven = link_program(vs, "#version 150\n"
+      "out uvec4 color; void main() { color=uvec4(0x40e00000u); }\n",
+      "view target after draw: view");
+   const float ones[2] = {1, 1};
+   GLuint vao, fbos[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(2, fbos);
+   for (unsigned n = 0; n < FIRSTS * BARRIERS; ++n) {
+      const unsigned first = n / BARRIERS, b = n % BARRIERS;
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, 2, 1);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RED, GL_FLOAT, ones);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 1, 0, 1);
+      for (int i = 1; i >= 0; --i) {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+         CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+               "view target after draw: incomplete");
+      }
+      p_glFinish();
+      if (first == CLEARED) {
+         p_glClearColor(5, 5, 5, 5);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+      } else {
+         p_glViewport(0, 0, 2, 1);
+         p_glUseProgram(five);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+      if (barriers[b].bits)
+         p_glMemoryBarrier(barriers[b].bits);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      p_glViewport(1, 0, 1, 1);
+      p_glUseProgram(seven);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      float got[2] = {-1, -1};
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+      CHECK(got[0] == 5 && got[1] == 7, "view target after draw: %s, %s barrier: %g %g, wanted 5 7",
+            firsts[first], barriers[b].name, got[0], got[1]);
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "view target after draw: context failed");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glDeleteProgram(five);
+   p_glDeleteProgram(seven);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A float texture, drawn into through a view of another format class and then
  * read as itself, with a barrier and nothing else in between: by an image load
  * and a texel fetch in a dispatch and in the next draw to the view, by a copy
@@ -10355,6 +10436,7 @@ exercise(const char *label, int api, wink_surface *surface)
       raw_shadow_depth();
       layout_shapes();
       attachment_view_reuse();
+      view_target_after_draw();
       view_follows_msaa_resolve();
       depth_resolve_updates_destination();
       if (offers_shader_images()) {

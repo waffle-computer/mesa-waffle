@@ -8237,6 +8237,7 @@ gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
 
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
+static bool gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx);
 static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
                                          struct pipe_resource *texture);
 static WGPUTexture gex_wgpu_rt_scratch_ensure(struct gex_wgpu_context *ctx,
@@ -30864,16 +30865,11 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
     * is copied as it ends. Iris asks for this before most of its programs, and
     * each submit compares the persistent mappings again: nine of the ten a
     * frame, and most of 40 MiB compared. A colour target drawn through a
-    * scratch texture gets its texels at the submit, so that one stays. So does
-    * a barrier for framebuffers: the target bound next may be such a one, and
-    * its scratch is filled in a submit of its own that would miss the stores. */
+    * scratch texture gets its texels at the submit, so that one stays. A
+    * barrier for framebuffers also submits. */
    const unsigned between_shaders =
       PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER;
-   bool scratch = false;
-   for (unsigned i = 0; i < ctx->color_count; ++i)
-      scratch |= ctx->colors[i] &&
-                 gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]);
-   if (!(flags & ~between_shaders) && !scratch &&
+   if (!(flags & ~between_shaders) && !gex_wgpu_draws_through_scratch(ctx) &&
        !GEX_GETENV_ONCE("GEX_WGPU_BARRIER_SUBMIT")) {
       GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
       gex_wgpu_end_pass(ctx);
@@ -34020,6 +34016,28 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
    }
 }
 
+/* Whether a colour target of the bound framebuffer is drawn through a scratch
+ * texture. */
+static bool
+gex_wgpu_draws_through_scratch(const struct gex_wgpu_context *ctx)
+{
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i]))
+         return true;
+   return false;
+}
+
+/* The same of a framebuffer about to be bound. */
+static bool
+gex_wgpu_will_draw_through_scratch(const struct pipe_framebuffer_state *state)
+{
+   for (unsigned i = 0; state && i < state->nr_cbufs; ++i)
+      if (gex_wgpu_color_needs_scratch(state->cbufs[i].format,
+                                       state->cbufs[i].texture))
+         return true;
+   return false;
+}
+
 static void
 gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
                                const struct pipe_framebuffer_state *state)
@@ -34029,14 +34047,12 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
    /* A colour target rendered through a scratch texture is copied back at
     * submit, and that reads ctx->colors -- so anything still pending for the
-    * *outgoing* framebuffer has to be submitted while those still name it. */
-   for (unsigned i = 0; i < ctx->color_count; ++i) {
-      if (ctx->colors[i] &&
-          gex_wgpu_color_needs_scratch(ctx->color_formats[i], ctx->colors[i])) {
-         gex_wgpu_submit_pending(ctx);
-         break;
-      }
-   }
+    * *outgoing* framebuffer has to be submitted while those still name it.
+    * For the incoming one the scratch is filled below, in a submit of its own,
+    * from a texture that anything pending may have written. */
+   if (gex_wgpu_draws_through_scratch(ctx) ||
+       gex_wgpu_will_draw_through_scratch(state))
+      gex_wgpu_submit_pending(ctx);
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
    struct pipe_resource *colors[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
@@ -45924,7 +45940,7 @@ gex_wgpu_packed_image_seed(struct gex_wgpu_context *ctx,
  * read-only side gets a copy taken before the work runs. That is a legal
  * answer rather than an approximation: GL says a shader that reads what it
  * also writes, with no barrier between, gets undefined values -- and a
- * barrier *is* handled, because gex_wgpu_memory_barrier submits and a submit
+ * barrier *is* handled, because gex_wgpu_memory_barrier ends the pass, which
  * closes the scope. */
 static WGPUBuffer
 gex_wgpu_alias_snapshot_ensure(struct gex_wgpu_context *ctx,
@@ -46334,8 +46350,8 @@ gex_wgpu_trace_buffer_aliasing(const char *where,
  * GL allows it -- the values a draw samples while writing the same texture
  * are undefined without a barrier, but the draw itself is legal, and
  * glMemoryBarrier between two draws makes the whole thing well defined. That
- * second case is already handled, because gex_wgpu_memory_barrier submits and
- * a submit closes the pass. What is left is one draw doing both, which no
+ * second case is already handled, because gex_wgpu_memory_barrier ends the
+ * pass. What is left is one draw doing both, which no
  * pass boundary can separate -- so the image writes go to an alias and are
  * copied back when the pass ends, leaving the sampled side reading the
  * texture as it was. Undefined either way, and now it draws. */
@@ -55838,7 +55854,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              * combination WebGPU refuses across the pass, so this side
              * reads a copy. Undefined in GL without a barrier, and a
              * barrier is already handled -- gex_wgpu_memory_barrier
-             * submits, which closes the scope. */
+             * ends the pass, which closes the scope. */
             if (gex_wgpu_fragment_writes_ssbo(ctx, slot)) {
                WGPUBuffer copy = gex_wgpu_alias_snapshot_now(ctx, sb->buffer);
                if (copy) {
