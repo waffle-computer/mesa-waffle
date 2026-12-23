@@ -16768,6 +16768,161 @@ wide_line_stores(void)
    p_glDeleteProgram(program);
 }
 
+/* A program of one stage. */
+static GLuint
+stage_program(GLenum stage, const char *source, const char *label)
+{
+   GLuint (*create)(GLenum, GLsizei, const char *const *) =
+      (GLuint (*)(GLenum, GLsizei, const char *const *))wink_get_proc_address("glCreateShaderProgramv");
+   const GLuint program = create(stage, 1, &source);
+   GLint linked = 0;
+   p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+   if (!linked) {
+      char log[512] = "";
+      p_glGetProgramInfoLog(program, sizeof(log), NULL, log);
+      note("FAIL %s: stage 0x%x: %s", label, stage, log);
+      ++failures;
+   }
+   return program;
+}
+
+enum { FLAT_TRIANGLE = 3, FLAT_CHECKS = 4, FLAT_NUMBER = 20, FLAT_STEP = 10, FLAT_UNREAD = 1 };
+
+enum flat_source { FLAT_LINKED, FLAT_PIPELINE, FLAT_SOURCES };
+
+/* What a geometry shader makes of a triangle, and the vertices that the pixels
+ * take their numbers from under GL_FIRST_VERTEX_CONVENTION and
+ * GL_LAST_VERTEX_CONVENTION. */
+struct flat_case {
+   const char *name, *out;
+   int vertices;
+   GLfloat size;
+   bool unread;
+   struct {
+      int x, y, first, last;
+   } checks[FLAT_CHECKS];
+};
+
+static const struct flat_case flat_cases[] = {
+   {"triangles", "triangle_strip", FLAT_TRIANGLE, 1, false, {{12, 8, 0, 2}}},
+   {"triangles, unread", "triangle_strip", FLAT_TRIANGLE, 1, true, {{12, 8, 0, 0}}},
+   {"wide lines", "line_strip", 2, 3, false, {{16, 5, 0, 1}}},
+   {"wide points", "points", 1, 3, false, {{9, 5, 0, 0}}},
+};
+
+struct flat_programs {
+   GLuint pipeline, programs[3];
+};
+
+/* Installs the shaders of a case, in one program or in a pipeline of three. */
+static struct flat_programs
+flat_programs_use(const struct flat_case *c, enum flat_source source, const char *what)
+{
+   static const GLenum stages[3] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+   static const GLbitfield bits[3] = {GL_VERTEX_SHADER_BIT, GL_GEOMETRY_SHADER_BIT, GL_FRAGMENT_SHADER_BIT};
+   static const char *const vertex =
+      "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+      "#extension GL_ARB_separate_shader_objects : require\n"
+      "layout(location=0) in vec2 pos; out gl_PerVertex { vec4 gl_Position; };\n"
+      "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); }";
+   const bool pipeline = source == FLAT_PIPELINE;
+   char geometry[1000], fragment[400];
+   snprintf(geometry, sizeof(geometry),
+            "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+            "#extension GL_ARB_separate_shader_objects : require\n"
+            "layout(triangles) in; layout(%s, max_vertices=%d) out;\n"
+            "in gl_PerVertex { vec4 gl_Position; } gl_in[]; out gl_PerVertex { vec4 gl_Position; };\n"
+            "%s"
+            "void main() {\n"
+            "  for (int i=0; i<%d; ++i) {\n"
+            "    gl_Position=i<3 ? gl_in[i].gl_Position : gl_in[1].gl_Position+gl_in[2].gl_Position-gl_in[0].gl_Position;\n"
+            "    gl_PrimitiveID=%d+%d*gl_PrimitiveIDIn+i; %s EmitVertex();\n"
+            "  }\n"
+            "}", c->out, c->vertices, pipeline ? "" : "flat out int value;\n", c->vertices, FLAT_NUMBER, FLAT_STEP,
+            pipeline ? "" : "value=gl_PrimitiveID;");
+   const char *number = pipeline ? "float(gl_PrimitiveID)" : "float(gl_PrimitiveID==value ? value : 99)";
+   if (c->unread)
+      number = "1.0";
+   snprintf(fragment, sizeof(fragment), "#version 150\n%sout vec4 color; void main() { color=vec4(%s/255.0); }",
+            pipeline ? "" : "flat in int value; ", number);
+   struct flat_programs p = {0};
+   if (!pipeline) {
+      p.programs[0] = link_gs_program(vertex, geometry, fragment, what);
+      p_glUseProgram(p.programs[0]);
+      return p;
+   }
+   void (*gen_pipelines)(GLsizei, GLuint *) = (void (*)(GLsizei, GLuint *))wink_get_proc_address("glGenProgramPipelines");
+   void (*bind_pipeline)(GLuint) = (void (*)(GLuint))wink_get_proc_address("glBindProgramPipeline");
+   void (*use_stages)(GLuint, GLbitfield, GLuint) =
+      (void (*)(GLuint, GLbitfield, GLuint))wink_get_proc_address("glUseProgramStages");
+   const char *const texts[3] = {vertex, geometry, fragment};
+   gen_pipelines(1, &p.pipeline);
+   p_glUseProgram(0);
+   bind_pipeline(p.pipeline);
+   for (unsigned stage = 0; stage < 3; ++stage) {
+      p.programs[stage] = stage_program(stages[stage], texts[stage], what);
+      use_stages(p.pipeline, bits[stage], p.programs[stage]);
+   }
+   return p;
+}
+
+static void
+flat_programs_free(const struct flat_programs *p)
+{
+   void (*bind_pipeline)(GLuint) = (void (*)(GLuint))wink_get_proc_address("glBindProgramPipeline");
+   void (*delete_pipelines)(GLsizei, const GLuint *) =
+      (void (*)(GLsizei, const GLuint *))wink_get_proc_address("glDeleteProgramPipelines");
+   p_glUseProgram(0);
+   bind_pipeline(0);
+   delete_pipelines(1, &p->pipeline);
+   for (unsigned stage = 0; stage < 3; ++stage)
+      p_glDeleteProgram(p->programs[stage]);
+}
+
+/* A primitive of a geometry shader takes its flat values from its first or last
+ * vertex. Every vertex has a number of its own, in gl_PrimitiveID and in one
+ * program also in an int varying. */
+static void
+flat_value_draw(struct state_scene *s, const struct flat_case *c, enum flat_source source, bool first)
+{
+   void (*provoking)(GLenum) = (void (*)(GLenum))wink_get_proc_address("glProvokingVertex");
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   char what[120];
+   snprintf(what, sizeof(what), "%s of a geometry shader%s, %s vertex", c->name,
+            source == FLAT_PIPELINE ? " in a pipeline" : "", first ? "first" : "last");
+   const struct flat_programs programs = flat_programs_use(c, source, what);
+   state_clear(s, STATE_ANY);
+   for (int check = 0; check < 2 * FLAT_CHECKS; ++check) {
+      const int at = check % FLAT_CHECKS, primitive = check / FLAT_CHECKS;
+      if (!c->checks[at].x)
+         continue;
+      const int from = first ? c->checks[at].first : c->checks[at].last;
+      state_expect(s, c->checks[at].x + primitive * STATE_SIDE / 2, c->checks[at].y, 1, 1,
+                   (GLubyte)(c->unread ? FLAT_UNREAD : FLAT_NUMBER + primitive * FLAT_STEP + from));
+   }
+   line_width(c->size);
+   point_size(c->size);
+   provoking(first ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+   p_glDrawArrays(GL_TRIANGLES, 0, 6);
+   provoking(GL_LAST_VERTEX_CONVENTION);
+   line_width(1);
+   point_size(1);
+   state_compare(s, what);
+   flat_programs_free(&programs);
+   p_glUseProgram(s->numbered);
+}
+
+static void
+flat_values(struct state_scene *s, enum flat_source source)
+{
+   static const GLfloat corners[6][2] = {{8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f},
+                                         {40.5f, 4.5f}, {56.5f, 4.5f}, {40.5f, 20.5f}};
+   state_positions(s, corners, 6);
+   for (unsigned i = 0; i < sizeof(flat_cases) / sizeof(flat_cases[0]) * 2; ++i)
+      flat_value_draw(s, &flat_cases[i / 2], source, i % 2);
+}
+
 static void
 draw_state(void)
 {
@@ -16820,6 +16975,8 @@ draw_state(void)
    stipple_along_diagonal(&s);
    loop_parameters(&s);
    empty_loops(&s);
+   for (enum flat_source source = 0; source < FLAT_SOURCES; ++source)
+      flat_values(&s, source);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
