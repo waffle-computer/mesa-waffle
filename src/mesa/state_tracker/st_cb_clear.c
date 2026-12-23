@@ -273,7 +273,9 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
       cso_set_depth_stencil_alpha(cso, &depth_stencil);
    }
 
-   st->util_velems.count = 1;
+   /* The vertex shader that goes with a geometry shader reads a colour too. */
+   st->util_velems.count =
+      num_layers > 1 && !st->screen->caps.vs_layer_viewport ? 2 : 1;
    cso_set_vertex_elements(cso, &st->util_velems);
 
    cso_set_stream_outputs(cso, 0, NULL, NULL, 0);
