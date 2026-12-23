@@ -26323,6 +26323,13 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
    return ok;
 }
 
+static bool
+gex_wgpu_is_integer_sample_type(WGPUTextureSampleType type)
+{
+   return type == WGPUTextureSampleType_Sint ||
+          type == WGPUTextureSampleType_Uint;
+}
+
 /* The view a stage's declared texture dimension calls for.
  *
  * WebGPU has no integer cube sample type, so an integer cube is declared as a
@@ -26336,13 +26343,24 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
  * it reads back as a texture full of zeroes rather than as an error. The
  * fragment stage chose the right view; the vertex and compute stages bound
  * `view->view` whatever the layout said, which is why an integer cube sampled
- * anywhere but the fragment shader read zeroes. */
+ * anywhere but the fragment shader read zeroes.
+ *
+ * A sampler with no texture of its own type reads a stand-in of (0, 0, 0, 1),
+ * which is what GL gives a unit with nothing bound and an incomplete texture.
+ * Mesa binds a float texture for the second, and WebGPU refuses that for an
+ * integer sampler. */
 static WGPUTextureView
-gex_wgpu_stage_texture_view(const struct pipe_sampler_view *base,
-                            WGPUTextureViewDimension declared)
+gex_wgpu_stage_texture_view(struct gex_wgpu_screen *screen,
+                            const struct pipe_sampler_view *base,
+                            WGPUTextureViewDimension declared,
+                            WGPUTextureSampleType sample_type)
 {
    if (!base)
-      return NULL;
+      return gex_wgpu_default_texture_view(screen, declared, sample_type);
+   const WGPUTextureSampleType bound = gex_wgpu_format_sample_type(base->format);
+   if (bound != sample_type && (gex_wgpu_is_integer_sample_type(bound) ||
+                                gex_wgpu_is_integer_sample_type(sample_type)))
+      return gex_wgpu_default_texture_view(screen, declared, sample_type);
    const struct gex_wgpu_sampler_view *view =
       (const struct gex_wgpu_sampler_view *)base;
    if (declared == WGPUTextureViewDimension_2DArray && view->array_view &&
@@ -31168,12 +31186,9 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          (compute->multisampled_slots >> slot) & 1;
       bindings[count] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       bindings[count].binding = compute->texture_bindings[i];
-      compute_view = view
-         ? gex_wgpu_stage_texture_view(&view->base,
-                                       compute->texture_dimensions[i])
-         : gex_wgpu_default_texture_view(gex_screen(ctx->base.screen),
-                                         compute->texture_dimensions[i],
-                                         compute_sample_type);
+      compute_view = gex_wgpu_stage_texture_view(
+         gex_screen(ctx->base.screen), ctx->compute_sampler_views[slot],
+         compute->texture_dimensions[i], compute_sample_type);
       if (!compute_view) {
          static bool said;
          if (!said) {
@@ -40206,8 +40221,9 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
                                   sample_type))
          sample_type = WGPUTextureSampleType_UnfilterableFloat;
       WGPUTextureView texture_view =
-         gex_wgpu_stage_texture_view(&view->base,
-                                     variant->textures.dimensions[i]);
+         gex_wgpu_stage_texture_view(screen, &view->base,
+                                     variant->textures.dimensions[i],
+                                     sample_type);
       const WGPUSamplerBindingType sampler_type =
          sample_type == WGPUTextureSampleType_Depth
             ? WGPUSamplerBindingType_Comparison
@@ -40777,7 +40793,8 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
       group->sample_type[at] = sample_type;
       group->view_dimension[at] = textures->dimensions[i];
       group->view[at] =
-         gex_wgpu_stage_texture_view(&view->base, textures->dimensions[i]);
+         gex_wgpu_stage_texture_view(gex_screen(pipe->screen), &view->base,
+                                     textures->dimensions[i], sample_type);
       if (!group->view[at])
          return false;
 
@@ -57672,8 +57689,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned slot = ctx->fs->texture_slots[i];
          entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
          entries[i].binding = ctx->fs->texture_bindings[i];
-         struct gex_wgpu_sampler_view *view =
-            (struct gex_wgpu_sampler_view *)ctx->sampler_views[slot];
          /* The snapshot, when this slot samples something the draw also
           * renders to; see gex_wgpu_feedback_snapshot. */
          entries[i].textureView =
@@ -57683,14 +57698,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                                                WGPUTextureSampleType_Float)
             : (slot < GEX_WGPU_MAX_SAMPLERS && ctx->feedback_view[slot])
                ? ctx->feedback_view[slot]
-            /* GL leaves units enabled with nothing bound; a 1x1 opaque black
-             * stand-in is what it says such a unit samples as. */
-            : !view
-               ? gex_wgpu_default_texture_view(
-                    screen, ctx->fs->texture_dimensions[i],
-                    ctx->fs->texture_sample_types[i])
-            : gex_wgpu_stage_texture_view(ctx->sampler_views[slot],
-                                          ctx->fs->texture_dimensions[i]);
+            : gex_wgpu_stage_texture_view(screen, ctx->sampler_views[slot],
+                                          ctx->fs->texture_dimensions[i],
+                                          ctx->fs->texture_sample_types[i]);
          if (!entries[i].textureView) {
             static bool said;
             if (!said) {
@@ -58313,18 +58323,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          if (vertex_query_only & BITFIELD_BIT(slot))
             continue;
          const unsigned entry = entry_count++;
-         struct gex_wgpu_sampler_view *view =
-            (struct gex_wgpu_sampler_view *)ctx->vertex_sampler_views[slot];
          entries[entry] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
          entries[entry].binding = ctx->vs->texture_bindings[i];
-         entries[entry].textureView = view
-            ? gex_wgpu_stage_texture_view(&view->base,
-                                          ctx->vs->texture_dimensions[i])
-            /* GL leaves units enabled with nothing bound, as in the fragment
-             * stage below. */
-            : gex_wgpu_default_texture_view(
-                 screen, ctx->vs->texture_dimensions[i],
-                 ctx->vs->texture_sample_types[i]);
+         entries[entry].textureView = gex_wgpu_stage_texture_view(
+            screen, ctx->vertex_sampler_views[slot],
+            ctx->vs->texture_dimensions[i], ctx->vs->texture_sample_types[i]);
       }
       for (unsigned i = 0; i < ctx->vs->sampler_count; ++i) {
          const unsigned slot = ctx->vs->sampler_slots[i];

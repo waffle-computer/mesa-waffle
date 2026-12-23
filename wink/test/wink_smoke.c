@@ -12345,6 +12345,10 @@ static const struct fetch_case fetch_rebinds[][2] = {
      {{{15}, 16}, {{16}, 0}, {{31}, 0}, FETCH_END}},
     {"buffer large", "samplerBuffer", "texelFetch(tex,p.x)", GL_TEXTURE_BUFFER, GL_RGBA32F, FETCH_WHOLE, 0,
      {{{15}, 16}, {{16}, 17}, {{31}, 32}, {{32}, 0}, FETCH_END}}},
+   {{"2d int incomplete, then not", "isampler2D", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_2D, GL_RGBA32I,
+     FETCH_INCOMPLETE, 0, {FETCH_ALL_OUTSIDE, FETCH_END}},
+    {"2d int complete", "isampler2D", "texelFetch(tex,p.xy,p.w)", GL_TEXTURE_2D, GL_RGBA32I, FETCH_WHOLE, 0,
+     {FETCH_PLANE, FETCH_END}}},
    {{"multisample array small", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)",
      GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_RGBA16F, FETCH_SMALL, 4,
      {{{7, 1, 1, 3}, 432}, {{7, 2, 1}, 0}, {{7, 1, 2}, 0}, FETCH_END}},
@@ -12720,7 +12724,7 @@ static bool
 fetch_in_every_stage(const struct fetch_case *c)
 {
    return c == fetch_cases || c->shape == FETCH_ONE_TEXEL ||
-          (c->shape == FETCH_INCOMPLETE && c->target == GL_TEXTURE_2D && fetch_is_float(c));
+          (c->shape == FETCH_INCOMPLETE && c->target == GL_TEXTURE_2D);
 }
 
 static void
