@@ -16690,6 +16690,7 @@ enum { STATE_SIDE = 64, STATE_DRAWN = 254, STATE_ANY = 255 };
 struct state_scene {
    GLuint numbered, vao, target, attachments[2];
    GLuint positions, moves, indices;
+   bool exact; /* see count_agrees */
    GLubyte want[STATE_SIDE][STATE_SIDE];
 };
 
@@ -16796,7 +16797,7 @@ count_agrees(GLuint counted, GLuint want, bool exact)
 
 /* A query counts every draw between its begin and its end. */
 static void
-counted_draws(const struct state_scene *s)
+counted_draws(struct state_scene *s)
 {
    enum { MANY = 1100 }; /* more passes than the driver keeps counts for */
    static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
@@ -16820,13 +16821,13 @@ counted_draws(const struct state_scene *s)
    state_positions(s, whole, 3);
    p_glEnable(GL_SCISSOR_TEST);
    p_glEnable(GL_DEPTH_TEST);
-   const bool exact = count_draws(queries[0], sets[0].sides, 1) != 1;
-   if (!exact)
+   s->exact = count_draws(queries[0], sets[0].sides, 1) != 1;
+   if (!s->exact)
       note("draw state: samples are counted as yes or no");
    for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
       const GLuint counted = count_draws(queries[i % 2], sets[i].sides, sets[i].count);
-      CHECK(count_agrees(counted, sets[i].want, exact), "draw state, counted samples, %s: %u and not %u", sets[i].name, counted,
-            sets[i].want);
+      CHECK(count_agrees(counted, sets[i].want, s->exact), "draw state, counted samples, %s: %u and not %u", sets[i].name,
+            counted, sets[i].want);
    }
    p_glDisable(GL_DEPTH_TEST);
    p_glDepthFunc(GL_LESS);
@@ -16840,7 +16841,7 @@ counted_draws(const struct state_scene *s)
    }
    for (unsigned i = 2; i-- > 0;)
       p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &samples[i]);
-   CHECK(count_agrees(samples[0], 9, exact) && count_agrees(samples[1], 18, exact),
+   CHECK(count_agrees(samples[0], 9, s->exact) && count_agrees(samples[1], 18, s->exact),
          "draw state, counted samples, two queries: %u and %u, not 9 and 18", samples[0], samples[1]);
    p_glDisable(GL_SCISSOR_TEST);
    p_glDeleteQueries(2, queries);
@@ -16874,7 +16875,6 @@ cleared_in_query(const struct state_scene *s)
    p_glGenQueries(2, queries);
    state_positions(s, whole, 3);
    p_glEnable(GL_DEPTH_TEST);
-   const bool exact = count_draws(queries[0], (const int[]){SIDE}, 1) != 1;
    for (unsigned i = 0; i < 2 * sizeof(clears) / sizeof(clears[0]); ++i) {
       const GLenum target = i % 2 ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
       for (GLuint hit = 0; hit < 2; ++hit) {
@@ -16887,7 +16887,7 @@ cleared_in_query(const struct state_scene *s)
          const GLuint want = hit * (i % 2 ? 1 : SIDE * SIDE);
          GLuint counted = 0;
          p_glGetQueryObjectuiv(queries[i % 2], GL_QUERY_RESULT, &counted);
-         CHECK(count_agrees(counted, want, exact || i % 2), "draw state, %s after %s in a query: %s is %u and not %u",
+         CHECK(count_agrees(counted, want, s->exact || i % 2), "draw state, %s after %s in a query: %s is %u and not %u",
                hit ? "a draw" : "a miss", clears[i / 2].name, i % 2 ? "any sample" : "samples", counted, want);
       }
    }
@@ -17675,6 +17675,7 @@ unfilled_stores(void)
 {
    enum { SIDE = 64 };
    static const struct { GLenum mode, cull; GLuint samples; const char *name; } draws[] = {
+      {GL_FILL, GL_NONE, 0, "a filled triangle"},
       {GL_POINT, GL_NONE, 4, "corners"},
       {GL_LINE, GL_NONE, 0, "edges"},
       {GL_POINT, GL_BACK, 4, "corners in front"},
@@ -17699,6 +17700,7 @@ unfilled_stores(void)
    culled_target(SIDE, &target, &texture);
    p_glUseProgram(program);
    p_glEnable(GL_CLIP_DISTANCE0);
+   bool exact = true;
    for (unsigned draw = 0; draw < sizeof(draws) / sizeof(draws[0]); ++draw) {
       GLuint stored[2] = {0}, counted[2] = {0};
       for (unsigned i = 0; i < 2; ++i) {
@@ -17724,10 +17726,14 @@ unfilled_stores(void)
          p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[i]);
          p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(stored[i]), &stored[i]);
       }
-      const bool edges = draws[draw].mode == GL_LINE;
+      const GLenum mode = draws[draw].mode;
+      const bool fits = mode == GL_POINT ? stored[1] == draws[draw].samples : stored[1] > 0;
       CHECK(stored[0] == 3 && counted[0] == 1, "unfilled stores, %s: %u vertices, %u triangles", draws[draw].name, stored[0],
             counted[0]);
-      CHECK(stored[1] == counted[1] && (edges ? counted[1] > 0 : counted[1] == draws[draw].samples),
+      /* This one only shows how samples are counted. SwiftShader counts those that the plane cuts away too. */
+      if (mode == GL_FILL)
+         exact = counted[1] != 1;
+      CHECK(fits && count_agrees(counted[1], stored[1], exact && mode != GL_FILL),
             "unfilled stores, %s: %u fragments, %u samples", draws[draw].name, stored[1], counted[1]);
    }
    polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
@@ -18097,7 +18103,7 @@ flat_expect(struct state_scene *s, const struct flat_case *c, bool first)
 /* Draws two triangles. What is counted and captured are the geometry shader's
  * triangles, however they are drawn and whatever is left of them. */
 static void
-flat_draw(const struct flat_case *c, bool first, const char *what)
+flat_draw(const struct flat_case *c, bool first, bool exact, const char *what)
 {
    enum { INPUTS = 2, MOST = INPUTS * 2 * FLAT_TRIANGLE, TAIL = 2 * FLAT_TRIANGLE, UNTOUCHED = -7 };
    /* The vertices of a strip's triangles, under the first and the last convention. */
@@ -18138,7 +18144,8 @@ flat_draw(const struct flat_case *c, bool first, const char *what)
    const GLuint made = (GLuint)(INPUTS * triangles);
    CHECK(results[0] == made && results[1] == (captures ? made : 0), "draw state, %s: %u triangles generated and %u written",
          what, results[0], results[1]);
-   CHECK(!c->samples || results[2] == (GLuint)(INPUTS * c->samples), "draw state, %s: %u samples", what, results[2]);
+   CHECK(!c->samples || count_agrees(results[2], (GLuint)(INPUTS * c->samples), exact), "draw state, %s: %u samples", what,
+         results[2]);
    int at = 0;
    while (at < MOST + TAIL - 1 && got[at] == want[at])
       ++at;
@@ -18168,7 +18175,7 @@ flat_value_draw(struct state_scene *s, const struct flat_case *c, enum flat_sour
    line_width(c->size);
    point_size(c->size);
    provoking(first ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
-   flat_draw(c, first, what);
+   flat_draw(c, first, s->exact, what);
    provoking(GL_LAST_VERTEX_CONVENTION);
    line_width(1);
    point_size(1);
@@ -18255,7 +18262,8 @@ clip_case_draw(struct state_scene *s, const struct clip_case *c, bool geometric)
    polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
    p_glDisable(GL_CLIP_DISTANCE0);
    state_compare(s, what);
-   CHECK(!geometric || samples == c->samples, "draw state, %s: %u samples and not %u", what, samples, c->samples);
+   CHECK(!geometric || count_agrees(samples, c->samples, s->exact), "draw state, %s: %u samples and not %u", what,
+         samples, c->samples);
    p_glUseProgram(s->numbered);
    p_glDeleteQueries(1, &query);
    p_glDeleteProgram(program);
