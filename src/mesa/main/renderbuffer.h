@@ -70,6 +70,10 @@ enum pipe_format
 _mesa_renderbuffer_get_format(struct gl_context *ctx, struct gl_renderbuffer *rb);
 
 void
+_mesa_renderbuffer_set_format(struct gl_renderbuffer *rb,
+                              enum pipe_format format);
+
+void
 _mesa_map_renderbuffer(struct gl_context *ctx,
                        struct gl_renderbuffer *rb,
                        GLuint x, GLuint y, GLuint w, GLuint h,
