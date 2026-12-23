@@ -13583,8 +13583,117 @@ uniform_set_once(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* An upload or a copy into a view converts to the view's format, whatever the
+ * format of the texture under it. Every texel of that texture is compared. */
+enum view_write { VIEW_UPLOAD, VIEW_UPLOAD_BUFFER, VIEW_COPY, VIEW_WRITES };
+
+struct view_conversion {
+   const char *name;
+   GLenum parent, parent_layout, parent_type; /* the last two read its bits */
+   int words;                                 /* 32-bit words in a texel */
+   GLenum view, layout, type;
+   GLenum source; /* holds the pixels as they are, for a copy */
+   size_t size;
+   const void *pixels;     /* 2x2 texels */
+   GLuint expected[16];    /* the same in the view's format */
+};
+
 static void
-newest_core_context(const char *label, wink_surface *surface)
+view_conversion(const struct view_conversion *c, enum view_write how)
+{
+   enum { SIZE = 8, LEVELS = 2, LAYERS = 3, LEVEL = 1, LAYER = 2, AT = 1, RECT = 2, WORDS = SIZE * SIZE * LAYERS * 4 };
+   static const char *const writes[VIEW_WRITES] = {"an upload", "an upload from a buffer", "a copy"};
+   const GLuint before = 0x12345678;
+   GLuint old[WORDS], textures[3], buffer, fbo;
+   for (int i = 0; i < WORDS; ++i)
+      old[i] = before;
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   p_glGenTextures(3, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, LEVELS, c->parent, SIZE, SIZE, LAYERS);
+   for (int level = 0; level < LEVELS; ++level)
+      p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, level, 0, 0, 0, SIZE >> level, SIZE >> level, LAYERS, c->parent_layout,
+                        c->parent_type, old);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], c->view, LEVEL, 1, LAYER, 1);
+   p_glGenBuffers(1, &buffer);
+   p_glGenFramebuffers(1, &fbo);
+   if (how == VIEW_UPLOAD) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, AT, AT, RECT, RECT, c->layout, c->type, c->pixels);
+   }
+   if (how == VIEW_UPLOAD_BUFFER) {
+      p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+      p_glBufferData(GL_PIXEL_UNPACK_BUFFER, c->size, c->pixels, GL_STATIC_DRAW);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, AT, AT, RECT, RECT, c->layout, c->type, NULL);
+      p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+   }
+   if (how == VIEW_COPY) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, c->source, RECT, RECT);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, RECT, RECT, c->layout, c->type, c->pixels);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[2], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", c->name);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, AT, AT, 0, 0, RECT, RECT);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   }
+   for (int level = 0; level < LEVELS; ++level) {
+      GLuint got[WORDS] = {0};
+      const int size = SIZE >> level;
+      int wrong = 0, first = -1;
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, level, c->parent_layout, c->parent_type, got);
+      for (int i = 0; i < size * size * LAYERS * c->words; ++i) {
+         const int texel = i / c->words, x = texel % size - AT, y = texel / size % size - AT;
+         const bool in = level == LEVEL && texel / (size * size) == LAYER && x >= 0 && x < RECT && y >= 0 && y < RECT;
+         if (got[i] == (in ? c->expected[(y * RECT + x) * c->words + i % c->words] : before))
+            continue;
+         first = wrong++ ? first : i;
+      }
+      CHECK(!wrong, "%s into %s: %d words of level %d wrong, word %d is %08x", writes[how], c->name, wrong, level,
+            first, got[first < 0 ? 0 : first]);
+   }
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteTextures(3, textures);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s into %s: context failed", writes[how], c->name);
+}
+
+static void
+view_conversions(void)
+{
+   static const GLfloat colors[4][4] = {{1, 0, 0.2f, 0.4f}, {0, 1, 0, 1}, {0.6f, 0.8f, 1, 0}, {0, 0, 0, 0.2f}};
+   static const GLushort halves[4] = {0x3c00, 0xc000, 0x3800, 0x4400}; /* 1, -2, 0.5, 4 */
+   static const GLushort pairs[4][2] = {{0x3c00, 0xc000}, {0x3800, 0x4400}, {0x4400, 0x3c00}, {0xc000, 0x3800}};
+   static const GLushort shorts[4] = {0xbeef, 0x3c00, 0x1234, 0x7001};
+   static const GLubyte bytes[4][4] = {{255, 0, 0, 255}, {0, 255, 0, 0}, {0, 0, 255, 255}, {255, 255, 0, 0}};
+   enum { ONE = 0x3f800000, MINUS_TWO = 0xc0000000, HALF = 0x3f000000, FOUR = 0x40800000 };
+   static const struct view_conversion cases[] = {
+      {"rgba8 over r32ui", GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, 1, GL_RGBA8, GL_RGBA, GL_FLOAT, GL_RGBA32F,
+       sizeof(colors), colors, {0x663300ff, 0xff00ff00, 0x00ffcc99, 0x33000000}},
+      {"r32f over rgba8", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, GL_R32F, GL_RED, GL_HALF_FLOAT, GL_R16F,
+       sizeof(halves), halves, {ONE, MINUS_TWO, HALF, FOUR}},
+      {"r32ui over rg16f", GL_RG16F, GL_RG, GL_HALF_FLOAT, 1, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_SHORT, GL_R16UI,
+       sizeof(shorts), shorts, {0xbeef, 0x3c00, 0x1234, 0x7001}},
+      {"rg32f over rgba16f", GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 2, GL_RG32F, GL_RG, GL_HALF_FLOAT, GL_RG16F,
+       sizeof(pairs), pairs, {ONE, MINUS_TWO, HALF, FOUR, FOUR, ONE, MINUS_TWO, HALF}},
+      {"rgba32f over rgba32ui", GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT, 4, GL_RGBA32F, GL_RGBA,
+       GL_UNSIGNED_BYTE, GL_RGBA8, sizeof(bytes), bytes,
+       {ONE, 0, 0, ONE, 0, ONE, 0, 0, 0, 0, ONE, ONE, ONE, ONE, 0, 0}},
+   };
+   if (!offers_gl(43))
+      return;
+   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+      for (int how = 0; how < VIEW_WRITES; ++how)
+         view_conversion(&cases[i], how);
+}
+
+static void
+newest_core_context(const char *label, wink_surface *surface, void (*check)(void))
 {
    wink_context_attribs ca;
    wink_context_attribs_default(&ca);
@@ -13595,7 +13704,7 @@ newest_core_context(const char *label, wink_surface *surface)
    if (!ctx)
       return;
    wink_make_current(ctx, surface, surface);
-   uniform_set_once();
+   check();
    wink_make_current(NULL, NULL, NULL);
    wink_context_destroy(ctx);
 }
@@ -16038,7 +16147,8 @@ run_pass(const char *label)
    client_textures(label, surface);
    alphaless_targets(label, surface);
    texel_fetch_contexts(label, surface);
-   newest_core_context(label, surface);
+   newest_core_context(label, surface, uniform_set_once);
+   newest_core_context(label, surface, view_conversions);
    partial_store_context(label, surface);
 
    /* A version that does not exist is refused, not quietly lowered. */

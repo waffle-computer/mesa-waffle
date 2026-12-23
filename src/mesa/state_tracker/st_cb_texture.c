@@ -2158,6 +2158,22 @@ fail:
 }
 
 
+/**
+ * The format in which a blit writes to a texture image. A texture view shares
+ * its resource with the texture it was made from, whose format can be another.
+ */
+static enum pipe_format
+blit_dst_format(const struct gl_texture_image *texImage)
+{
+   const struct gl_texture_object *texObj = texImage->TexObject;
+   enum pipe_format format = texObj->surface_based ? texObj->surface_format : texImage->pt->format;
+
+   /* For luminance and intensity, only the red channel is stored
+    * in the destination. */
+   format = util_format_luminance_to_red(util_format_linear(format));
+   return util_format_intensity_to_red(format);
+}
+
 void
 st_TexSubImage(struct gl_context *ctx, GLuint dims,
                struct gl_texture_image *texImage,
@@ -2260,11 +2276,7 @@ st_TexSubImage(struct gl_context *ctx, GLuint dims,
    else
       bind = PIPE_BIND_RENDER_TARGET;
 
-   /* For luminance and intensity, only the red channel is stored
-    * in the destination. */
-   dst_format = util_format_linear(dst->format);
-   dst_format = util_format_luminance_to_red(dst_format);
-   dst_format = util_format_intensity_to_red(dst_format);
+   dst_format = blit_dst_format(texImage);
 
    if (!dst_format ||
        !screen->is_format_supported(screen, dst_format, dst->target,
@@ -3079,9 +3091,7 @@ st_CopyTexSubImage(struct gl_context *ctx, GLuint dims,
    }
 
    /* Choose the destination format to match the TexImage behavior. */
-   dst_format = util_format_linear(stImage->pt->format);
-   dst_format = util_format_luminance_to_red(dst_format);
-   dst_format = util_format_intensity_to_red(dst_format);
+   dst_format = blit_dst_format(texImage);
 
    /* See if the destination format is supported. */
    if (texImage->_BaseFormat == GL_DEPTH_STENCIL ||
