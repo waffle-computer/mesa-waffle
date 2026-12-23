@@ -192,6 +192,7 @@ note(const char *fmt, ...)
    X(void, Uniform4ui, (GLint, GLuint, GLuint, GLuint, GLuint))                 \
    X(void, ClearBufferSubData, (GLenum, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, const void *)) \
    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))               \
+   X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                        \
    X(void, BindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))      \
    X(void, InvalidateBufferData, (GLuint))                                       \
    X(void, BeginTransformFeedback, (GLenum))                                     \
@@ -9115,6 +9116,62 @@ texel_fetch_contexts(const char *label, wink_surface *surface)
    }
 }
 
+/* The fragment shader's colour is set once. The vertex shader's block is sent
+ * for every draw, until the driver has gone round its ring of constants a few
+ * times. The colour must outlive that. */
+static void
+uniform_set_once(void)
+{
+   enum { BLOCK_VECTORS = 1000, DRAWS = 1700 };
+   static GLfloat block[BLOCK_VECTORS][4];
+   GLint major = 0, vectors = 0;
+   p_glGetIntegerv(GL_MAJOR_VERSION, &major);
+   p_glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &vectors);
+   if (major < 4 || vectors < BLOCK_VECTORS * 4)
+      return;
+   const GLuint prog = link_program(
+      "#version 150 core\nuniform vec4 block[1000];\n"
+      "void main() { gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.0-1.0,0,1)+block[gl_VertexID*300]; }",
+      "#version 150 core\nuniform vec4 once; out vec4 color; void main() { color=once; }", "uniform set once");
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glUseProgram(prog);
+   p_glUniform4f(p_glGetUniformLocation(prog, "once"), 1, 0, 0, 1);
+   const GLint at = p_glGetUniformLocation(prog, "block");
+   for (unsigned i = 0; i < DRAWS; ++i) {
+      /* Mesa sends nothing for values that did not change. */
+      block[BLOCK_VECTORS - 1][0] = (float)i;
+      p_glUniform4fv(at, BLOCK_VECTORS, block[0]);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   /* Only now, because reading makes st/mesa send every constant again. */
+   GLubyte px[4] = {0};
+   p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(px[0] == 255 && !px[1] && !px[2], "a uniform set once: %u,%u,%u, want 255,0,0", px[0], px[1], px[2]);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+newest_core_context(const char *label, wink_surface *surface)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: newest core context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   wink_make_current(ctx, surface, surface);
+   uniform_set_once();
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -9360,6 +9417,7 @@ run_pass(const char *label)
    client_textures(label, surface);
    alphaless_targets(label, surface);
    texel_fetch_contexts(label, surface);
+   newest_core_context(label, surface);
 
    /* A version that does not exist is refused, not quietly lowered. */
    wink_context_attribs ca;

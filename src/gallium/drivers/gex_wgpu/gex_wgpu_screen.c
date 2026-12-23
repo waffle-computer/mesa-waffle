@@ -1976,6 +1976,9 @@ static_assert(GEX_WGPU_MAX_BUFFER_TEXTURES == GEX_WGPU_MAX_SAMPLERS,
 /* Big enough that Minecraft, which uploads about two constant buffers per
  * draw, wraps every few dozen frames rather than every few draws. */
 #define GEX_WGPU_CONSTANT_RING_BYTES (8u << 20)
+struct gex_wgpu_ring_range {
+   unsigned begin, end;
+};
 /* The host's window of it; see gex_wgpu_context::constant_staging. */
 #define GEX_WGPU_CONSTANT_STAGING_BYTES (256u << 10)
 #define GEX_WGPU_MAX_BATCHED_DRAWS 1024
@@ -3075,6 +3078,11 @@ struct gex_wgpu_context {
     * See gex_wgpu_set_constant_buffer. */
    struct pipe_resource *constant_ring;
    unsigned constant_ring_offset;
+   /* What constant slots still named when the ring last began again, in
+    * order. Nothing new goes there until it begins again. */
+   struct gex_wgpu_ring_range
+      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS];
+   unsigned constant_held_count;
    /* Where a buffer_subdata into a buffer the pending batch reads is staged
     * until the copy recorded in the batch moves it -- see
     * gex_wgpu_subdata_in_batch. Bump-allocated, and reset at each submit:
@@ -20843,51 +20851,104 @@ gex_wgpu_ring_put(struct gex_wgpu_context *ctx, unsigned offset,
    return true;
 }
 
+static bool
+gex_wgpu_ring_create(struct gex_wgpu_context *ctx)
+{
+   if (ctx->constant_ring)
+      return true;
+   struct pipe_screen *screen = ctx->base.screen;
+   struct pipe_resource templ = {0};
+   templ.target = PIPE_BUFFER;
+   templ.format = PIPE_FORMAT_R8_UNORM;
+   templ.width0 = GEX_WGPU_CONSTANT_RING_BYTES;
+   templ.height0 = 1;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+   /* Both binds, because the ring backs a read-only storage binding as well
+    * as the uniform ones. */
+   templ.bind = PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
+   ctx->constant_ring = screen->resource_create(screen, &templ);
+   return ctx->constant_ring != NULL;
+}
+
+/* Notes what the constant slots name in the ring. An application sets a
+ * uniform once and draws with it for as long as it likes, so a slot can be
+ * older than everything else in there. */
+static void
+gex_wgpu_ring_hold_bound(struct gex_wgpu_context *ctx)
+{
+   ctx->constant_held_count = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->constant_held); ++i) {
+      const struct pipe_constant_buffer *slot =
+         &ctx->constant_buffers[i / GEX_WGPU_MAX_CONSTANT_BUFFERS]
+                               [i % GEX_WGPU_MAX_CONSTANT_BUFFERS];
+      if (slot->buffer != ctx->constant_ring)
+         continue;
+      unsigned at = ctx->constant_held_count++;
+      for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
+         ctx->constant_held[at] = ctx->constant_held[at - 1];
+      ctx->constant_held[at] = (struct gex_wgpu_ring_range){
+         slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
+   }
+}
+
+/* The first place from `offset` on where `bytes` fit between what is held.
+ * It can be past the ring's end. The 256-byte alignment is WebGPU's
+ * guaranteed minUniformBufferOffsetAlignment, which is also its
+ * storage-buffer one: a dynamic offset must be a multiple of it whichever
+ * binding type is used. */
+static unsigned
+gex_wgpu_ring_fit(const struct gex_wgpu_context *ctx, unsigned offset,
+                  unsigned bytes)
+{
+   offset = ALIGN_POT(offset, 256u);
+   for (unsigned i = 0; i < ctx->constant_held_count; ++i) {
+      const struct gex_wgpu_ring_range *held = &ctx->constant_held[i];
+      if (offset < held->end && held->begin < offset + bytes)
+         offset = ALIGN_POT(held->end, 256u);
+   }
+   return offset;
+}
+
+/* Copies `bytes` into the constant ring and returns the dynamic offset they
+ * landed at, or ~0u on failure. */
+static unsigned
+gex_wgpu_ring_stage(struct gex_wgpu_context *ctx, const void *data,
+                    unsigned bytes)
+{
+   if (bytes > GEX_WGPU_CONSTANT_RING_BYTES || !gex_wgpu_ring_create(ctx))
+      return ~0u;
+   unsigned offset = gex_wgpu_ring_fit(ctx, ctx->constant_ring_offset, bytes);
+   if (offset + bytes > GEX_WGPU_CONSTANT_RING_BYTES) {
+      /* Beginning again reuses bytes earlier draws may still be waiting to
+       * read, so everything recorded so far has to be on the queue before
+       * the write that overwrites them. */
+      gex_wgpu_submit_pending(ctx);
+      gex_wgpu_flush_constant_ring(ctx);
+      gex_wgpu_ring_hold_bound(ctx);
+      offset = gex_wgpu_ring_fit(ctx, 0, bytes);
+      if (offset + bytes > GEX_WGPU_CONSTANT_RING_BYTES)
+         return ~0u;
+   }
+   /* One upload is one run of bytes, so it must not span what was skipped. */
+   if (offset != ALIGN_POT(ctx->constant_ring_offset, 256u))
+      gex_wgpu_flush_constant_ring(ctx);
+   ctx->constant_ring_offset = offset + bytes;
+   return gex_wgpu_ring_put(ctx, offset, data, bytes) ? offset : ~0u;
+}
+
 /* Put a few words in the constant ring and return the dynamic offset they
  * landed at, or ~0u on failure.
  *
  * Same mechanism as set_constant_buffer's user-buffer path and for the same
  * reason: the *binding* has to be one stable buffer or every draw builds a
  * new bind group, so the values ride in the ring and only the dynamic offset
- * changes. ARB_shader_draw_parameters is the caller.
- *
- * The 256-byte alignment is WebGPU's guaranteed
- * minUniformBufferOffsetAlignment, which is also its storage-buffer one --
- * a dynamic offset must be a multiple of it whichever binding type is used. */
+ * changes. ARB_shader_draw_parameters is the caller. */
 static unsigned
 gex_wgpu_stage_ring_words(struct gex_wgpu_context *ctx, const uint32_t *words,
                           unsigned count)
 {
-   struct pipe_context *pipe = &ctx->base;
-   const unsigned bytes = count * 4;
-   if (bytes > GEX_WGPU_CONSTANT_RING_BYTES)
-      return ~0u;
-   if (!ctx->constant_ring) {
-      struct pipe_resource templ = {0};
-      templ.target = PIPE_BUFFER;
-      templ.format = PIPE_FORMAT_R8_UNORM;
-      templ.width0 = GEX_WGPU_CONSTANT_RING_BYTES;
-      templ.height0 = 1;
-      templ.depth0 = 1;
-      templ.array_size = 1;
-      /* Both binds, because the ring now backs a read-only storage binding
-       * as well as the uniform ones. */
-      templ.bind = PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER;
-      ctx->constant_ring = pipe->screen->resource_create(pipe->screen, &templ);
-      if (!ctx->constant_ring)
-         return ~0u;
-   }
-   unsigned offset = ALIGN_POT(ctx->constant_ring_offset, 256u);
-   if (offset + bytes > GEX_WGPU_CONSTANT_RING_BYTES) {
-      /* Wrapping reuses bytes earlier draws may still be reading. */
-      gex_wgpu_submit_pending(ctx);
-      gex_wgpu_flush_constant_ring(ctx);
-      offset = 0;
-   }
-   ctx->constant_ring_offset = offset + bytes;
-   if (!gex_wgpu_ring_put(ctx, offset, words, bytes))
-      return ~0u;
-   return offset;
+   return gex_wgpu_ring_stage(ctx, words, count * 4);
 }
 
 #define GEX_WGPU_SHARED_BATCH_BIT (1u << 31)
@@ -21182,40 +21243,11 @@ gex_wgpu_set_constant_buffer(struct pipe_context *pipe,
        * It also makes the binding *stable*, which is what lets anything
        * downstream cache on it: a new buffer every draw is a new bind group
        * every draw. */
-      if (buffer->buffer_size > GEX_WGPU_CONSTANT_RING_BYTES) {
-         gex_fail(ctx);
-         return;
-      }
-      if (!ctx->constant_ring) {
-         struct pipe_resource templ = {0};
-         templ.target = PIPE_BUFFER;
-         templ.format = PIPE_FORMAT_R8_UNORM;
-         templ.width0 = GEX_WGPU_CONSTANT_RING_BYTES;
-         templ.height0 = 1;
-         templ.depth0 = 1;
-         templ.array_size = 1;
-         templ.bind = PIPE_BIND_CONSTANT_BUFFER;
-         ctx->constant_ring = pipe->screen->resource_create(pipe->screen,
-                                                            &templ);
-         if (!ctx->constant_ring) {
-            gex_fail(ctx);
-            return;
-         }
-      }
-      /* WebGPU's guaranteed minUniformBufferOffsetAlignment, which is what a
-       * dynamic offset has to be a multiple of. */
-      unsigned offset = ALIGN_POT(ctx->constant_ring_offset, 256u);
-      if (offset + buffer->buffer_size > GEX_WGPU_CONSTANT_RING_BYTES) {
-         /* Wrapping reuses bytes earlier draws may still be waiting to read,
-          * so everything recorded so far has to be on the queue before the
-          * write that overwrites them. */
-         gex_wgpu_submit_pending(ctx);
-         gex_wgpu_flush_constant_ring(ctx);
-         offset = 0;
-      }
-      ctx->constant_ring_offset = offset + buffer->buffer_size;
-      if (!gex_wgpu_ring_put(ctx, offset, buffer->user_buffer,
-                             buffer->buffer_size)) {
+      /* What the slot named is replaced, so the ring need not keep it. */
+      util_copy_constant_buffer(&ctx->constant_buffers[shader][index], NULL);
+      const unsigned offset = gex_wgpu_ring_stage(ctx, buffer->user_buffer,
+                                                  buffer->buffer_size);
+      if (offset == ~0u) {
          gex_fail(ctx);
          return;
       }
