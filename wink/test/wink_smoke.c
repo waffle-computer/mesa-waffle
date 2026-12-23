@@ -8750,7 +8750,8 @@ fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
       char fetched[512] = "", source[1536];
       if (strstr(body, "fetched()"))
          snprintf(fetched, sizeof(fetched), "#extension GL_ARB_gpu_shader5 : enable\n"
-                  "#extension GL_ARB_texture_gather : enable\nuniform %s tex; uniform ivec4 p;"
+                  "#extension GL_ARB_texture_gather : enable\n"
+                  "#extension GL_ARB_texture_query_lod : enable\nuniform %s tex; uniform ivec4 p;"
                   "vec4 fetched(){return vec4(%s);}", c->sampler, c->fetch);
       snprintf(source, sizeof(source), "%s%s%s", stage->shaders[i].version, fetched, body);
       GLuint shader = compile(stage->shaders[i].stage, source);
@@ -9080,6 +9081,7 @@ static const struct border_case {
    int count;
    struct { int p[4]; float want[4]; } points[3];
    bool swizzled;   /* to alpha, one, red, green */
+   bool one_level;
 } border_cases[] = {
    {"linear with an offset", BORDER_COLOR(2D, "sampler2D", "textureLodOffset(tex,vec2(p.xy)/8.0,0.0,ivec2(1,0)).rrrr"),
     GL_LINEAR, GL_LINEAR, BORDER_EDGE,
@@ -9196,7 +9198,7 @@ border_texture(const struct border_case *c)
    p_glGenTextures(1, &name);
    p_glBindTexture(target, name);
    if (target != GL_TEXTURE_RECTANGLE)
-      p_glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 2);
+      p_glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, c->one_level ? 0 : 2);
    p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, c->min);
    p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, c->mag);
    for (int level = 0; level < (target == GL_TEXTURE_RECTANGLE ? 1 : 3); ++level)
@@ -9259,6 +9261,7 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
 #define TURNS_BIAS(sampler, kind)                                              \
    BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y/4.0),ivec2(1,0),float(p.w)).rrrr")
 #define TURNS_NEAREST GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
+#define TURNS_EDGE {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
 #define TURNS_DEPTH                                                            \
    {{GL_DEPTH_COMPONENT16, 0, -1000, 1000, {1, 1}}, {GL_DEPTH_COMPONENT32F, 0, -1000, 1000, {0, 0}}}
 #define TURNS_RANGES                                                           \
@@ -9279,7 +9282,7 @@ static const struct turns_case {
    /* GL limits a reference of 1.5 to 1 for fixed-point depth only. */
    {{"depth formats, no border", BORDER_DEPTH(GL_DEPTH_COMPONENT16,
       "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"), TURNS_NEAREST,
-     {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
+     TURNS_EDGE, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
    {{"depth formats", BORDER_DEPTH(GL_DEPTH_COMPONENT16, "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"),
      TURNS_NEAREST, BORDER_EDGE, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
    {{"level ranges", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, BORDER_EDGE,
@@ -9290,6 +9293,22 @@ static const struct turns_case {
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
    {{"two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+   /* Without a border the driver replaces a sampler that WebGPU cannot make by
+    * a nearest one without bias. That is no answer in general, but it is the
+    * right one here. The geometry and tessellation stages fail instead. */
+   {{"no border, a bias past the limit", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, TURNS_EDGE,
+     1, {{{4, 4, 0, -4}}}}, {{0, 16, -1000, 1000, {11}}, {0, 0, -1000, 1000, {11}}}, .fragment_only = true},
+   {{"no border, a range below zero", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/16.0,float(p.w)/2.0).rrrr"),
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 1, {{{7, 6, 0, 2}}}, .one_level = true}, {{0, 0, -1000, -1, {6}}}, .fragment_only = true},
+   {{"no border, a rectangle with a bias past the limit", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 16, -1000, 1000, {6}}}, .fragment_only = true},
+   /* A pixel is two textures wide, so the query starts at level 3 of 0 to 2.
+    * The lookup beside it starts at level 0. */
+   {{"a level query", BORDER_COLOR(2D, "sampler2D",
+      "vec4(textureQueryLOD(tex,gl_FragCoord.xy*2.0).x+textureLod(tex,vec2(p.xy)/8.0,0.0).r)"), TURNS_NEAREST, BORDER_EDGE,
+     2, {{{4, 4}}, {{-2, 4}}}},
+    {{0, 16, -1000, 1000, {131, 514}}, {0, -16, -1000, 1000, {12, 513}}, {0, 0, -1000, 1000, {13, 514}},
+     {0, 1, -1000, 1, {71, 513}}, {0, -1.75, -1000, 1000, {12, 513}}}, .fragment_only = true},
 };
 
 static void
@@ -9325,8 +9344,10 @@ turns_from_stage(const struct fetch_stage *stage, const struct turns_case *c, GL
    int count = 0;
    while (count < (int)FETCH_COUNT(c->turns) && c->turns[count].max_lod)
       ++count;
+   struct fetch_case source = c->base.source;
+   source.name = c->base.name;
    for (int backwards = 0; backwards < 2; ++backwards) {
-      const GLuint prog = fetch_program(stage, &c->base.source);
+      const GLuint prog = fetch_program(stage, &source);
       p_glBindFramebuffer(GL_FRAMEBUFFER, target);
       p_glUseProgram(prog);
       for (int i = 0; i < count; ++i)
@@ -9336,6 +9357,54 @@ turns_from_stage(const struct fetch_stage *stage, const struct turns_case *c, GL
    }
    const GLenum error = p_glGetError();
    CHECK(error == GL_NO_ERROR, "border %s, %s: GL error 0x%x", c->base.name, stage->name, error);
+}
+
+/* One sampler object, which only the lowering of a border can serve, reads a
+ * texture that has the border and one that has not, in turn. */
+static void
+border_sampler_object(GLuint target)
+{
+   static const struct border_case cases[] = {
+      {"3d, one sampler object", BORDER_COLOR(3D, "sampler3D", "textureLod(tex,vec3(p.xyz)/8.0,float(p.w)/2.0).rrrr"),
+       TURNS_NEAREST, TURNS_EDGE, 2, {{{4, 4, -2, -4}, BORDER_ALL(512)}, {{4, 4, 4, -4}, BORDER_ALL(43)}}},
+      {"2d, one sampler object", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, TURNS_EDGE,
+       1, {{{4, 4, 0, -4}, BORDER_ALL(11)}}},
+   };
+   static const float color[] = {512, 6, 7, 8};
+   GLuint sampler, textures[2], programs[2];
+   p_glGenSamplers(1, &sampler);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+   p_glSamplerParameteri(sampler, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_BORDER);
+   p_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, 16);
+   p_glSamplerParameterfv(sampler, GL_TEXTURE_BORDER_COLOR, color);
+   for (int i = 0; i < 2; ++i) {
+      textures[i] = border_texture(&cases[i]);
+      programs[i] = fetch_program(&fetch_stages[0], &cases[i].source);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glBindSampler(0, sampler);
+   for (int turn = 0; turn < 4; ++turn) {
+      const struct border_case *c = &cases[turn % 2];
+      struct fetch_case points = c->source;
+      for (int i = 0; i < c->count; ++i)
+         memcpy(points.points[i].p, c->points[i].p, sizeof(points.points[i].p));
+      points.points[c->count].id = FETCH_LAST;
+      float got[FETCH_POINTS][4];
+      p_glUseProgram(programs[turn % 2]);
+      fetch_draw_points(&points, programs[turn % 2], fetch_stages[0].mode, got);
+      for (int i = 0; i < c->count; ++i)
+         CHECK(got[i][0] == c->points[i].want[0], "border %s, turn %d, point %d: %g instead of %g", c->name, turn, i,
+               got[i][0], c->points[i].want[0]);
+   }
+   p_glUseProgram(0);
+   p_glBindSampler(0, 0);
+   p_glDeleteSamplers(1, &sampler);
+   for (int i = 0; i < 2; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glDeleteTextures(2, textures);
 }
 
 static void
@@ -9350,6 +9419,8 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
    for (unsigned i = 0; i < FETCH_COUNT(turns_cases); ++i)
       if (stage == fetch_stages || !turns_cases[i].fragment_only)
          turns_from_stage(stage, &turns_cases[i], target);
+   if (stage == fetch_stages)
+      border_sampler_object(target);
    if (stage->mode)
       sampled_after_refused_draw(stage, context, target);
 }

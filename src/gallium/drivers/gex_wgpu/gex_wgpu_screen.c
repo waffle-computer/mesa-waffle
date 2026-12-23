@@ -3423,6 +3423,10 @@ struct gex_wgpu_context {
       *stage_samplers[GEX_WGPU_COMPUTE_STAGES][GEX_WGPU_MAX_SAMPLERS];
    struct pipe_sampler_view
       *stage_sampler_views[GEX_WGPU_COMPUTE_STAGES][GEX_WGPU_MAX_SAMPLERS];
+   /* The samplers of each stage as Gallium bound them. The arrays above hold
+    * what the view beside them leaves of these. */
+   struct gex_wgpu_sampler
+      *bound_samplers[MESA_SHADER_STAGES][GEX_WGPU_MAX_SAMPLERS];
 };
 
 /* How one draw expands its points into quads. Kept here rather than beside
@@ -4560,6 +4564,10 @@ struct gex_wgpu_vertex_elements {
 
 struct gex_wgpu_sampler {
    WGPUSampler sampler;
+   /* Only the lowering of border lookups can serve this state. A unit that
+    * reaches no border keeps the default sampler instead; see
+    * gex_wgpu_resolve_samplers. */
+   bool border_only;
    /* The same sampler with the filters forced to nearest, for a vertex-stage
     * fetch. WebGPU has no filtering sampler in the vertex stage -- there are
     * no derivatives there -- so the layout names the binding non-filtering,
@@ -9114,6 +9122,30 @@ gex_wgpu_sampler_has_border(const struct pipe_sampler_state *state)
           state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
 }
 
+/* Whether a lookup of this view can leave the texture on an axis that has the
+ * border. A cube map has none: WebGPU filters it across its faces. */
+static bool
+gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
+                             const struct pipe_sampler_state *state)
+{
+   const bool s = state->wrap_s == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   const bool t = state->wrap_t == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   const bool r = state->wrap_r == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   switch (view->target) {
+   case PIPE_TEXTURE_1D:
+   case PIPE_TEXTURE_1D_ARRAY:
+      return s;
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_2D_ARRAY:
+   case PIPE_TEXTURE_RECT:
+      return s || t;
+   case PIPE_TEXTURE_3D:
+      return s || t || r;
+   default:
+      return false;
+   }
+}
+
 /* `lowered` says that the shader has lookups in this slot that are lowered
  * whatever the sampler state is. A lookup that keeps WebGPU's own comparison
  * does not depend on the depth format. */
@@ -9207,6 +9239,12 @@ gex_wgpu_effective_view_swizzle(const struct pipe_sampler_view *view,
    return requested;
 }
 
+/* An instruction one of the texture-lowering passes below produced, rather
+ * than one the application's shader wrote. It has already had the view
+ * swizzle applied by the pass that made it, so the swizzle pass -- which runs
+ * last, over everything -- must leave it alone or the swizzle lands twice. */
+#define GEX_WGPU_TEX_PASS_LOWERED 1u
+
 static bool
 gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
                                       void *data)
@@ -9229,9 +9267,12 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
       gex_tex_lower_fail(table, "a LOD-bias slot with no sampler state");
       return false;
    }
-   /* WGSL takes a bias from -16 to 15.99. */
-   const float bias = CLAMP(table->slots[slot].lod_bias, -15.0f, 15.0f);
+   const float bias = table->slots[slot].lod_bias;
    if (bias == 0.0f)
+      return false;
+   /* gex_wgpu_lower_border_query_instr has added it. */
+   if (tex->op == nir_texop_lod &&
+       tex->instr.pass_flags == GEX_WGPU_TEX_PASS_LOWERED)
       return false;
    /* Gallium sampler bias does not affect textureGather. */
    if (tex->op == nir_texop_tg4)
@@ -9292,12 +9333,6 @@ gex_wgpu_lower_sampler_lod_bias_instr(nir_builder *b, nir_instr *instr,
  * places, which a probe using four distinct texels catches and one using a
  * constant texture does not.
  */
-/* An instruction one of the texture-lowering passes below produced, rather
- * than one the application's shader wrote. It has already had the view
- * swizzle applied by the pass that made it, so the swizzle pass -- which runs
- * last, over everything -- must leave it alone or the swizzle lands twice. */
-#define GEX_WGPU_TEX_PASS_LOWERED 1u
-
 static bool
 gex_wgpu_lower_integer_gather_instr(nir_builder *b, nir_instr *instr,
                                     void *data)
@@ -9734,13 +9769,9 @@ struct gex_wgpu_footprint {
 };
 
 static const struct gex_wgpu_slot_lowering *
-gex_wgpu_lookup_slot(const nir_tex_instr *tex,
-                     const struct gex_wgpu_texture_lowering *table)
+gex_wgpu_sampler_slot(const nir_tex_instr *tex,
+                      const struct gex_wgpu_texture_lowering *table)
 {
-   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
-       tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
-       tex->op != nir_texop_tg4)
-      return NULL;
    const int sampler = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
    if (sampler < 0 || tex->def.bit_size != 32)
       return NULL;
@@ -9750,6 +9781,17 @@ gex_wgpu_lookup_slot(const nir_tex_instr *tex,
        !table->active[var->data.driver_location])
       return NULL;
    return &table->slots[var->data.driver_location];
+}
+
+static const struct gex_wgpu_slot_lowering *
+gex_wgpu_lookup_slot(const nir_tex_instr *tex,
+                     const struct gex_wgpu_texture_lowering *table)
+{
+   if (tex->op != nir_texop_tex && tex->op != nir_texop_txb &&
+       tex->op != nir_texop_txl && tex->op != nir_texop_txd &&
+       tex->op != nir_texop_tg4)
+      return NULL;
+   return gex_wgpu_sampler_slot(tex, table);
 }
 
 static bool
@@ -10095,6 +10137,50 @@ gex_wgpu_border_bias(nir_builder *b, nir_tex_instr *tex,
    return nir_fclamp(b, nir_fadd_imm(b, bias, lower->lod_bias),
                      nir_imm_float(b, -GEX_WGPU_MAX_LOD_BIAS),
                      nir_imm_float(b, GEX_WGPU_MAX_LOD_BIAS));
+}
+
+/* The level, or the place between two, that a lookup at `lod` reads. */
+static nir_def *
+gex_wgpu_queried_level(nir_builder *b, nir_tex_instr *tex,
+                       const struct gex_wgpu_slot_lowering *lower, nir_def *lod)
+{
+   if (lower->mip_filter == PIPE_TEX_MIPFILTER_NONE)
+      return nir_imm_float(b, 0.0f);
+   nir_def *level = nir_fclamp(b, gex_wgpu_clamp_lod(b, lower, lod),
+                               nir_imm_float(b, 0.0f),
+                               nir_i2f32(b, gex_wgpu_last_level(b, tex)));
+   return lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST
+      ? nir_ffloor(b, nir_fadd_imm(b, level, 0.5f)) : level;
+}
+
+/* textureQueryLod on a unit with a border. The level is computed from the
+ * coordinate alone later on (gex_wgpu_lower_query_lod_instr), so what the
+ * sampler does to it goes here: y is the level with the bias, x the one that
+ * is read. A query takes no array layer, so all its coordinates wrap. */
+static bool
+gex_wgpu_lower_border_query_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_lod || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+      return false;
+   const struct gex_wgpu_slot_lowering *lower = gex_wgpu_sampler_slot(tex, data);
+   if (!lower || lower->lod_bias == 0.0f)
+      return false;
+   bool border = false;
+   for (unsigned axis = 0; axis < tex->coord_components; ++axis)
+      border |= lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
+   if (!border)
+      return false;
+
+   tex->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
+   b->cursor = nir_after_instr(instr);
+   nir_def *lod = nir_fadd_imm(b, nir_channel(b, &tex->def, 1),
+                               gex_wgpu_limit_bias(lower->lod_bias));
+   nir_def_rewrite_uses_after(
+      &tex->def, nir_vec2(b, gex_wgpu_queried_level(b, tex, lower, lod), lod));
+   return true;
 }
 
 /* The gradients of a lookup that takes its level from them, with the bias
@@ -12025,7 +12111,14 @@ gex_wgpu_init_default_texture_slot(struct gex_wgpu_texture_lowering *table,
                                    const struct pipe_sampler_view *view)
 {
    table->active[slot] = true;
-   table->slots[slot] = (struct gex_wgpu_slot_lowering){0};
+   /* What gex_wgpu_default_sampler sets, for a lookup that is lowered. */
+   table->slots[slot] = (struct gex_wgpu_slot_lowering) {
+      .wrap = {PIPE_TEX_WRAP_CLAMP_TO_EDGE, PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+               PIPE_TEX_WRAP_CLAMP_TO_EDGE},
+      .mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
+      .compare_func = PIPE_FUNC_LEQUAL,
+      .max_lod = PIPE_MAX_TEXTURE_LEVELS,
+   };
    for (unsigned channel = 0; channel < 4; ++channel)
       table->slots[slot].swizzle[channel] =
          gex_wgpu_effective_view_swizzle(view, channel);
@@ -12167,6 +12260,9 @@ gex_wgpu_lower_texture_variant(nir_shader *nir,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_integer_sample_instr,
+      nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
+   progress |= nir_shader_instructions_pass(
+      nir, gex_wgpu_lower_border_query_instr,
       nir_metadata_control_flow | nir_metadata_loop_analysis, &table);
    progress |= nir_shader_instructions_pass(
       nir, gex_wgpu_lower_sampler_lod_bias_instr,
@@ -18550,7 +18646,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          if (view->target == PIPE_TEXTURE_RECT &&
              (sampler->state.min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
               (sampler->state.lod_bias != 0.0f &&
-               !gex_wgpu_sampler_has_border(&sampler->state)) ||
+               !gex_wgpu_view_reaches_border(view, &sampler->state)) ||
               (sampler->state.wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
                sampler->state.wrap_s != PIPE_TEX_WRAP_CLAMP_TO_BORDER) ||
               (sampler->state.wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
@@ -25012,11 +25108,32 @@ gex_wgpu_sampler_refused(const struct pipe_sampler_state *state,
    return NULL;
 }
 
+/* Sampler states that only the lowering of border lookups can serve. The LOD
+ * settings are valid in GL, but a WebGPU sampler takes no such range, and the
+ * lookups that keep one take no such bias. The filters are fine without a
+ * border; there the default sampler has served them so far, and still does. */
+static bool
+gex_wgpu_needs_border_lowering(const struct pipe_sampler_state *state)
+{
+   if (state->min_lod < 0.0f || state->max_lod < state->min_lod ||
+       state->lod_bias < -15.0f || state->lod_bias > 15.0f)
+      return true;
+   if (!gex_wgpu_sampler_has_border(state))
+      return false;
+   return state->min_img_filter != state->mag_img_filter ||
+          (state->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR &&
+           (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE ||
+            state->border_color_is_integer));
+}
+
 static void *
 gex_wgpu_create_sampler_state(struct pipe_context *pipe,
                               const struct pipe_sampler_state *requested)
 {
    GEX_ENTRY_TIMER();
+   const bool border_only = gex_wgpu_needs_border_lowering(requested);
+   if (border_only && !gex_wgpu_sampler_has_border(requested))
+      return gex_wgpu_sampler_refused(requested, "lod range or lod bias");
    /* Mesa raises a negative GL_TEXTURE_MIN_LOD to zero and passes the maximum
     * as it is. A level below zero reads the base level and magnifies, like
     * zero, so the range may end there; WebGPU takes no other. */
@@ -25214,7 +25331,35 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    sampler->flipped_comparison =
       wgpuDeviceCreateSampler(gex_screen(pipe->screen)->device, &desc);
    sampler->state = *state;
+   sampler->border_only = border_only;
    return sampler;
+}
+
+/* Fill the samplers a stage draws with from the ones that are bound. Called
+ * when either side of the pair changes. */
+static void
+gex_wgpu_resolve_samplers(struct gex_wgpu_context *ctx,
+                          mesa_shader_stage shader, unsigned start_slot,
+                          unsigned count)
+{
+   const int stage = gex_wgpu_compute_stage_index(shader);
+   struct gex_wgpu_sampler **samplers = stage >= 0
+      ? ctx->stage_samplers[stage]
+      : shader == MESA_SHADER_VERTEX ? ctx->vertex_samplers
+      : shader == MESA_SHADER_COMPUTE ? ctx->compute_samplers : ctx->samplers;
+   struct pipe_sampler_view **views = stage >= 0
+      ? ctx->stage_sampler_views[stage]
+      : shader == MESA_SHADER_VERTEX ? ctx->vertex_sampler_views
+      : shader == MESA_SHADER_COMPUTE ? ctx->compute_sampler_views
+                                      : ctx->sampler_views;
+   for (unsigned slot = start_slot; slot < start_slot + count; ++slot) {
+      struct gex_wgpu_sampler *bound = ctx->bound_samplers[shader][slot];
+      const bool served = bound &&
+         (!bound->border_only ||
+          (views[slot] &&
+           gex_wgpu_view_reaches_border(views[slot], &bound->state)));
+      samplers[slot] = served ? bound : NULL;
+   }
 }
 
 static void
@@ -25246,18 +25391,14 @@ gex_wgpu_bind_sampler_states(struct pipe_context *pipe,
       }
       return;
    }
-   struct gex_wgpu_sampler **slots = compute_stage >= 0
-      ? ctx->stage_samplers[compute_stage]
-      : shader == MESA_SHADER_VERTEX
-      ? ctx->vertex_samplers
-      : shader == MESA_SHADER_COMPUTE ? ctx->compute_samplers
-                                      : ctx->samplers;
+   struct gex_wgpu_sampler **slots = ctx->bound_samplers[shader];
 
    /* A null array means "unbind this range", which is how Gallium spells it. */
    for (unsigned i = 0; i < num_samplers; ++i)
       slots[start_slot + i] = samplers ? samplers[i] : NULL;
    if (!num_samplers && !samplers)
       slots[start_slot] = NULL;
+   gex_wgpu_resolve_samplers(ctx, shader, start_slot, MAX2(num_samplers, 1));
 }
 
 static void
@@ -25322,6 +25463,8 @@ gex_wgpu_set_sampler_views(struct pipe_context *pipe,
       pipe_sampler_view_reference(&slots[start_slot + i], views[i]);
    for (unsigned i = 0; i < unbind_num_trailing_slots; ++i)
       pipe_sampler_view_reference(&slots[start_slot + num_views + i], NULL);
+   gex_wgpu_resolve_samplers(ctx, shader, start_slot,
+                             num_views + unbind_num_trailing_slots);
 }
 
 #ifndef __wasi__
@@ -39641,6 +39784,11 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
                ? gex_wgpu_sampler_nonfiltering(sampler)
                : gex_wgpu_sampler_matching(sampler, group->sampler_type[at]))
          : NULL;
+      /* A comparison in the shader has no use for the sampler, only the
+       * layout does. The variant holds the same default. */
+      if (!sampler && (textures->level_compared_slots & (1u << slot)))
+         group->sampler[at] = gex_wgpu_default_sampler(
+            gex_screen(pipe->screen), group->sampler_type[at]);
       if (!group->sampler[at]) {
          if (GEX_GETENV_ONCE("GEX_WGPU_STAGE_TEXTURE_LOG"))
             fprintf(stderr, "gex-wgpu: stage sampler %u has no state\n", slot);
