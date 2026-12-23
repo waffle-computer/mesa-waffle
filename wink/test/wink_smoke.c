@@ -157,6 +157,7 @@ note(const char *fmt, ...)
    X(void, DeleteSamplers, (GLsizei, const GLuint *))                            \
    X(void, GenTextures, (GLsizei, GLuint *))                                     \
    X(void, TexBuffer, (GLenum, GLenum, GLuint))                                  \
+   X(void, TexBufferRange, (GLenum, GLenum, GLuint, GLintptr, GLsizeiptr))       \
    X(void, BindTexture, (GLenum, GLuint))                                        \
    X(void, ActiveTexture, (GLenum))                                             \
    X(void, TexParameteri, (GLenum, GLenum, GLint))                               \
@@ -12740,6 +12741,64 @@ fetch_stage_cases(const struct fetch_stage *stage, bool all, const char *context
          fetch_from_stage(stage, fetch_rebinds[i], 2, context, target);
 }
 
+/* WebGPU binds storage in words, and a buffer texture may end within one. */
+static const struct buffer_range_case {
+   const char *name;
+   GLenum format;
+   int texel_size, sizes[6];     /* in bytes; a zero ends the sizes */
+} buffer_range_cases[] = {
+   {"byte buffer", GL_R8UI, 1, {5, 1, 3, 8, 2}},
+   {"two-byte buffer", GL_R16UI, 2, {6, 2, 5, 8}},
+   {"four-byte buffer", GL_RGBA8UI, 4, {7, 3, 4, 8}},
+};
+
+/* The one program reads each of the ranges in turn, and the bytes on both
+ * sides of every range are not zero. */
+static void
+buffer_ranges_from_stage(const struct fetch_stage *stage, const struct buffer_range_case *ranges,
+                         const char *context, GLuint target)
+{
+   enum { OFFSET = 256, BYTES = 512 };
+   struct fetch_case c = {ranges->name, "usamplerBuffer",
+                          "float(texelFetch(tex,p.x).r!=0u),textureSize(tex),0,1",
+                          GL_TEXTURE_BUFFER, ranges->format, FETCH_WHOLE, 0,
+                          {{{-1}, 1}, {{0}, 1}, {{1}, 1}, {{2}, 1}, {{3}, 1}, {{4}, 1}, {{5}, 1},
+                           {{7}, 1}, {{8}, 1}, FETCH_END}};
+   uint8_t bytes[BYTES];
+   memset(bytes, 1, sizeof(bytes));
+   GLuint name, buffer;
+   p_glGenTextures(1, &name);
+   p_glGenBuffers(1, &buffer);
+   p_glBindTexture(c.target, name);
+   p_glBindBuffer(c.target, buffer);
+   p_glBufferData(c.target, sizeof(bytes), bytes, GL_STATIC_DRAW);
+   const GLuint prog = fetch_program(stage, &c);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   for (const int *size = ranges->sizes; *size; ++size) {
+      float got[FETCH_POINTS][4];
+      p_glTexBufferRange(c.target, c.format, buffer, OFFSET, *size);
+      if (stage->mode)
+         fetch_draw_points(&c, prog, stage->mode, got);
+      else
+         fetch_dispatch_points(&c, prog, got);
+      const int texels = *size / ranges->texel_size;
+      for (unsigned i = 0; c.points[i].id != FETCH_LAST; ++i) {
+         const int at = c.points[i].p[0];
+         const float want[] = {at >= 0 && at < texels, texels, 0, 1};
+         CHECK(!memcmp(got[i], want, sizeof(want)),
+               "%s of %d bytes, %s, %s, at %d: %g of %g texels instead of %g of %g", c.name, *size,
+               stage->name, context, at, got[i][0], got[i][1], want[0], want[1]);
+      }
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glDeleteTextures(1, &name);
+   p_glDeleteBuffers(1, &buffer);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c.name, stage->name, error);
+}
+
 /* Sampler state that WebGPU lacks is compiled into the shader of each stage.
  *
  * One program draws every point in turn, and the state changes in between. A
@@ -13761,6 +13820,8 @@ texel_fetch_bounds(const char *context, bool robust)
       if (!all && fetch_stages[i].mode != GL_TRIANGLES)
          continue;
       fetch_stage_cases(&fetch_stages[i], all, context, fbo);
+      for (unsigned c = 0; all && c < FETCH_COUNT(buffer_range_cases); ++c)
+         buffer_ranges_from_stage(&fetch_stages[i], &buffer_range_cases[c], context, fbo);
       if (robust)
          continue;
       sampled_stage_cases(&fetch_stages[i], context, fbo);

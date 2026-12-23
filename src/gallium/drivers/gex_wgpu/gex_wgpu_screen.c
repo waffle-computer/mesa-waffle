@@ -5351,18 +5351,41 @@ static nir_variable *gex_wgpu_word_block(nir_shader *nir, const char *name,
                                          unsigned driver_location,
                                          bool read_only);
 
+#define GEX_WGPU_BUFTEX_ALIGNMENT 4u
+
 /* The bytes a buffer texture's binding covers: its whole texels, rounded up
- * to the four a storage binding must be a multiple of. A texel of four
- * bytes or more then fills the binding exactly, so textureSize can be read
- * off its length -- GL's size is the whole texels in the range, and a range
- * of 131071 bytes of RGBA8 is 32767 of them, not the 32768 words that
- * rounding up the bytes gives. A narrower texel keeps the rounding, and its
- * size can be up to three over. */
+ * to the four a storage binding must be a multiple of. GL's size is the whole
+ * texels in the range: a range of 131071 bytes of RGBA8 is 32767 of them, not
+ * the 32768 words that rounding up the bytes gives. Zero for a view that
+ * holds no whole texel, or that is not a buffer. */
 static uint64_t
 gex_wgpu_buftex_binding_size(const struct pipe_sampler_view *view)
 {
+   if (!view || view->target != PIPE_BUFFER || !view->texture)
+      return 0;
    const unsigned texel = MAX2(1u, util_format_get_blocksize(view->format));
-   return ALIGN_POT((view->u.buf.size / texel) * texel, 4);
+   return ALIGN_POT((view->u.buf.size / texel) * texel,
+                    GEX_WGPU_BUFTEX_ALIGNMENT);
+}
+
+/* What the lowering needs to know about a bound buffer texture, in a byte of
+ * the variant keys: the code of its format, and above that the texels which
+ * the rounding of its binding added. Only a texel narrower than a word has
+ * any, and at most three. Zero when there is no texel to read. */
+#define GEX_WGPU_BUFTEX_CODE_BITS 6u
+static_assert(ARRAY_SIZE(gex_wgpu_buftex_texels) < 1u << GEX_WGPU_BUFTEX_CODE_BITS,
+              "a buffer texture's code leaves room for its padding");
+
+static uint8_t
+gex_wgpu_buftex_key(const struct pipe_sampler_view *view)
+{
+   const uint64_t binding = gex_wgpu_buftex_binding_size(view);
+   if (!binding)
+      return 0;
+   const unsigned texel = MAX2(1u, util_format_get_blocksize(view->format));
+   const unsigned padding = (binding - view->u.buf.size / texel * texel) / texel;
+   return gex_wgpu_buffer_texture_code(view->format) |
+          padding << GEX_WGPU_BUFTEX_CODE_BITS;
 }
 
 struct gex_wgpu_buftex_lowering {
@@ -5404,11 +5427,12 @@ gex_wgpu_lower_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
     * and a `usamplerBuffer` reads 0u out of the same binding, and one
     * component means the g, b and a channels are filled as GL fills them for
     * a one-channel format. */
-   const unsigned bound_code = state->words[slot]
-      ? state->words[slot]
-      : (unsigned)gex_wgpu_buffer_texture_code(PIPE_FORMAT_R32_UINT);
-   /* textureSize: the binding's length in whole texels, the binding being
-    * sized to them (gex_wgpu_buftex_binding_size). */
+   const unsigned key = state->words[slot];
+   const unsigned bound_code = key
+      ? key & BITFIELD_MASK(GEX_WGPU_BUFTEX_CODE_BITS)
+      : gex_wgpu_buffer_texture_code(PIPE_FORMAT_R32_UINT);
+   /* textureSize: the binding's length in texels, less the ones that only pad
+    * it. The placeholder has a length of its own, which is not the texture's. */
    if (tex->op == nir_texop_txs && bound_code <= ARRAY_SIZE(gex_wgpu_buftex_texels)) {
       const struct gex_wgpu_buftex_texel texel =
          gex_wgpu_buftex_texels[bound_code - 1];
@@ -5419,6 +5443,8 @@ gex_wgpu_lower_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
       nir_def *length = nir_deref_buffer_array_length(b, 32, &words->def);
       nir_def *texels =
          nir_udiv_imm(b, nir_imul_imm(b, length, 4), MAX2(texel_bytes, 1u));
+      texels = key ? nir_iadd_imm(b, texels, -(int)(key >> GEX_WGPU_BUFTEX_CODE_BITS))
+                   : nir_imm_int(b, 0);
       nir_def_rewrite_uses(&tex->def, nir_trim_vector(b, texels, tex->def.num_components));
       nir_instr_remove(instr);
       return true;
@@ -5537,7 +5563,7 @@ gex_wgpu_lower_buffer_texture(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
-/* The texel word count of each bound buffer texture, which is what both
+/* gex_wgpu_buftex_key of each bound buffer texture, which is what both
  * stages' variant keys carry: the format lives on the sampler view, and a
  * samplerBuffer yields a vec4 whatever it is. */
 static void
@@ -5550,9 +5576,7 @@ gex_wgpu_buftex_words(unsigned buftex_count, const uint8_t *buftex_slots,
       return;
    for (unsigned i = 0; i < buftex_count; ++i) {
       const unsigned slot = buftex_slots[i];
-      const struct pipe_sampler_view *view = views[slot];
-      if (view && view->target == PIPE_BUFFER)
-         words[slot] = (uint8_t)gex_wgpu_buffer_texture_code(view->format);
+      words[slot] = gex_wgpu_buftex_key(views[slot]);
    }
 }
 
@@ -30956,7 +30980,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       WGPUBuffer buftex_buffer;
       uint64_t buftex_offset;
       bool buftex_placeholder = false;
-      if (!view || view->target != PIPE_BUFFER || !view->texture) {
+      if (!gex_wgpu_buftex_binding_size(view)) {
          static bool said;
          if (!said) {
             said = true;
@@ -40811,7 +40835,7 @@ gex_wgpu_bind_textures_from(struct pipe_context *pipe,
       struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
       WGPUBuffer buffer;
       uint64_t offset, size;
-      if (!bufview || bufview->target != PIPE_BUFFER || !bufview->texture) {
+      if (!gex_wgpu_buftex_binding_size(bufview)) {
          buffer = gex_wgpu_placeholder_storage(ctx, 0);
          if (!buffer)
             return false;
@@ -57833,7 +57857,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * own. A dispatch declining is bad; a context latching is worse. */
          WGPUBuffer buftex_buffer;
          uint64_t buftex_offset, buftex_size;
-         if (!view || view->target != PIPE_BUFFER || !view->texture) {
+         if (!gex_wgpu_buftex_binding_size(view)) {
             static bool said;
             if (!said) {
                said = true;
@@ -58205,7 +58229,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * own. A dispatch declining is bad; a context latching is worse. */
          WGPUBuffer buftex_buffer;
          uint64_t buftex_offset, buftex_size;
-         if (!view || view->target != PIPE_BUFFER || !view->texture) {
+         if (!gex_wgpu_buftex_binding_size(view)) {
             static bool said;
             if (!said) {
                said = true;
