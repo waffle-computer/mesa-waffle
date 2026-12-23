@@ -37,6 +37,7 @@
 
 #include "frontend/api.h"
 #include "mesa/glapi/glapi/glapi.h"
+#include "mesa/main/bufferobj.h"
 #include "mesa/main/glthread.h"
 #include "mesa/main/mtypes.h"
 #include "mesa/main/texobj.h"
@@ -1533,6 +1534,28 @@ wink_test_written_serial(uint32_t texture)
    if (!obj || !obj->Image[0][0])
       return 0;
    return gex_wgpu_test_written_serial(obj->Image[0][0]->pt);
+}
+
+unsigned wink_test_layers_ahead(uint32_t);
+unsigned
+wink_test_layers_ahead(uint32_t texture)
+{
+   extern unsigned gex_wgpu_test_layers_ahead(struct pipe_resource *);
+   if (!tls_current)
+      return 0;
+   struct gl_texture_object *obj = _mesa_lookup_texture(tls_current->st->ctx, texture);
+   return obj && obj->pt ? gex_wgpu_test_layers_ahead(obj->pt) : 0;
+}
+
+bool wink_test_buffer_written(uint32_t);
+bool
+wink_test_buffer_written(uint32_t buffer)
+{
+   extern bool gex_wgpu_test_buffer_written(struct pipe_resource *);
+   if (!tls_current)
+      return false;
+   struct gl_buffer_object *obj = _mesa_lookup_bufferobj(tls_current->st->ctx, buffer);
+   return obj && gex_wgpu_test_buffer_written(obj->buffer);
 }
 
 /* The fragment sampler that Mesa bound last. */

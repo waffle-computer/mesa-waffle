@@ -63,6 +63,10 @@ bool gex_wgpu_nir_lower_helper_invocations(nir_shader *nir);
 /* Whether anything in the shader is 64 bits wide. */
 bool gex_wgpu_has_64_bit(nir_shader *nir);
 
+/* Computes every textureQueryLod from the derivatives of its coordinate. WGSL
+ * has none. gex_wgpu_nir_to_wgsl does this for what is left. */
+bool gex_wgpu_lower_query_lod(nir_shader *nir);
+
 #ifdef __cplusplus
 }
 #endif
