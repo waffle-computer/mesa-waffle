@@ -50169,6 +50169,16 @@ gex_wgpu_add_shared_layers(struct gex_wgpu_texels *shared,
    shared->layers = shared_end - shared->first_layer;
 }
 
+/* Whether anything that this draw's shader puts out can reach a target. */
+static bool
+gex_wgpu_draw_colors(const struct gex_wgpu_context *ctx, unsigned target)
+{
+   const struct pipe_blend_state *blend = ctx->blend;
+   return (ctx->fs->color_output_mask & BITFIELD_BIT(target)) &&
+          (!blend ||
+           blend->rt[blend->independent_blend_enable ? target : 0].colormask);
+}
+
 /* The layers of a packed image that this draw also writes as a texture. */
 static struct gex_wgpu_texels
 gex_wgpu_draw_shared_layers(const struct gex_wgpu_context *ctx,
@@ -50178,7 +50188,7 @@ gex_wgpu_draw_shared_layers(const struct gex_wgpu_context *ctx,
    const struct gex_wgpu_texels packed = gex_wgpu_image_texels(iv);
    struct gex_wgpu_texels shared = {.level = packed.level, .levels = 1};
    for (unsigned i = 0; i < ctx->color_count; ++i)
-      if (ctx->colors[i] == iv->resource)
+      if (ctx->colors[i] == iv->resource && gex_wgpu_draw_colors(ctx, i))
          gex_wgpu_add_shared_layers(
             &shared, packed,
             (struct gex_wgpu_texels){ctx->color_levels[i], 1,

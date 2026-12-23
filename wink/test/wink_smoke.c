@@ -23128,6 +23128,35 @@ store_beside_fetch(const struct half_context *context, const char *name, const c
 }
 
 #ifdef __wasi__
+/* The driver copies the target's layer before and after the draw. A colour mask
+ * that lets nothing through saves both, and with them two conversions. */
+static void
+packed_store_beside_masked_target(const struct half_context *context)
+{
+   enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
+   const struct store_beside_target *kind = &packed_beside_targets[2];
+   void (*color_mask)(GLboolean, GLboolean, GLboolean, GLboolean) =
+      (void (*)(GLboolean, GLboolean, GLboolean, GLboolean))wink_get_proc_address("glColorMask");
+   struct beside_target scene;
+   beside_target_create(&scene, kind);
+   beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x02000200u);
+   unsigned asked[2];
+   for (int masked = 0; masked < 2; ++masked) {
+      uint32_t colors[PACKED_WIDTH];
+      memcpy(colors, scene.want + COLORED, sizeof(colors));
+      color_mask(!masked, !masked, !masked, !masked);
+      const unsigned before = asked_conversions;
+      beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x03000300u + (masked << 8));
+      asked[masked] = asked_conversions - before;
+      if (masked)
+         memcpy(scene.want + COLORED, colors, sizeof(colors));
+   }
+   color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+   beside_target_holds(&scene, kind->name, "after a masked draw");
+   CHECK(asked[0] == asked[1] + 2, "%s: %u conversions, and %u with a colour mask", kind->name, asked[0], asked[1]);
+   beside_target_destroy(&scene);
+}
+
 /* Without memory for the copies of the target, its colour may be lost. The
  * image writes are not, nor is the draw after that. */
 static void
@@ -23173,6 +23202,7 @@ packed_units(void)
    store_beside_fetch(&context, "a store beside a fetch", STORE_WORDS, SWAP_WORD);
    store_beside_fetch(&context, "a written image beside a fetch", WRITE_WORDS, WRITE_WORD);
 #ifdef __wasi__
+   packed_store_beside_masked_target(&context);
    /* The first conversions fill the buffer. The next two are the copies. */
    packed_store_beside_target_refused(&context, PACKED_LAYERS);
    packed_store_beside_target_refused(&context, PACKED_LAYERS + 1);
