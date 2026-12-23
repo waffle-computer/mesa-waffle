@@ -202,6 +202,7 @@ note(const char *fmt, ...)
    X(void, PushAttrib, (GLbitfield))                                             \
    X(void, PopAttrib, (void))                                                    \
    X(void, VertexAttribDivisor, (GLuint, GLuint))                                \
+   X(void, VertexAttrib2f, (GLuint, GLfloat, GLfloat))                           \
    X(void, UniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat *))       \
    X(void, MultiDrawArrays, (GLenum, const GLint *, const GLsizei *, GLsizei))   \
    X(void, MultiDrawArraysIndirect, (GLenum, const void *, GLsizei, GLsizei))  \
@@ -15755,14 +15756,14 @@ scratch_target_replaced(wink_context *original, wink_surface *surface)
 enum { STATE_SIDE = 64, STATE_DRAWN = 254, STATE_ANY = 255 };
 struct state_scene {
    GLuint numbered, vao, target, attachments[2];
-   GLuint positions, indices;
+   GLuint positions, moves, indices;
    GLubyte want[STATE_SIDE][STATE_SIDE];
 };
 
 static const char *const state_vertex =
    "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
-   "layout(location=0) in vec2 pos;\n"
-   "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); }";
+   "layout(location=0) in vec2 pos; layout(location=1) in vec2 move;\n"
+   "void main() { gl_Position=vec4((pos+move)/32.0-1.0,0,1); }";
 
 static void
 state_positions(const struct state_scene *s, const GLfloat (*at)[2], unsigned count)
@@ -15934,6 +15935,49 @@ first_primitive(struct state_scene *s)
    }
 }
 
+/* An instance moves by this much where a check asks for it, and not at all
+ * elsewhere. */
+static const GLfloat state_moves[3][2] = {{0, 0}, {3, 16}, {-2, 32}};
+
+static void
+state_move_instances(bool on)
+{
+   if (on) {
+      p_glEnableVertexAttribArray(1);
+      return;
+   }
+   /* The value starts as another attribute's where the two share a slot. */
+   p_glDisableVertexAttribArray(1);
+   p_glVertexAttrib2f(1, 0, 0);
+}
+
+/* Wide points that every instance moves, and their numbers in each. */
+static void
+wide_point_instances(struct state_scene *s, bool indexed)
+{
+   enum { FIRST = 1, POINTS = 3, SIZE = 3 };
+   static const GLfloat at[FIRST + POINTS][2] = {{4.5f, 60.5f}, {8.5f, 8.5f}, {24.5f, 8.5f}, {40.5f, 8.5f}};
+   static const GLushort indices[POINTS] = {1, 2, 3};
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   state_positions(s, at, FIRST + POINTS);
+   state_clear(s, 0);
+   for (unsigned i = 0; i < 3 * POINTS; ++i)
+      state_expect(s, (int)(at[FIRST + i % POINTS][0] + state_moves[i / POINTS][0]) - 1,
+                   (int)(at[FIRST][1] + state_moves[i / POINTS][1]) - 1, SIZE, SIZE, (GLubyte)(1 + i % POINTS));
+   state_move_instances(true);
+   point_size(SIZE);
+   if (indexed) {
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+      p_glDrawElementsInstanced(GL_POINTS, POINTS, GL_UNSIGNED_SHORT, NULL, 3);
+   } else {
+      p_glDrawArraysInstanced(GL_POINTS, FIRST, POINTS, 3);
+   }
+   point_size(1);
+   state_move_instances(false);
+   state_compare(s, indexed ? "wide points of instances, indexed" : "wide points of instances");
+}
+
 static void
 draw_state(void)
 {
@@ -15952,12 +15996,18 @@ draw_state(void)
       p_glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
                                s.attachments[i], 0);
    }
-   GLuint buffers[2];
-   p_glGenBuffers(2, buffers);
+   GLuint buffers[3];
+   p_glGenBuffers(3, buffers);
    s.positions = buffers[0];
-   s.indices = buffers[1];
+   s.moves = buffers[1];
+   s.indices = buffers[2];
    p_glGenVertexArrays(1, &s.vao);
    p_glBindVertexArray(s.vao);
+   p_glBindBuffer(GL_ARRAY_BUFFER, s.moves);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(state_moves), state_moves, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glVertexAttribDivisor(1, 1);
+   state_move_instances(false);
    p_glBindBuffer(GL_ARRAY_BUFFER, s.positions);
    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
    p_glEnableVertexAttribArray(0);
@@ -15967,11 +16017,13 @@ draw_state(void)
    unfilled_points(&s);
    counted_draws(&s);
    first_primitive(&s);
+   wide_point_instances(&s, false);
+   wide_point_instances(&s, true);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
    p_glDeleteVertexArrays(1, &s.vao);
-   p_glDeleteBuffers(2, buffers);
+   p_glDeleteBuffers(3, buffers);
    p_glDeleteFramebuffers(1, &s.target);
    p_glDeleteTextures(2, s.attachments);
    p_glDeleteProgram(s.numbered);

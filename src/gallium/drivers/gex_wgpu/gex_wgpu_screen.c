@@ -42384,6 +42384,22 @@ gex_wgpu_draw_instances_apart(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* Whether the vertex shader sets each point's size. */
+static bool
+gex_wgpu_points_set_size(const struct gex_wgpu_context *ctx)
+{
+   return ctx->rasterizer->point_size_per_vertex && ctx->vs->original_nir &&
+          (ctx->vs->original_nir->info.outputs_written & VARYING_BIT_PSIZ);
+}
+
+/* Whether points may be larger than the one pixel that WebGPU draws. */
+static bool
+gex_wgpu_wide_points(const struct gex_wgpu_context *ctx)
+{
+   return ctx->vs && ctx->rasterizer &&
+          (gex_wgpu_points_set_size(ctx) || ctx->rasterizer->point_size > 1.0f);
+}
+
 /* De-index a draw so that its vertex order is its primitive order, which is
  * what lets the vertex stage derive gl_PrimitiveID.
  *
@@ -53992,6 +54008,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        gex_wgpu_deindex_for_primitive_id(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
 
+   /* A wide point is an instance of its own, which leaves none for the draw's. */
+   if (!ctx->failed && info && draws && num_draws == 1 && !indirect &&
+       info->mode == MESA_PRIM_POINTS && !ctx->gs && !ctx->tcs && !ctx->tes &&
+       gex_wgpu_wide_points(ctx) &&
+       gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, &draws[0]))
+      GEX_DRAW_DROP();
+
    if (!ctx->failed && info && draws && !indirect &&
        info->mode == MESA_PRIM_QUADS && !info->index_size &&
        !info->primitive_restart && !ctx->gs && !ctx->tcs && !ctx->tes &&
@@ -54628,22 +54651,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    ctx->point_records_gathered = false;
    if (info && draws && info->mode == MESA_PRIM_POINTS && ctx->vs &&
        ctx->rasterizer && draws[0].count > 0 && !ctx->failed) {
-      const bool writes_size =
-         ctx->rasterizer->point_size_per_vertex && ctx->vs->original_nir &&
-         (ctx->vs->original_nir->info.outputs_written & VARYING_BIT_PSIZ);
+      const bool writes_size = gex_wgpu_points_set_size(ctx);
       const float fixed_size = ctx->rasterizer->point_size;
-      const bool want = writes_size || fixed_size > 1.0f;
+      const bool want = gex_wgpu_wide_points(ctx);
       /* The GL viewport, not the WebGPU one: the clipped-viewport fold above
        * has already replaced the window's width with the framebuffer's. */
       const float vp_width = ctx->viewport_set
          ? fabsf(2.0f * ctx->viewport.scale[0]) : (float)ctx->fb_width;
       const float vp_height = ctx->viewport_set
          ? fabsf(2.0f * ctx->viewport.scale[1]) : (float)ctx->fb_height;
-      unsigned instanced_elements = 0;
-      if (ctx->vertex_elements)
-         for (unsigned i = 0; i < ctx->vertex_elements->count; ++i)
-            instanced_elements +=
-               ctx->vertex_elements->elements[i].instance_divisor != 0;
       const unsigned corner_location =
          gex_wgpu_point_corner_location(
             ctx->vs, gex_screen(pipe->screen)->max_raster_varyings + 1u);
@@ -54674,7 +54690,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             const unsigned buffer = ve->vertex_buffer_index;
             if (buffer >= GEX_WGPU_MAX_BOUND_VERTEX_BUFFERS ||
                 buffer >= ctx->vertex_buffer_count ||
-                !ctx->vertex_buffers[buffer])
+                !ctx->vertex_buffers[buffer] || ve->instance_divisor)
                continue;
             if (ve->src_stride % 4 || ctx->vertex_buffer_offsets[buffer] % 4) {
                gather = false;
@@ -54688,7 +54704,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          !want                       ? NULL
          : info->index_size && !gather ? "indexed"
          : info->instance_count > 1  ? "instanced"
-         : instanced_elements        ? "per-instance attributes"
          : corner_location == ~0u    ? "no free vertex attribute"
          /* Two: one for the corner buffer, and one the default-attribute
           * buffer may still claim below -- whether it does is not known
@@ -55386,14 +55401,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                &ctx->vertex_elements->elements[i];
             if (e->vertex_buffer_index == buffer &&
                 (e->instance_divisor != 0) == instanced) {
-               vertex_layouts[slot].arrayStride = e->src_stride;
+               /* Wide points are one instance of the application's draw, so
+                * what it steps for each instance stays the same. */
+               vertex_layouts[slot].arrayStride =
+                  instanced && ctx->point_expand.active ? 0 : e->src_stride;
                break;
             }
          }
          /* An expanded point moves the per-point data to the instance
-          * index, because the corners have to occupy the vertex one. A draw
-          * with per-instance attributes is not expanded at all, so there is
-          * nothing here whose step mode this contradicts. */
+          * index, because the corners have to occupy the vertex one. */
          vertex_layouts[slot].stepMode =
             instanced || ctx->point_expand.active
                ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
@@ -58337,7 +58353,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             const unsigned which = vb_buffer[slot];
             /* A gathered slot is bound to the de-indexed copy instead, at offset
              * zero: the gather already applied the buffer's own offset. */
-            const bool gathered =
+            const bool gathered = !vb_instanced[slot] &&
                ((ctx->point_gather_mask | ctx->deindex_gather_mask) &
                 (1u << which)) != 0;
             struct pipe_resource *buffer = gathered
