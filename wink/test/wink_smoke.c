@@ -67,6 +67,7 @@ note(const char *fmt, ...)
    X(void, DeleteSync, (GLsync))                                                 \
    X(GLboolean, IsSync, (GLsync))                                                \
    X(void, GetSynciv, (GLsync, GLenum, GLsizei, GLsizei *, GLint *))             \
+   X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))              \
    X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                           \
    X(void, ViewportArrayv, (GLuint, GLsizei, const GLfloat *))                   \
    X(GLuint, CreateShaderProgramv, (GLenum, GLsizei, const GLchar *const *))     \
@@ -137,6 +138,7 @@ note(const char *fmt, ...)
    X(void, VertexAttribIPointer, (GLuint, GLint, GLenum, GLsizei, const void *)) \
    X(void, DrawArrays, (GLenum, GLint, GLsizei))                                 \
    X(void, DrawArraysInstancedBaseInstance, (GLenum, GLint, GLsizei, GLsizei, GLuint)) \
+   X(void, DrawElementsInstancedBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLsizei, GLint)) \
    X(void, DrawArraysInstanced, (GLenum, GLint, GLsizei, GLsizei))               \
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
@@ -202,6 +204,7 @@ note(const char *fmt, ...)
    X(void, PushAttrib, (GLbitfield))                                             \
    X(void, PopAttrib, (void))                                                    \
    X(void, VertexAttribDivisor, (GLuint, GLuint))                                \
+   X(void, VertexAttrib2f, (GLuint, GLfloat, GLfloat))                           \
    X(void, UniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat *))       \
    X(void, MultiDrawArrays, (GLenum, const GLint *, const GLsizei *, GLsizei))   \
    X(void, MultiDrawArraysIndirect, (GLenum, const void *, GLsizei, GLsizei))  \
@@ -16587,6 +16590,1087 @@ scratch_target_replaced(wink_context *original, wink_surface *surface)
 #endif
 }
 
+/* What draws leave in a square target whose pixels are the units of the
+ * vertices. A pixel holds the number a check gave it, or its primitive's from
+ * one on, and zero where nothing is drawn. A check that does not know the
+ * number asks for STATE_DRAWN. */
+enum { STATE_SIDE = 64, STATE_DRAWN = 254, STATE_ANY = 255 };
+struct state_scene {
+   GLuint numbered, vao, target, attachments[2];
+   GLuint positions, moves, indices;
+   GLubyte want[STATE_SIDE][STATE_SIDE];
+};
+
+static const char *const state_vertex =
+   "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+   "layout(location=0) in vec2 pos; layout(location=1) in vec2 move;\n"
+   "void main() { gl_Position=vec4((pos+move)/32.0-1.0,0,1); }";
+
+static void
+state_positions(const struct state_scene *s, const GLfloat (*at)[2], unsigned count)
+{
+   p_glBindBuffer(GL_ARRAY_BUFFER, s->positions);
+   p_glBufferData(GL_ARRAY_BUFFER, count * sizeof(at[0]), at, GL_STREAM_DRAW);
+}
+
+/* The next draw starts with an empty target and expectation. */
+static void
+state_clear(struct state_scene *s, GLubyte want)
+{
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   memset(s->want, want, sizeof(s->want));
+}
+
+static void
+state_expect(struct state_scene *s, int x, int y, int width, int height, GLubyte number)
+{
+   for (int row = y; row < y + height; ++row)
+      memset(&s->want[row][x], number, (size_t)width);
+}
+
+static void
+state_compare(const struct state_scene *s, const char *what)
+{
+   static GLubyte px[STATE_SIDE][STATE_SIDE][4];
+   int wrong = 0, first = 0;
+   p_glReadPixels(0, 0, STATE_SIDE, STATE_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (int i = STATE_SIDE * STATE_SIDE - 1; i >= 0; --i) {
+      const GLubyte want = s->want[i / STATE_SIDE][i % STATE_SIDE];
+      const GLubyte got = px[i / STATE_SIDE][i % STATE_SIDE][0];
+      if (want == STATE_ANY || want == got || (want == STATE_DRAWN && got))
+         continue;
+      ++wrong;
+      first = i;
+   }
+   const int x = first % STATE_SIDE, y = first / STATE_SIDE;
+   CHECK(!wrong, "draw state, %s: %d pixels wrong, the first at %d, %d is %u and not %u", what, wrong, x, y,
+         px[y][x][0], s->want[y][x]);
+}
+
+/* Polygons drawn as points draw every corner, whatever the size of an index. */
+static void
+unfilled_points(struct state_scene *s)
+{
+   static const GLfloat corners[6][2] = {{8.5f, 8.5f}, {24.5f, 8.5f}, {8.5f, 24.5f},
+                                         {40.5f, 8.5f}, {56.5f, 8.5f}, {40.5f, 24.5f}};
+   static const GLushort narrow[6] = {0, 1, 2, 3, 4, 5};
+   static const GLuint wide[6] = {0, 1, 2, 3, 4, 5};
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   state_positions(s, corners, 6);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   polygon_mode(GL_FRONT_AND_BACK, GL_POINT);
+   for (unsigned i = 0; i < 2; ++i) {
+      state_clear(s, 0);
+      for (unsigned corner = 0; corner < 6; ++corner)
+         state_expect(s, (int)corners[corner][0], (int)corners[corner][1], 1, 1, STATE_ANY);
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, i ? sizeof(wide) : sizeof(narrow), i ? (const void *)wide : narrow,
+                     GL_STATIC_DRAW);
+      p_glDrawElements(GL_TRIANGLES, 6, i ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, NULL);
+      state_compare(s, i ? "points of polygons, 32-bit indices" : "points of polygons, 16-bit indices");
+      for (unsigned corner = 0; corner < 6; ++corner) {
+         GLubyte px[4] = {0};
+         p_glReadPixels((int)corners[corner][0], (int)corners[corner][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         CHECK(px[0], "draw state, points of polygons, %u-bit indices: corner %u is missing", i ? 32 : 16, corner);
+      }
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+}
+
+/* What a query counted over some draws, in pixels. Each draw covers a square
+ * at the target's corner, whose side is 0 where the depth test fails. */
+static GLuint
+count_draws(GLuint query, const int *sides, unsigned count)
+{
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   for (unsigned i = 0; i < count; ++i) {
+      const int side = sides[i] ? sides[i] : STATE_SIDE;
+      p_glScissor(0, 0, side, side);
+      p_glDepthFunc(sides[i] ? GL_ALWAYS : GL_NEVER);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   GLuint samples = 0;
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   return samples;
+}
+
+/* WebGPU promises only whether a pass let any sample through, and on Metal a
+ * browser says no more than that. */
+static bool
+count_agrees(GLuint counted, GLuint want, bool exact)
+{
+   return exact ? counted == want : !counted == !want;
+}
+
+/* A query counts every draw between its begin and its end. */
+static void
+counted_draws(const struct state_scene *s)
+{
+   enum { MANY = 1100 }; /* more passes than the driver keeps counts for */
+   static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
+   static int ones[MANY];
+   for (unsigned i = 0; i < MANY; ++i)
+      ones[i] = 1;
+   const struct {
+      const char *name;
+      const int *sides;
+      unsigned count, want;
+   } sets[] = {
+      {"one draw", (const int[]){8}, 1, 64},
+      {"a miss after a pass", (const int[]){8, 0}, 2, 64},
+      {"three passes", (const int[]){8, 4, 2}, 3, 84},
+      {"only a miss", (const int[]){0}, 1, 0},
+      {"no draw", NULL, 0, 0},
+      {"many draws", ones, MANY, MANY},
+   };
+   GLuint queries[2], samples[2] = {0};
+   p_glGenQueries(2, queries);
+   state_positions(s, whole, 3);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glEnable(GL_DEPTH_TEST);
+   const bool exact = count_draws(queries[0], sets[0].sides, 1) != 1;
+   if (!exact)
+      note("draw state: samples are counted as yes or no");
+   for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
+      const GLuint counted = count_draws(queries[i % 2], sets[i].sides, sets[i].count);
+      CHECK(count_agrees(counted, sets[i].want, exact), "draw state, counted samples, %s: %u and not %u", sets[i].name, counted,
+            sets[i].want);
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBeginQuery(GL_SAMPLES_PASSED, queries[i]);
+      for (int side = 2; side < 5; ++side) {
+         p_glScissor(0, 0, side, 1 + (int)i);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+      p_glEndQuery(GL_SAMPLES_PASSED);
+   }
+   for (unsigned i = 2; i-- > 0;)
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &samples[i]);
+   CHECK(count_agrees(samples[0], 9, exact) && count_agrees(samples[1], 18, exact),
+         "draw state, counted samples, two queries: %u and %u, not 9 and 18", samples[0], samples[1]);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glDeleteQueries(2, queries);
+}
+
+/* Clears the target, or without some channels or outside a scissor. Leaves the
+ * scissor on, around a square of this side. */
+static void
+clear_in_query(bool masked, bool cut, int side)
+{
+   if (masked)
+      p_glColorMask(GL_TRUE, GL_FALSE, GL_TRUE, GL_TRUE);
+   p_glScissor(0, 0, side / 2, side / 2);
+   if (cut)
+      p_glEnable(GL_SCISSOR_TEST);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, side, side);
+}
+
+/* A clear adds nothing to a query, however Mesa draws it. */
+static void
+cleared_in_query(const struct state_scene *s)
+{
+   enum { SIDE = 8 };
+   static const struct { const char *name; bool masked, cut; } clears[] = {
+      {"a whole clear", false, false}, {"a masked clear", true, false}, {"a clear of a part", false, true}};
+   static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
+   GLuint queries[2];
+   p_glGenQueries(2, queries);
+   state_positions(s, whole, 3);
+   p_glEnable(GL_DEPTH_TEST);
+   const bool exact = count_draws(queries[0], (const int[]){SIDE}, 1) != 1;
+   for (unsigned i = 0; i < 2 * sizeof(clears) / sizeof(clears[0]); ++i) {
+      const GLenum target = i % 2 ? GL_ANY_SAMPLES_PASSED : GL_SAMPLES_PASSED;
+      for (GLuint hit = 0; hit < 2; ++hit) {
+         p_glBeginQuery(target, queries[i % 2]);
+         clear_in_query(clears[i / 2].masked, clears[i / 2].cut, SIDE);
+         p_glDepthFunc(hit ? GL_ALWAYS : GL_NEVER);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glDisable(GL_SCISSOR_TEST);
+         p_glEndQuery(target);
+         const GLuint want = hit * (i % 2 ? 1 : SIDE * SIDE);
+         GLuint counted = 0;
+         p_glGetQueryObjectuiv(queries[i % 2], GL_QUERY_RESULT, &counted);
+         CHECK(count_agrees(counted, want, exact || i % 2), "draw state, %s after %s in a query: %s is %u and not %u",
+               hit ? "a draw" : "a miss", clears[i / 2].name, i % 2 ? "any sample" : "samples", counted, want);
+      }
+   }
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDeleteQueries(2, queries);
+}
+
+/* Primitives count from zero wherever in the buffers a draw starts. */
+static void
+first_primitive(struct state_scene *s)
+{
+   static const struct { const char *name; GLenum mode; GLint first; GLsizei count; } sets[] = {
+      {"first point", GL_POINTS, 2, 1}, {"first line", GL_LINES, 3, 2}, {"first triangle", GL_TRIANGLES, 3, 3},
+      {"first triangle, not after whole ones", GL_TRIANGLES, 1, 3},
+   };
+   static const GLfloat corners[6][2] = {{8.5f, 8.5f}, {56.5f, 8.5f}, {8.5f, 56.5f},
+                                         {8.5f, 8.5f}, {56.5f, 8.5f}, {8.5f, 56.5f}};
+   state_positions(s, corners, 6);
+   for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
+      state_clear(s, STATE_ANY);
+      if (sets[i].mode == GL_POINTS)
+         state_expect(s, 8, 56, 1, 1, 1);
+      else
+         state_expect(s, 24, sets[i].mode == GL_LINES ? 8 : 16, 1, 1, 1);
+      p_glDrawArrays(sets[i].mode, sets[i].first, sets[i].count);
+      state_compare(s, sets[i].name);
+   }
+}
+
+/* An instance moves by this much where a check asks for it, and not at all
+ * elsewhere. */
+static const GLfloat state_moves[3][2] = {{0, 0}, {3, 16}, {-2, 32}};
+
+static void
+state_move_instances(bool on)
+{
+   if (on) {
+      p_glEnableVertexAttribArray(1);
+      return;
+   }
+   /* The value starts as another attribute's where the two share a slot. */
+   p_glDisableVertexAttribArray(1);
+   p_glVertexAttrib2f(1, 0, 0);
+}
+
+/* Wide points that every instance moves, and their numbers in each. */
+static void
+wide_point_instances(struct state_scene *s, bool indexed)
+{
+   enum { FIRST = 1, POINTS = 3, SIZE = 3 };
+   static const GLfloat at[FIRST + POINTS][2] = {{4.5f, 60.5f}, {8.5f, 8.5f}, {24.5f, 8.5f}, {40.5f, 8.5f}};
+   static const GLushort indices[POINTS] = {1, 2, 3};
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   state_positions(s, at, FIRST + POINTS);
+   state_clear(s, 0);
+   for (unsigned i = 0; i < 3 * POINTS; ++i)
+      state_expect(s, (int)(at[FIRST + i % POINTS][0] + state_moves[i / POINTS][0]) - 1,
+                   (int)(at[FIRST][1] + state_moves[i / POINTS][1]) - 1, SIZE, SIZE, (GLubyte)(1 + i % POINTS));
+   state_move_instances(true);
+   point_size(SIZE);
+   if (indexed) {
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+      p_glDrawElementsInstanced(GL_POINTS, POINTS, GL_UNSIGNED_SHORT, NULL, 3);
+   } else {
+      p_glDrawArraysInstanced(GL_POINTS, FIRST, POINTS, 3);
+   }
+   point_size(1);
+   state_move_instances(false);
+   state_compare(s, indexed ? "wide points of instances, indexed" : "wide points of instances");
+}
+
+/* A shader that places its vertices by number, eight pixels apart, where the
+ * other attributes and the primitive number make the driver change the draw. */
+static void
+numbered_vertices(struct state_scene *s)
+{
+   enum { WIDTH = 3 };
+   static const GLfloat unused[8][2] = {{0, 0}};
+   static const GLushort later[2] = {2, 5};
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   const GLuint row = link_program(
+      "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location=0) in vec2 pos; layout(location=1) in vec2 move;\n"
+      "void main() { gl_Position=vec4((vec2(gl_VertexID*8+4,8)+0.5+pos+move)/32.0-1.0,0,1); }",
+      "#version 150\nout vec4 color; void main() { color=vec4(1.0/255.0); }", "vertices in a row");
+   const GLuint square = link_program(
+      "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location=0) in vec2 pos;\n"
+      "void main() { int corner=gl_VertexID%4; bool upper=gl_VertexID>=4;\n"
+      " gl_Position=vec4(pos+vec2(corner%2,corner/2)*(upper ? 1.0 : 2.0)-(upper ? 0.0 : 1.0),0,1); }",
+      "#version 150\nout vec4 color; void main() { color=vec4(float(gl_PrimitiveID+1)/255.0); }",
+      "vertices of a square");
+   state_positions(s, unused, 8);
+   p_glUseProgram(square);
+   state_clear(s, STATE_ANY);
+   state_expect(s, 0, 0, STATE_SIDE / 2, STATE_SIDE / 2, 0);
+   state_expect(s, STATE_SIDE / 2 + 2, STATE_SIDE / 2 + 2, 8, 8, STATE_DRAWN);
+   p_glDrawArrays(GL_TRIANGLES, 4, 3);
+   state_compare(s, "numbered vertices of a later triangle");
+   state_clear(s, STATE_DRAWN);
+   p_glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 2);
+   state_compare(s, "numbered vertices of strips");
+   p_glUseProgram(row);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(later), later, GL_STATIC_DRAW);
+   point_size(WIDTH);
+   for (unsigned moved = 0; moved < 2; ++moved) {
+      state_clear(s, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         const GLfloat *move = state_moves[moved ? i / 2 : 0];
+         const int x = later[i % 2] * 8 + 4 + (int)move[0], y = 8 + (int)move[1];
+         state_expect(s, x - 1, y - 1, WIDTH, WIDTH, STATE_ANY);
+         state_expect(s, x, y, 1, 1, 1);
+      }
+      state_move_instances(moved);
+      p_glDrawElementsInstanced(GL_POINTS, 2, GL_UNSIGNED_SHORT, NULL, 2);
+      state_move_instances(false);
+      state_compare(s, moved ? "numbered points that instances move" : "numbered points of instances");
+   }
+   state_clear(s, 0);
+   state_expect(s, 2 * 8 + 3, 7, WIDTH, WIDTH, 1);
+   p_glDrawArraysInstanced(GL_POINTS, 2, 1, 2);
+   state_compare(s, "numbered wide points without indices");
+   point_size(1);
+   line_width(WIDTH);
+   for (unsigned indexed = 0; indexed < 2; ++indexed) {
+      state_clear(s, 0);
+      state_expect(s, 2 * 8 + 4, 7, indexed ? 3 * 8 : 8, WIDTH, 1);
+      if (indexed)
+         p_glDrawElementsInstanced(GL_LINES, 2, GL_UNSIGNED_SHORT, NULL, 2);
+      else
+         p_glDrawArraysInstanced(GL_LINES, 2, 2, 2);
+      state_compare(s, indexed ? "numbered wide lines, indexed" : "numbered wide lines");
+   }
+   line_width(1);
+   p_glUseProgram(s->numbered);
+   p_glDeleteProgram(square);
+   p_glDeleteProgram(row);
+}
+
+/* Transform feedback gets the vertices a program drew, once for each instance,
+ * and the queries their primitives, whatever the driver draws in their place. */
+static void
+captured_draws(struct state_scene *s)
+{
+   enum { MOST = 6 };
+   static const struct {
+      const char *name;
+      GLenum mode;
+      unsigned vertices; /* of a primitive */
+      GLint first;
+      GLsizei count, instances;
+      int size;
+      bool moved;
+      GLfloat want[MOST];
+      unsigned written;
+   } sets[] = {
+      {"a later triangle", GL_TRIANGLES, 3, 3, 3, 1, 1, false, {3, 4, 5}, 3},
+      {"triangles of instances", GL_TRIANGLES, 3, 3, 3, 2, 1, false, {3, 4, 5, 3, 4, 5}, 6},
+      {"wide lines of instances", GL_LINES, 2, 0, 2, 3, 3, false, {0, 1, 0, 1, 0, 1}, 6},
+      {"wide lines with an attribute of instances", GL_LINES, 2, 0, 2, 1, 3, true, {0, 1}, 2},
+      {"wide points of instances", GL_POINTS, 1, 1, 2, 3, 3, true, {1, 2, 1, 2, 1, 2}, 6},
+   };
+   static const char *const varying = "captured";
+   static const GLfloat numbers[6][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}};
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   const GLuint program = link_program(
+      "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location=0) in vec2 pos; layout(location=1) in vec2 move; out float captured;\n"
+      "void main() { captured=pos.x; gl_Position=vec4((pos*8.0+move)/32.0-1.0,0,1); }",
+      "#version 150\nout vec4 color; void main() { color=vec4(float(gl_PrimitiveID+1)/255.0); }",
+      "captured draws");
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   GLuint queries[2], buffer;
+   p_glGenQueries(2, queries);
+   p_glGenBuffers(1, &buffer);
+   state_positions(s, numbers, 6);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < 2 * sizeof(sets) / sizeof(sets[0]); ++i) {
+      GLfloat got[MOST] = {0};
+      GLuint generated = 0, written = 0;
+      const unsigned set = i / 2;
+      p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      point_size((GLfloat)sets[set].size);
+      line_width((GLfloat)sets[set].size);
+      state_move_instances(sets[set].moved);
+      if (i % 2)
+         p_glEnable(GL_RASTERIZER_DISCARD);
+      p_glBeginQuery(GL_PRIMITIVES_GENERATED, queries[0]);
+      p_glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, queries[1]);
+      p_glBeginTransformFeedback(sets[set].mode);
+      p_glDrawArraysInstanced(sets[set].mode, sets[set].first, sets[set].count, sets[set].instances);
+      p_glEndTransformFeedback();
+      p_glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+      p_glEndQuery(GL_PRIMITIVES_GENERATED);
+      p_glDisable(GL_RASTERIZER_DISCARD);
+      p_glGetQueryObjectuiv(queries[0], GL_QUERY_RESULT, &generated);
+      p_glGetQueryObjectuiv(queries[1], GL_QUERY_RESULT, &written);
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      CHECK(!memcmp(got, sets[set].want, sizeof(got)), "draw state, captured, %s%s: %g %g %g %g %g %g", sets[set].name,
+            i % 2 ? ", nothing drawn" : "", got[0], got[1], got[2], got[3], got[4], got[5]);
+      const unsigned primitives = sets[set].written / sets[set].vertices;
+      CHECK(generated == primitives && written == primitives,
+            "draw state, captured, %s%s: %u primitives generated and %u written, not %u", sets[set].name,
+            i % 2 ? ", nothing drawn" : "", generated, written, primitives);
+   }
+   state_move_instances(false);
+   point_size(1);
+   line_width(1);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glUseProgram(s->numbered);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteProgram(program);
+}
+
+/* Numbered shapes in every way a draw can name their vertices: with and without
+ * indices, from the first vertex, a later one or a lower base vertex, and in one
+ * or two instances that may move. The driver draws many of these another way
+ * than it is asked to. Vertices that no draw should use are in a far corner. */
+static void
+shapes_of_draws(struct state_scene *s)
+{
+   enum { UNUSED = 3, VERTICES = 6, WIDTH = 3, FAR = 52 };
+   enum { FROM_FIRST, FROM_LATER, FROM_LOWER, STARTS };
+   static const struct {
+      const char *name;
+      GLenum mode;
+      GLsizei count;
+      GLfloat at[VERTICES][2];
+      int inside[2][4]; /* pixels of the two primitives */
+   } shapes[] = {
+      {"points", GL_POINTS, 2, {{8.5f, 8.5f}, {20.5f, 8.5f}}, {{8, 8, 1, 1}, {20, 8, 1, 1}}},
+      {"lines", GL_LINES, 4, {{4.25f, 8.5f}, {12.25f, 8.5f}, {16.25f, 8.5f}, {24.25f, 8.5f}},
+       {{4, 7, 8, WIDTH}, {16, 7, 8, WIDTH}}},
+      {"a line strip", GL_LINE_STRIP, 3, {{4.25f, 8.5f}, {12.25f, 8.5f}, {20.25f, 8.5f}},
+       {{4, 7, 8, WIDTH}, {12, 7, 8, WIDTH}}},
+      {"triangles", GL_TRIANGLES, 6, {{4, 4}, {14, 4}, {4, 14}, {16, 4}, {26, 4}, {16, 14}},
+       {{5, 5, 3, 3}, {17, 5, 3, 3}}},
+      {"a triangle strip", GL_TRIANGLE_STRIP, 4, {{4, 8}, {14, 4}, {14, 12}, {24, 8}}, {{10, 7, 3, 2}, {15, 7, 3, 2}}},
+      {"a triangle fan", GL_TRIANGLE_FAN, 4, {{14, 4}, {4, 8}, {14, 12}, {24, 8}}, {{10, 7, 3, 2}, {15, 7, 3, 2}}},
+   };
+   static const char *const starts[STARTS] = {"", ", later", ", lower base"};
+   static const GLfloat unused[UNUSED][2] = {{56.5f, 56.5f}, {62.5f, 56.5f}, {56.5f, 62.5f}};
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   point_size(WIDTH);
+   line_width(WIDTH);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   for (unsigned i = 0; i < sizeof(shapes) / sizeof(shapes[0]) * 2 * STARTS * 4; ++i) {
+      const unsigned shape = i / (2 * STARTS * 4), start = i / 4 % STARTS;
+      const bool indexed = i / (4 * STARTS) % 2, moved = i % 4 > 1;
+      const GLsizei count = shapes[shape].count, instances = 1 + i % 2;
+      if (start == FROM_LOWER && !indexed)
+         continue;
+      const int first = start == FROM_LATER ? UNUSED : 0, lower = start == FROM_LOWER;
+      GLfloat at[2 * UNUSED + VERTICES][2];
+      GLushort indices[VERTICES];
+      for (unsigned v = 0; v < sizeof(at) / sizeof(at[0]); ++v)
+         memcpy(at[v], unused[v % UNUSED], sizeof(at[v]));
+      /* Indices name the vertices from the last to the first. */
+      for (int v = 0; v < count; ++v) {
+         const int slot = indexed ? count - 1 - v : v;
+         memcpy(at[first + slot], shapes[shape].at[v], sizeof(at[0]));
+         indices[v] = (GLushort)(slot + lower);
+      }
+      state_positions(s, at, sizeof(at) / sizeof(at[0]));
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, count * (GLsizeiptr)sizeof(indices[0]), indices, GL_STREAM_DRAW);
+      state_clear(s, STATE_ANY);
+      state_expect(s, FAR, FAR, STATE_SIDE - FAR, STATE_SIDE - FAR, 0);
+      for (GLsizei primitive = 0; primitive < 2 * instances; ++primitive) {
+         const int *in = shapes[shape].inside[primitive % 2];
+         const GLfloat *move = state_moves[moved ? primitive / 2 : 0];
+         state_expect(s, in[0] + (int)move[0], in[1] + (int)move[1], in[2], in[3], (GLubyte)(1 + primitive % 2));
+      }
+      state_move_instances(moved);
+      if (indexed)
+         p_glDrawElementsInstancedBaseVertex(shapes[shape].mode, count, GL_UNSIGNED_SHORT, NULL, instances, first - lower);
+      else
+         p_glDrawArraysInstanced(shapes[shape].mode, first, count, instances);
+      state_move_instances(false);
+      char name[96];
+      snprintf(name, sizeof(name), "%s%s%s, %s%s", shapes[shape].name, indexed ? ", indexed" : "", starts[start],
+               instances > 1 ? "two instances" : "one instance", moved ? ", moved" : "");
+      state_compare(s, name);
+   }
+   point_size(1);
+   line_width(1);
+}
+
+/* An instance that is culled is captured like any other. */
+static void
+captured_culled_instances(struct state_scene *s)
+{
+   enum { MOST = 6 };
+   static const GLfloat numbers[3][2] = {{0, 0}, {1, 0}, {2, 0}}, want[MOST] = {0, 1, 2, 10, 11, 12};
+   static const char *const varying = "captured";
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   const GLuint program = link_program(
+      "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location=0) in vec2 pos; layout(location=1) in vec2 move; out float captured;\n"
+      "void main() { bool turned=move.y>0.0; captured=pos.x+(turned ? 10.0 : 0.0);\n"
+      " vec2 at=vec2(pos.x==1.0 ? 0.5 : -0.5, pos.x==2.0 ? 0.5 : -0.5); gl_Position=vec4(turned ? at.yx : at,0,1); }",
+      "#version 150\nout vec4 color; void main() { color=vec4(1); }", "captured culled instances");
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   state_positions(s, numbers, 3);
+   p_glUseProgram(program);
+   p_glEnable(GL_CULL_FACE);
+   state_move_instances(true);
+   for (unsigned points = 0; points < 2; ++points) {
+      GLfloat got[MOST] = {0};
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      polygon_mode(GL_FRONT_AND_BACK, points ? GL_POINT : GL_FILL);
+      p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 2);
+      p_glEndTransformFeedback();
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      CHECK(!memcmp(got, want, sizeof(got)), "draw state, captured, a culled instance%s: %g %g %g %g %g %g",
+            points ? " of points" : "", got[0], got[1], got[2], got[3], got[4], got[5]);
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   state_move_instances(false);
+   p_glDisable(GL_CULL_FACE);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glUseProgram(s->numbered);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteProgram(program);
+}
+
+/* Lines three pixels wide, and their numbers in each instance. */
+static void
+wide_lines(struct state_scene *s, unsigned instances)
+{
+   enum { LINES = 3, WIDTH = 3 };
+   static const GLfloat ends[2 * LINES][2] = {{4.25f, 4.5f}, {28.25f, 4.5f}, {32.25f, 4.5f},
+                                              {56.25f, 4.5f}, {4.25f, 12.5f}, {28.25f, 12.5f}};
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   state_positions(s, ends, 2 * LINES);
+   state_clear(s, 0);
+   for (unsigned i = 0; i < instances * LINES; ++i) {
+      const GLfloat *at = ends[2 * (i % LINES)], *move = state_moves[i / LINES];
+      state_expect(s, (int)(at[0] + move[0]), (int)(at[1] + move[1]) - 1, 24, WIDTH, (GLubyte)(1 + i % LINES));
+   }
+   state_move_instances(instances > 1);
+   line_width(WIDTH);
+   p_glDrawArraysInstanced(GL_LINES, 0, 2 * LINES, (GLsizei)instances);
+   line_width(1);
+   state_move_instances(false);
+   state_compare(s, instances > 1 ? "wide lines of instances" : "wide lines");
+}
+
+/* Not in the core headers. */
+enum { STATE_LINE_STIPPLE = 0x0B24 };
+
+static void
+state_stipple(GLint repeat, GLushort pattern)
+{
+   void (*line_stipple)(GLint, GLushort) = (void (*)(GLint, GLushort))wink_get_proc_address("glLineStipple");
+   if (repeat)
+      line_stipple(repeat, pattern);
+   if (repeat)
+      p_glEnable(STATE_LINE_STIPPLE);
+   else
+      p_glDisable(STATE_LINE_STIPPLE);
+}
+
+/* Whether the pattern has the pixel this many pixels into a line. */
+static bool
+stipple_has(int along, int repeat, GLushort pattern)
+{
+   return pattern >> (along / repeat % 16) & 1;
+}
+
+/* Each bit of a stipple counts for as many pixels as the program asks for. */
+static void
+stipple_repeats(struct state_scene *s)
+{
+   static const GLfloat ends[2][2] = {{4.25f, 8.5f}, {60.25f, 8.5f}};
+   static const int repeats[] = {1, 2, 5, 256};
+   state_positions(s, ends, 2);
+   for (unsigned i = 0; i < sizeof(repeats) / sizeof(repeats[0]); ++i) {
+      char what[40];
+      snprintf(what, sizeof(what), "stipple with each bit %d times", repeats[i]);
+      state_clear(s, 0);
+      for (int x = 4; x < 60; ++x)
+         state_expect(s, x, 8, 1, 1, stipple_has(x - 4, repeats[i], 0x5335));
+      state_stipple(repeats[i], 0x5335);
+      p_glDrawArrays(GL_LINES, 0, 2);
+      state_stipple(0, 0);
+      state_compare(s, what);
+   }
+}
+
+/* The pixels of a stippled diagonal, which another line may go on with. */
+static void
+expect_stippled_diagonal(struct state_scene *s, int from, int next, int to, int repeat, bool strip)
+{
+   for (int x = from; x < to; ++x)
+      if (stipple_has(x - from, repeat, 0x5555))
+         state_expect(s, x, x, 1, 1, (GLubyte)(strip && x >= next ? 2 : 1));
+}
+
+/* A stipple counts the pixels of a line's longer axis, and through a strip. */
+static void
+stipple_along_diagonal(struct state_scene *s)
+{
+   enum { REPEAT = 4 };
+   static const GLfloat ends[3][2] = {{4.25f, 4.25f}, {24.25f, 24.25f}, {60.25f, 60.25f}};
+   static const GLushort whole[2] = {0, 2};
+   state_positions(s, ends, 3);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(whole), whole, GL_STATIC_DRAW);
+   for (unsigned strip = 0; strip < 2; ++strip) {
+      state_clear(s, 0);
+      expect_stippled_diagonal(s, 4, 24, 60, REPEAT, strip);
+      state_stipple(REPEAT, 0x5555);
+      if (strip)
+         p_glDrawArrays(GL_LINE_STRIP, 0, 3);
+      else
+         p_glDrawElements(GL_LINES, 2, GL_UNSIGNED_SHORT, NULL);
+      state_stipple(0, 0);
+      state_compare(s, strip ? "stipple along a diagonal strip" : "stipple along a diagonal");
+   }
+}
+
+/* Loops know which draw of several they belong to, and where it starts. */
+static void
+loop_parameters(struct state_scene *s)
+{
+   enum { CORNERS = 4, LOOPS = 2 };
+   static const GLfloat corners[LOOPS * CORNERS][2] = {
+      {4.5f, 4.5f}, {24.5f, 4.5f}, {24.5f, 24.5f}, {4.5f, 24.5f},
+      {36.5f, 4.5f}, {56.5f, 4.5f}, {56.5f, 24.5f}, {36.5f, 24.5f}};
+   static const GLushort indices[CORNERS] = {0, 1, 2, 3};
+   static const GLsizei counts[LOOPS] = {CORNERS, CORNERS};
+   static const GLint firsts[LOOPS] = {0, CORNERS};
+   static const void *const offsets[LOOPS] = {NULL, NULL};
+   static const struct { const char *name, *value; GLubyte want[LOOPS]; } sets[] = {
+      {"base vertex", "gl_BaseVertexARB", {1, 1 + CORNERS}}, {"draw number", "gl_DrawIDARB", {1, 2}}};
+   void (*multi_draw)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *) =
+      (void (*)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *))
+         wink_get_proc_address("glMultiDrawElementsBaseVertex");
+   state_positions(s, corners, LOOPS * CORNERS);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   for (unsigned i = 0; i < 2 * sizeof(sets) / sizeof(sets[0]); ++i) {
+      char vertex[512], what[80];
+      snprintf(vertex, sizeof(vertex),
+               "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+               "#extension GL_ARB_shader_draw_parameters : require\n"
+               "layout(location=0) in vec2 pos; out float value;\n"
+               "void main() { value=float(%s+1)/255.0; gl_Position=vec4(pos/32.0-1.0,0,1); }", sets[i / 2].value);
+      const GLuint program = link_program(
+         vertex, "#version 150\nin float value; out vec4 color; void main() { color=vec4(value); }", "loop parameters");
+      p_glUseProgram(program);
+      state_clear(s, STATE_ANY);
+      for (unsigned loop = 0; loop < LOOPS; ++loop)
+         state_expect(s, (int)corners[loop * CORNERS][0], 14, 1, 1, sets[i / 2].want[loop]);
+      /* The first bit lasts the whole way round, and is not the whole pattern. */
+      if (i % 2)
+         state_stipple(256, 1);
+      if (i / 2)
+         p_glMultiDrawArrays(GL_LINE_LOOP, firsts, counts, LOOPS);
+      else
+         multi_draw(GL_LINE_LOOP, counts, GL_UNSIGNED_SHORT, offsets, LOOPS, firsts);
+      state_stipple(0, 0);
+      snprintf(what, sizeof(what), "%s of %sloops", sets[i / 2].name, i % 2 ? "stippled " : "");
+      state_compare(s, what);
+      p_glDeleteProgram(program);
+   }
+   p_glUseProgram(s->numbered);
+}
+
+/* A loop with nothing in it draws nothing and leaves later draws alone. */
+static void
+empty_loops(struct state_scene *s)
+{
+   enum { RESTART = 0xffff };
+   static const GLfloat whole[3][2] = {{0, 0}, {128, 0}, {0, 128}};
+   static const GLushort nothing[2] = {RESTART, RESTART};
+   static const GLsizei counts[2] = {2, 0};
+   static const void *const offsets[2] = {NULL, NULL};
+   void (*restart_index)(GLuint) = (void (*)(GLuint))wink_get_proc_address("glPrimitiveRestartIndex");
+   void (*multi_draw)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei) =
+      (void (*)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei))
+         wink_get_proc_address("glMultiDrawElements");
+   state_positions(s, whole, 3);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(nothing), nothing, GL_STATIC_DRAW);
+   restart_index(RESTART);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+   state_stipple(1, 0xaaaa);
+   for (unsigned several = 0; several < 2; ++several) {
+      state_clear(s, 0);
+      if (several)
+         multi_draw(GL_LINE_LOOP, counts, GL_UNSIGNED_SHORT, offsets, 2);
+      else
+         p_glDrawElements(GL_LINE_LOOP, 2, GL_UNSIGNED_SHORT, NULL);
+      state_compare(s, several ? "empty loops of several draws" : "an empty loop");
+   }
+   state_stipple(0, 0);
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   state_clear(s, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   state_compare(s, "a triangle after empty loops");
+}
+
+/* A square target to draw to, empty. */
+static void
+culled_target(int side, GLuint *target, GLuint *texture)
+{
+   p_glGenTextures(1, texture);
+   p_glBindTexture(GL_TEXTURE_2D, *texture);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, side, side, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glGenFramebuffers(1, target);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, *target);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, *texture, 0);
+   p_glViewport(0, 0, side, side);
+   p_glClearColor(0, 0, 0, 0);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+}
+
+/* A primitive whose instance is culled still runs its vertex shader, and one
+ * that gl_CullDistance drops is still counted and captured. The first is a
+ * triangle drawn as points, the second one with an attribute for each instance.
+ * And what the distance keeps is drawn, also where it starts later. */
+static void
+culled_draws(void)
+{
+   enum { VERTICES = 6, SIDE = 8 };
+   static const char *const vertex =
+      "#version 430 core\n#extension GL_ARB_cull_distance : require\n"
+      "layout(location=0) in float n; layout(location=1) in float instance; out float captured; uniform int wanted;\n"
+      "layout(std430,binding=0) buffer Stored { uint stored[]; };\n"
+      "void main() { int corner=int(n)%%3; vec2 at=vec2(corner==1 ? 0.5 : -0.5, corner==2 ? 0.5 : -0.5);\n"
+      " captured=n; gl_Position=vec4(instance>0.0 ? at.yx : at,0,1);\n%s }";
+   static const char *const fragment =
+      "#version 430 core\nout vec4 color; void main() { color=vec4(float(gl_PrimitiveID+1)/255.0); }";
+   static const char *const varying = "captured";
+   static const GLfloat numbers[9] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+   char source[900];
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   snprintf(source, sizeof(source), vertex, " stored[int(instance)*3+corner]=uint(instance)*10u+uint(n)+1u;");
+   const GLuint stores = link_program(source, fragment, "stores of culled instances");
+   snprintf(source, sizeof(source), vertex, " gl_CullDistance[0]=n>=float(wanted) && instance==0.0 ? 1.0 : -1.0;");
+   const GLuint drops = link_program(source, fragment, "dropped triangles");
+   p_glTransformFeedbackVaryings(drops, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(drops);
+   GLuint vao, buffers[3], queries[2], target, texture, stored[VERTICES] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(3, buffers);
+   p_glGenQueries(2, queries);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(numbers), numbers, GL_STATIC_DRAW);
+   for (GLuint i = 0; i < 2; ++i) {
+      p_glVertexAttribPointer(i, 1, GL_FLOAT, GL_FALSE, 0, NULL);
+      p_glVertexAttribDivisor(i, i);
+      p_glEnableVertexAttribArray(i);
+   }
+   culled_target(SIDE, &target, &texture);
+
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[1]);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(stored), stored, GL_DYNAMIC_COPY);
+   p_glUseProgram(stores);
+   p_glEnable(GL_CULL_FACE);
+   polygon_mode(GL_FRONT_AND_BACK, GL_POINT);
+   p_glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 2);
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glDisable(GL_CULL_FACE);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(stored), stored);
+   for (unsigned i = 0; i < VERTICES; ++i)
+      CHECK(stored[i] == i / 3 * 10 + i % 3 + 1, "a culled instance: vertex %u of instance %u stored %u", i % 3, i / 3,
+            stored[i]);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+
+   p_glUseProgram(drops);
+   p_glUniform1i(p_glGetUniformLocation(drops, "wanted"), VERTICES);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[2]);
+   for (unsigned captures = 0; captures < 2; ++captures) {
+      GLfloat got[3] = {0};
+      GLuint generated = 0, written = 0;
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      p_glBeginQuery(GL_PRIMITIVES_GENERATED, queries[0]);
+      p_glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, queries[1]);
+      if (captures)
+         p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      if (captures)
+         p_glEndTransformFeedback();
+      p_glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+      p_glEndQuery(GL_PRIMITIVES_GENERATED);
+      p_glGetQueryObjectuiv(queries[0], GL_QUERY_RESULT, &generated);
+      p_glGetQueryObjectuiv(queries[1], GL_QUERY_RESULT, &written);
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      CHECK(generated == 1 && written == captures, "a dropped triangle%s: %u generated and %u written",
+            captures ? ", captured" : "", generated, written);
+      CHECK(!captures || (got[0] == 0 && got[1] == 1 && got[2] == 2), "a dropped triangle: captured %g %g %g", got[0],
+            got[1], got[2]);
+   }
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+
+   /* The driver numbers it in a copy, and vertices 0 to 2 would be dropped. It
+    * drops nothing with an attribute for each instance. */
+   GLubyte px[4] = {0};
+   p_glDisableVertexAttribArray(1);
+   p_glClearColor(0, 0, 0, 0);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUniform1i(p_glGetUniformLocation(drops, "wanted"), 3);
+   p_glDrawArrays(GL_TRIANGLES, 3, 3);
+   p_glReadPixels(SIDE / 2 - 1, SIDE / 2 - 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(px[0] == 1, "a kept triangle that starts later: %u and not 1", px[0]);
+
+   /* The corners as wide points: all of them, then without the first. */
+   static const GLint pixels[3][2] = {{1, 1}, {5, 1}, {1, 5}};
+   point_size(3);
+   for (unsigned dropped = 0; dropped < 2; ++dropped) {
+      p_glUniform1i(p_glGetUniformLocation(drops, "wanted"), 3 + dropped);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_POINTS, 3, 3);
+      for (unsigned i = 0; i < 3; ++i) {
+         p_glReadPixels(pixels[i][0], pixels[i][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         CHECK((px[0] != 0) == (i >= dropped), "wide point %u with %u dropped: %u", i, dropped, px[0]);
+         CHECK(dropped || px[0] == i + 1, "wide point %u has number %u", i, px[0]);
+      }
+   }
+   point_size(1);
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(3, buffers);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(stores);
+   p_glDeleteProgram(drops);
+}
+
+/* An indexed draw that gl_CullDistance may drop is counted and captured all the
+ * same when its triangles are numbered. The driver draws the dropped one while
+ * something records it, and gives both kept ones the same number, so only that
+ * the kept ones are drawn is looked at. */
+static void
+recorded_culled_draws(void)
+{
+   enum { SIDE = 32, FIRST = 3, MOST = 6 };
+   static const GLfloat numbers[FIRST + MOST] = {0, 1, 2, 3, 4, 5, 6, 7, 8};
+   static const GLushort indices[MOST] = {3, 4, 5, 6, 7, 8};
+   static const char *const varying = "captured";
+   const GLuint program = link_program(
+      "#version 430 core\n#extension GL_ARB_cull_distance : require\n"
+      "layout(location=0) in float n; out float captured; uniform bool dropped;\n"
+      "void main() { int corner=int(n)%3; captured=float(corner);\n"
+      " gl_Position=vec4(n<6.0 ? -0.9 : 0.1,-0.5,0,1)+vec4(corner==1 ? 0.8 : 0.0,corner==2 ? 0.8 : 0.0,0,0);\n"
+      " gl_CullDistance[0]=dropped ? 2.5-n : 1.0; }",
+      "#version 430 core\nout vec4 color; void main() { color=vec4(float(gl_PrimitiveID+1)/255.0); }",
+      "recorded culled draws");
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   GLuint vao, buffers[3], queries[2], target, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(3, buffers);
+   p_glGenQueries(2, queries);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(numbers), numbers, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[2]);
+   for (unsigned i = 0; i < 8; ++i) {
+      const bool dropped = i & 1, captures = i & 2, drawn = i & 4;
+      const GLuint triangles = dropped ? 1 : 2;
+      GLfloat got[MOST] = {0};
+      GLuint generated = 0, written = 0;
+      GLubyte left[4] = {0}, right[4] = {0};
+      char what[80];
+      snprintf(what, sizeof(what), "recorded, %s triangles%s%s", dropped ? "dropped" : "kept",
+               captures ? ", captured" : "", drawn ? "" : ", nothing drawn");
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      p_glUniform1i(p_glGetUniformLocation(program, "dropped"), dropped);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      if (!drawn)
+         p_glEnable(GL_RASTERIZER_DISCARD);
+      p_glBeginQuery(GL_PRIMITIVES_GENERATED, queries[0]);
+      p_glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, queries[1]);
+      if (captures)
+         p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawElements(GL_TRIANGLES, (GLsizei)triangles * 3, GL_UNSIGNED_SHORT, NULL);
+      if (captures)
+         p_glEndTransformFeedback();
+      p_glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+      p_glEndQuery(GL_PRIMITIVES_GENERATED);
+      p_glDisable(GL_RASTERIZER_DISCARD);
+      p_glGetQueryObjectuiv(queries[0], GL_QUERY_RESULT, &generated);
+      p_glGetQueryObjectuiv(queries[1], GL_QUERY_RESULT, &written);
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      p_glReadPixels(4, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, left);
+      p_glReadPixels(20, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
+      CHECK(generated == triangles && written == (captures ? triangles : 0), "%s: %u generated and %u written", what,
+            generated, written);
+      const unsigned last = triangles * 3 - 3;
+      CHECK(!captures || (got[last] == 0 && got[last + 1] == 1 && got[last + 2] == 2), "%s: captured %g %g %g", what,
+            got[last], got[last + 1], got[last + 2]);
+      CHECK(dropped || !drawn || (left[0] && right[0]), "%s: drew %u and %u", what, left[0], right[0]);
+   }
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(3, buffers);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
+/* The points of instances are where gl_VertexID puts them when a shader writes
+ * gl_CullDistance too, which drops none of them here. */
+static void
+culled_point_instances(void)
+{
+   enum { SIDE = 32, ROW = 8 };
+   void (*point_size)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glPointSize");
+   const GLuint program = link_program(
+      "#version 430 core\n#extension GL_ARB_cull_distance : require\n"
+      "void main() { gl_Position=vec4((4.5+float(gl_VertexID)*4.0)/16.0-1.0,8.5/16.0-1.0,0,1);\n"
+      " gl_PointSize=1.0; gl_CullDistance[0]=1.0; }",
+      "#version 430 core\nout vec4 color; void main() { color=vec4(1); }", "culled point instances");
+   GLuint vao, target, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned written = 0; written < 2; ++written) {
+      GLubyte px[SIDE][4];
+      point_size(3);
+      if (written)
+         p_glEnable(GL_PROGRAM_POINT_SIZE);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArraysInstanced(GL_POINTS, 3, 2, 2);
+      p_glDisable(GL_PROGRAM_POINT_SIZE);
+      point_size(1);
+      p_glReadPixels(0, ROW, SIDE, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(!px[4][0] && !px[8][0] && px[16][0] && px[20][0], "points of instances with a cull distance%s: %u %u %u %u",
+            written ? ", written size" : "", px[4][0], px[8][0], px[16][0], px[20][0]);
+   }
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
+/* A vertex shader's stores happen for wide lines of instances as well. */
+static void
+wide_line_stores(void)
+{
+   enum { VERTICES = 2 };
+   const GLuint program = link_program(
+      "#version 430 core\nlayout(std430,binding=0) buffer Stored { uint stored[]; };\n"
+      "void main() { stored[gl_VertexID]=uint(gl_VertexID)+7u; gl_Position=vec4(float(gl_VertexID)-0.5,0,0,1); }",
+      "#version 430 core\nout vec4 color; void main() { color=vec4(1); }", "wide line stores");
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   GLuint vao, buffer, stored[VERTICES] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(stored), stored, GL_DYNAMIC_COPY);
+   p_glUseProgram(program);
+   line_width(3);
+   p_glDrawArraysInstanced(GL_LINES, 0, VERTICES, 2);
+   line_width(1);
+   p_glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+   p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(stored), stored);
+   CHECK(stored[0] == 7 && stored[1] == 8, "wide lines of instances: stored %u and %u, not 7 and 8", stored[0],
+         stored[1]);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
+static void
+draw_state(void)
+{
+   static struct state_scene s;
+   s.numbered = link_program(
+      state_vertex,
+      "#version 150\nout vec4 color; void main() { color=vec4(float(gl_PrimitiveID+1)/255.0,0,0,1); }",
+      "draw state");
+   p_glGenTextures(2, s.attachments);
+   p_glGenFramebuffers(1, &s.target);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s.target);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, s.attachments[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_DEPTH_COMPONENT24 : GL_RGBA8, STATE_SIDE, STATE_SIDE, 0,
+                     i ? GL_DEPTH_COMPONENT : GL_RGBA, i ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, NULL);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               s.attachments[i], 0);
+   }
+   GLuint buffers[3];
+   p_glGenBuffers(3, buffers);
+   s.positions = buffers[0];
+   s.moves = buffers[1];
+   s.indices = buffers[2];
+   p_glGenVertexArrays(1, &s.vao);
+   p_glBindVertexArray(s.vao);
+   p_glBindBuffer(GL_ARRAY_BUFFER, s.moves);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(state_moves), state_moves, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glVertexAttribDivisor(1, 1);
+   state_move_instances(false);
+   p_glBindBuffer(GL_ARRAY_BUFFER, s.positions);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glUseProgram(s.numbered);
+   p_glViewport(0, 0, STATE_SIDE, STATE_SIDE);
+   p_glClearColor(0, 0, 0, 0);
+   unfilled_points(&s);
+   counted_draws(&s);
+   cleared_in_query(&s);
+   first_primitive(&s);
+   wide_point_instances(&s, false);
+   wide_point_instances(&s, true);
+   numbered_vertices(&s);
+   shapes_of_draws(&s);
+   captured_draws(&s);
+   captured_culled_instances(&s);
+   wide_lines(&s, 1);
+   wide_lines(&s, 3);
+   stipple_repeats(&s);
+   stipple_along_diagonal(&s);
+   loop_parameters(&s);
+   empty_loops(&s);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteVertexArrays(1, &s.vao);
+   p_glDeleteBuffers(3, buffers);
+   p_glDeleteFramebuffers(1, &s.target);
+   p_glDeleteTextures(2, s.attachments);
+   p_glDeleteProgram(s.numbered);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "draw state: GL error 0x%x", error);
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -16713,6 +17797,7 @@ exercise(const char *label, int api, wink_surface *surface)
       run_from_gl(43, broadcast_color_targets, "broadcast color");
       if (offers_shader_images())
          gs_viewports_polygon_modes();
+      run_from_gl(32, draw_state, "draw state");
    }
 
    if (api == WINK_API_OPENGL_CORE) {
@@ -16732,6 +17817,10 @@ exercise(const char *label, int api, wink_surface *surface)
       depth_resolve_updates_destination();
       if (offers_shader_images()) {
          unused_storage_block();
+         wide_line_stores();
+         culled_draws();
+         recorded_culled_draws();
+         culled_point_instances();
          stage_image_alias(GL_VERTEX_SHADER, "vertex alias");
          stage_image_alias(GL_GEOMETRY_SHADER, "geometry alias");
          dropped_fragment_image_alias();
