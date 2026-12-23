@@ -9773,7 +9773,8 @@ gex_wgpu_swizzle_constant(nir_builder *b, const nir_tex_instr *tex,
  * with any wrap mode; see gex_wgpu_compares_at_level.
  *
  * A cube map is not here. WebGPU always filters it across its faces, which
- * has no border. An integer cube has become a 2D array by now. */
+ * has no border. An integer cube has become a 2D array by now, and
+ * gex_wgpu_cube_face_border has what little border it has. */
 struct gex_wgpu_border_lookup {
    nir_tex_instr *tex;
    const struct gex_wgpu_slot_lowering *lower;
@@ -9822,8 +9823,9 @@ static bool
 gex_wgpu_reaches_border(const nir_tex_instr *tex,
                         const struct gex_wgpu_slot_lowering *lower)
 {
-   const unsigned axes = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE
-      ? 2 : tex->coord_components - tex->is_array;
+   if (lower->integer_cube)
+      return false;
+   const unsigned axes = tex->coord_components - tex->is_array;
    for (unsigned axis = 0; axis < axes; ++axis)
       if (lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
          return true;
@@ -10187,10 +10189,10 @@ gex_wgpu_lower_border_query_instr(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_lod || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE)
+   if (tex->op != nir_texop_lod)
       return false;
    const struct gex_wgpu_slot_lowering *lower = gex_wgpu_sampler_slot(tex, data);
-   if (!lower || lower->lod_bias == 0.0f)
+   if (!lower || lower->integer_cube || lower->lod_bias == 0.0f)
       return false;
    bool border = false;
    for (unsigned axis = 0; axis < tex->coord_components; ++axis)
