@@ -10685,8 +10685,8 @@ offset_from_stage(const struct fetch_stage *stage, const struct offset_case *c, 
    CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c->source.name, stage->name, error);
 }
 
-/* An integer texture has no shader for this wrap mode. Its draw is refused,
- * but the draws after it are not. */
+/* A filtered float texture has no shader that reads it as integers. OpenGL
+ * leaves the values open. The draw is refused, but the draws after it are not. */
 static void
 sampled_after_refused_draw(const struct fetch_stage *stage, const char *context, GLuint target)
 {
@@ -10694,10 +10694,12 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
       "after a refused draw", "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0)", GL_TEXTURE_2D,
       GL_RGBA32I, FETCH_ONE_TEXEL, 0, {{{4, 4}, 1}, FETCH_END}};
    float refused[FETCH_POINTS][4];
-   GLuint name;
-   p_glGenTextures(1, &name);
-   fetch_create(&c, &name, 0);
-   p_glTexParameteri(c.target, GL_TEXTURE_WRAP_S, GL_MIRROR_CLAMP_TO_EDGE);
+   GLuint names[2];
+   p_glGenTextures(2, names);
+   fetch_create(&c, names, 0);
+   p_glBindTexture(c.target, names[1]);
+   p_glTexImage2D(c.target, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+   p_glTexParameteri(c.target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
    const GLuint prog = fetch_program(stage, &c);
    p_glBindFramebuffer(GL_FRAMEBUFFER, target);
    p_glUseProgram(prog);
@@ -10705,10 +10707,10 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
    CHECK(!memcmp(refused[0], fetch_nothing, sizeof(refused[0])),
          "%s, %s, %s: the first draw was not refused and gave %g,%g,%g,%g", c.name, stage->name, context,
          refused[0][0], refused[0][1], refused[0][2], refused[0][3]);
-   p_glTexParameteri(c.target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+   p_glBindTexture(c.target, names[0]);
    fetch_run(stage, &c, prog, context);
    p_glDeleteProgram(prog);
-   p_glDeleteTextures(1, &name);
+   p_glDeleteTextures(2, names);
    const GLenum error = p_glGetError();
    CHECK(error == GL_NO_ERROR, "%s, %s: GL error 0x%x", c.name, stage->name, error);
 }
@@ -10836,6 +10838,13 @@ static const struct border_case {
     GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
     5, {{{8, -1, -1, 4}, BORDER_ALL(11)}, {{1, 1, -8, 6}, BORDER_ALL(182)}, {{8, -1, -1, 14}, BORDER_ALL(107)},
         {{1, 1, -8, -10}, BORDER_ALL(86)}, {{8, -1, -1, 90}, BORDER_ALL(107)}}},
+   /* The offset is added before the mirror. The cube reads no third axis. */
+   {"no border, integer mirror clamp", BORDER_WHOLE(2D, "isampler2D", "textureLodOffset(tex,vec2(p.xy)/8.0,0.0,ivec2(1,0)).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_MIRROR_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    3, {{{-5, 4}, BORDER_ALL(10)}, {{-1, 4}, BORDER_ALL(9)}, {{12, 4}, BORDER_ALL(12)}}},
+   {"no border, integer cube with a mirror clamp", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),0.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_MIRROR_CLAMP_TO_EDGE},
+    2, {{{8, -1, -1}, BORDER_ALL(11)}, {{1, 1, -8}, BORDER_ALL(86)}}},
    /* WebGPU has no sampler with such a maximum. */
    {"no border, LOD below zero", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0).rrrr"),
     GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},

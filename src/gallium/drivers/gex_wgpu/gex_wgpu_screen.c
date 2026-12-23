@@ -9576,6 +9576,27 @@ gex_wgpu_cube_face_border(nir_builder *b,
    return result;
 }
 
+static nir_def *
+gex_wgpu_wrap_index(nir_builder *b, unsigned wrap, nir_def *index,
+                    nir_def *size)
+{
+   nir_def *last = nir_iadd_imm(b, size, -1);
+   switch (wrap) {
+   case PIPE_TEX_WRAP_REPEAT:
+      return nir_imod(b, index, size);
+   case PIPE_TEX_WRAP_MIRROR_REPEAT: {
+      nir_def *period = nir_imul_imm(b, size, 2);
+      index = nir_imod(b, index, period);
+      return nir_imin(b, index, nir_isub(b, nir_iadd_imm(b, period, -1), index));
+   }
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+      /* mirror(i) is i, or -1 - i below zero. */
+      return nir_imin(b, nir_imax(b, index, nir_inot(b, index)), last);
+   default:
+      return nir_iclamp(b, index, nir_imm_int(b, 0), last);
+   }
+}
+
 static bool
 gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
                                     void *data)
@@ -9767,20 +9788,9 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
    nir_def *unwrapped_texel = texel;
    nir_def *indices[3];
    for (unsigned axis = 0; axis < spatial_components; ++axis) {
-      nir_def *index = nir_channel(b, texel, axis);
       nir_def *size = nir_channel(b, &txs->def, axis);
-      const unsigned wrap = lower->wrap[axis];
-      if (wrap == PIPE_TEX_WRAP_REPEAT) {
-         index = nir_imod(b, index, size);
-      } else if (wrap == PIPE_TEX_WRAP_MIRROR_REPEAT) {
-         nir_def *period = nir_imul_imm(b, size, 2);
-         index = nir_imod(b, index, period);
-         index = nir_imin(b, index, nir_isub(b, nir_iadd_imm(b, period, -1), index));
-      } else {
-         index = nir_imin(b, nir_imax(b, index, nir_imm_int(b, 0)),
-                           nir_iadd_imm(b, size, -1));
-      }
-      indices[axis] = index;
+      indices[axis] = gex_wgpu_wrap_index(b, lower->wrap[axis],
+                                          nir_channel(b, texel, axis), size);
    }
    texel = nir_vec(b, indices, spatial_components);
    nir_def *fetch_coord = texel;
@@ -9979,27 +9989,6 @@ gex_wgpu_last_level(nir_builder *b, nir_tex_instr *tex)
    nir_def_init(&levels->instr, &levels->def, 1, 32);
    nir_builder_instr_insert(b, &levels->instr);
    return nir_iadd_imm(b, &levels->def, -1);
-}
-
-static nir_def *
-gex_wgpu_wrap_index(nir_builder *b, unsigned wrap, nir_def *index,
-                    nir_def *size)
-{
-   nir_def *last = nir_iadd_imm(b, size, -1);
-   switch (wrap) {
-   case PIPE_TEX_WRAP_REPEAT:
-      return nir_imod(b, index, size);
-   case PIPE_TEX_WRAP_MIRROR_REPEAT: {
-      nir_def *period = nir_imul_imm(b, size, 2);
-      index = nir_imod(b, index, period);
-      return nir_imin(b, index, nir_isub(b, nir_iadd_imm(b, period, -1), index));
-   }
-   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
-      /* mirror(i) is i, or -1 - i below zero. */
-      return nir_imin(b, nir_imax(b, index, nir_inot(b, index)), last);
-   default:
-      return nir_iclamp(b, index, nir_imm_int(b, 0), last);
-   }
 }
 
 /* The position on one axis in texels, small enough to convert to an index.
@@ -12143,45 +12132,6 @@ gex_wgpu_border_color_is_nonzero(const struct pipe_sampler_state *state)
 }
 
 static bool
-gex_wgpu_integer_wrap_supported(unsigned wrap)
-{
-   return wrap == PIPE_TEX_WRAP_CLAMP_TO_EDGE ||
-          wrap == PIPE_TEX_WRAP_REPEAT ||
-          wrap == PIPE_TEX_WRAP_MIRROR_REPEAT ||
-          wrap == PIPE_TEX_WRAP_CLAMP ||
-          wrap == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
-}
-
-static unsigned
-gex_wgpu_wrapped_axes(enum pipe_texture_target target)
-{
-   switch (target) {
-   case PIPE_TEXTURE_1D:
-   case PIPE_TEXTURE_1D_ARRAY:
-      return 1;
-   case PIPE_TEXTURE_3D:
-      return 3;
-   default:
-      return 2;
-   }
-}
-
-/* A lookup with a border wraps every axis itself, so it takes any mode. */
-static bool
-gex_wgpu_integer_wraps_supported(const struct pipe_sampler_state *state,
-                                 enum pipe_texture_target target)
-{
-   const unsigned wraps[3] = {state->wrap_s, state->wrap_t, state->wrap_r};
-   const unsigned axes = gex_wgpu_wrapped_axes(target);
-   for (unsigned axis = 0; axis < axes; ++axis)
-      if (wraps[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
-         return true;
-   return gex_wgpu_integer_wrap_supported(state->wrap_s) &&
-          gex_wgpu_integer_wrap_supported(state->wrap_t) &&
-          gex_wgpu_integer_wrap_supported(state->wrap_r);
-}
-
-static bool
 gex_wgpu_integer_target_supported(enum pipe_texture_target target)
 {
    return target == PIPE_TEXTURE_2D ||
@@ -12205,8 +12155,6 @@ gex_wgpu_integer_sampler_supported(const struct pipe_sampler_state *state,
        state->min_mip_filter != PIPE_TEX_MIPFILTER_NEAREST)
       return false;
    const bool uses_border = gex_wgpu_sampler_has_border(state);
-   if (!gex_wgpu_integer_wraps_supported(state, view->target))
-      return false;
    /* Mesa st_atom_sampler.c skips setting border_color_is_integer whenever
     * IsBorderColorNonZero is false (GL default {0,0,0,0} or explicit zero).
     * All-zero bits are identical for integer and float borders. */
