@@ -18280,6 +18280,27 @@ scratch_target_fetched(void)
    p_glDeleteProgram(program);
 }
 
+/* WebGPU promises only whether a pass let any sample through, and on Metal a
+ * browser says no more than that. */
+static bool
+count_agrees(GLuint counted, GLuint want, bool exact)
+{
+   return exact ? counted == want : !counted == !want;
+}
+
+static GLuint
+count_triangles(GLsizei vertices)
+{
+   GLuint query, samples = 0;
+   p_glGenQueries(1, &query);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   p_glDrawArrays(GL_TRIANGLES, 0, vertices);
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   p_glDeleteQueries(1, &query);
+   return samples;
+}
+
 /* One level of one layer, fetched through a view in another format. Each
  * triangle of a draw sees what the one before it left, the next draw goes on
  * from there, and so does one after an upload. */
@@ -18325,10 +18346,13 @@ scratch_target_fetched_in_turn(void)
             cases[c].name);
       p_glViewport(0, 0, SIDE, SIDE);
       p_glUseProgram(program);
+      const bool exact = count_triangles(3) != 1;
       for (int draw = 0; draw < DRAWS; ++draw) {
          if (draw != 1)
             p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, SIDE, SIDE, LAYERS, cases[c].format, cases[c].type, words);
-         p_glDrawArrays(GL_TRIANGLES, 0, 6);
+         const GLuint samples = count_triangles(6);
+         CHECK(count_agrees(samples, 2 * TARGET, exact), "%s, fetched: draw %d counted %u samples, not %u", cases[c].name,
+               draw, samples, 2 * TARGET);
          for (GLuint i = 0; i < TARGET; ++i)
             words[TARGET + i] += 2 * cases[c].one;
          p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 1, cases[c].format, cases[c].type, got);
@@ -18807,14 +18831,6 @@ count_draws(GLuint query, const int *sides, unsigned count)
    GLuint samples = 0;
    p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
    return samples;
-}
-
-/* WebGPU promises only whether a pass let any sample through, and on Metal a
- * browser says no more than that. */
-static bool
-count_agrees(GLuint counted, GLuint want, bool exact)
-{
-   return exact ? counted == want : !counted == !want;
 }
 
 /* A query counts every draw between its begin and its end. */
