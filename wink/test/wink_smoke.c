@@ -10737,6 +10737,7 @@ static const struct border_case {
    struct { int p[4]; float want[4]; } points[5];
    bool swizzled;   /* to alpha, one, red, green */
    bool one_level;
+   bool lod_below_zero;   /* the maximum, which reads level 0 */
 } border_cases[] = {
    {"linear with an offset", BORDER_COLOR(2D, "sampler2D", "textureLodOffset(tex,vec2(p.xy)/8.0,0.0,ivec2(1,0)).rrrr"),
     GL_LINEAR, GL_LINEAR, BORDER_EDGE,
@@ -10835,6 +10836,23 @@ static const struct border_case {
     GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
     5, {{{8, -1, -1, 4}, BORDER_ALL(11)}, {{1, 1, -8, 6}, BORDER_ALL(182)}, {{8, -1, -1, 14}, BORDER_ALL(107)},
         {{1, 1, -8, -10}, BORDER_ALL(86)}, {{8, -1, -1, 90}, BORDER_ALL(107)}}},
+   /* WebGPU has no sampler with such a maximum. */
+   {"no border, LOD below zero", BORDER_COLOR(2D, "sampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}, .lod_below_zero = true},
+   {"no border, rectangle, LOD below zero", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}, .lod_below_zero = true},
+   {"no border, integer, LOD below zero", BORDER_WHOLE(2D, "isampler2D", "textureLod(tex,vec2(p.xy)/8.0,0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{5, 3}, BORDER_ALL(7)}, {{-1, 3}, BORDER_ALL(5)}}, .lod_below_zero = true},
+   {"no border, integer cube, LOD below zero", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    2, {{{8, -1, -1}, BORDER_ALL(11)}, {{1, 1, -8}, BORDER_ALL(86)}}, .lod_below_zero = true},
+   /* A lookup in a cube map never reaches its border. */
+   {"integer cube, LOD below zero", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),0.0).rrrr"),
+    GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER},
+    2, {{{8, -1, -1}, BORDER_ALL(11)}, {{1, 1, -8}, BORDER_ALL(86)}}, .lod_below_zero = true},
 };
 
 static void
@@ -10900,6 +10918,8 @@ border_texture(const struct border_case *c)
       p_glTexParameteri(target, GL_TEXTURE_WRAP_T, c->wrap[1]);
    if (c->wrap[2])
       p_glTexParameteri(target, GL_TEXTURE_WRAP_R, c->wrap[2]);
+   if (c->lod_below_zero)
+      p_glTexParameterf(target, GL_TEXTURE_MAX_LOD, -1);
    for (int i = 0; c->swizzled && i < 4; ++i)
       p_glTexParameteri(target, GL_TEXTURE_SWIZZLE_R + i, swizzle[i]);
    if (c->source.format == GL_RGBA32I)

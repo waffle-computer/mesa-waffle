@@ -4595,10 +4595,10 @@ struct gex_wgpu_vertex_elements {
 
 struct gex_wgpu_sampler {
    WGPUSampler sampler;
-   /* Only the lowering of border lookups can serve this state. A unit that
-    * reaches no border keeps the default sampler instead; see
+   /* Set when only the lowering of border lookups can serve this state: what
+    * a unit that reaches no border takes instead. See
     * gex_wgpu_resolve_samplers. */
-   bool border_only;
+   struct gex_wgpu_sampler *without_border;
    /* The same sampler with the filters forced to nearest, for a vertex-stage
     * fetch. WebGPU has no filtering sampler in the vertex stage -- there are
     * no derivatives there -- so the layout names the binding non-filtering,
@@ -25220,16 +25220,45 @@ gex_wgpu_sampler_view_release(struct pipe_context *pipe,
    pipe_sampler_view_reference(&base, NULL);
 }
 
-/* A refused sampler state is not an error the application ever sees: the draw
- * path serves an unbound slot with a default sampler, so the texture is
- * sampled with the wrong wrap mode and filter and the picture is quietly
- * wrong. That is the worst outcome available, so say which field did it.
+static void *gex_wgpu_create_sampler_state(struct pipe_context *pipe,
+                                           const struct pipe_sampler_state *requested);
+
+/* What serves a refused state: the state of gex_wgpu_default_sampler. It is a
+ * sampler like any other and not an empty slot. An empty slot lost the draws
+ * of the geometry and tessellation stages, and those of integer cube maps. */
+static void *
+gex_wgpu_create_stand_in_sampler(struct pipe_context *pipe,
+                                 const struct pipe_sampler_state *requested)
+{
+   const struct pipe_sampler_state state = {
+      .wrap_s = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_t = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .wrap_r = PIPE_TEX_WRAP_CLAMP_TO_EDGE,
+      .min_img_filter = PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = PIPE_TEX_FILTER_NEAREST,
+      /* A rectangle texture has one level and takes no mip filter. */
+      .min_mip_filter = requested->unnormalized_coords
+         ? PIPE_TEX_MIPFILTER_NONE : PIPE_TEX_MIPFILTER_NEAREST,
+      .unnormalized_coords = requested->unnormalized_coords,
+      .seamless_cube_map = requested->seamless_cube_map,
+      .compare_mode = PIPE_TEX_COMPARE_NONE,
+      .compare_func = PIPE_FUNC_LEQUAL,
+      .max_lod = PIPE_MAX_TEXTURE_LEVELS,
+   };
+   return gex_wgpu_create_sampler_state(pipe, &state);
+}
+
+/* A refused sampler state is not an error the application ever sees: a
+ * stand-in serves it, so the texture is sampled with the wrong wrap mode and
+ * filter and the picture is quietly wrong. That is the worst outcome
+ * available, so say which field did it.
  *
  * Four of gl44-sampling-matrix-probe's cases were failing on exactly this and
  * the log said nothing at all -- and they had been invisible until a GL 4.4
  * context let that probe run. */
 static void *
-gex_wgpu_sampler_refused(const struct pipe_sampler_state *state,
+gex_wgpu_sampler_refused(struct pipe_context *pipe,
+                         const struct pipe_sampler_state *state,
                          const char *why)
 {
    static bool said[8];
@@ -25256,7 +25285,7 @@ gex_wgpu_sampler_refused(const struct pipe_sampler_state *state,
               (int)state->unnormalized_coords,
               state->seamless_cube_map, state->reduction_mode);
    }
-   return NULL;
+   return gex_wgpu_create_stand_in_sampler(pipe, state);
 }
 
 /* Sampler states that only the lowering of border lookups can serve. The LOD
@@ -25284,7 +25313,7 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    GEX_ENTRY_TIMER();
    const bool border_only = gex_wgpu_needs_border_lowering(requested);
    if (border_only && !gex_wgpu_sampler_has_border(requested))
-      return gex_wgpu_sampler_refused(requested, "lod range or lod bias");
+      return gex_wgpu_sampler_refused(pipe, requested, "lod range or lod bias");
    /* Mesa raises a negative GL_TEXTURE_MIN_LOD to zero and passes the maximum
     * as it is. A level below zero reads the base level and magnifies, like
     * zero, so the range may end there; WebGPU takes no other. */
@@ -25333,18 +25362,18 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
         state->min_mip_filter != PIPE_TEX_MIPFILTER_NEAREST &&
         state->min_mip_filter != PIPE_TEX_MIPFILTER_LINEAR) ||
        !isfinite(state->lod_bias))
-      return gex_wgpu_sampler_refused(state, "filter, wrap or lod bias");
+      return gex_wgpu_sampler_refused(pipe, state, "filter, wrap or lod bias");
    if (state->compare_mode != PIPE_TEX_COMPARE_NONE && !comparison)
-      return gex_wgpu_sampler_refused(state, "compare mode");
+      return gex_wgpu_sampler_refused(pipe, state, "compare mode");
    if (comparison && (state->compare_func < PIPE_FUNC_NEVER ||
                       state->compare_func > PIPE_FUNC_ALWAYS))
-      return gex_wgpu_sampler_refused(state, "compare function");
+      return gex_wgpu_sampler_refused(pipe, state, "compare function");
    if (gex_wgpu_sampler_has_border(state) && !state->border_color_is_integer &&
        (!isfinite(state->border_color.f[0]) ||
         !isfinite(state->border_color.f[1]) ||
         !isfinite(state->border_color.f[2]) ||
         !isfinite(state->border_color.f[3])))
-      return gex_wgpu_sampler_refused(state, "a non-finite border colour");
+      return gex_wgpu_sampler_refused(pipe, state, "a non-finite border colour");
    struct pipe_sampler_state supported = {0};
    supported.wrap_s = state->wrap_s;
    supported.wrap_t = state->wrap_t;
@@ -25379,7 +25408,7 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
     * driver does not advertise. It stays a refusal -- now a named one, since
     * it is printed above. */
    if (memcmp(state, &supported, sizeof(supported)) != 0)
-      return gex_wgpu_sampler_refused(state,
+      return gex_wgpu_sampler_refused(pipe, state,
                                       state->reduction_mode !=
                                       PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE
                                          ? "min/max reduction"
@@ -25482,7 +25511,9 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    sampler->flipped_comparison =
       wgpuDeviceCreateSampler(gex_screen(pipe->screen)->device, &desc);
    sampler->state = *state;
-   sampler->border_only = border_only;
+   if (border_only)
+      sampler->without_border =
+         gex_wgpu_create_stand_in_sampler(pipe, requested);
    return sampler;
 }
 
@@ -25505,11 +25536,10 @@ gex_wgpu_resolve_samplers(struct gex_wgpu_context *ctx,
                                       : ctx->sampler_views;
    for (unsigned slot = start_slot; slot < start_slot + count; ++slot) {
       struct gex_wgpu_sampler *bound = ctx->bound_samplers[shader][slot];
-      const bool served = bound &&
-         (!bound->border_only ||
-          (views[slot] &&
-           gex_wgpu_view_reaches_border(views[slot], &bound->state)));
-      samplers[slot] = served ? bound : NULL;
+      const bool stands_in = bound && bound->without_border &&
+         !(views[slot] &&
+           gex_wgpu_view_reaches_border(views[slot], &bound->state));
+      samplers[slot] = stands_in ? bound->without_border : bound;
    }
 }
 
@@ -25556,6 +25586,8 @@ static void
 gex_wgpu_delete_sampler_state(struct pipe_context *pipe, void *state)
 {
    struct gex_wgpu_sampler *sampler = state;
+   if (sampler && sampler->without_border)
+      gex_wgpu_delete_sampler_state(pipe, sampler->without_border);
    /* The cached bind groups naming this sampler stay; see
     * gex_wgpu_sampler_view_destroy. */
    GEX_ENTRY_TIMER();
