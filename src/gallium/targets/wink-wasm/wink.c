@@ -1534,6 +1534,15 @@ wink_test_written_serial(uint32_t texture)
       return 0;
    return gex_wgpu_test_written_serial(obj->Image[0][0]->pt);
 }
+
+/* The fragment sampler that Mesa bound last. */
+const void *wink_test_bound_sampler(unsigned);
+const void *
+wink_test_bound_sampler(unsigned slot)
+{
+   extern const void *gex_wgpu_test_bound_sampler(struct pipe_context *, unsigned);
+   return tls_current ? gex_wgpu_test_bound_sampler(tls_current->st->pipe, slot) : NULL;
+}
 #endif
 
 struct image_create_rpc {
