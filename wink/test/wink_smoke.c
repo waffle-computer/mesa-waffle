@@ -18161,18 +18161,24 @@ scratch_target_cleared_below(void)
    signed_target_end(&target, name);
 }
 
+static bool
+offers_framebuffer_fetch(void)
+{
+   GLint extensions = 0;
+   p_glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+   for (GLint i = 0; i < extensions; ++i)
+      if (!strcmp((const char *)p_glGetStringi(GL_EXTENSIONS, i), "GL_EXT_shader_framebuffer_fetch"))
+         return true;
+   return false;
+}
+
 /* A shader that fetches the target sees nothing below -1. */
 static void
 scratch_target_fetched(void)
 {
    const char *name = "scratch target fetched";
    static const GLuint before[2] = {0x8000, 0x8001}, after[2] = {0x40008000, 0x40008001};
-   GLint extensions = 0;
-   bool offered = false;
-   p_glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
-   for (GLint i = 0; i < extensions; ++i)
-      offered |= !strcmp((const char *)p_glGetStringi(GL_EXTENSIONS, i), "GL_EXT_shader_framebuffer_fetch");
-   if (!offered) {
+   if (!offers_framebuffer_fetch()) {
       note("%s: skipped, no framebuffer fetch", name);
       return;
    }
@@ -18187,14 +18193,175 @@ scratch_target_fetched(void)
    p_glUseProgram(program);
    p_glDrawArrays(GL_TRIANGLES, 0, 3);
    p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
-   if (!memcmp(got, before, sizeof(got)))
-      note("%s: skipped, the driver does not fetch through this view", name);
-   else
-      CHECK(!memcmp(got, after, sizeof(got)), "%s: %08x and %08x, wanted %08x and %08x", name, got[0], got[1], after[0],
-            after[1]);
+   CHECK(!memcmp(got, after, sizeof(got)), "%s: %08x and %08x, wanted %08x and %08x", name, got[0], got[1], after[0],
+         after[1]);
    signed_target_end(&target, name);
    p_glDeleteProgram(program);
 }
+
+/* One level of one layer, fetched through a view in another format. Each
+ * triangle of a draw sees what the one before it left, the next draw goes on
+ * from there, and so does one after an upload. */
+static void
+scratch_target_fetched_in_turn(void)
+{
+   enum { SIDE = 4, LAYERS = 3, TEXELS = SIDE * SIDE * LAYERS, TARGET = SIDE * SIDE, DRAWS = 3 };
+   static const struct {
+      const char *name;
+      GLenum internal, format, type, view;
+      const char *output, *more;
+      GLuint one;
+   } cases[] = {
+      {"r32ui over r32f", GL_R32F, GL_RED, GL_FLOAT, GL_R32UI, "uvec4", "color.r+1u", 1},
+      {"rg16 over r32ui", GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, GL_RG16, "vec4", "color.r+1.0/65535.0", 1},
+      {"rgba8 over r32ui", GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, GL_RGBA8, "vec4", "color.r+1.0/255.0", 1},
+   };
+   if (!offers_framebuffer_fetch()) {
+      note("scratch target fetched in turn: skipped, no framebuffer fetch");
+      return;
+   }
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      char fs[320];
+      snprintf(fs, sizeof(fs), "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n"
+               "precision highp float; precision highp int;\n"
+               "layout(location=0) inout highp %s color; void main() { color.r=%s; }\n", cases[c].output, cases[c].more);
+      const GLuint program = link_program("#version 300 es\n"
+         "void main() { int i=gl_VertexID%3; gl_Position=vec4(vec2((i<<1)&2,i&2)*2.0-1.0,0,1); }\n", fs, cases[c].name);
+      GLuint textures[2], fbo, words[TEXELS], got[TEXELS];
+      for (GLuint i = 0; i < TEXELS; ++i)
+         words[i] = 0x40302010u + i;
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+      p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, cases[c].internal, 2 * SIDE, 2 * SIDE, LAYERS);
+      p_glTextureView(textures[1], GL_TEXTURE_2D_ARRAY, textures[0], cases[c].view, 0, 2, 0, LAYERS);
+      p_glGenFramebuffers(1, &fbo);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 1, 1);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s, fetched: incomplete",
+            cases[c].name);
+      p_glViewport(0, 0, SIDE, SIDE);
+      p_glUseProgram(program);
+      for (int draw = 0; draw < DRAWS; ++draw) {
+         if (draw != 1)
+            p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, SIDE, SIDE, LAYERS, cases[c].format, cases[c].type, words);
+         p_glDrawArrays(GL_TRIANGLES, 0, 6);
+         for (GLuint i = 0; i < TARGET; ++i)
+            words[TARGET + i] += 2 * cases[c].one;
+         p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 1, cases[c].format, cases[c].type, got);
+         int wrong = -1;
+         for (int i = 0; i < TEXELS && wrong < 0; ++i)
+            wrong = got[i] != words[i] ? i : -1;
+         CHECK(wrong < 0, "%s, fetched: word %d after draw %d is %08x, wanted %08x", cases[c].name, wrong, draw,
+               got[wrong < 0 ? 0 : wrong], words[wrong < 0 ? 0 : wrong]);
+      }
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glUseProgram(0);
+      p_glDeleteFramebuffers(1, &fbo);
+      p_glDeleteTextures(2, textures);
+      p_glDeleteProgram(program);
+   }
+   p_glViewport(0, 0, W, H);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "scratch target fetched in turn: context failed");
+}
+
+#ifdef __wasi__
+/* What WebGPU refuses to the first draw below: one of the conversions it asks
+ * for, or the texture for its snapshot. */
+struct fetch_refusal {
+   const char *name;
+   GLsizei side;
+   uint64_t conversions, creations;
+   GLuint added;
+};
+
+/* Two triangles that each fetch the target through a view in another format and
+ * add one. What the draw can't do is left out, the draws around it in the batch
+ * are not, and the next one adds two. */
+static void
+scratch_target_fetch_refused(const struct fetch_refusal *refusal)
+{
+   const char *name = refusal->name;
+   const GLsizei side = refusal->side, texels = side * side;
+   GLuint vao, textures[2], fbo, *words = malloc(2 * texels * sizeof(*words)), *got = words + texels;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   const GLuint program = link_program("#version 300 es\n"
+      "void main() { int i=gl_VertexID%3; gl_Position=vec4(vec2((i<<1)&2,i&2)*2.0-1.0,0,1); }\n",
+      "#version 300 es\n#extension GL_EXT_shader_framebuffer_fetch : require\nprecision highp float;\n"
+      "layout(location=0) inout highp vec4 color; void main() { color.r+=1.0/65535.0; }\n", name);
+   for (GLsizei i = 0; i < texels; ++i)
+      words[i] = 0x40302010u + (i & 0xff);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, side, side);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, side, side, GL_RED_INTEGER, GL_UNSIGNED_INT, words);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RG16, 0, 1, 0, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   for (int draw = 0; draw < 2; ++draw) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glViewport(0, 0, side, side);
+      p_glUseProgram(program);
+      refused_conversions = draw ? 0 : refusal->conversions;
+      wink_test_refused_creations = draw ? 0 : refusal->creations;
+      p_glDrawArrays(GL_TRIANGLES, 0, 6);
+      CHECK(!refused_conversions && !wink_test_refused_creations, "%s: the draw did not ask for it", name);
+      refused_conversions = wink_test_refused_creations = 0;
+      if (!draw)
+         bystanders_end(&others, name);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      const GLuint added = got[0] - words[0], want = draw ? 2 : refusal->added;
+      CHECK(added == want, "%s: draw %d added %u, not %u", name, draw, added, want);
+      GLsizei same = 1;
+      while (same < texels && got[same] - words[same] == added)
+         ++same;
+      CHECK(same == texels, "%s: draw %d left %08x in texel %d", name, draw, got[same % texels], same);
+      memcpy(words, got, texels * sizeof(*words));
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glUseProgram(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(program);
+   p_glViewport(0, 0, W, H);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   free(words);
+}
+
+static void
+scratch_target_fetches_refused(void)
+{
+   if (!offers_framebuffer_fetch()) {
+      note("scratch target fetches refused: skipped, no framebuffer fetch");
+      return;
+   }
+   /* Each triangle converts its snapshot, then its target into the scratch and
+    * back. The second one finds the scratch as the first left it. */
+   static const struct fetch_refusal refusals[] = {
+      {"fetch without its first snapshot", 4, 1 << 0, 0, 0},
+      {"fetch without its target", 4, 1 << 1, 0, 0},
+      {"fetch without the first result", 4, 1 << 2, 0, 1},
+      {"fetch without its second snapshot", 4, 1 << 3, 0, 1},
+      {"fetch without the second result", 4, 1 << 4, 0, 1},
+      {"fetch without a texture for its snapshot", 1024, 0, 1, 0},
+   };
+   for (size_t i = 0; i < sizeof(refusals) / sizeof(refusals[0]); ++i)
+      scratch_target_fetch_refused(&refusals[i]);
+}
+#endif
 
 /* A target whose view is in another format, sampled through that same view. Each
  * draw reads the texel to its left and writes its word plus one. */
@@ -18418,6 +18585,10 @@ scratch_target_batches(void)
    scratch_target_blended();
    scratch_target_cleared_below();
    scratch_target_fetched();
+   scratch_target_fetched_in_turn();
+#ifdef __wasi__
+   scratch_target_fetches_refused();
+#endif
    scratch_target_sampled();
    scratch_clear_bits();
    scratch_clear_rounds();
