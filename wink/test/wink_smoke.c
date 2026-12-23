@@ -15901,6 +15901,53 @@ scratch_target_refused_often(wink_context *original, wink_surface *surface)
 }
 #endif
 
+/* -32768 and -32767 are both -1 in an RGBA16_SNORM target. A draw beside a texel
+ * that has them must leave each as it was. */
+static void
+scratch_target_words(void)
+{
+   static const uint16_t beside[4] = {0x8000, 0x8001, 0x7fff, 0x8000};
+   const char *name = "scratch target words";
+   uint16_t words[8] = {0};
+   memcpy(words + 4, beside, sizeof(beside));
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA16I, 2, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA_INTEGER, GL_SHORT, words);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA16_SNORM, 0, 1, 0, 1);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+   const GLuint program = link_program(scratch_quad_vs,
+      "#version 150 core\nout vec4 color; void main() { color=vec4(-1.0,1.0,0.0,-1.0); }\n", name);
+   p_glViewport(0, 0, 2, 1);
+   p_glUseProgram(program);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, 1, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glDisable(GL_SCISSOR_TEST);
+   memset(words, 0, sizeof(words));
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA_INTEGER, GL_SHORT, words);
+   CHECK(words[0] == 0x8001 && words[1] == 0x7fff && words[2] == 0 && words[3] == 0x8001,
+         "%s: drew %04x,%04x,%04x,%04x", name, words[0], words[1], words[2], words[3]);
+   CHECK(!memcmp(words + 4, beside, sizeof(beside)), "%s: left %04x,%04x,%04x,%04x beside it", name,
+         words[4], words[5], words[6], words[7]);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* What cannot use the scratch that the texture already has. */
 static void
 scratch_target_batches(void)
@@ -15916,6 +15963,7 @@ scratch_target_batches(void)
    scratch_target_multisampled(false);
    scratch_target_multisampled(true);
    scratch_target_large();
+   scratch_target_words();
    scratch_clear_bits();
    scratch_clear_rounds();
 #ifdef __wasi__

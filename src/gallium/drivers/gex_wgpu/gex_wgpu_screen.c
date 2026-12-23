@@ -32068,6 +32068,7 @@ gex_wgpu_rt_scratch_create(struct gex_wgpu_screen *screen,
    if (scratch->staging)
       scratch->texture = gex_wgpu_create_checked_texture(screen, &desc);
    scratch->norm16.checked = true;
+   scratch->norm16.keep_words = true;
    uint32_t grid[3];
    if (scratch->texture &&
        (!convert ||
