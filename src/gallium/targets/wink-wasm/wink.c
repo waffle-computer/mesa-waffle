@@ -1554,6 +1554,15 @@ wink_test_buffer_written(uint32_t buffer)
    struct gl_buffer_object *obj = _mesa_lookup_bufferobj(tls_current->st->ctx, buffer);
    return obj && gex_wgpu_test_buffer_written(obj->buffer);
 }
+
+/* The fragment sampler that Mesa bound last. */
+const void *wink_test_bound_sampler(unsigned);
+const void *
+wink_test_bound_sampler(unsigned slot)
+{
+   extern const void *gex_wgpu_test_bound_sampler(struct pipe_context *, unsigned);
+   return tls_current ? gex_wgpu_test_bound_sampler(tls_current->st->pipe, slot) : NULL;
+}
 #endif
 
 struct image_create_rpc {
