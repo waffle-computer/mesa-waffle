@@ -30905,6 +30905,21 @@ gex_wgpu_cover_layers(struct pipe_image_view *both,
    return both->u.tex.first_layer < first || both->u.tex.last_layer > last;
 }
 
+/* The format in which this dispatch stores through image i when it goes to a
+ * buffer. A 16-bit normalized image that is only written has the wider format of
+ * its texture by now, and the buffer has GL's texels. The unit still names those. */
+static enum pipe_format
+gex_wgpu_buffer_store_format(const struct gex_wgpu_context *ctx,
+                             const struct gex_wgpu_stage_images *images,
+                             unsigned i)
+{
+   const enum pipe_format unit =
+      ctx->shader_images[MESA_SHADER_COMPUTE][images->slots[i]].format;
+   const bool widened = gex_wgpu_norm_kind(unit) &&
+                        gex_wgpu_format_backing(unit) == images->formats[i];
+   return widened ? unit : images->formats[i];
+}
+
 /* One of the images that this dispatch may write through a buffer, or NULL if it
  * does not: the packed ones come first, and then those of dyn_packed. */
 static const struct pipe_image_view *
@@ -30919,7 +30934,7 @@ gex_wgpu_buffer_write(const struct gex_wgpu_context *ctx,
       return images->packed_write[i] ? &views[images->packed_slots[i]] : NULL;
    }
    i -= images->packed_count;
-   *format = images->formats[i];
+   *format = gex_wgpu_buffer_store_format(ctx, images, i);
    return compute->dyn_packed & BITFIELD_BIT(i) ? &views[images->slots[i]] : NULL;
 }
 
@@ -30938,6 +30953,7 @@ gex_wgpu_store_joins_packed_image(const struct gex_wgpu_context *ctx,
    if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
        (compute->dyn_packed & BITFIELD_BIT(i)) || !gex_wgpu_image_has_halves(iv))
       return false;
+   const enum pipe_format own = gex_wgpu_buffer_store_format(ctx, images, i);
    struct pipe_image_view both = *iv;
    bool joins = false;
    unsigned j = 0;
@@ -30945,8 +30961,7 @@ gex_wgpu_store_joins_packed_image(const struct gex_wgpu_context *ctx,
       enum pipe_format format;
       const struct pipe_image_view *other =
          gex_wgpu_buffer_write(ctx, compute, j++, &format);
-      if (!other || !gex_wgpu_packed_views_share(&both, images->formats[i],
-                                                 other, format))
+      if (!other || !gex_wgpu_packed_views_share(&both, own, other, format))
          continue;
       joins = true;
       /* With more layers it can reach one that was passed over. */
@@ -30954,7 +30969,7 @@ gex_wgpu_store_joins_packed_image(const struct gex_wgpu_context *ctx,
          j = 0;
    }
    return joins && gex_wgpu_packed_binding_fits(gex_screen(ctx->base.screen),
-                                                &both, images->formats[i]);
+                                                &both, own);
 }
 
 /* A texture and the buffer of its layer are copied as a whole, so of the stores
@@ -31405,6 +31420,10 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(compute->buftex_count, compute->buftex_slots,
                          ctx->compute_sampler_views, want_buftex);
+   enum pipe_format image_formats[GEX_WGPU_MAX_SHADER_IMAGES];
+   memcpy(image_formats, compute->images.formats, sizeof(image_formats));
+   u_foreach_bit(i, compute->dyn_packed)
+      image_formats[i] = gex_wgpu_buffer_store_format(ctx, &compute->images, i);
 
    for (struct gex_wgpu_compute_variant *cached = compute->variants; cached;
         cached = cached->next) {
@@ -31415,7 +31434,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
                    memcmp(cached->image_slots, image_slots, sizeof(cached->image_slots)) == 0 &&
                    memcmp(cached->packed_bind_slots, packed_bind_slots,
                           sizeof(cached->packed_bind_slots)) == 0 &&
-                   memcmp(cached->image_formats, compute->images.formats,
+                   memcmp(cached->image_formats, image_formats,
                           sizeof(cached->image_formats)) == 0;
       for (unsigned i = 0; match && i < compute->texture_count; ++i) {
          const unsigned slot = compute->texture_slots[i];
@@ -31470,7 +31489,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
             continue;
          slots[n] = compute->images.slots[i];
          bindings[n] = GEX_WGPU_PACKED_IMAGE_FIRST_BINDING;
-         formats[n] = compute->images.formats[i];
+         formats[n] = image_formats[i];
          writes[n] = true;
          ++n;
       }
@@ -31565,8 +31584,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
    memcpy(cached->image_slots, image_slots, sizeof(cached->image_slots));
    memcpy(cached->packed_bind_slots, packed_bind_slots,
           sizeof(cached->packed_bind_slots));
-   memcpy(cached->image_formats, compute->images.formats,
-          sizeof(cached->image_formats));
+   memcpy(cached->image_formats, image_formats, sizeof(cached->image_formats));
    cached->module = module;
    cached->next = compute->variants;
    compute->variants = cached;
@@ -32011,7 +32029,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       if (!(compute->dyn_packed & ((uint16_t)1u << i)))
          continue;
       packed.slots[packed.count] = compute->images.slots[i];
-      packed.formats[packed.count] = compute->images.formats[i];
+      packed.formats[packed.count] =
+         gex_wgpu_buffer_store_format(ctx, &compute->images, i);
       packed.writes[packed.count] = true;
       ++packed.count;
    }

@@ -21883,8 +21883,7 @@ packed_stores_without_room(const struct packed_store_programs *programs)
 }
 
 /* One dispatch that counts through one image unit and stores through another,
- * to different texels of one level. An rg16 image is wider in the driver than the
- * words that are counted, so its stores can be lost, but nothing else. */
+ * to different texels of one level. */
 static void
 packed_stores_joined(int levels, GLenum format, const char *declaration, const char *stored)
 {
@@ -21918,8 +21917,6 @@ packed_stores_joined(int levels, GLenum format, const char *declaration, const c
    p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
    p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
    p_glGetTexImage(GL_TEXTURE_2D_ARRAY, level, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
-   if (format == GL_RG16 && got[LAYER][STORED] == FIRST + LAYER * TEXELS + STORED)
-      want[LAYER][STORED] = got[LAYER][STORED];
    for (int i = 0; i < PACKED_LAYERS * TEXELS; ++i)
       CHECK(got[i / TEXELS][i % TEXELS] == want[i / TEXELS][i % TEXELS],
             "packed stores: level %d, atomics beside '%s': texel %d is %x, not %x", level, declaration, i,
@@ -22016,6 +22013,10 @@ packed_stores(void)
                            "unpackUnorm4x8(value)");
       packed_stores_joined(levels, GL_RG16, "layout(rg16, binding = 1) writeonly uniform image2D other",
                            "vec4(unpackUnorm2x16(value), 0, 0)");
+      packed_stores_joined(levels, GL_RG16, "layout(binding = 1) writeonly uniform image2D other",
+                           "vec4(unpackUnorm2x16(value), 0, 0)");
+      packed_stores_joined(levels, GL_RG16_SNORM, "layout(rg16_snorm, binding = 1) writeonly uniform image2D other",
+                           "vec4(unpackSnorm2x16(value), 0, 0)");
       packed_stores_joined(levels, GL_R32F, "layout(r32f, binding = 1) writeonly uniform image2D other",
                            "vec4(uintBitsToFloat(value))");
       packed_stores_joined(levels, GL_R32UI, "layout(r32ui, binding = 1) uniform uimage2D other",
