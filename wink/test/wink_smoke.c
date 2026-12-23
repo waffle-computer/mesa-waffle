@@ -11026,6 +11026,22 @@ static const struct turns_case {
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
    {{"two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+   /* The driver computes integer lookups itself, so these need no sampler. */
+   {{"no border, integer level ranges", TURNS_LOD("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
+     2, {{{-2, 4, 0, 0}}, {{3, 4, 0, 4}}}},
+    {{0, 0, -1000, 1000, {9, 129}}, {0, 0, -1000, -1, {9, 10}}, {0, 16, -1000, 1000, {129, 129}},
+     {0, -16, -1000, 1000, {9, 10}}, {0, 1, -1000, 1000, {69, 129}}, {0, 16, -1000, -1, {9, 10}}}},
+   {{"no border, two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, TURNS_EDGE,
+     2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}},
+    {{0, 0, -1000, 1000, {1, 129}}, {0, 3, -1000, 1000, {129, 129}}, {0, -3, -1000, 1000, {1, 65}},
+     {0, 16, -1000, 1000, {129, 129}}, {0, -16, -1000, 1000, {1, 1}}}, .fragment_only = true},
+   /* A rectangle has one level, so no bias changes what it reads. */
+   {{"no border, a rectangle with a bias", BORDER_COLOR(RECTANGLE, "sampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}}, {{0, 1, -1000, 1000, {6}}, {0, -1, -1000, 1000, {6}}}},
+   {{"no border, an integer rectangle with a bias",
+     BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
+     GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}},
+    {{0, 1, -1000, 1000, {6}}, {0, 16, -1000, 1000, {6}}, {0, -16, -1000, 1000, {6}}}},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
     * a nearest one without bias. That is no answer in general, but it is the
     * right one here. The geometry and tessellation stages fail instead. */

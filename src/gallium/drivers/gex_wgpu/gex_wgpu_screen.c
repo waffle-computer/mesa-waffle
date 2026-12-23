@@ -4595,10 +4595,9 @@ struct gex_wgpu_vertex_elements {
 
 struct gex_wgpu_sampler {
    WGPUSampler sampler;
-   /* Set when only the lowering of border lookups can serve this state: what
-    * a unit that reaches no border takes instead. See
-    * gex_wgpu_resolve_samplers. */
-   struct gex_wgpu_sampler *without_border;
+   /* Set when WebGPU's own lookups cannot serve this state: what a unit takes
+    * instead whose lookups are not lowered. See gex_wgpu_resolve_samplers. */
+   struct gex_wgpu_sampler *stand_in;
    /* The same sampler with the filters forced to nearest, for a vertex-stage
     * fetch. WebGPU has no filtering sampler in the vertex stage -- there are
     * no derivatives there -- so the layout names the binding non-filtering,
@@ -9240,6 +9239,16 @@ gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
    }
 }
 
+/* Whether the driver computes the lookups of this view itself, texel by texel.
+ * Then they need no sampler of WebGPU and take any state. */
+static bool
+gex_wgpu_view_lookups_lowered(const struct pipe_sampler_view *view,
+                              const struct pipe_sampler_state *state)
+{
+   return view && (util_format_is_pure_integer(view->format) ||
+                   gex_wgpu_view_reaches_border(view, state));
+}
+
 /* `lowered` says that the shader has lookups in this slot that are lowered
  * whatever the sampler state is, and without any: then they take that of the
  * default sampler. A lookup that keeps WebGPU's own comparison does not depend
@@ -9576,6 +9585,12 @@ gex_wgpu_cube_face_border(nir_builder *b,
    return result;
 }
 
+static float
+gex_wgpu_limit_bias(float bias)
+{
+   return CLAMP(bias, -GEX_WGPU_MAX_LOD_BIAS, GEX_WGPU_MAX_LOD_BIAS);
+}
+
 static nir_def *
 gex_wgpu_wrap_index(nir_builder *b, unsigned wrap, nir_def *index,
                     nir_def *size)
@@ -9736,7 +9751,7 @@ gex_wgpu_lower_integer_sample_instr(nir_builder *b, nir_instr *instr,
          }
          lod = nir_flog2(b, rho);
       }
-      lod = nir_fadd_imm(b, lod, lower->lod_bias);
+      lod = nir_fadd_imm(b, lod, gex_wgpu_limit_bias(lower->lod_bias));
       lod = nir_fmax(b, lod, nir_imm_float(b, lower->min_lod));
       lod = nir_fmin(b, lod, nir_imm_float(b, lower->max_lod));
       lod = nir_fmax(b, lod, nir_imm_float(b, 0.0f));
@@ -10237,12 +10252,6 @@ gex_wgpu_border_anisotropic(nir_builder *b,
    nir_store_var(b, i, nir_iadd_imm(b, index, 1), 1);
    nir_pop_loop(b, NULL);
    return nir_load_var(b, sum);
-}
-
-static float
-gex_wgpu_limit_bias(float bias)
-{
-   return CLAMP(bias, -GEX_WGPU_MAX_LOD_BIAS, GEX_WGPU_MAX_LOD_BIAS);
 }
 
 /* The bias of the sampler and of the shader together (equation 8.8). GL
@@ -11616,9 +11625,9 @@ gex_wgpu_sample_gradients(nir_builder *b, nir_instr *instr, void *data)
       nir_def *bias = tex->src[bias_src].src.ssa;
       const struct gex_wgpu_slot_lowering *lower =
          gex_wgpu_lookup_slot(tex, data);
-      /* The border lowering finds no bias of the shader any more and adds the
+      /* The passes below find no bias of the shader any more and add the
        * sampler's alone, so take just that out of the limited sum. */
-      if (lower && gex_wgpu_reaches_border(tex, lower))
+      if (lower)
          bias = nir_fadd_imm(b, gex_wgpu_border_bias(b, tex, lower),
                              -gex_wgpu_limit_bias(lower->lod_bias));
       nir_def *scale = nir_fexp2(b, bias);
@@ -18747,8 +18756,6 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          }
          if (view->target == PIPE_TEXTURE_RECT &&
              (sampler->state.min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
-              (sampler->state.lod_bias != 0.0f &&
-               !gex_wgpu_view_reaches_border(view, &sampler->state)) ||
               (sampler->state.wrap_s != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
                sampler->state.wrap_s != PIPE_TEX_WRAP_CLAMP_TO_BORDER) ||
               (sampler->state.wrap_t != PIPE_TEX_WRAP_CLAMP_TO_EDGE &&
@@ -25236,12 +25243,12 @@ gex_wgpu_sampler_refused(struct pipe_context *pipe,
    return gex_wgpu_create_stand_in_sampler(pipe, state);
 }
 
-/* Sampler states that only the lowering of border lookups can serve. The LOD
- * settings are valid in GL, but a WebGPU sampler takes no such range, and the
- * lookups that keep one take no such bias. The filters are fine without a
- * border; there the default sampler has served them so far, and still does. */
+/* Sampler states that WebGPU's own lookups cannot serve. The LOD settings are
+ * valid in GL, but a WebGPU sampler takes no such range, and the lookups that
+ * keep one take no such bias. The filters are fine without a border; there the
+ * default sampler has served them so far, and still does. */
 static bool
-gex_wgpu_needs_border_lowering(const struct pipe_sampler_state *state)
+gex_wgpu_needs_lowered_lookups(const struct pipe_sampler_state *state)
 {
    if (state->min_lod < 0.0f || state->max_lod < state->min_lod ||
        state->lod_bias < -15.0f || state->lod_bias > 15.0f)
@@ -25259,9 +25266,6 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
                               const struct pipe_sampler_state *requested)
 {
    GEX_ENTRY_TIMER();
-   const bool border_only = gex_wgpu_needs_border_lowering(requested);
-   if (border_only && !gex_wgpu_sampler_has_border(requested))
-      return gex_wgpu_sampler_refused(pipe, requested, "lod range or lod bias");
    /* Mesa raises a negative GL_TEXTURE_MIN_LOD to zero and passes the maximum
     * as it is. A level below zero reads the base level and magnifies, like
     * zero, so the range may end there; WebGPU takes no other. */
@@ -25459,9 +25463,11 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
    sampler->flipped_comparison =
       wgpuDeviceCreateSampler(gex_screen(pipe->screen)->device, &desc);
    sampler->state = *state;
-   if (border_only)
-      sampler->without_border =
-         gex_wgpu_create_stand_in_sampler(pipe, requested);
+   if (!gex_wgpu_needs_lowered_lookups(requested))
+      return sampler;
+   sampler->stand_in = gex_wgpu_sampler_has_border(requested)
+      ? gex_wgpu_create_stand_in_sampler(pipe, requested)
+      : gex_wgpu_sampler_refused(pipe, requested, "lod range or lod bias");
    return sampler;
 }
 
@@ -25484,10 +25490,9 @@ gex_wgpu_resolve_samplers(struct gex_wgpu_context *ctx,
                                       : ctx->sampler_views;
    for (unsigned slot = start_slot; slot < start_slot + count; ++slot) {
       struct gex_wgpu_sampler *bound = ctx->bound_samplers[shader][slot];
-      const bool stands_in = bound && bound->without_border &&
-         !(views[slot] &&
-           gex_wgpu_view_reaches_border(views[slot], &bound->state));
-      samplers[slot] = stands_in ? bound->without_border : bound;
+      const bool stands_in = bound && bound->stand_in &&
+         !gex_wgpu_view_lookups_lowered(views[slot], &bound->state);
+      samplers[slot] = stands_in ? bound->stand_in : bound;
    }
 }
 
@@ -25534,8 +25539,8 @@ static void
 gex_wgpu_delete_sampler_state(struct pipe_context *pipe, void *state)
 {
    struct gex_wgpu_sampler *sampler = state;
-   if (sampler && sampler->without_border)
-      gex_wgpu_delete_sampler_state(pipe, sampler->without_border);
+   if (sampler && sampler->stand_in)
+      gex_wgpu_delete_sampler_state(pipe, sampler->stand_in);
    /* The cached bind groups naming this sampler stay; see
     * gex_wgpu_sampler_view_destroy. */
    GEX_ENTRY_TIMER();
