@@ -22452,6 +22452,14 @@ gex_wgpu_test_written_serial(struct pipe_resource *resource)
       return 0;
    return gex_resource(resource)->write_serial;
 }
+
+const void *gex_wgpu_test_bound_sampler(struct pipe_context *, unsigned);
+const void *
+gex_wgpu_test_bound_sampler(struct pipe_context *pipe, unsigned slot)
+{
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   return ctx->bound_samplers[MESA_SHADER_FRAGMENT][slot];
+}
 #endif
 
 WGPUDevice

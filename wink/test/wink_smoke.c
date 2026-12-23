@@ -2601,6 +2601,8 @@ view_target_after_draw(void)
 }
 
 extern uint64_t wink_test_written_serial(uint32_t texture);
+/* The sampler that Mesa bound last for the fragment stage. */
+extern const void *wink_test_bound_sampler(unsigned unit);
 
 #ifdef __wasi__
 extern int64_t gex_wgpu_test_live_pipelines(void);
@@ -13523,6 +13525,21 @@ scaled_blit(void)
    p_glDeleteTextures(2, textures);
 }
 
+/* Mesa binds the samplers again before the next draw, which hides a wrong one
+ * from it. So this looks at the bound sampler itself. */
+static void
+scaled_blit_keeps_sampler(void)
+{
+#ifdef __wasi__
+   const void *bound = wink_test_bound_sampler(0);
+   CHECK(bound, "no sampler bound before a blit");
+   scaled_blit();
+   CHECK(wink_test_bound_sampler(0) == bound, "a blit replaced the bound sampler");
+#else
+   scaled_blit();
+#endif
+}
+
 /* A float texture cannot use the sampler, so the driver reads it with another.
  * The integer texture after it can, also when a blit has bound and restored the
  * samplers in between. */
@@ -13551,7 +13568,7 @@ sampler_after_blit(GLuint target)
       points.points[0].p[3] = i ? 0 : -4;
       points.points[1].id = FETCH_LAST;
       if (i)
-         scaled_blit();
+         scaled_blit_keeps_sampler();
       float got[FETCH_POINTS][4];
       p_glBindFramebuffer(GL_FRAMEBUFFER, target);
       p_glBindTexture(GL_TEXTURE_2D, textures[i]);
