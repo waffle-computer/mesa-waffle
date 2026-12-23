@@ -201,7 +201,6 @@ note(const char *fmt, ...)
    X(void, ClearBufferSubData, (GLenum, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, const void *)) \
    X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                       \
    X(void, Uniform4f, (GLint, GLfloat, GLfloat, GLfloat, GLfloat))               \
-   X(void, Uniform4fv, (GLint, GLsizei, const GLfloat *))                        \
    X(void, BindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr))      \
    X(void, InvalidateBufferData, (GLuint))                                       \
    X(void, BeginTransformFeedback, (GLenum))                                     \
