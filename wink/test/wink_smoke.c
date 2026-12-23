@@ -155,6 +155,10 @@ note(const char *fmt, ...)
    X(void, DrawBuffers, (GLsizei, const GLenum *))                              \
    X(void, ReadBuffer, (GLenum))                                                \
    X(void, TexStorage2DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLboolean)) \
+   X(void, PatchParameteri, (GLenum, GLint))                                     \
+   X(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                      \
+   X(void, CopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei)) \
+   X(void, CopyImageSubData, (GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei)) \
    X(void, TexImage1D, (GLenum, GLint, GLint, GLsizei, GLint, GLenum, GLenum, const void *)) \
    X(void, TexStorage3DMultisample, (GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLsizei, GLboolean)) \
    X(void, TexParameterfv, (GLenum, GLenum, const GLfloat *)) \
@@ -212,6 +216,7 @@ note(const char *fmt, ...)
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
    X(void, DisableVertexAttribArray, (GLuint))                                   \
    X(void, ClearTexImage, (GLuint, GLint, GLenum, GLenum, const void *))         \
+   X(void, ClearTexSubImage, (GLuint, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei, GLenum, GLenum, const void *)) \
    X(void, GenSamplers, (GLsizei, GLuint *))                                     \
    X(void, DeleteSamplers, (GLsizei, const GLuint *))                            \
    X(void, BindSampler, (GLuint, GLuint))                                        \
@@ -9929,7 +9934,7 @@ static const struct fetch_stage {
 };
 
 static GLuint
-fetch_link(const GLenum *stages, const char *const *sources, unsigned count, const char *name)
+link_stages(const GLenum *stages, const char *const *sources, unsigned count, const char *name)
 {
    GLuint prog = p_glCreateProgram();
    for (unsigned i = 0; i < count; ++i) {
@@ -9965,7 +9970,7 @@ fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
       snprintf(sources[count], sizeof(sources[count]), "%s%s%s", stage->shaders[count].version, fetched, body);
    }
    snprintf(name, sizeof(name), "texel fetch %s, %s", c->name, stage->name);
-   return fetch_link(stages, (const char *[]){sources[0], sources[1], sources[2], sources[3]}, count, name);
+   return link_stages(stages, (const char *[]){sources[0], sources[1], sources[2], sources[3]}, count, name);
 }
 
 /* Reads the points of c from the bound texture. */
@@ -10524,9 +10529,18 @@ static const struct turns_case {
    {{"a level query across a mirror", TURNS_MIRROR_QUERY("0.0"), TURNS_NEAREST, TURNS_MIRROR,
      2, {{{4, 4}}, {{-2, 4}}}},
     {{0, 16, -1000, 1000, {84097, 84480}}, {0, 0, -1000, 1000, {51211, 51712}},
-     {0, -1.75, -1000, 1000, {21515, 22016}}}, .fragment_only = true},
+     {0, -1.75, -1000, 1000, {21515, 22016}}, {0, 0, -1000, 1, {50187, 50688}}}, .fragment_only = true},
    {{"a level query across a mirror, unlike filters", TURNS_MIRROR_QUERY("1.0"), GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR,
      TURNS_MIRROR, 2, {{{4, 4}}, {{-2, 4}}}}, {{0, 0, -1000, 1000, {51270, 51712}}}, .fragment_only = true},
+   /* The mirrored axis alone asks for level 3. Folded, it leaves the two texels
+    * of the other axis and level 1, which hides a missing maximum. Then the level
+    * is halfway between two, where OpenGL allows both and prefers the lower one,
+    * and the minimum lies above the maximum, where native drivers read it. */
+   {{"a level query up to the maximum", BORDER_COLOR(2D, "sampler2D",
+     "vec4(textureQueryLOD(tex,mod(gl_FragCoord.yx,2.0)*vec2(0.5,2.0)-vec2(0.0,2.0)).x*1024.0"
+     "+textureLod(tex,vec2(p.xy)/8.0,0.0).r)"), TURNS_NEAREST, TURNS_MIRROR, 2, {{{4, 4}}, {{-2, 4}}}},
+    {{0, 0, -1000, 1, {1035, 1536}}, {0, 0, -1000, 1000, {2059, 2560}}, {0, 0, 1.5, 1.5, {1094, 1536}},
+     {0, 0, 2, 1, {2177, 2560}}}, .fragment_only = true},
 };
 
 static void
@@ -10781,7 +10795,7 @@ pipeline_link_dispatch(const char *sum)
    char source[512];
    snprintf(source, sizeof(source), "#version 430 core\nlayout(local_size_x=1) in;\n%s"
             "layout(std430,binding=0) buffer Result { float value; };\nvoid main() { value=sum(); }\n", sum);
-   return fetch_link((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "pipelines of a dispatch");
+   return link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "pipelines of a dispatch");
 }
 
 static float
@@ -10827,7 +10841,7 @@ pipeline_link_feedback(const char *sum)
    char source[512];
    snprintf(source, sizeof(source), "#version 150 core\nout float value;\n%s"
             "void main() { value=sum(); gl_Position=vec4(0,0,0,1); }\n", sum);
-   const GLuint prog = fetch_link((GLenum[]){GL_VERTEX_SHADER}, (const char *[]){source}, 1,
+   const GLuint prog = link_stages((GLenum[]){GL_VERTEX_SHADER}, (const char *[]){source}, 1,
                                   "pipelines of transform feedback");
    p_glTransformFeedbackVaryings(prog, 1, (const char *[]){"value"}, GL_INTERLEAVED_ATTRIBS);
    p_glLinkProgram(prog);
@@ -11037,7 +11051,7 @@ pipelines_of_uniform_ranges(void)
 {
    static const GLsizeiptr sizes[] = {16, 32, 256, 4096};
    enum { SIZES = sizeof(sizes) / sizeof(sizes[0]) };
-   const GLuint program = fetch_link(
+   const GLuint program = link_stages(
       (GLenum[]){GL_VERTEX_SHADER}, (const char *[]){
          "#version 150 core\n"
          "layout(std140) uniform A { vec4 a; };\nlayout(std140) uniform B { vec4 b; };\n"
@@ -11223,7 +11237,7 @@ dispatch_with_handles(unsigned left, GLuint kept)
 {
    static GLuint taken[MOST_HANDLES];
    const float start = -1, computed = 7;
-   const GLuint program = fetch_link(
+   const GLuint program = link_stages(
       (GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){
          "#version 430 core\nlayout(local_size_x=1) in;\n"
          "layout(std430,binding=0) buffer Result { float value; };\nvoid main() { value=7.0; }\n"},
@@ -11318,7 +11332,7 @@ dispatch_get_ready(struct ready_dispatch *d, wink_surface *surface, const char *
    if (!d->ctx)
       return false;
    wink_make_current(d->ctx, surface, surface);
-   p_glUseProgram(fetch_link((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1,
+   p_glUseProgram(link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1,
                              "a dispatch that gets ready"));
    p_glGenBuffers(1, &other);
    p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, other);
@@ -11623,6 +11637,1078 @@ compute_pipelines(wink_context *ctx, wink_surface *surface)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "pipelines: context failed");
 }
 
+/* imageStore changes only the texels it names (OpenGL 4.6, section 8.26).
+ *
+ * Most checks fill one level with 0.25, store 0.75 into every second 4x4 tile
+ * through a write-only image and read the whole level back. They cover formats
+ * WebGPU has no storage texture for and some it has, in every stage that can
+ * store, and what can change the level between two stores. */
+enum { STORE_W = 24, STORE_H = 16, STORE_LAYERS = 3, STORE_TEXELS = STORE_W * STORE_H * STORE_LAYERS };
+enum store_stage { STORE_COMPUTE, STORE_FRAGMENT, STORE_VERTEX, STORE_GEOMETRY, STORE_TESS_EVAL, STORE_STAGES };
+/* Which of the two sets of tiles a store writes, or only the first texel. */
+enum store_tiles { STORE_EVEN, STORE_ODD, STORE_ALL, STORE_FIRST, STORE_NONE };
+
+struct store_format {
+   const char *name, *layout;
+   GLenum internal;
+   float step; /* what the format can lose of 0.25, 0.5 and 0.75 */
+};
+static const struct store_format store_formats[] = {
+   {"RG16F", "rg16f", GL_RG16F, 0},
+   {"R11F_G11F_B10F", "r11f_g11f_b10f", GL_R11F_G11F_B10F, 0},
+   {"R16F", "r16f", GL_R16F, 0},
+   {"RG16", "rg16", GL_RG16, 1e-4f},
+   {"R16", "r16", GL_R16, 1e-4f},
+   {"RG8", "rg8", GL_RG8, 3e-3f},
+   {"R8", "r8", GL_R8, 3e-3f},
+   {"RGB10_A2", "rgb10_a2", GL_RGB10_A2, 1e-3f},
+   {"RGBA16", "rgba16", GL_RGBA16, 1e-4f},
+   {"RGBA8", "rgba8", GL_RGBA8, 3e-3f},
+   {"RGBA16F", "rgba16f", GL_RGBA16F, 0},
+   {"R32F", "r32f", GL_R32F, 0},
+};
+static const struct store_format *const STORE_RG16F = &store_formats[0];
+static const struct store_format *const STORE_R11F = &store_formats[1];
+
+#define STORE_POINT " gl_Position=vec4(0,0,0,1); gl_PointSize=1.0;"
+#define STORE_TRIANGLE "#version 430 core\n" \
+   "void main() { gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.0-1.0,0,1); }"
+
+/* The stages that run once per vertex or primitive store one texel each. */
+static const struct {
+   const char *name;
+   GLenum images, mode;
+   const char *header, *texel, *after;
+} store_stages[STORE_STAGES] = {
+   {"compute", GL_MAX_COMPUTE_IMAGE_UNIFORMS, GL_NONE,
+    "layout(local_size_x=8,local_size_y=8) in;", "ivec2(gl_GlobalInvocationID.xy)", ""},
+   {"fragment", GL_MAX_FRAGMENT_IMAGE_UNIFORMS, GL_TRIANGLES,
+    "out vec4 color;", "ivec2(gl_FragCoord.xy)", " color=vec4(1);"},
+   {"vertex", GL_MAX_VERTEX_IMAGE_UNIFORMS, GL_POINTS,
+    "", "ivec2(gl_VertexID%24,gl_VertexID/24)", STORE_POINT},
+   {"geometry", GL_MAX_GEOMETRY_IMAGE_UNIFORMS, GL_POINTS,
+    "layout(points) in; layout(points,max_vertices=1) out;",
+    "ivec2(gl_PrimitiveIDIn%24,gl_PrimitiveIDIn/24)", STORE_POINT " EmitVertex();"},
+   {"tess-eval", GL_MAX_TESS_EVALUATION_IMAGE_UNIFORMS, GL_PATCHES,
+    "layout(triangles,point_mode) in;", "ivec2(gl_PrimitiveID%24,gl_PrimitiveID/24)", STORE_POINT},
+};
+
+static GLuint
+store_program(enum store_stage stage, const struct store_format *f, const char *image, const char *at)
+{
+   static const char *black = "#version 430 core\nout vec4 color; void main() { color=vec4(0); }";
+   static const char *point = "#version 430 core\nvoid main() {" STORE_POINT " }";
+   static const char *control = "#version 430 core\nlayout(vertices=1) out; void main() {"
+      " gl_TessLevelOuter=float[4](1,1,1,1); gl_TessLevelInner=float[2](1,1); }";
+   char store[1300];
+   snprintf(store, sizeof(store), "#version 430 core\n%s\n"
+      "layout(%s,binding=0) writeonly uniform %s dst; uniform float value; uniform int tiles, layer;\n"
+      "void main() { ivec2 p=%s; if (tiles==2 || (tiles==3 && p==ivec2(0)) || ((p.x/4+p.y/4)&1)==tiles)"
+      " imageStore(dst,%s,vec4(value));%s }",
+      store_stages[stage].header, f->layout, image, store_stages[stage].texel, at, store_stages[stage].after);
+   const char *name = store_stages[stage].name;
+   switch (stage) {
+   case STORE_COMPUTE:
+      return link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){store}, 1, name);
+   case STORE_FRAGMENT:
+      return link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER},
+                        (const char *[]){STORE_TRIANGLE, store}, 2, name);
+   case STORE_VERTEX:
+      return link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER},
+                        (const char *[]){store, black}, 2, name);
+   case STORE_GEOMETRY:
+      return link_stages((GLenum[]){GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER},
+                        (const char *[]){point, store, black}, 3, name);
+   default:
+      return link_stages((GLenum[]){GL_VERTEX_SHADER, GL_TESS_CONTROL_SHADER,
+                                   GL_TESS_EVALUATION_SHADER, GL_FRAGMENT_SHADER},
+                        (const char *[]){point, control, store, black}, 4, name);
+   }
+}
+
+/* Leaves the pass open, so that stores of several draws can share one. */
+static void
+store_draw(GLuint prog, enum store_stage stage, float value, enum store_tiles tiles, int w, int h)
+{
+   p_glUseProgram(prog);
+   p_glUniform1f(p_glGetUniformLocation(prog, "value"), value);
+   p_glUniform1i(p_glGetUniformLocation(prog, "tiles"), tiles);
+   if (stage == STORE_COMPUTE) {
+      p_glDispatchCompute((w + 7) / 8, (h + 7) / 8, 1);
+      return;
+   }
+   p_glViewport(0, 0, w, h);
+   p_glDrawArrays(store_stages[stage].mode, 0, stage == STORE_FRAGMENT ? 3 : STORE_W * STORE_H);
+}
+
+struct store_scene {
+   GLuint canvas, t, other, fbo, other_fbo, plain, bits;
+   const struct store_format *f;
+   int level, w, h;
+   bool compute; /* the device has compute shaders */
+};
+
+static void
+store_put(const struct store_scene *s, GLuint prog, enum store_stage stage, float value, enum store_tiles tiles)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   store_draw(prog, stage, value, tiles, s->w, s->h);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+}
+
+/* The red channel of one layer must be `even` and `odd` in those tiles. */
+static void
+store_expect(const char *name, GLenum target, const struct store_scene *s, int layer, float even, float odd)
+{
+   static float red[STORE_TEXELS];
+   memset(red, 0x7f, sizeof(red));
+   p_glBindTexture(target, s->t);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   p_glGetTexImage(target, s->level, GL_RED, GL_FLOAT, red);
+   int wrong = 0, first = 0;
+   for (int i = 0; i < s->w * s->h; ++i) {
+      const float want = ((i % s->w / 4 + i / s->w / 4) & 1) ? odd : even;
+      if (fabsf(red[layer * s->w * s->h + i] - want) <= s->f->step)
+         continue;
+      if (!wrong++)
+         first = i;
+   }
+   const GLenum error = p_glGetError();
+   CHECK(!wrong && error == GL_NO_ERROR,
+         "partial store, %s %s: %d wrong texels, %g at %d,%d where stored tiles are %g and the others %g, error 0x%x",
+         name, s->f->name, wrong, red[layer * s->w * s->h + first], first % s->w, first / s->w, even, odd, error);
+}
+
+static const float *
+store_texels(float value)
+{
+   static float data[STORE_TEXELS * 4];
+   for (unsigned i = 0; i < STORE_TEXELS * 4; ++i)
+      data[i] = value;
+   return data;
+}
+
+static void
+store_upload(const struct store_scene *s, GLuint t, float value)
+{
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, s->level, 0, 0, s->w, s->h, GL_RGBA, GL_FLOAT, store_texels(value));
+}
+
+static GLuint
+store_sized_texture(const struct store_format *f, int levels, int w, int h)
+{
+   GLuint t;
+   p_glGenTextures(1, &t);
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glTexStorage2D(GL_TEXTURE_2D, levels, f->internal, w, h);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   return t;
+}
+
+static GLuint
+store_texture(const struct store_format *f, int levels)
+{
+   return store_sized_texture(f, levels, STORE_W, STORE_H);
+}
+
+/* A first store into the level, and one after a store that wrote all of it. */
+static void
+store_in_format(struct store_scene *s, enum store_stage stage)
+{
+   const GLuint prog = store_program(stage, s->f, "image2D", "p");
+   for (int again = 0; again < 2; ++again) {
+      s->t = store_texture(s->f, 1);
+      p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+      if (again)
+         store_put(s, prog, stage, 0.5f, STORE_ALL);
+      store_upload(s, s->t, 0.25f);
+      store_put(s, prog, stage, 0.75f, STORE_EVEN);
+      char name[64];
+      snprintf(name, sizeof(name), "%s, %s", store_stages[stage].name, again ? "after a full store" : "first store");
+      store_expect(name, GL_TEXTURE_2D, s, 0, 0.75f, 0.25f);
+      p_glDeleteTextures(1, &s->t);
+   }
+   p_glDeleteProgram(prog);
+}
+
+/* What can change the level between two stores. Each leaves 0.25 in all of it. */
+static void
+store_attach(const struct store_scene *s, GLuint fbo, GLuint t)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, s->level);
+}
+static void store_by_nothing(struct store_scene *s) { (void)s; }
+static void store_by_upload(struct store_scene *s) { store_upload(s, s->t, 0.25f); }
+static void
+store_by_buffer_upload(struct store_scene *s)
+{
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer);
+   p_glBufferData(GL_PIXEL_UNPACK_BUFFER, STORE_W * STORE_H * 16, store_texels(0.25f), GL_STATIC_DRAW);
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, s->level, 0, 0, s->w, s->h, GL_RGBA, GL_FLOAT, NULL);
+   p_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+   p_glDeleteBuffers(1, &buffer);
+}
+static void
+store_by_clear(struct store_scene *s)
+{
+   store_attach(s, s->fbo, s->t);
+   p_glClearColor(0.25f, 0.25f, 0.25f, 0.25f);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+}
+static void
+store_by_scissored_clear(struct store_scene *s)
+{
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, s->w, s->h);
+   store_by_clear(s);
+   p_glDisable(GL_SCISSOR_TEST);
+}
+static void
+store_by_clear_buffer(struct store_scene *s)
+{
+   store_attach(s, s->fbo, s->t);
+   p_glClearBufferfv(GL_COLOR, 0, store_texels(0.25f));
+}
+static void
+store_by_clear_texture(struct store_scene *s)
+{
+   p_glClearTexImage(s->t, s->level, GL_RGBA, GL_FLOAT, store_texels(0.25f));
+}
+static void
+store_by_draw(struct store_scene *s)
+{
+   store_attach(s, s->fbo, s->t);
+   p_glViewport(0, 0, s->w, s->h);
+   p_glUseProgram(s->plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+static void
+store_by_copy_image(struct store_scene *s)
+{
+   p_glCopyImageSubData(s->other, GL_TEXTURE_2D, s->level, 0, 0, 0, s->t, GL_TEXTURE_2D, s->level, 0, 0, 0,
+                        s->w, s->h, 1);
+}
+static void
+store_by_copy_framebuffer(struct store_scene *s)
+{
+   store_attach(s, s->other_fbo, s->other);
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glCopyTexSubImage2D(GL_TEXTURE_2D, s->level, 0, 0, 0, 0, s->w, s->h);
+}
+static void
+store_blit(struct store_scene *s, int from, int to)
+{
+   store_attach(s, s->fbo, s->t);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, s->other_fbo);
+   p_glBlitFramebuffer(0, from, s->w, to, 0, 0, s->w, s->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+}
+static void
+store_by_blit(struct store_scene *s)
+{
+   store_attach(s, s->other_fbo, s->other);
+   store_blit(s, 0, s->h);
+}
+static void
+store_by_flipped_blit(struct store_scene *s)
+{
+   store_attach(s, s->other_fbo, s->other);
+   store_blit(s, s->h, 0);
+}
+static void
+store_by_resolve(struct store_scene *s)
+{
+   GLuint samples;
+   p_glGenTextures(1, &samples);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, samples);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, s->f->internal, s->w, s->h, GL_TRUE);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->other_fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, samples, 0);
+   p_glClearBufferfv(GL_COLOR, 0, store_texels(0.25f));
+   store_blit(s, 0, s->h);
+   p_glDeleteTextures(1, &samples);
+}
+static void
+store_by_mipmap(struct store_scene *s)
+{
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, STORE_W, STORE_H, GL_RGBA, GL_FLOAT, store_texels(0.25f));
+   p_glGenerateMipmap(GL_TEXTURE_2D);
+}
+static GLuint
+store_view(const struct store_scene *s, GLenum format)
+{
+   GLuint view;
+   p_glGenTextures(1, &view);
+   p_glTextureView(view, GL_TEXTURE_2D, s->t, format, s->level, 1, 0, 1);
+   return view;
+}
+static void
+store_by_other_format(struct store_scene *s)
+{
+   p_glBindImageTexture(0, s->t, s->level, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   store_put(s, s->bits, STORE_COMPUTE, 0, STORE_ALL);
+}
+static void
+store_by_view(struct store_scene *s)
+{
+   GLuint view = store_view(s, GL_R32UI);
+   p_glBindImageTexture(0, view, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   store_put(s, s->bits, STORE_COMPUTE, 0, STORE_ALL);
+   p_glDeleteTextures(1, &view);
+}
+static void
+store_by_view_upload(struct store_scene *s)
+{
+   GLuint view = store_view(s, s->f->internal);
+   p_glBindTexture(GL_TEXTURE_2D, view);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, s->w, s->h, GL_RGBA, GL_FLOAT, store_texels(0.25f));
+   p_glDeleteTextures(1, &view);
+}
+
+static const struct {
+   const char *name;
+   void (*run)(struct store_scene *);
+   bool compute;
+} store_events[] = {
+   {"nothing", store_by_nothing, false},
+   {"glGenerateMipmap", store_by_mipmap, false},
+   {"glTexSubImage2D", store_by_upload, false},
+   {"glTexSubImage2D from a buffer", store_by_buffer_upload, false},
+   {"glTexSubImage2D through a view", store_by_view_upload, false},
+   {"glClear", store_by_clear, false},
+   {"a scissored glClear", store_by_scissored_clear, false},
+   {"glClearBufferfv", store_by_clear_buffer, false},
+   {"glClearTexImage", store_by_clear_texture, false},
+   {"a draw", store_by_draw, false},
+   {"glCopyImageSubData", store_by_copy_image, false},
+   {"glCopyTexSubImage2D", store_by_copy_framebuffer, false},
+   {"glBlitFramebuffer", store_by_blit, false},
+   {"a flipped glBlitFramebuffer", store_by_flipped_blit, false},
+   {"a multisample resolve", store_by_resolve, false},
+   {"a store in another format", store_by_other_format, true},
+   {"a store through a view", store_by_view, true},
+};
+
+/* Mesa offers compute shaders from 1024 invocations a workgroup, and WebGPU
+ * promises only 256. A check that needs one is named and left out there. */
+static bool
+store_lacks_compute(const struct store_scene *s, const char *check, const char *format)
+{
+   if (!s->compute)
+      note("skipped, no compute shaders on this device: partial store, %s %s", check, format);
+   return !s->compute;
+}
+
+static void
+store_after_event(struct store_scene *s, GLuint prog, enum store_stage stage, unsigned event)
+{
+   char name[96];
+   snprintf(name, sizeof(name), "%s, level %d after %s", store_stages[stage].name, s->level, store_events[event].name);
+   if (store_events[event].compute && store_lacks_compute(s, name, s->f->name))
+      return;
+   s->t = store_texture(s->f, 2);
+   s->other = store_texture(s->f, 2);
+   store_upload(s, s->other, 0.25f);
+   p_glBindImageTexture(0, s->t, s->level, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   store_put(s, prog, stage, 0.5f, STORE_ALL);
+   store_events[event].run(s);
+   p_glBindImageTexture(0, s->t, s->level, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   store_put(s, prog, stage, 0.75f, STORE_EVEN);
+   store_expect(name, GL_TEXTURE_2D, s, 0, 0.75f, store_events[event].run == store_by_nothing ? 0.5f : 0.25f);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteTextures(1, &s->other);
+}
+
+static void
+store_after_events(struct store_scene *s, enum store_stage stage, const char *quarter)
+{
+   char source[400];
+   snprintf(source, sizeof(source), "#version 430 core\nlayout(local_size_x=8,local_size_y=8) in;\n"
+      "layout(r32ui,binding=0) writeonly uniform uimage2D dst;\n"
+      "void main() { imageStore(dst,ivec2(gl_GlobalInvocationID.xy),uvec4(%s)); }", quarter);
+   s->bits = s->compute
+      ? link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "store the bits of 0.25") : 0;
+   const GLuint prog = store_program(stage, s->f, "image2D", "p");
+   /* The stages that store by index address level 0 only. */
+   const int levels = stage > STORE_FRAGMENT ? 1 : 2;
+   for (s->level = 0; s->level < levels; ++s->level) {
+      s->w = STORE_W >> s->level;
+      s->h = STORE_H >> s->level;
+      for (unsigned event = 0; event < sizeof(store_events) / sizeof(store_events[0]); ++event)
+         if (s->level || store_events[event].run != store_by_mipmap)
+            store_after_event(s, prog, stage, event);
+   }
+   s->level = 0;
+   s->w = STORE_W;
+   s->h = STORE_H;
+   p_glDeleteProgram(prog);
+   p_glDeleteProgram(s->bits);
+}
+
+/* What changes one texel, or all of them, right after a store into another. */
+enum { STORE_ROW = 4 };
+static void
+store_then_clear_texel(struct store_scene *s)
+{
+   p_glClearTexSubImage(s->t, 0, 1, 0, 0, 1, 1, 1, GL_RGBA, GL_FLOAT, store_texels(0.5f));
+}
+static void
+store_then_upload_texel(struct store_scene *s)
+{
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_FLOAT, store_texels(0.5f));
+}
+/* Mesa sends texels that already have the texture's format, RG16F here,
+ * straight to it, and others through a texture of their own and a blit. */
+static void
+store_then_upload_own_texel(struct store_scene *s)
+{
+   static const GLushort half[2] = {0x3800, 0x3800};
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RG, GL_HALF_FLOAT, half);
+}
+static void
+store_then_copy_texel(struct store_scene *s)
+{
+   p_glCopyImageSubData(s->other, GL_TEXTURE_2D, 0, 0, 0, 0, s->t, GL_TEXTURE_2D, 0, 1, 0, 0, 1, 1, 1);
+}
+static void
+store_then_clear_all(struct store_scene *s)
+{
+   p_glClearTexImage(s->t, 0, GL_RGBA, GL_FLOAT, store_texels(0.5f));
+}
+static const struct {
+   const char *name;
+   void (*run)(struct store_scene *);
+   bool all;
+} store_followers[] = {
+   {"glClearTexSubImage", store_then_clear_texel, false},
+   {"glTexSubImage2D", store_then_upload_texel, false},
+   {"glTexSubImage2D in the texture's format", store_then_upload_own_texel, false},
+   {"glCopyImageSubData", store_then_copy_texel, false},
+   {"glClearTexImage", store_then_clear_all, true},
+};
+
+/* A draw fetches texel 2, a store writes texel 0 or nothing, and another
+ * command writes texel 1 with no barrier between them. They touch different
+ * texels, so none may undo another. */
+static void
+store_before_follower(struct store_scene *s, enum store_stage stage, GLuint fetch, unsigned follower, bool stores)
+{
+   const GLuint prog = store_program(stage, s->f, "image2D", "p");
+   s->t = store_sized_texture(s->f, 1, s->w, s->h);
+   s->other = store_sized_texture(s->f, 1, s->w, s->h);
+   store_upload(s, s->other, 0.5f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   /* Fills the level, and leaves the driver's buffer and header as the next
+    * store wants them. */
+   store_put(s, prog, stage, 0.25f, STORE_ALL);
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glViewport(0, 0, s->w, s->h);
+   p_glUseProgram(fetch);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   store_draw(prog, stage, 0.75f, stores ? STORE_FIRST : STORE_NONE, s->w, s->h);
+   store_followers[follower].run(s);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   GLfloat red[STORE_ROW] = {-1, -1, -1, -1};
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, red);
+   const bool all = store_followers[follower].all;
+   const float rest = all ? 0.5f : 0.25f;
+   /* Nothing orders a store and a command that both write texel 0. */
+   const bool first = red[0] == (stores ? 0.75f : rest) || (all && red[0] == rest);
+   const GLenum error = p_glGetError();
+   CHECK(first && red[1] == 0.5f && red[2] == rest && red[3] == rest && error == GL_NO_ERROR,
+         "partial store, %s, %s right after %s %s: %g %g %g %g, error 0x%x", store_stages[stage].name,
+         store_followers[follower].name, stores ? "a store into another texel" : "a draw that could store", s->f->name,
+         red[0], red[1], red[2], red[3], error);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteTextures(1, &s->other);
+   p_glDeleteProgram(prog);
+}
+
+static void
+store_before_followers(struct store_scene *s, enum store_stage stage)
+{
+   const GLuint fetch = link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){STORE_TRIANGLE,
+      "#version 430 core\nuniform sampler2D t; out vec4 color; void main() { color=texelFetch(t,ivec2(2,0),0); }"}, 2,
+      "fetch a texel");
+   s->w = STORE_ROW;
+   s->h = 1;
+   for (unsigned follower = 0; follower < sizeof(store_followers) / sizeof(store_followers[0]); ++follower) {
+      store_before_follower(s, stage, fetch, follower, true);
+      store_before_follower(s, stage, fetch, follower, false);
+   }
+   s->w = STORE_W;
+   s->h = STORE_H;
+   p_glDeleteProgram(fetch);
+}
+
+/* The two halves of a level, each stored by a pass of its own. */
+static void
+store_two_halves(struct store_scene *s, enum store_stage stage)
+{
+   const GLuint prog = store_program(stage, s->f, "image2D", "p");
+   s->t = store_texture(s->f, 1);
+   store_upload(s, s->t, 0.25f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   store_put(s, prog, stage, 0.75f, STORE_EVEN);
+   store_put(s, prog, stage, 0.5f, STORE_ODD);
+   char name[64];
+   snprintf(name, sizeof(name), "%s, two halves in a row", store_stages[stage].name);
+   store_expect(name, GL_TEXTURE_2D, s, 0, 0.75f, 0.5f);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteProgram(prog);
+}
+
+/* One layer, bound alone and with all the others. */
+static void
+store_layer(struct store_scene *s, enum store_stage stage, GLenum target, bool whole)
+{
+   const char *image = target == GL_TEXTURE_3D ? "image3D" : "image2DArray";
+   const GLuint prog = store_program(stage, s->f, whole ? image : "image2D", whole ? "ivec3(p,layer)" : "p");
+   p_glGenTextures(1, &s->t);
+   p_glBindTexture(target, s->t);
+   p_glTexStorage3D(target, 1, s->f->internal, STORE_W, STORE_H, STORE_LAYERS);
+   p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexSubImage3D(target, 0, 0, 0, 0, STORE_W, STORE_H, STORE_LAYERS, GL_RGBA, GL_FLOAT, store_texels(0.25f));
+   p_glBindImageTexture(0, s->t, 0, whole, 1, GL_WRITE_ONLY, s->f->internal);
+   p_glUseProgram(prog);
+   p_glUniform1i(p_glGetUniformLocation(prog, "layer"), 1);
+   store_put(s, prog, stage, 0.75f, STORE_EVEN);
+   for (int layer = 0; layer < STORE_LAYERS; ++layer) {
+      char name[96];
+      snprintf(name, sizeof(name), "%s, layer %d of a %s bound %s", store_stages[stage].name, layer,
+               target == GL_TEXTURE_3D ? "3D texture" : "2D array", whole ? "whole" : "by layer");
+      store_expect(name, target, s, layer, layer == 1 ? 0.75f : 0.25f, 0.25f);
+   }
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteProgram(prog);
+}
+
+extern uint64_t gex_wgpu_packed_image_loads;
+
+/* Draws that store and draws that do not, with nothing between them that ends
+ * the pass. The level is loaded once and no draw loses its pixels. */
+static void
+store_in_one_pass(struct store_scene *s, bool plain)
+{
+   const GLuint prog = store_program(STORE_FRAGMENT, s->f, "image2D", "p");
+   const char *name = plain ? "fragment, after a plain draw" : "fragment, two draws in one pass";
+   s->t = store_texture(s->f, 1);
+   store_upload(s, s->t, 0.25f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   p_glClearBufferfv(GL_COLOR, 0, store_texels(0));
+   if (plain) {
+      p_glViewport(0, 0, STORE_W, STORE_H);
+      p_glUseProgram(s->plain);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   const uint64_t loads = gex_wgpu_packed_image_loads;
+   store_draw(prog, STORE_FRAGMENT, 0.75f, STORE_EVEN, STORE_W, STORE_H / 2);
+   store_draw(prog, STORE_FRAGMENT, 0.5f, STORE_ODD, STORE_W, STORE_H / 2);
+   const unsigned loaded = (unsigned)(gex_wgpu_packed_image_loads - loads);
+   CHECK(loaded == 1, "partial store, %s %s: loaded %u times", name, s->f->name, loaded);
+   float seen[2] = {-1, -1};
+   p_glReadPixels(1, 1, 1, 1, GL_RED, GL_FLOAT, &seen[0]);
+   p_glReadPixels(1, STORE_H - 1, 1, 1, GL_RED, GL_FLOAT, &seen[1]);
+   const float kept = plain ? 0.25f : 0;
+   CHECK(seen[0] == 1 && fabsf(seen[1] - kept) < 3e-3f, "partial store, %s %s: drew %g and left %g, wanted 1 and %g",
+         name, s->f->name, seen[0], seen[1], kept);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   static float red[STORE_W * STORE_H];
+   p_glBindTexture(GL_TEXTURE_2D, s->t);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, red);
+   int wrong = 0;
+   for (int i = 0; i < STORE_W * STORE_H; ++i) {
+      const float stored = ((i % STORE_W / 4 + i / STORE_W / 4) & 1) ? 0.5f : 0.75f;
+      wrong += red[i] != (i < STORE_W * STORE_H / 2 ? stored : 0.25f);
+   }
+   CHECK(!wrong, "partial store, %s %s: %d wrong texels", name, s->f->name, wrong);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteProgram(prog);
+}
+
+/* Counters that all start at 7. */
+enum { STORE_COUNT = 7, STORE_POINTS = 4, STORE_LOWER_HALF = STORE_W * STORE_H / 2, STORE_MOST_BUFFERS = 32 };
+static GLuint
+store_counters(void)
+{
+   static GLuint sevens[STORE_W * STORE_H];
+   for (unsigned i = 0; i < STORE_W * STORE_H; ++i)
+      sevens[i] = STORE_COUNT;
+   const GLuint t = store_texture(&(struct store_format){.internal = GL_R32UI}, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, STORE_W, STORE_H, GL_RED_INTEGER, GL_UNSIGNED_INT, sevens);
+   p_glBindImageTexture(0, t, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+   return t;
+}
+
+/* The first texels were counted up and the rest still hold 7. Work the driver
+ * may refuse leaves all of them, or none. */
+static void
+store_expect_counts(const char *name, GLuint t, unsigned counted, GLuint added, bool refusable)
+{
+   static GLuint seen[STORE_W * STORE_H];
+   memset(seen, 0, sizeof(seen));
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   p_glBindTexture(GL_TEXTURE_2D, t);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, seen);
+   if (refusable && seen[0] == STORE_COUNT)
+      added = 0;
+   unsigned wrong = 0;
+   for (unsigned i = 0; i < STORE_W * STORE_H; ++i)
+      wrong += seen[i] != STORE_COUNT + (i < counted ? added : 0);
+   const GLenum error = p_glGetError();
+   CHECK(!wrong && error == GL_NO_ERROR, "partial store, %s: %u wrong counters, the first is %u and the last %u, error 0x%x",
+         name, wrong, seen[0], seen[STORE_W * STORE_H - 1], error);
+}
+
+/* Atomics of two draws that share a pass, and of two dispatches. */
+static void
+store_atomics(const struct store_scene *s, enum store_stage stage)
+{
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, atomics", "R32UI"))
+      return;
+   char source[400];
+   snprintf(source, sizeof(source), "#version 430 core\n%s\nlayout(r32ui,binding=0) uniform uimage2D dst;\n"
+      "void main() { imageAtomicAdd(dst,%s,1u);%s }", store_stages[stage].header, store_stages[stage].texel,
+      store_stages[stage].after);
+   const GLuint prog = stage == STORE_COMPUTE
+      ? link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "compute atomics")
+      : link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){STORE_TRIANGLE, source}, 2,
+                    "fragment atomics");
+   GLuint t = store_counters();
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   p_glViewport(0, 0, STORE_W, STORE_H / 2);
+   p_glUseProgram(prog);
+   for (unsigned i = 0; i < 2; ++i) {
+      if (stage == STORE_COMPUTE)
+         p_glDispatchCompute(STORE_W / 8, STORE_H / 16, 1);
+      else
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   store_expect_counts(stage == STORE_COMPUTE ? "compute, atomics" : "fragment, atomics", t, STORE_LOWER_HALF, 2, false);
+   p_glDeleteTextures(1, &t);
+   p_glDeleteProgram(prog);
+}
+
+/* An image that is read and written through one binding. */
+static void
+store_read_write(struct store_scene *s, enum store_stage stage)
+{
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, read and write", "RG16F"))
+      return;
+   char source[500];
+   snprintf(source, sizeof(source), "#version 430 core\n%s\nlayout(rg16f,binding=0) uniform image2D dst;\n"
+      "void main() { ivec2 p=%s; if (((p.x/4+p.y/4)&1)==0) imageStore(dst,p,imageLoad(dst,p)+0.25);%s }",
+      store_stages[stage].header, store_stages[stage].texel, store_stages[stage].after);
+   const GLuint prog = stage == STORE_COMPUTE
+      ? link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "compute read and write")
+      : link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){STORE_TRIANGLE, source}, 2,
+                    "fragment read and write");
+   s->f = STORE_RG16F;
+   s->t = store_texture(s->f, 1);
+   store_upload(s, s->t, 0.25f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_READ_WRITE, s->f->internal);
+   store_put(s, prog, stage, 0, STORE_EVEN);
+   store_put(s, prog, stage, 0, STORE_EVEN);
+   store_expect(stage == STORE_COMPUTE ? "compute, read and write" : "fragment, read and write", GL_TEXTURE_2D, s, 0,
+                0.75f, 0.25f);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteProgram(prog);
+}
+
+/* One draw that stores into two images of different formats. */
+static void
+store_two_images(struct store_scene *s)
+{
+   const GLuint prog = link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){STORE_TRIANGLE,
+      "#version 430 core\nlayout(rg16f,binding=0) writeonly uniform image2D a;\n"
+      "layout(r11f_g11f_b10f,binding=1) writeonly uniform image2D b; out vec4 color;\n"
+      "void main() { ivec2 p=ivec2(gl_FragCoord.xy); if (((p.x/4+p.y/4)&1)==0) imageStore(a,p,vec4(0.75));\n"
+      " else imageStore(b,p,vec4(0.5)); color=vec4(1); }"}, 2, "two images");
+   const struct store_format *const formats[2] = {STORE_RG16F, STORE_R11F};
+   GLuint t[2];
+   for (unsigned i = 0; i < 2; ++i) {
+      t[i] = store_texture(formats[i], 1);
+      store_upload(s, t[i], 0.25f);
+      p_glBindImageTexture(i, t[i], 0, GL_FALSE, 0, GL_WRITE_ONLY, formats[i]->internal);
+   }
+   store_put(s, prog, STORE_FRAGMENT, 0, STORE_EVEN);
+   for (unsigned i = 0; i < 2; ++i) {
+      s->t = t[i];
+      s->f = formats[i];
+      store_expect("fragment, two images", GL_TEXTURE_2D, s, 0, i ? 0.25f : 0.75f, i ? 0.5f : 0.25f);
+   }
+   p_glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glDeleteTextures(2, t);
+   p_glDeleteProgram(prog);
+}
+
+/* Draws that store into two images in turn, alone and while samples are
+ * counted, which gives every draw a pass of its own. */
+static void
+store_in_turn(struct store_scene *s, bool counted)
+{
+   s->f = STORE_RG16F;
+   const GLuint prog = store_program(STORE_FRAGMENT, s->f, "image2D", "p");
+   GLuint t[2], query;
+   for (unsigned i = 0; i < 2; ++i) {
+      t[i] = store_texture(s->f, 1);
+      store_upload(s, t[i], 0.25f);
+   }
+   p_glGenQueries(1, &query);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   if (counted)
+      p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   for (unsigned draw = 0; draw < 4; ++draw) {
+      p_glBindImageTexture(0, t[draw % 2], 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+      store_draw(prog, STORE_FRAGMENT, draw < 2 ? 0.75f : 0.5f, draw < 2 ? STORE_EVEN : STORE_ODD, STORE_W, STORE_H);
+   }
+   if (counted)
+      p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   for (unsigned i = 0; i < 2; ++i) {
+      s->t = t[i];
+      store_expect(counted ? "fragment, two images in turn with a query" : "fragment, two images in turn",
+                   GL_TEXTURE_2D, s, 0, 0.75f, 0.5f);
+   }
+   p_glDeleteQueries(1, &query);
+   p_glDeleteTextures(2, t);
+   p_glDeleteProgram(prog);
+}
+
+/* An image barrier ends the pass and leaves the batch open. The next store
+ * still loads what the first one left. */
+static void
+store_after_image_barrier(struct store_scene *s, enum store_stage stage)
+{
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "compute, after an image barrier", "RG16F"))
+      return;
+   s->f = STORE_RG16F;
+   const GLuint first = store_program(STORE_FRAGMENT, s->f, "image2D", "p");
+   const GLuint second = store_program(stage, s->f, "image2D", "p");
+   s->t = store_texture(s->f, 1);
+   store_upload(s, s->t, 0.25f);
+   p_glBindImageTexture(0, s->t, 0, GL_FALSE, 0, GL_WRITE_ONLY, s->f->internal);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   store_draw(first, STORE_FRAGMENT, 0.75f, STORE_EVEN, STORE_W, STORE_H);
+   p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+   store_draw(second, stage, 0.5f, STORE_ODD, STORE_W, STORE_H);
+   p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+   char name[64];
+   snprintf(name, sizeof(name), "%s, after an image barrier", store_stages[stage].name);
+   store_expect(name, GL_TEXTURE_2D, s, 0, 0.75f, 0.5f);
+   p_glDeleteTextures(1, &s->t);
+   p_glDeleteProgram(second);
+   p_glDeleteProgram(first);
+}
+
+/* A vertex shader's stores run as a dispatch, which the driver refuses when
+ * WebGPU can't express its bindings: feedback targets in one aligned range of
+ * a buffer, or more buffers than a stage takes. The level keeps its texels. */
+static void
+store_refused_capture(const struct store_scene *s, bool overlap)
+{
+   /* Eight inputs, because more are merged into one buffer. With the two
+    * targets, the image and the driver's own two that makes 13 buffers, and
+    * four blocks of the shader make 17, one past what the largest device
+    * takes. More blocks would be refused before the capture. */
+   const GLint inputs = overlap ? 1 : 8;
+   GLint blocks = 0;
+   if (!overlap)
+      p_glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &blocks);
+   if (blocks > 4)
+      blocks = 4;
+   char declared[100] = "", written[100] = "";
+   if (blocks) {
+      snprintf(declared, sizeof(declared), "layout(std430,binding=0) buffer Block { uint at[]; } blocks[%d];\n", blocks);
+      snprintf(written, sizeof(written), " for (int i=0;i<%d;++i) blocks[i].at[gl_VertexID]=1u;\n", blocks);
+   }
+   char vertex[1000];
+   snprintf(vertex, sizeof(vertex), "#version 440 core\nlayout(location=0) in float part[%d];\n"
+      "layout(r32ui,binding=0) uniform uimage2D dst;\n%s"
+      "layout(xfb_buffer=0,xfb_offset=0,xfb_stride=4) out float a; layout(xfb_buffer=1,xfb_offset=0,xfb_stride=4) out float b;\n"
+      "void main() { float sum=0.0; for (int i=0;i<%d;++i) sum+=part[i]; imageAtomicAdd(dst,ivec2(gl_VertexID,0),uint(sum));\n%s"
+      " a=sum; b=2.0;" STORE_POINT " }", inputs, declared, inputs, written);
+   const GLuint prog = link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){vertex,
+      "#version 430 core\nout vec4 color; void main() { color=vec4(0); }"}, 2, "refused capture");
+   GLfloat parts[STORE_POINTS];
+   for (unsigned i = 0; i < STORE_POINTS; ++i)
+      parts[i] = 1.0f / inputs;
+   GLuint buffers[STORE_MOST_BUFFERS], captured;
+   p_glGenBuffers(inputs + blocks, buffers);
+   for (int i = 0; i < inputs; ++i) {
+      p_glBindBuffer(GL_ARRAY_BUFFER, buffers[i]);
+      p_glBufferData(GL_ARRAY_BUFFER, sizeof(parts), parts, GL_STATIC_DRAW);
+      p_glVertexAttribPointer(i, 1, GL_FLOAT, GL_FALSE, 0, NULL);
+      p_glEnableVertexAttribArray(i);
+   }
+   for (int i = 0; i < blocks; ++i) {
+      p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[inputs + i]);
+      p_glBufferData(GL_SHADER_STORAGE_BUFFER, 1024, NULL, GL_DYNAMIC_COPY);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffers[inputs + i]);
+   }
+   p_glGenBuffers(1, &captured);
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, captured);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, 1024, NULL, GL_DYNAMIC_COPY);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, i, captured, i * (overlap ? 64 : 512), 64);
+   GLuint t = store_counters();
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   p_glViewport(0, 0, STORE_W, STORE_H);
+   p_glUseProgram(prog);
+   p_glBeginTransformFeedback(GL_POINTS);
+   p_glDrawArrays(GL_POINTS, 0, STORE_POINTS);
+   p_glEndTransformFeedback();
+   store_expect_counts(overlap ? "vertex, feedback targets in one range" : "vertex, more buffers than a stage takes", t,
+                       STORE_POINTS, 1, true);
+   for (unsigned i = 0; i < 2; ++i)
+      p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, i, 0);
+   for (int i = 0; i < inputs; ++i)
+      p_glDisableVertexAttribArray(i);
+   for (int i = 0; i < blocks; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+   p_glDeleteTextures(1, &t);
+   p_glDeleteBuffers(1, &captured);
+   p_glDeleteBuffers(inputs + blocks, buffers);
+   p_glDeleteProgram(prog);
+}
+
+/* The same for a dispatch: two blocks over one buffer, or too many blocks. */
+static void
+store_refused_dispatch(const struct store_scene *s, bool overlap)
+{
+   const char *name = overlap ? "compute, two blocks over one buffer" : "compute, more buffers than a stage takes";
+   if (store_lacks_compute(s, name, "R32UI"))
+      return;
+   GLint blocks = 2;
+   if (!overlap)
+      p_glGetIntegerv(GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, &blocks);
+   if (blocks > STORE_MOST_BUFFERS)
+      blocks = STORE_MOST_BUFFERS;
+   char source[500];
+   snprintf(source, sizeof(source), "#version 430 core\nlayout(local_size_x=%d) in;\n"
+      "layout(r32ui,binding=0) uniform uimage2D dst; layout(std430,binding=0) buffer Block { uint at[]; } blocks[%d];\n"
+      "void main() { uint i=gl_LocalInvocationIndex; for (int b=0;b<%d;++b) blocks[b].at[uint(b)*4u+i]=1u;\n"
+      " imageAtomicAdd(dst,ivec2(i,0),1u); }", STORE_POINTS, blocks, blocks);
+   const GLuint prog = link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){source}, 1, "refused dispatch");
+   GLuint buffers[STORE_MOST_BUFFERS];
+   p_glGenBuffers(blocks, buffers);
+   for (int i = 0; i < blocks; ++i) {
+      p_glBindBuffer(GL_SHADER_STORAGE_BUFFER, buffers[i]);
+      p_glBufferData(GL_SHADER_STORAGE_BUFFER, 1024, NULL, GL_DYNAMIC_COPY);
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, buffers[overlap ? 0 : i]);
+   }
+   GLuint t = store_counters();
+   p_glUseProgram(prog);
+   p_glDispatchCompute(1, 1, 1);
+   /* A pass that has nothing to do with the image. What a refused dispatch
+    * left queued would be copied when it ends. */
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s->canvas);
+   p_glViewport(0, 0, STORE_W, STORE_H);
+   p_glUseProgram(s->plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   store_expect_counts(name, t, STORE_POINTS, 1, true);
+   for (int i = 0; i < blocks; ++i)
+      p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, 0);
+   p_glDeleteTextures(1, &t);
+   p_glDeleteBuffers(blocks, buffers);
+   p_glDeleteProgram(prog);
+}
+
+/* WebGPU can also refuse an object of a dispatch, because it has no handle for
+ * it: first the buffer that an image's first store needs, then the group
+ * layout, the pipeline layout, the pipeline, the bind group, the encoder, the
+ * pass and the command buffer. With each of them missing, no image copy may
+ * wait for a later pass and the buffer may not count as written. Another
+ * context then finds the image and the buffer as they were. */
+enum { STORE_HANDLES = DISPATCH_HANDLES + 1 };
+extern unsigned wink_test_queued_image_copies(void);
+extern bool wink_test_buffer_written(uint32_t buffer);
+
+struct store_targets {
+   GLuint image, buffer;
+};
+
+static struct store_targets
+store_targets(void)
+{
+   const struct store_targets made = {store_counters(), dispatch_target(-1)};
+   p_glFinish();
+   return made;
+}
+
+static void
+store_dispatch(const struct store_targets *to, unsigned left, bool runs)
+{
+   p_glDispatchCompute(1, 1, 1);
+   const unsigned waiting = wink_test_queued_image_copies();
+   const bool written = wink_test_buffer_written(to->buffer);
+   CHECK(!waiting && written == runs,
+         "an image store with %u handles left: %u copies wait and buffer written %d, wanted 0 and %d",
+         left, waiting, written, runs);
+}
+
+/* Returns false if the handles can't all be taken. */
+static bool
+store_with_handles(const struct pipeline_scene *s, unsigned left)
+{
+   static GLuint taken[MOST_HANDLES];
+   wink_context *own = shared_context(s->ctx, "an image store with few handles");
+   if (!own)
+      return false;
+   wink_make_current(own, s->surface, s->surface);
+   const GLuint prog = link_stages((GLenum[]){GL_COMPUTE_SHADER}, (const char *[]){
+      "#version 430 core\nlayout(local_size_x=4) in;\nlayout(r32ui,binding=0) uniform uimage2D dst;\n"
+      "layout(std430,binding=0) buffer Result { float value; };\n"
+      "void main() { value=7.0; imageAtomicAdd(dst,ivec2(gl_LocalInvocationIndex,0),1u); }\n"},
+      1, "an image store with few handles");
+   p_glUseProgram(prog);
+   /* Makes what the driver makes only once, and shows that a dispatch that
+    * runs is seen to write the buffer. */
+   const struct store_targets first = store_targets();
+   store_dispatch(&first, MOST_HANDLES, true);
+   const struct store_targets few = store_targets();
+   const unsigned count = leave_handles(taken, left);
+   const bool runs = left >= STORE_HANDLES;
+   if (count) {
+      store_dispatch(&few, left, runs);
+      p_glDeleteBuffers(count, taken);
+      p_glFinish();
+   }
+   wink_make_current(s->ctx, s->surface, s->surface);
+   if (count) {
+      const float value = dispatch_result(few.buffer), want = runs ? 7 : -1;
+      CHECK(value == want, "an image store with %u handles left: the buffer has %g, wanted %g", left, value, want);
+      store_expect_counts("compute, few handles", few.image, STORE_POINTS, runs, false);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(2, (GLuint[]){first.image, few.image});
+   p_glDeleteBuffers(2, (GLuint[]){first.buffer, few.buffer});
+   p_glDeleteProgram(prog);
+   wink_context_destroy(own);
+   return count != 0;
+}
+
+static void
+stores_with_few_handles(struct pipeline_scene *s)
+{
+   if (!pipeline_path_runs(s->path)) {
+      note("an image store with few handles: skipped, it needs GL %d", s->path->version);
+      return;
+   }
+   for (unsigned left = 0; left <= STORE_HANDLES; ++left)
+      if (!store_with_handles(s, left))
+         return;
+}
+
+static void
+store_from_stage(struct store_scene *s, enum store_stage stage)
+{
+   if (stage == STORE_COMPUTE && store_lacks_compute(s, "every check of the compute stage", "in every format"))
+      return;
+   GLint images = 0;
+   p_glGetIntegerv(store_stages[stage].images, &images);
+   if (!images)
+      return;
+   for (unsigned i = 0; i < sizeof(store_formats) / sizeof(store_formats[0]); ++i) {
+      s->f = &store_formats[i];
+      store_in_format(s, stage);
+   }
+   s->f = STORE_RG16F;
+   store_after_events(s, stage, "packHalf2x16(vec2(0.25))");
+   store_two_halves(s, stage);
+   store_before_followers(s, stage);
+   store_layer(s, stage, GL_TEXTURE_2D_ARRAY, false);
+   store_layer(s, stage, GL_TEXTURE_2D_ARRAY, true);
+   if (stage > STORE_FRAGMENT)
+      return;
+   s->f = STORE_R11F;
+   store_after_events(s, stage, "0x340u|0x340u<<11|0x1a0u<<22");
+   store_layer(s, stage, GL_TEXTURE_3D, false);
+   store_layer(s, stage, GL_TEXTURE_3D, true);
+}
+
+static void
+partial_stores(void)
+{
+   GLint major = 0, minor = 0;
+   p_glGetIntegerv(GL_MAJOR_VERSION, &major);
+   p_glGetIntegerv(GL_MINOR_VERSION, &minor);
+   if (10 * major + minor < 44) {
+      note("skipped, needs OpenGL 4.4 and this is %d.%d: every partial store check", major, minor);
+      return;
+   }
+   struct store_scene s = {.w = STORE_W, .h = STORE_H};
+   GLint extensions = 0;
+   p_glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+   for (GLint i = 0; i < extensions; ++i)
+      s.compute |= !strcmp((const char *)p_glGetStringi(GL_EXTENSIONS, i), "GL_ARB_compute_shader");
+   GLuint vao, color;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glPatchParameteri(GL_PATCH_VERTICES, 1);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glGenFramebuffers(1, &s.canvas);
+   p_glGenFramebuffers(1, &s.fbo);
+   p_glGenFramebuffers(1, &s.other_fbo);
+   color = store_texture(&(struct store_format){.internal = GL_RGBA8}, 1);
+   store_attach(&s, s.canvas, color);
+   s.plain = link_stages((GLenum[]){GL_VERTEX_SHADER, GL_FRAGMENT_SHADER}, (const char *[]){STORE_TRIANGLE,
+      "#version 430 core\nout vec4 color; void main() { color=vec4(0.25); }"}, 2, "plain draw");
+   for (enum store_stage stage = 0; stage < STORE_STAGES; ++stage)
+      store_from_stage(&s, stage);
+   s.f = STORE_RG16F;
+   store_in_one_pass(&s, false);
+   store_in_one_pass(&s, true);
+   store_two_images(&s);
+   for (enum store_stage stage = 0; stage < STORE_STAGES; ++stage)
+      store_after_image_barrier(&s, stage);
+   for (int variant = 0; variant < 2; ++variant) {
+      store_atomics(&s, variant ? STORE_FRAGMENT : STORE_COMPUTE);
+      store_read_write(&s, variant ? STORE_FRAGMENT : STORE_COMPUTE);
+      store_in_turn(&s, variant);
+      store_refused_capture(&s, variant);
+      store_refused_dispatch(&s, variant);
+   }
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &s.canvas);
+   p_glDeleteFramebuffers(1, &s.fbo);
+   p_glDeleteFramebuffers(1, &s.other_fbo);
+   p_glDeleteTextures(1, &color);
+   p_glDeleteProgram(s.plain);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "partial stores: GL error 0x%x", error);
+}
+
+static void
+partial_store_context(const char *label, wink_surface *surface)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: partial store context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   wink_make_current(ctx, surface, surface);
+   partial_stores();
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -11889,6 +12975,7 @@ run_pass(const char *label)
    alphaless_targets(label, surface);
    texel_fetch_contexts(label, surface);
    newest_core_context(label, surface);
+   partial_store_context(label, surface);
 
    /* A version that does not exist is refused, not quietly lowered. */
    wink_context_attribs ca;
@@ -11921,6 +13008,7 @@ run_all(void)
    pipelines_past_the_limit("7", &pipeline_paths[0], dispatches_after_a_refusal);
    pipelines_past_the_limit("0", NULL, shared_layout_after_a_refusal);
    pipelines_past_the_limit("0", &pipeline_paths[0], conversions_without_handles);
+   pipelines_past_the_limit("0", &pipeline_paths[0], stores_with_few_handles);
    for (unsigned i = 0; i < PIPELINE_PATHS; ++i)
       if (pipeline_paths[i].keeps_two)
          pipelines_past_the_limit(pipeline_paths[i].keeps_two, &pipeline_paths[i], pipelines_kept_by_two);
