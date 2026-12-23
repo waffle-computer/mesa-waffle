@@ -446,6 +446,18 @@ update_program(struct gl_context *ctx)
       }
    }
 
+   /* For a driver without clip planes, the last stage before rasterization is
+    * compiled for the enabled ones. A stage that becomes the last one, or no
+    * longer is, needs another variant.
+    */
+   const bool gs_toggled = !prevGP != !ctx->GeometryProgram._Current;
+   const bool tes_toggled = !prevTEP != !ctx->TessEvalProgram._Current;
+   if (!st->screen->caps.clip_planes && (gs_toggled || tes_toggled)) {
+      ST_SET_STATE2(dirty, ST_NEW_VS_STATE, ST_NEW_VS_CONSTANTS);
+      if (gs_toggled && ctx->TessEvalProgram._Current)
+         ST_SET_STATE2(dirty, ST_NEW_TES_STATE, ST_NEW_TES_CONSTANTS);
+   }
+
    ST_SET_STATES(ctx->NewDriverState, dirty);
 
    /* Let the driver know what's happening: */
