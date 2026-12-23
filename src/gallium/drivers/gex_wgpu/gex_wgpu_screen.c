@@ -25601,10 +25601,8 @@ gex_wgpu_create_sampler_state(struct pipe_context *pipe,
         state->mag_img_filter != PIPE_TEX_FILTER_LINEAR) ||
        /* PIPE_TEX_WRAP_CLAMP is GL 1.x's GL_CLAMP, which clamps the
         * coordinate to the texture. NEAREST then reads the texel at the edge,
-        * and LINEAR blends it with the border colour. WebGPU has no such mode,
-        * and neither does any modern GPU -- GL_CLAMP was removed in the core
-        * profile and every current driver serves it as clamp-to-edge, which is
-        * therefore what these applications already see everywhere else.
+        * and LINEAR blends it with the border colour. WebGPU has no such mode.
+        * Clamp-to-edge differs from it only in that blend.
         *
         * Accepting it is strictly better than refusing it, because a refused
         * sampler is silently served by the default one: the filters, the LOD
