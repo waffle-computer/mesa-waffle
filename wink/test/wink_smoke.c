@@ -2117,6 +2117,67 @@ norm16_view_open_stores(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* One texture attached beside each of 64 others, a draw each: more attachments
+ * than the driver keeps views of, and the shared one is in use every time a view
+ * has to go. */
+static void
+attachment_view_reuse(void)
+{
+   enum { OTHERS = 64 };
+   static const char *vs =
+      "#version 150\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *fs =
+      "#version 150\n"
+      "uniform vec4 value; out vec4 colors[2];\n"
+      "void main() { colors[0] = vec4(1.0/255.0); colors[1] = value; }\n";
+   static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+   const GLuint program = link_program(vs, fs, "attachment view reuse");
+   GLuint vao, fbo, textures[1 + OTHERS];
+   uint8_t px[4] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1 + OTHERS, textures);
+   for (int i = 0; i <= OTHERS; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   }
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, both[0], GL_TEXTURE_2D, textures[0], 0);
+   p_glDrawBuffers(2, both);
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(program);
+   p_glEnable(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ONE);
+   for (int i = 1; i <= OTHERS; ++i) {
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, both[1], GL_TEXTURE_2D, textures[i], 0);
+      p_glUniform4f(p_glGetUniformLocation(program, "value"), i / 255.0f, 0, 0, 1);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glFlush();   /* An open batch would hold the views too. */
+   }
+   p_glDisable(GL_BLEND);
+   int wrong = 0;
+   for (int i = 0; i <= OTHERS; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      wrong += px[0] != (i ? i : OTHERS);
+   }
+   CHECK(!wrong, "attachment view reuse: %d of %d textures wrong", wrong, 1 + OTHERS);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "attachment view reuse: context failed");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1 + OTHERS, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* gl_FragColor goes to every target, and each target clamps it by its own
  * format: a 16-bit normalized one to its range, a float one not at all. */
 static void
@@ -10275,6 +10336,7 @@ exercise(const char *label, int api, wink_surface *surface)
       run_from_gl(43, norm16_attachments, "norm16 attachments");
       raw_shadow_depth();
       layout_shapes();
+      attachment_view_reuse();
       view_follows_msaa_resolve();
       depth_resolve_updates_destination();
       if (offers_shader_images()) {

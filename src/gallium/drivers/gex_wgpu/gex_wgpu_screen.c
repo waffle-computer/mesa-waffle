@@ -3072,8 +3072,9 @@ struct gex_wgpu_context {
       WGPUTextureViewDimension dimension;
       WGPUTextureAspect aspect;
       uint32_t level, layer;
+      uint64_t used;
    } attachment_views[32];
-   unsigned attachment_view_next;
+   uint64_t attachment_view_uses;
    /* Shader image views, kept the same way (gex_wgpu_image_view) and found by
     * hash. */
    struct gex_wgpu_image_view {
@@ -7846,38 +7847,38 @@ gex_wgpu_free_texture(WGPUTexture texture)
  * attachment, as `desc` describes it, made once and kept by the context
  * until a texture is let go of anywhere (the epoch) or the slot is wanted for
  * another. Borrowed: the caller does not release it. A pass holds its own
- * reference, so replacing a slot while a pass records is fine. */
+ * reference, so replacing a slot while a pass records is fine. Until then the
+ * view needs its slot: the one asked for longest ago is replaced, so that no
+ * attachment of a draw takes the slot of another. */
 static WGPUTextureView
 gex_wgpu_attachment_view(struct gex_wgpu_context *ctx, WGPUTexture texture,
                          const WGPUTextureViewDescriptor *desc)
 {
    const uint64_t epoch = p_atomic_read(&gex_wgpu_texture_epoch);
-   struct gex_wgpu_attachment_view *slot = NULL;
+   const uint64_t use = ++ctx->attachment_view_uses;
+   struct gex_wgpu_attachment_view *slot = &ctx->attachment_views[0];
+   STATIC_ASSERT(ARRAY_SIZE(ctx->attachment_views) >
+                 GEX_WGPU_MAX_COLOR_TARGETS + 1);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i) {
       struct gex_wgpu_attachment_view *e = &ctx->attachment_views[i];
-      if (!e->view || e->epoch != epoch) {
-         if (!slot)
-            slot = e;
-         continue;
-      }
-      if (e->texture == texture && e->format == desc->format &&
+      if (e->used < slot->used)
+         slot = e;
+      if (e->view && e->epoch == epoch &&
+          e->texture == texture && e->format == desc->format &&
           e->dimension == desc->dimension && e->aspect == desc->aspect &&
-          e->level == desc->baseMipLevel && e->layer == desc->baseArrayLayer)
+          e->level == desc->baseMipLevel && e->layer == desc->baseArrayLayer) {
+         e->used = use;
          return e->view;
+      }
    }
    WGPUTextureView view = wgpuTextureCreateView(texture, desc);
    if (!view)
       return NULL;
-   if (!slot) {
-      slot = &ctx->attachment_views[ctx->attachment_view_next];
-      ctx->attachment_view_next =
-         (ctx->attachment_view_next + 1) % ARRAY_SIZE(ctx->attachment_views);
-   }
    if (slot->view)
       wgpuTextureViewRelease(slot->view);
    *slot = (struct gex_wgpu_attachment_view){
       texture, view, epoch, desc->format, desc->dimension, desc->aspect,
-      desc->baseMipLevel, desc->baseArrayLayer};
+      desc->baseMipLevel, desc->baseArrayLayer, use};
    return view;
 }
 
