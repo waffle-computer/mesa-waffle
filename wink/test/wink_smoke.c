@@ -2923,6 +2923,75 @@ refused_draws_keep_no_pipeline(const struct storing_stage *reading, const char *
    p_glDeleteProgram(program);
 }
 
+/* Two captures into one feedback buffer by a vertex shader that also stores.
+ * One whose image is refused records nothing, and the next starts where it
+ * would have. The room is in triangles. */
+static void
+feedback_after_refused_capture(uint64_t refused, int room, const float want[6], GLuint recorded, bool overflow)
+{
+   const char *const varying = "value";
+   const GLuint program = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER, "#version 430 core\n"
+      "layout(rgba16,binding=0) uniform writeonly image2D image; out float value;\n"
+      "void main() { value=float(gl_VertexID+1); gl_Position=vec4(0,0,0,1);"
+      " if (gl_VertexID==0) imageStore(image,ivec2(0),vec4(1)); }\n");
+   p_glAttachShader(program, shader);
+   p_glDeleteShader(shader);
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   p_glUseProgram(program);
+   GLuint textures[2], buffer, queries[2], results[2] = {99, 99};
+   storing_view(textures, GL_WRITE_ONLY);
+   float got[6] = {0};
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_STATIC_DRAW);
+   p_glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer, 0, room * 3 * (GLsizeiptr)sizeof(float));
+   static const GLenum targets[2] = {GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, GL_TRANSFORM_FEEDBACK_OVERFLOW};
+   p_glGenQueries(2, queries);
+   p_glEnable(GL_RASTERIZER_DISCARD);
+   for (int i = 0; i < 2; ++i)
+      p_glBeginQuery(targets[i], queries[i]);
+   p_glBeginTransformFeedback(GL_TRIANGLES);
+   refused_conversions = refused;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   CHECK(!refused_conversions, "feedback beside a refused store: no conversion was asked for");
+   refused_conversions = 0;
+   p_glDrawArrays(GL_TRIANGLES, 3, 3);
+   p_glEndTransformFeedback();
+   for (int i = 0; i < 2; ++i) {
+      p_glEndQuery(targets[i]);
+      p_glGetQueryObjectuiv(queries[i], GL_QUERY_RESULT, &results[i]);
+   }
+   p_glDisable(GL_RASTERIZER_DISCARD);
+   p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+   CHECK(!memcmp(got, want, sizeof(got)) && results[0] == recorded && !!results[1] == overflow,
+         "feedback of two draws, passes %llx refused in the first, room for %d: %g,%g,%g,%g,%g,%g, %u written, "
+         "overflow %u, wanted %g,%g,%g,%g,%g,%g, %u, %d",
+         (unsigned long long)refused, room, got[0], got[1], got[2], got[3], got[4], got[5], results[0], results[1],
+         want[0], want[1], want[2], want[3], want[4], want[5], recorded, overflow);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteQueries(2, queries);
+   p_glDeleteBuffers(1, &buffer);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+static void
+feedback_after_refused_captures(void)
+{
+   enum { NONE = 0, FIRST_PASS = 1, SECOND_PASS = 2 };
+   static const float both[6] = {1, 2, 3, 4, 5, 6}, first[6] = {1, 2, 3}, second[6] = {4, 5, 6};
+   if (!offers_gl(46))
+      return;
+   feedback_after_refused_capture(NONE, 2, both, 2, false);
+   feedback_after_refused_capture(NONE, 1, first, 1, true);
+   feedback_after_refused_capture(FIRST_PASS, 2, second, 1, false);
+   feedback_after_refused_capture(FIRST_PASS, 1, second, 1, false);
+   /* The store is lost after the capture ran. */
+   feedback_after_refused_capture(SECOND_PASS, 2, both, 2, false);
+}
+
 static void
 norm16_stores_refused(void)
 {
@@ -2951,6 +3020,7 @@ norm16_stores_refused(void)
    refused_draws_keep_no_pipeline(&storing_stages[STORING_VERTEX],
                                   "layout(rgba16,binding=0) uniform readonly image2D image;", GL_READ_ONLY,
                                   "gl_Position.z=imageLoad(image,ivec2(0)).x*0.5;");
+   feedback_after_refused_captures();
    plain_draw_shows(plain, "vertex or fragment");
    p_glClearColor(0, 0, 0, 0);
    p_glUseProgram(0);

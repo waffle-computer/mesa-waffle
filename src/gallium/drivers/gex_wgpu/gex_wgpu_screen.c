@@ -39355,28 +39355,6 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
 
    const uint32_t written = writable_prims * verts_per_prim;
    params[GEX_WGPU_PARAM_COUNT] = written;
-   /* Now that the count is known, move each target on by what this capture
-    * will record, so a resumed or appended capture starts after it and
-    * DrawTransformFeedback can read the total back. */
-   for (unsigned i = 0; xfb && i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
-      if (!(variant->so_mask & (1u << i)) ||
-          !(xfb->buffers_written & (1u << i)))
-         continue;
-      struct gex_wgpu_so_target *so =
-         (struct gex_wgpu_so_target *)ctx->so_targets[i];
-      if (!so)
-         continue;
-      so->stride = xfb->buffers[i].stride;
-      so->written += written * so->stride;
-   }
-   /* PRIMITIVES_GENERATED counts what the vertex stage produced;
-    * PRIMITIVES_EMITTED counts what transform feedback recorded. */
-   gex_wgpu_query_add(ctx, GEX_WGPU_QUERY_EMITTED, 0, writable_prims);
-   /* `total_prims` is what the draw assembled across every instance and
-    * `writable_prims` is what the bound buffers had room for; GL stops on a
-    * whole primitive, so the difference is exactly what overflowed. */
-   if (total_prims > writable_prims)
-      gex_wgpu_query_overflow(ctx, 0);
 
    WGPUBufferDescriptor params_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
    params_desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
@@ -39826,8 +39804,34 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       wgpuBindGroupLayoutRelease(group_layout);
    if (ubo_layout)
       wgpuBindGroupLayoutRelease(ubo_layout);
-   if (!ok)
+   if (!ok) {
       gex_fail(ctx);
+      goto cleanup;
+   }
+   /* Now that it is submitted, move each target on by what this capture
+    * records, so a resumed or appended capture starts after it and
+    * DrawTransformFeedback can read the total back. One that was declined
+    * above records nothing, and the next has to find the targets as they
+    * were. */
+   for (unsigned i = 0; xfb && i < GEX_WGPU_MAX_SO_BUFFERS; ++i) {
+      if (!(variant->so_mask & (1u << i)) ||
+          !(xfb->buffers_written & (1u << i)))
+         continue;
+      struct gex_wgpu_so_target *so =
+         (struct gex_wgpu_so_target *)ctx->so_targets[i];
+      if (!so)
+         continue;
+      so->stride = xfb->buffers[i].stride;
+      so->written += written * so->stride;
+   }
+   /* PRIMITIVES_GENERATED counts what the vertex stage produced;
+    * PRIMITIVES_EMITTED counts what transform feedback recorded. */
+   gex_wgpu_query_add(ctx, GEX_WGPU_QUERY_EMITTED, 0, writable_prims);
+   /* `total_prims` is what the draw assembled across every instance and
+    * `writable_prims` is what the bound buffers had room for; GL stops on a
+    * whole primitive, so the difference is exactly what overflowed. */
+   if (total_prims > writable_prims)
+      gex_wgpu_query_overflow(ctx, 0);
 cleanup:
    /* A refused capture never filled its buffers, and the next pass would copy
     * them out. */
@@ -47409,8 +47413,7 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
       if (!gex_wgpu_norm16_convert(screen, &alias->norm16, alias->staging,
                                    encoder, true)) {
          static bool said;
-         if (!said) {
-            said = true;
+         if (!p_atomic_xchg(&said, true)) {
             log_wrn("an image store is lost: its 16-bit normalized texels "
                     "could not be converted\n");
          }
