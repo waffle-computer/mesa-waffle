@@ -180,6 +180,26 @@ gex_wgpu_lower_position_y(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* How fast the place on a cube face moves when the direction `p` changes by
+ * `dp`: the derivative of p / (2 m), m being the largest component of p. Along
+ * the axis of m that is zero. */
+static nir_def *
+gex_wgpu_cube_face_gradient(nir_builder *b, nir_def *p, nir_def *dp)
+{
+   nir_def *size = nir_fabs(b, p);
+   nir_def *x = nir_channel(b, size, 0);
+   nir_def *y = nir_channel(b, size, 1);
+   nir_def *z = nir_channel(b, size, 2);
+   nir_def *on_x = nir_iand(b, nir_fge(b, x, y), nir_fge(b, x, z));
+   nir_def *axis = nir_bcsel(b, on_x, nir_imm_int(b, 0),
+                             nir_bcsel(b, nir_fge(b, y, z), nir_imm_int(b, 1),
+                                       nir_imm_int(b, 2)));
+   nir_def *m = nir_vector_extract(b, p, axis);
+   nir_def *dm = nir_vector_extract(b, dp, axis);
+   nir_def *numerator = nir_fsub(b, nir_fmul(b, dp, m), nir_fmul(b, p, dm));
+   return nir_fmul_imm(b, nir_fdiv(b, numerator, nir_fmul(b, m, m)), 0.5f);
+}
+
 /* textureQueryLod, computed rather than asked for.
  *
  * WGSL has no textureQueryLod and SPIR-V's OpImageQueryLod would only move
@@ -223,13 +243,21 @@ gex_wgpu_lower_query_lod_instr(nir_builder *b, nir_instr *instr, void *data)
 
    /* Texture size at the base level, as floats, to scale the coordinate into
     * texels -- the derivative of a normalised coordinate says nothing on its
-    * own. */
+    * own. The size of an array has the layers behind it, and that of a cube has
+    * two components. Its faces are square. */
    nir_def *size = nir_i2f32(
       b, nir_build_texture_query(b, tex, nir_texop_txs, dims, nir_type_int32,
                                  false, true));
-   nir_def *scaled = nir_fmul(b, coord, size);
-   nir_def *ddx = nir_ddx(b, scaled);
-   nir_def *ddy = nir_ddy(b, scaled);
+   const bool is_cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   size = is_cube ? nir_channel(b, size, 0) : nir_trim_vector(b, size, dims);
+   nir_def *ddx = nir_ddx(b, coord);
+   nir_def *ddy = nir_ddy(b, coord);
+   if (is_cube) {
+      ddx = gex_wgpu_cube_face_gradient(b, coord, ddx);
+      ddy = gex_wgpu_cube_face_gradient(b, coord, ddy);
+   }
+   ddx = nir_fmul(b, ddx, size);
+   ddy = nir_fmul(b, ddy, size);
    nir_def *rho = nir_fmax(b, nir_fast_length(b, ddx),
                            nir_fast_length(b, ddy));
    /* log2(0) is negative infinity, and a derivative of zero is ordinary --
