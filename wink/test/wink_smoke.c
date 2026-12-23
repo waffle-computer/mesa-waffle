@@ -13048,21 +13048,23 @@ incomplete_shadow_from_stage(const struct fetch_stage *stage, const struct incom
    p_glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
    p_glUseProgram(prog);
    p_glUniform1i(p_glGetUniformLocation(prog, "other"), 1);
-   for (int turn = 0; turn < 3; ++turn) {
+   for (int turn = 0; turn < 4; ++turn) {
       const bool complete = turn == 1;
       const GLuint texture = incomplete_shadow_texture(target, complete);
       p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
       p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       p_glTexParameteri(target, GL_TEXTURE_WRAP_S, c->wrap);
       p_glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
-      /* The last turn takes its state from a sampler object. */
+      /* The last two turns take their state from a sampler object. The very last
+       * one has a bias that WebGPU has no sampler for. */
       GLuint sampler;
       p_glGenSamplers(1, &sampler);
       p_glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
       p_glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       p_glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
       p_glSamplerParameteri(sampler, GL_TEXTURE_COMPARE_FUNC, GL_GEQUAL);
-      p_glBindSampler(0, turn == 2 ? sampler : 0);
+      p_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, turn == 3 ? 16 : 0);
+      p_glBindSampler(0, turn >= 2 ? sampler : 0);
       float got[FETCH_POINTS][4];
       if (stage->mode)
          fetch_draw_points(&one, prog, stage->mode, got);
