@@ -32195,7 +32195,10 @@ gex_wgpu_set_pass_scratches(struct gex_wgpu_context *ctx,
    }
 }
 
-/* What the pass that just ended drew into scratches, for their textures. */
+/* What the pass that just ended drew into scratches, for their textures. When a
+ * conversion is refused, memory or objects have run out and GL leaves the result
+ * of the whole draw undefined (4.6, section 2.3.1), so some bands, layers or
+ * targets may get it and others not. */
 static void
 gex_wgpu_drain_scratches(struct gex_wgpu_context *ctx,
                          WGPUCommandEncoder encoder)
