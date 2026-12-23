@@ -9272,14 +9272,24 @@ gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
    }
 }
 
-/* The offset a shader applies to this texture. Depth read as colour binds the
- * nearest twin, which blends no levels (gex_wgpu_depth_as_float). */
+static bool
+gex_wgpu_view_has_mips(const struct pipe_sampler_view *view)
+{
+   return view->target != PIPE_BUFFER &&
+          view->u.tex.last_level > view->u.tex.first_level;
+}
+
+/* The offset a shader applies to this texture. A view with one level has no
+ * blend to move, and an offset would only change the size of the area that
+ * explicit gradients cover. Depth read as colour binds the nearest twin, which
+ * blends no levels (gex_wgpu_depth_as_float). */
 static float
 gex_wgpu_slot_mip_centre(const struct gex_wgpu_sampler *sampler,
                          const struct pipe_sampler_view *view)
 {
-   return util_format_is_depth_or_stencil(view->format)
-      ? 0.0f : sampler->mip_centre;
+   return gex_wgpu_view_has_mips(view) &&
+          !util_format_is_depth_or_stencil(view->format)
+      ? sampler->mip_centre : 0.0f;
 }
 
 /* `lowered` says that the shader has lookups in this slot that are lowered
