@@ -19870,6 +19870,188 @@ packed_binding_at_the_limit(wink_context *original, wink_surface *surface)
 }
 #endif
 
+/* gex_wgpu_depth_split.h: how many draws were split, how many came before the
+ * device had answered whether to, whether to leave its answer untaken, and
+ * whether it has the primitive-index that takes. */
+extern uint64_t gex_wgpu_depth_splits;
+extern uint64_t gex_wgpu_depth_early_draws;
+extern bool gex_wgpu_depth_hold_answer;
+extern bool gex_wgpu_depth_split_supported;
+
+enum { EARLY_SIZE = 128, EARLY_PIXELS = EARLY_SIZE * EARLY_SIZE, EARLY_TRIANGLES = 64, EARLY_ANSWER_DRAWS = 100000 };
+
+/* The triangles into the colour target, over the depth of their prepass. */
+static void
+early_depth_picture(GLuint prog, uint8_t (*pixels)[4])
+{
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glReadPixels(0, 0, EARLY_SIZE, EARLY_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+/* The same into a target whose view names another format class, so that it is
+ * drawn through a scratch texture. Returns how many texels are not those of
+ * `want`, or the clear's where it has none. */
+static unsigned
+early_depth_scratch_picture(GLuint prog, uint8_t (*want)[4])
+{
+   static const uint8_t cleared[4] = {0, 0, 255, 0};
+   static uint8_t got[EARLY_PIXELS][4];
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, EARLY_SIZE, EARLY_SIZE);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8, 0, 1, 0, 1);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   p_glClearColor(0, 0, 1, 0);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+   unsigned wrong = 0;
+   for (int i = 0; i < EARLY_PIXELS; ++i)
+      wrong += memcmp(got[i], want[i][0] ? want[i] : cleared, sizeof(cleared)) != 0;
+   p_glDeleteTextures(2, textures);
+   return wrong;
+}
+
+/* A fragment shader that stores, with the depth tested before it, draws over
+ * its own prepass with GL_EQUAL. The GPU may then test the depth from the
+ * shader, which is not always the prepass's, and the driver has to split the
+ * draw. The triangles cross the near plane, where the two differ most.
+ *
+ * A draw that comes before the device's answer is not split and may lose
+ * pixels. It must leave the depth good for the first one that is. The case is
+ * the first of its pass, so the answer is not taken yet. */
+static void
+early_depth_stores(const char *label, wink_surface *surface)
+{
+   static const char *vs = "#version 430 core\n"
+      "invariant gl_Position;\n"
+      "flat out uint number;\n"
+      "uint seed;\n"
+      "float between(float low, float high) {\n"
+      "  seed = seed * 1664525u + 1013904223u;\n"
+      "  return low + (high - low) * float(seed >> 8) / 16777216.0;\n"
+      "}\n"
+      "void main() {\n"
+      "  seed = uint(gl_VertexID) * 2654435761u;\n"
+      "  float w = between(0.6, 12.0);\n"
+      "  float x = between(-1.2, 1.2);\n"
+      "  float y = between(-1.2, 1.2);\n"
+      "  float z = between(-1.6, 0.98);\n"
+      "  gl_Position = vec4(x * w, y * w, z * w, w);\n"
+      "  number = uint(gl_VertexID / 3) + 1u;\n"
+      "}\n";
+   static const char *plain_fs = "#version 430 core\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() { color = vec4(float(number) / 255.0, 0, 0, 1); }\n";
+   static const char *store_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r32ui, binding = 0) writeonly uniform uimage2D dst;\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() {\n"
+      "  imageStore(dst, ivec2(gl_FragCoord.xy), uvec4(number));\n"
+      "  color = vec4(float(number) / 255.0, 0, 0, 1);\n"
+      "}\n";
+   static uint8_t want[EARLY_PIXELS][4], got[EARLY_PIXELS][4];
+   static GLuint stored[EARLY_PIXELS];
+   static const GLuint none[EARLY_PIXELS];
+
+   if (!gex_wgpu_depth_split_supported) {
+      note("%s: depth split skipped (no primitive-index or float32-blendable)", label);
+      return;
+   }
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: early depth context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   int api, major, minor;
+   wink_context_get_version(ctx, &api, &major, &minor);
+   if (major * 10 + minor < 43) {
+      note("%s: depth split skipped (core %d.%d)", label, major, minor);
+      wink_context_destroy(ctx);
+      return;
+   }
+   wink_make_current(ctx, surface, surface);
+   const GLuint plain = link_program(vs, plain_fs, "early depth plain");
+   const GLuint store = link_program(vs, store_fs, "early depth store");
+   const GLenum formats[] = {GL_RGBA8, GL_DEPTH_COMPONENT32F, GL_R32UI};
+   GLuint vao = 0, fbo = 0, textures[3] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(3, textures);
+   for (int i = 0; i < 3; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, formats[i], EARLY_SIZE, EARLY_SIZE);
+   }
+   p_glBindImageTexture(0, textures[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
+   p_glViewport(0, 0, EARLY_SIZE, EARLY_SIZE);
+   p_glClearColor(0, 0, 0, 0);
+   p_glEnable(GL_DEPTH_TEST);
+
+   p_glDepthFunc(GL_LESS);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   early_depth_picture(plain, want);
+   const uint64_t before = gex_wgpu_depth_splits;
+   uint64_t early = gex_wgpu_depth_early_draws;
+   gex_wgpu_depth_hold_answer = true;
+   early_depth_picture(store, got);
+   gex_wgpu_depth_hold_answer = false;
+   CHECK(gex_wgpu_depth_early_draws == early + 1 && gex_wgpu_depth_splits == before,
+         "%s: early depth: no draw before the answer", label);
+   unsigned draws = 1;
+   do {
+      early = gex_wgpu_depth_early_draws;
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EARLY_SIZE, EARLY_SIZE,
+                        GL_RED_INTEGER, GL_UNSIGNED_INT, none);
+      early_depth_picture(store, got);
+   } while (gex_wgpu_depth_early_draws != early && ++draws < EARLY_ANSWER_DRAWS);
+   const unsigned splits = (unsigned)(gex_wgpu_depth_splits - before);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, stored);
+   unsigned passing = 0, colors = 0, stores = 0;
+   for (int i = 0; i < EARLY_PIXELS; ++i) {
+      passing += want[i][0] != 0;
+      colors += memcmp(got[i], want[i], sizeof(want[i])) != 0;
+      stores += stored[i] != want[i][0];
+   }
+   CHECK(passing > EARLY_PIXELS / 4, "%s: early depth: only %u pixels drawn", label, passing);
+   CHECK(!colors && !stores, "%s: early depth: %u colours and %u stores wrong of %u", label,
+         colors, stores, passing);
+   const char *forced = getenv("GEX_WGPU_DEPTH_SPLIT");
+   CHECK(splits == 1 || (!forced && !splits), "%s: early depth: %u draws split", label, splits);
+   note("%s: depth split %s, %u draws before the answer", label,
+        splits ? "done" : "not needed by this device", draws);
+   const unsigned texels = early_depth_scratch_picture(store, want);
+   CHECK(!texels, "%s: early depth: %u texels wrong in a scratch target", label, texels);
+   CHECK(gex_wgpu_depth_splits - before == 2 * splits,
+         "%s: early depth: the draw to a scratch target is%s split", label, splits ? " not" : "");
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(3, textures);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(plain);
+   p_glDeleteProgram(store);
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -20150,6 +20332,7 @@ run_pass(const char *label, bool texture_lookups)
    }
    CHECK(wink_swap_interval(surface, -2) == WINK_ERROR_BAD_ATTRIBUTE, "swap interval -2 accepted");
 
+   early_depth_stores(label, surface);
    exercise("es", WINK_API_OPENGL_ES, surface);
    exercise("core", WINK_API_OPENGL_CORE, surface);
    exercise("compat", WINK_API_OPENGL_COMPAT, surface);
@@ -20266,9 +20449,12 @@ run_all(void)
     * driver: st/mesa must still expose GL ES 3.2, decoding on the CPU. */
    wink_setenv("GEX_WGPU_NO_ASTC", "1");
    wink_setenv("GEX_WGPU_NO_ETC2", "1");
+   /* And storage draws split whether the device needs it or not. */
+   wink_setenv("GEX_WGPU_DEPTH_SPLIT", "1");
    run_pass("cpu-decoded compression", false);
    wink_setenv("GEX_WGPU_NO_ASTC", NULL);
    wink_setenv("GEX_WGPU_NO_ETC2", NULL);
+   wink_setenv("GEX_WGPU_DEPTH_SPLIT", NULL);
    kept_compute_limits();
    pipelines_past_the_limit("0", NULL, pipelines_kept_by_none);
    pipelines_past_the_limit("1", NULL, pipelines_with_one_place);
