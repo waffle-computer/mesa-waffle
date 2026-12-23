@@ -14561,6 +14561,116 @@ multisample_array_clears(void)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
 }
 
+static void
+clear_to_all_ones(void)
+{
+   p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){1023, 1023, 1023, 3});
+}
+
+enum rgb10_target { RGB10_WHOLE, RGB10_LEVEL, RGB10_LAYER, RGB10_LAYERS, RGB10_SLICE, RGB10_VIEW, RGB10_TARGETS };
+
+/* Clears one part of an RGB10_A2UI texture, whose colours go to 1023. The rest
+ * keeps what it held. */
+static void
+rgb10_a2ui_clear(enum rgb10_target kind, const GLuint value[4])
+{
+   enum { SIZE = 4, LAYERS = 3, TEXELS = SIZE * SIZE * LAYERS };
+   static const struct {
+      const char *name;
+      GLenum target;
+      int level, layer;
+   } kinds[RGB10_TARGETS] = {
+      [RGB10_WHOLE] = {"a texture", GL_TEXTURE_2D, 0, 0},
+      [RGB10_LEVEL] = {"a level", GL_TEXTURE_2D, 1, 0},
+      [RGB10_LAYER] = {"a layer", GL_TEXTURE_2D_ARRAY, 0, 1},
+      [RGB10_LAYERS] = {"all layers", GL_TEXTURE_2D_ARRAY, 0, 0},
+      [RGB10_SLICE] = {"a slice", GL_TEXTURE_3D, 0, 1},
+      [RGB10_VIEW] = {"a view of r32f", GL_TEXTURE_2D, 0, 0},
+   };
+   const char *const name = kinds[kind].name;
+   const GLenum target = kinds[kind].target;
+   const int levels = kind == RGB10_LEVEL ? 2 : 1;
+   const bool flat = target == GL_TEXTURE_2D;
+   const GLuint before = 0x12345678;
+   GLuint old[TEXELS], textures[2], fbo;
+   for (int i = 0; i < TEXELS; ++i)
+      old[i] = before;
+   p_glGenTextures(2, textures);
+   p_glBindTexture(target, textures[0]);
+   if (kind == RGB10_VIEW) {
+      p_glTexStorage2D(target, 1, GL_R32F, SIZE, SIZE);
+      p_glTextureView(textures[1], target, textures[0], GL_RGB10_A2UI, 0, 1, 0, 1);
+      p_glBindTexture(target, textures[1]);
+   } else if (flat) {
+      p_glTexStorage2D(target, levels, GL_RGB10_A2UI, SIZE, SIZE);
+   } else {
+      p_glTexStorage3D(target, 1, GL_RGB10_A2UI, SIZE, SIZE, LAYERS);
+   }
+   for (int level = 0; level < levels; ++level)
+      if (flat)
+         p_glTexSubImage2D(target, level, 0, 0, SIZE >> level, SIZE >> level, GL_RGBA_INTEGER,
+                           GL_UNSIGNED_INT_2_10_10_10_REV, old);
+      else
+         p_glTexSubImage3D(target, level, 0, 0, 0, SIZE, SIZE, LAYERS, GL_RGBA_INTEGER,
+                           GL_UNSIGNED_INT_2_10_10_10_REV, old);
+   const GLuint cleared = textures[kind == RGB10_VIEW];
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   if (flat || kind == RGB10_LAYERS)
+      p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cleared, kinds[kind].level);
+   else
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cleared, 0, kinds[kind].layer);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "rgb10_a2ui clear, %s: incomplete", name);
+   p_glClearBufferuiv(GL_COLOR, 0, value);
+   GLuint want = 0;
+   for (int c = 0; c < 4; ++c) {
+      const GLuint most = c < 3 ? 1023 : 3;
+      want |= (value[c] < most ? value[c] : most) << 10 * c;
+   }
+   for (int level = 0; level < levels; ++level) {
+      GLuint got[TEXELS] = {0};
+      const int size = SIZE >> level, texels = size * size * (flat ? 1 : LAYERS);
+      int wrong = 0, first = -1;
+      p_glGetTexImage(target, level, GL_RGBA_INTEGER, GL_UNSIGNED_INT_2_10_10_10_REV, got);
+      for (int i = 0; i < texels; ++i) {
+         const bool in = level == kinds[kind].level && (kind == RGB10_LAYERS || i / (size * size) == kinds[kind].layer);
+         if (got[i] == (in ? want : before))
+            continue;
+         first = wrong++ ? first : i;
+      }
+      CHECK(!wrong, "rgb10_a2ui clear, %s to %u,%u,%u,%u: %d texels of level %d wrong, texel %d is %08x", name,
+            value[0], value[1], value[2], value[3], wrong, level, first, got[first < 0 ? 0 : first]);
+   }
+   p_glBindTexture(target, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "rgb10_a2ui clear, %s: context failed", name);
+}
+
+static void
+rgb10_a2ui_clears(void)
+{
+   static const GLuint values[][4] = {
+      {1023, 1023, 1023, 3}, {255, 256, 1, 2}, {5000, 0, 700, 9}, {255, 255, 255, 3},
+   };
+   if (!offers_gl(43))
+      return;
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB10_A2UI, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+   drawn_clear_keeps_state("clear of rgb10_a2ui to all ones", fbo, clear_to_all_ones);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   for (int kind = 0; kind < RGB10_TARGETS; ++kind)
+      for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); ++v)
+         rgb10_a2ui_clear(kind, values[v]);
+}
+
 /* An upload or a copy into a view converts to the view's format, whatever the
  * format of the texture under it. Every texel of that texture is compared. */
 enum view_write { VIEW_UPLOAD, VIEW_UPLOAD_BUFFER, VIEW_COPY, VIEW_WRITES };
@@ -22776,6 +22886,7 @@ run_pass(const char *label, bool texture_lookups)
    }
    newest_core_context(label, surface, uniform_set_once);
    newest_core_context(label, surface, multisample_array_clears);
+   newest_core_context(label, surface, rgb10_a2ui_clears);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);

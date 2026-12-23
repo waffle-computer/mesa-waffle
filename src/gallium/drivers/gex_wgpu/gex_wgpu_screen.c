@@ -28688,6 +28688,21 @@ gex_wgpu_clear_component_is_exact(enum pipe_format format, unsigned component,
    return isfinite(value) && fabsf(value) >= smallest;
 }
 
+/* Whether WebGPU's clear of a `format` target would store less than `stored`,
+ * which gex_wgpu_storable_clear made: rgb10a2uint's colours above 255. */
+static bool
+gex_wgpu_clear_falls_short(enum pipe_format format,
+                           const union pipe_color_union *stored)
+{
+   if (!util_format_is_pure_uint(format))
+      return false;
+   for (unsigned c = 0; c < 4; ++c)
+      if (util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, c) &&
+          !gex_wgpu_clear_component_is_exact(format, c, stored))
+         return true;
+   return false;
+}
+
 /* Whether clearing `resource` as what it is leaves the bits that a clear of a
  * `format` surface of it to `color` leaves, and with what value. Such a clear
  * needs no scratch: no copies, and no memory that there may not be.
@@ -28871,6 +28886,10 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       gex_wgpu_color_needs_scratch(dst->format, resource) &&
       gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, true, &value)
          ? resource->format : dst->format;
+   if (format == dst->format && gex_wgpu_clear_falls_short(format, &stored)) {
+      gex_wgpu_clear_by_drawing(ctx, dst, &stored, width, height);
+      return;
+   }
    const bool clear_three_d = resource->target == PIPE_TEXTURE_3D;
    WGPUTextureViewDescriptor clear_view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    /* The *surface's* format, which the draw path has always named here and
