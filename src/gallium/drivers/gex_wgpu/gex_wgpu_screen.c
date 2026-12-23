@@ -16916,7 +16916,7 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
    uint32_t shadow_slots = 0, float_slots = 0, uint_slots = 0, sint_slots = 0;
    /* Queries and samples tracked apart, so a slot that only ever asks about
     * the texture can be told from one that reads it. */
-   uint32_t query_slots = 0, sampled_slots = 0;
+   uint32_t query_slots = 0, sampled_slots = 0, shadow_query_slots = 0;
    /* Which texture op made the metadata invalid, if one did. The masks alone
     * cannot say: the refusals below happen before a slot is recorded, so a
     * rejected shader printed three perfectly consistent masks. Numeric
@@ -17000,7 +17000,9 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
                shader->lod_query_slots |= 1u << texture_slot;
             const nir_alu_type texel_type =
                gex_wgpu_texel_base_type(tex, texture_var);
-            if (tex->is_shadow)
+            if (tex->is_shadow && tex->op == nir_texop_lod)
+               shadow_query_slots |= 1u << texture_slot;
+            else if (tex->is_shadow)
                shadow_slots |= 1u << texture_slot;
             else if (texel_type == nir_type_float)
                float_slots |= 1u << texture_slot;
@@ -17031,6 +17033,9 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          declared |= shader->sampler_slots[i] == slot;
       descriptors_valid &= declared;
    }
+   /* A textureQueryLod compares nothing. WGSL gets a depth texture for a
+    * sampler2DShadow only if another lookup compares with it. */
+   float_slots |= shadow_query_slots & ~shadow_slots;
    descriptors_valid &= !(shadow_slots & (float_slots | uint_slots | sint_slots));
    descriptors_valid &= !(float_slots & (uint_slots | sint_slots));
    descriptors_valid &= !(uint_slots & sint_slots);
