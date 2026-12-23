@@ -56203,9 +56203,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * same thing a feedback loop and leaves the result undefined, so nothing
        * correct can depend on it -- and the binding that reaches here is
        * usually just stale, left over from a pass that really did sample it.
-       * Declining this one draw is the narrow reading of "undefined". */
+       * Declining this one draw is the narrow reading of "undefined".
+       *
+       * A view in another format is no such binding: it samples a copy of its
+       * own, in its own format, that has the texels from before this draw. */
       if (ctx->sampler_views[slot] &&
-          ctx->sampler_views[slot]->target != PIPE_BUFFER) {
+          ctx->sampler_views[slot]->target != PIPE_BUFFER &&
+          !((struct gex_wgpu_sampler_view *)ctx->sampler_views[slot])->reinterpret) {
          const struct pipe_sampler_view *sv = ctx->sampler_views[slot];
          for (unsigned c = 0; c < ctx->color_count; ++c) {
             if (!ctx->colors[c] || sv->texture != ctx->colors[c])

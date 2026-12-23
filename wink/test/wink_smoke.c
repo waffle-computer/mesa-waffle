@@ -15961,6 +15961,58 @@ scratch_target_words(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* A target whose view is in another format, sampled through that same view. Each
+ * draw reads the texel that the one before it wrote and writes the next. */
+static void
+scratch_target_sampled(void)
+{
+   enum { TEXELS = 4, START = 0x40a00000 /* 5.0 */ };
+   const char *name = "scratch target sampled";
+   GLuint start[TEXELS] = {START}, got[TEXELS] = {0};
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, TEXELS, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TEXELS, 1, GL_RED, GL_FLOAT, start);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+   const GLuint program = link_program(scratch_quad_vs,
+      "#version 150 core\nuniform usampler2D tex; out uvec4 color;\n"
+      "void main() { color=texelFetch(tex,ivec2(gl_FragCoord.xy)-ivec2(1,0),0)+1u; }\n", name);
+   p_glViewport(0, 0, TEXELS, 1);
+   p_glUseProgram(program);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (int texel = 1; texel < TEXELS; ++texel) {
+      p_glScissor(texel, 0, 1, 1);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
+   }
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+   CHECK(got[0] == START && got[1] == START + 1 && got[2] == START + 2 && got[3] == START + 3,
+         "%s: reads %08x,%08x,%08x,%08x, wanted %08x and the next three", name, got[0], got[1], got[2],
+         got[3], START);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* What cannot use the scratch that the texture already has. */
 static void
 scratch_target_batches(void)
@@ -15977,6 +16029,7 @@ scratch_target_batches(void)
    scratch_target_multisampled(true);
    scratch_target_large();
    scratch_target_words();
+   scratch_target_sampled();
    scratch_clear_bits();
    scratch_clear_rounds();
 #ifdef __wasi__
