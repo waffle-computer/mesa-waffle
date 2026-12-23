@@ -200,6 +200,40 @@ st_update_fp( struct st_context *st )
 }
 
 
+static bool
+captures_clip_distances(const struct gl_program *prog)
+{
+   const struct gl_transform_feedback_info *info = prog->sh.LinkedTransformFeedback;
+   for (unsigned i = 0; info && i < info->NumOutputs; i++) {
+      const unsigned slot = info->Outputs[i].OutputRegister;
+      if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1)
+         return true;
+   }
+   return false;
+}
+
+/* A driver without clip planes clips by every gl_ClipDistance it is given. The
+ * last stage before rasterization computes those of the fixed-function planes,
+ * and leaves out those whose plane is disabled. */
+static void
+update_clip_lowering(const struct st_context *st, const struct gl_program *prog,
+                     struct st_common_variant_key *key)
+{
+   if (st->screen->caps.clip_planes)
+      return;
+
+   const unsigned enabled = st->ctx->Transform.ClipPlanesEnabled;
+   const bool user_planes = st_user_clip_planes_enabled(st->ctx);
+   if (!prog->info.clip_distance_array_size && !prog->info.cull_distance_array_size) {
+      key->lower_ucp = user_planes ? enabled : 0;
+      return;
+   }
+
+   /* The pass would change what transform feedback records of them. */
+   if (user_planes || !captures_clip_distances(prog))
+      key->lower_ucp = BITFIELD_MASK(prog->info.clip_distance_array_size) & ~enabled;
+}
+
 /**
  * Update vertex program state/atom.  This involves translating the
  * Mesa vertex program into a gallium fragment program and binding it.
@@ -219,6 +253,7 @@ st_update_vp( struct st_context *st )
    }
 
    if (st->shader_has_one_variant[MESA_SHADER_VERTEX] &&
+       !vp->info.clip_distance_array_size &&
        !st->ctx->Array._PerVertexEdgeFlagsEnabled) {
       st->vp_variant = st_common_variant(vp->variants);
    } else {
@@ -250,8 +285,7 @@ st_update_vp( struct st_context *st )
          if (st->lower_point_size)
             key.export_point_size = !st->ctx->VertexProgram.PointSizeEnabled && !st->ctx->PointSizeIsSet;
          /* _NEW_TRANSFORM */
-         if (!st->screen->caps.clip_planes && st_user_clip_planes_enabled(st->ctx))
-            key.lower_ucp = st->ctx->Transform.ClipPlanesEnabled;
+         update_clip_lowering(st, vp, &key);
       }
 
       update_gl_clamp(st, st->ctx->VertexProgram._Current, key.gl_clamp);
@@ -279,7 +313,8 @@ st_update_common_program(struct st_context *st, struct gl_program *prog,
 
    _mesa_reference_program(st->ctx, dst, prog);
 
-   if (st->shader_has_one_variant[prog->info.stage])
+   if (st->shader_has_one_variant[prog->info.stage] &&
+       !prog->info.clip_distance_array_size)
       return prog->variants->driver_shader;
 
    struct st_common_variant_key key;
@@ -299,10 +334,9 @@ st_update_common_program(struct st_context *st, struct gl_program *prog,
                           VARYING_SLOT_BFC0 |
                           VARYING_SLOT_BFC1));
 
-      if (!st->screen->caps.clip_planes && st_user_clip_planes_enabled(st->ctx) &&
-          (pipe_shader == MESA_SHADER_GEOMETRY ||
-             !st->ctx->GeometryProgram._Current))
-         key.lower_ucp = st->ctx->Transform.ClipPlanesEnabled;
+      if (pipe_shader == MESA_SHADER_GEOMETRY ||
+          !st->ctx->GeometryProgram._Current)
+         update_clip_lowering(st, prog, &key);
 
       if (st->lower_point_size)
          key.export_point_size = !st->ctx->VertexProgram.PointSizeEnabled && !st->ctx->PointSizeIsSet;

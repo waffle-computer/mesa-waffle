@@ -343,7 +343,8 @@ struct st_common_variant_key
    /** lower glPointSize to gl_PointSize */
    bool export_point_size;
 
-   /* for user-defined clip-planes */
+   /* The user-defined clip planes to compute distances for. Where the shader
+    * writes gl_ClipDistance itself, those whose plane is disabled. */
    uint8_t lower_ucp;
 
    /* Whether st_variant::driver_shader is for the draw module,
