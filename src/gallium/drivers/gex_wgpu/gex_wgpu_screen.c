@@ -10308,7 +10308,7 @@ gex_wgpu_lower_border_query_instr(nir_builder *b, nir_instr *instr, void *data)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
    const struct gex_wgpu_slot_lowering *lower = gex_wgpu_sampler_slot(tex, data);
-   if (!lower || lower->lod_bias == 0.0f || !gex_wgpu_is_border_query(tex, lower))
+   if (!lower || !gex_wgpu_is_border_query(tex, lower))
       return false;
 
    tex->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
