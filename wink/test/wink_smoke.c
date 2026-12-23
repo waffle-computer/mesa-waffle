@@ -1243,89 +1243,182 @@ shader_barriers(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
-/* Not for a Waffle window, which has its own pacing (wink_swap_interval). */
-#ifndef __wasi__
-/* An unlimited frame rate is that of the frames drawn, not of the frames
- * asked for: a swap that waits for no animation frame still has to wait for
- * the GPU, or the picture falls further behind with each one. Draw frames
- * that take it a while, then see how much of the work is left. */
 static double
 now_ms(void)
 {
    struct timespec t;
-   clock_gettime(CLOCK_MONOTONIC, &t);
+   timespec_get(&t, TIME_UTC);
    return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+/* A triangle that takes the GPU a while, in a target of its own. */
+struct slow_draw {
+   GLuint prog, vao, texture, fbo;
+   int turns;
+};
+
+/* Reads a pixel of the target back, which waits for the draws to it. */
 static void
-unlimited_frames(wink_surface *surface)
+slow_draw_read(void)
+{
+   uint8_t px[4];
+   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+}
+
+/* Finds what makes a draw cost some `ms` milliseconds, whatever the GPU. */
+static struct slow_draw
+slow_draw_begin(double ms, const char *label)
 {
    static const char *vs =
-      "#version 330 core\n"
+      "#version 150 core\n"
       "void main() {\n"
       "  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
       "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
       "}\n";
    static const char *fs =
-      "#version 330 core\n"
+      "#version 150 core\n"
       "uniform int turns; out vec4 color;\n"
       "void main() {\n"
       "  float x = gl_FragCoord.x * 0.01;\n"
       "  for (int i = 0; i < turns; ++i) x = sin(x * 1.7 + gl_FragCoord.y);\n"
       "  color = vec4(x);\n"
       "}\n";
-   enum { SIZE = 1024, FRAMES = 40 };
-   GLuint prog = link_program(vs, fs, "unlimited frames");
-   GLuint vao, texture, fbo;
-   p_glGenVertexArrays(1, &vao);
-   p_glBindVertexArray(vao);
-   p_glGenTextures(1, &texture);
-   p_glBindTexture(GL_TEXTURE_2D, texture);
+   enum { SIZE = 1024 };
+   struct slow_draw d = {.prog = link_program(vs, fs, label)};
+   p_glGenVertexArrays(1, &d.vao);
+   p_glBindVertexArray(d.vao);
+   p_glGenTextures(1, &d.texture);
+   p_glBindTexture(GL_TEXTURE_2D, d.texture);
    p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, SIZE, SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-   p_glGenFramebuffers(1, &fbo);
-   p_glUseProgram(prog);
-   uint8_t px[4];
-   /* Find a cost of some 8 ms a frame, whatever the GPU. */
-   int turns = 16;
-   for (;; turns *= 2) {
-      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
-      p_glViewport(0, 0, SIZE, SIZE);
-      p_glUniform1i(p_glGetUniformLocation(prog, "turns"), turns);
+   p_glGenFramebuffers(1, &d.fbo);
+   p_glUseProgram(d.prog);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, d.fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d.texture, 0);
+   p_glViewport(0, 0, SIZE, SIZE);
+   for (d.turns = 16;; d.turns *= 2) {
+      p_glUniform1i(p_glGetUniformLocation(d.prog, "turns"), d.turns);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
-      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      slow_draw_read();
       const double start = now_ms();
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
-      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
-      if (now_ms() - start > 8 || turns >= 1 << 14)
-         break;
+      slow_draw_read();
+      if (now_ms() - start > ms || d.turns >= 1 << 14)
+         return d;
    }
+}
+
+static void
+slow_draw_end(struct slow_draw *d)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glDeleteProgram(d->prog);
+   p_glDeleteFramebuffers(1, &d->fbo);
+   p_glDeleteTextures(1, &d->texture);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &d->vao);
+}
+
+/* glFinish returns when the GPU is done, so what a pixel read after it waits
+ * for is little next to the draws. */
+static void
+finish_waits(void)
+{
+   enum { ROUNDS = 5, DRAWS = 4 };
+   struct slow_draw d = slow_draw_begin(8, "finish");
+   double finished = 0, read = 0;
+   for (unsigned round = 0; round < ROUNDS; ++round) {
+      const double start = now_ms();
+      for (unsigned i = 0; i < DRAWS; ++i)
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glFinish();
+      const double end = now_ms();
+      slow_draw_read();
+      finished += end - start;
+      read += now_ms() - end;
+   }
+   note("finish: %.1f ms for %d draws of %d turns, and %.1f ms to read a pixel after it", finished / ROUNDS, DRAWS,
+        d.turns, read / ROUNDS);
+   CHECK(read < finished, "finish: a read after it waited %.1f ms, and it %.1f ms", read / ROUNDS, finished / ROUNDS);
+   slow_draw_end(&d);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "finish: context failed");
+}
+
+/* What is written to a texture after a draw to it is still there after
+ * glFinish. The driver draws to this view through another texture, whose older
+ * contents must not come back. */
+static void
+finish_keeps_upload(void)
+{
+   enum { SIDE = 4, BYTES = SIDE * SIDE * 4, WRITTEN = 77 };
+   const GLuint program = link_program(
+      "#version 430 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+      "#version 430 core\nout uint c; void main() { c = 0x01010101u; }", "finish after an upload");
+   GLuint vao, fbo, textures[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(program);
+   for (unsigned flushed = 0; flushed < 2; ++flushed) {
+      GLubyte written[BYTES], got[BYTES] = {0};
+      memset(written, WRITTEN, sizeof(written));
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIDE, SIDE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 1, 0, 1);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      if (flushed)
+         p_glFlush();
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, written);
+      p_glFinish();
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      CHECK(memcmp(got, written, sizeof(got)) == 0, "finish: a texture written after a %s holds %u and not %u",
+            flushed ? "flushed draw" : "draw", got[0], WRITTEN);
+      p_glDeleteTextures(2, textures);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
+/* Not for a Waffle window, which has its own pacing (wink_swap_interval). */
+#ifndef __wasi__
+/* An unlimited frame rate is that of the frames drawn, not of the frames
+ * asked for: a swap that waits for no animation frame still has to wait for
+ * the GPU, or the picture falls further behind with each one. Draw frames
+ * that take it a while, then see how much of the work is left. */
+static void
+unlimited_frames(wink_surface *surface)
+{
+   enum { FRAMES = 40 };
+   struct slow_draw d = slow_draw_begin(8, "unlimited frames");
    wink_swap_interval(surface, 0);
    const double start = now_ms();
    for (unsigned i = 0; i < FRAMES; ++i) {
-      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, d.fbo);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
       p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
       p_glClear(GL_COLOR_BUFFER_BIT);
       wink_swap_buffers(surface);
    }
    const double drawn = now_ms();
-   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-   p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, d.fbo);
+   slow_draw_read();
    const double end = now_ms(), frame = (end - start) / FRAMES;
-   note("unlimited frames: %.1f ms each with %d turns, the GPU %.1f ms behind", frame, turns, end - drawn);
+   note("unlimited frames: %.1f ms each with %d turns, the GPU %.1f ms behind", frame, d.turns, end - drawn);
    CHECK(end - drawn < 6 * frame, "unlimited frames: the GPU was %.1f frames behind after %u",
          (end - drawn) / frame, (unsigned)FRAMES);
    wink_swap_interval(surface, (init_flags & WINK_INIT_GL_ON_MAIN_THREAD) ? 1 : WINK_SWAP_UNPACED);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "unlimited frames: context failed");
-   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-   p_glViewport(0, 0, W, H);
-   p_glUseProgram(0);
-   p_glDeleteProgram(prog);
-   p_glDeleteFramebuffers(1, &fbo);
-   p_glDeleteTextures(1, &texture);
-   p_glBindVertexArray(0);
-   p_glDeleteVertexArrays(1, &vao);
+   slow_draw_end(&d);
 }
 #endif
 
@@ -17994,6 +18087,7 @@ exercise(const char *label, int api, wink_surface *surface)
          scratch_target_layers();
          scratch_target_replaced(ctx, surface);
          scratch_target_batches();
+         finish_keeps_upload();
          norm16_view_samples();
 #ifdef __wasi__
          norm16_views_refused();
@@ -18034,6 +18128,7 @@ exercise(const char *label, int api, wink_surface *surface)
       gs_indices(ctx, surface);
       batched_copies();
       run_from_gl(43, shader_barriers, "shader barriers");
+      finish_waits();
 #ifndef __wasi__
       unlimited_frames(surface);
 #endif
