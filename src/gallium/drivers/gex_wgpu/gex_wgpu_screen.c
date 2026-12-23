@@ -42657,7 +42657,7 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
    struct pipe_draw_start_count_bias listed_draw = *draw;
    listed_draw.start = 0;
    listed_draw.count = out_nr;
-   listed_draw.index_bias = 0;
+   listed_draw.index_bias = info->index_size ? draw->index_bias : 0;
 
    ctx->point_gather_mask = 0;
    ctx->point_records_gathered = false;
@@ -42679,6 +42679,7 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
    struct pipe_draw_start_count_bias flat_draw = listed_draw;
    flat_draw.start = 0;
    flat_draw.count = out_nr;
+   flat_draw.index_bias = 0; /* the gather added it */
    if (GEX_GETENV_ONCE("GEX_WGPU_PID_LOG")) {
       log_dbg("primitive-id de-index mode=%u->%u count=%u"
               "->%u mask=0x%x isz=%u idx=", (unsigned)info->mode,
