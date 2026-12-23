@@ -244,10 +244,12 @@ var LibraryWink = {
   // The driver's only wait: every readback maps a staging buffer and loops
   // on this until the map callback has run. A list of waiters, not one: a
   // callback that starts another readback suspends again inside the first,
-  // and every waiter re-checks its own flag on waking.
+  // and every waiter re-checks its own flag on waking. A lost device refuses
+  // a map, but only once the event loop runs, and wakes nobody: a waiter gets
+  // one turn of the loop at a time.
   gex_wgpu_jspi_wait__deps: ['$WINK'],
   gex_wgpu_jspi_wait: function () {
-    if (WINK.lost) return;
+    if (WINK.lost) return WINK.suspend(new Promise(function (resolve) { setTimeout(resolve, 0); }));
     return WINK.suspend(new Promise(function (resolve) { WINK.waiting.push(resolve); }));
   },
   gex_wgpu_jspi_wait__postset:

@@ -510,7 +510,8 @@ emcc, exactly as the manifest says to, and runs it in headless Chrome
 
 It also samples ASTC (4x4, and 6x6 blocks on a 7x5 texture) and ETC2 blocks.
 Then it shuts down and repeats everything on a fresh device with ASTC and ETC2
-hidden, to exercise st/mesa's CPU decode. In `st` it also proves Mesa never
+hidden, to exercise st/mesa's CPU decode. Two more pages lose the device, one
+before a read and one during it (`index.html?loss=read` and `?loss=map`). In `st` it also proves Mesa never
 starts a thread. In `mt` it runs the whole suite twice more, from pthreads:
 once with `WINK_INIT_GL_ON_MAIN_THREAD` (`main-thread.html`), and once with
 the canvas transferred to the worker and JSPI there (`offscreen.html`).
