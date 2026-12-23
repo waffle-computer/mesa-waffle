@@ -198,10 +198,7 @@ st_set_ws_renderbuffer_surface(struct gl_renderbuffer *rb,
 {
    rb->surface = *surf;
 
-   if (util_format_is_srgb(surf->format))
-      rb->format_srgb = surf->format;
-   else
-      rb->format_linear = surf->format;
+   _mesa_renderbuffer_set_format(rb, surf->format);
 
    pipe_resource_reference(&rb->texture, surf->texture);
    rb->Width = pipe_surface_width(surf);
