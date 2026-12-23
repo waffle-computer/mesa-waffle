@@ -73,7 +73,9 @@ st_convert_sampler(const struct st_context *st,
    if (texobj->_IsIntegerFormat ||
        (texobj->_IsFloat && st->ctx->Const.ForceFloat32TexNearest)) {
       sampler->min_img_filter = PIPE_TEX_FILTER_NEAREST;
-      sampler->min_mip_filter = PIPE_TEX_FILTER_NEAREST;
+      /* GL_NEAREST reads the base level, so no mipmapping has to stay so. */
+      if (sampler->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR)
+         sampler->min_mip_filter = PIPE_TEX_MIPFILTER_NEAREST;
       sampler->mag_img_filter = PIPE_TEX_FILTER_NEAREST;
    }
 
