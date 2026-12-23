@@ -42347,6 +42347,43 @@ gex_wgpu_bind_capture_records(struct gex_wgpu_context *ctx,
                                 ctx->passthrough_records, true);
 }
 
+/* Whether each instance can be a draw of its own that starts at it. The draw
+ * would tell the shader another instance number, and it steps an attribute
+ * that several instances share too soon. */
+static bool
+gex_wgpu_instances_come_apart(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_vertex_elements *ve = ctx->vertex_elements;
+   for (unsigned i = 0; ve && i < ve->count; ++i)
+      if (ve->elements[i].instance_divisor > 1)
+         return false;
+   const BITSET_WORD *read =
+      ctx->vs->original_nir->info.system_values_read;
+   return !BITSET_TEST(read, SYSTEM_VALUE_INSTANCE_ID) &&
+          !BITSET_TEST(read, SYSTEM_VALUE_BASE_INSTANCE) &&
+          !BITSET_TEST(read, SYSTEM_VALUE_INSTANCE_INDEX);
+}
+
+/* Draws one instance at a time. False if there is only one, or if they cannot
+ * be draws of their own. */
+static bool
+gex_wgpu_draw_instances_apart(struct gex_wgpu_context *ctx,
+                              const struct pipe_draw_info *info,
+                              unsigned drawid_offset,
+                              const struct pipe_draw_start_count_bias *draw)
+{
+   if (info->instance_count < 2 || !ctx->vs || !ctx->vs->original_nir ||
+       !gex_wgpu_instances_come_apart(ctx))
+      return false;
+   struct pipe_draw_info one = *info;
+   one.instance_count = 1;
+   for (unsigned i = 0; i < info->instance_count; ++i) {
+      one.start_instance = info->start_instance + i;
+      gex_wgpu_draw_vbo(&ctx->base, &one, drawid_offset, NULL, draw, 1);
+   }
+   return true;
+}
+
 /* De-index a draw so that its vertex order is its primitive order, which is
  * what lets the vertex stage derive gl_PrimitiveID.
  *
@@ -42404,6 +42441,8 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
       GEX_PID_DECLINE("no vertex layout to gather");
    if (info->primitive_restart && info->index_size)
       GEX_PID_DECLINE("primitive restart");
+   if (gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, draw))
+      return true;
    if (info->instance_count > 1)
       GEX_PID_DECLINE("instanced");
    const unsigned count = draw->count;
@@ -53920,9 +53959,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       GEX_DRAW_DROP();
 
    /* gl_PrimitiveID, for the draws whose vertex stage cannot derive it as
-    * they stand: an indexed draw or a strip. De-indexing turns both into a
-    * list whose vertex order is its primitive order; see
-    * gex_wgpu_deindex_for_primitive_id.
+    * they stand: an indexed draw, a strip, or a list that does not start at
+    * vertex zero. De-indexing turns each into a list whose vertex order is its
+    * primitive order; see gex_wgpu_deindex_for_primitive_id.
     *
     * After the emulated stages above, because a geometry or tessellation
     * shader consumes the topology itself and computes the primitive number
@@ -53948,7 +53987,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        !ctx->gs && !ctx->tcs && !ctx->tes &&
        !ctx->gs_rasterizing &&
        !ctx->passthrough_has_primitive_id &&
-       (info->index_size || !gex_wgpu_primitive_id_verts(info->mode)) &&
+       (info->index_size || draws[0].start ||
+        !gex_wgpu_primitive_id_verts(info->mode)) &&
        gex_wgpu_deindex_for_primitive_id(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
 

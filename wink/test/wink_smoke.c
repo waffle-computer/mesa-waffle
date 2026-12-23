@@ -15912,6 +15912,28 @@ counted_draws(const struct state_scene *s)
    p_glDeleteQueries(2, queries);
 }
 
+/* Primitives count from zero wherever in the buffers a draw starts. */
+static void
+first_primitive(struct state_scene *s)
+{
+   static const struct { const char *name; GLenum mode; GLint first; GLsizei count; } sets[] = {
+      {"first point", GL_POINTS, 2, 1}, {"first line", GL_LINES, 3, 2}, {"first triangle", GL_TRIANGLES, 3, 3},
+      {"first triangle, not after whole ones", GL_TRIANGLES, 1, 3},
+   };
+   static const GLfloat corners[6][2] = {{8.5f, 8.5f}, {56.5f, 8.5f}, {8.5f, 56.5f},
+                                         {8.5f, 8.5f}, {56.5f, 8.5f}, {8.5f, 56.5f}};
+   state_positions(s, corners, 6);
+   for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); ++i) {
+      state_clear(s, STATE_ANY);
+      if (sets[i].mode == GL_POINTS)
+         state_expect(s, 8, 56, 1, 1, 1);
+      else
+         state_expect(s, 24, sets[i].mode == GL_LINES ? 8 : 16, 1, 1, 1);
+      p_glDrawArrays(sets[i].mode, sets[i].first, sets[i].count);
+      state_compare(s, sets[i].name);
+   }
+}
+
 static void
 draw_state(void)
 {
@@ -15944,6 +15966,7 @@ draw_state(void)
    p_glClearColor(0, 0, 0, 0);
    unfilled_points(&s);
    counted_draws(&s);
+   first_primitive(&s);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
