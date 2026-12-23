@@ -1036,7 +1036,7 @@ dxil_spirv_nir_passes(nir_shader *nir,
                  conf->shader_model_max >= SHADER_MODEL_6_2 ? 16 : 32, 64);
    }
 
-   NIR_PASS(_, nir, dxil_nir_lower_int_cubemaps, false);
+   NIR_PASS(_, nir, dxil_nir_lower_int_cubemaps, false, 0);
 
    NIR_PASS(_, nir, nir_lower_io_vars_to_temporaries, nir_shader_get_entrypoint(nir),
             nir_var_shader_out | nir_var_shader_in);

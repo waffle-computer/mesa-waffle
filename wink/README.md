@@ -450,10 +450,10 @@ doubles.
 
 ## Known limits
 
-* **Cube maps are always seamless.** WebGPU filters across the faces of a cube
-  map and has no switch for it. Depth cube maps and color cube maps that are
-  not integer therefore ignore `GL_TEXTURE_CUBE_MAP_SEAMLESS` and
-  `GL_CLAMP_TO_BORDER`.
+* **Depth and non-integer color cube maps are always seamless.** WebGPU filters
+  across the faces of a cube map and has no switch for it, so these ignore
+  `GL_TEXTURE_CUBE_MAP_SEAMLESS` and `GL_CLAMP_TO_BORDER`. Integer cube maps are
+  read as 2D arrays and follow both.
 
 ## Symbol checks
 

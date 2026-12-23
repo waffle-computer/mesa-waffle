@@ -12777,14 +12777,20 @@ sampled_after_refused_draw(const struct fetch_stage *stage, const char *context,
 #define BORDER_DEPTH(depth, call)                                              \
    {.sampler = "sampler2DShadow", .target = GL_TEXTURE_2D, .format = depth, .fetch = call}
 #define BORDER_EDGE {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
+#define CUBE_GATHER                                                            \
+   BORDER_WHOLE(CUBE_MAP, "isamplerCube",                                      \
+                "p.w==1?textureGather(tex,vec3(p.xyz),1):p.w==2?textureGather(tex,vec3(p.xyz),2):"  \
+                "p.w==3?textureGather(tex,vec3(p.xyz),3):textureGather(tex,vec3(p.xyz))"),  \
+   GL_NEAREST, GL_NEAREST
 
 static const struct border_case {
    const char *name;
    struct fetch_case source;
    GLenum min, mag, wrap[3];
-   /* Coordinates in eighths and the level in halves. */
+   /* Coordinates in eighths and the level in halves, or the component of a
+    * gather from a cube. */
    int count;
-   struct { int p[4]; float want[4]; } points[5];
+   struct { int p[4]; float want[4]; } points[6];
    bool swizzled;   /* to alpha, one, red, green */
    bool one_level;
 } border_cases[] = {
@@ -12885,6 +12891,23 @@ static const struct border_case {
     GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
     5, {{{8, -1, -1, 4}, BORDER_ALL(11)}, {{1, 1, -8, 6}, BORDER_ALL(182)}, {{8, -1, -1, 14}, BORDER_ALL(107)},
         {{1, 1, -8, -10}, BORDER_ALL(86)}, {{8, -1, -1, 90}, BORDER_ALL(107)}}},
+   {"no border, integer cube gather that repeats a face", CUBE_GATHER, {GL_REPEAT, GL_REPEAT, GL_REPEAT},
+    3, {{{8, -1, 7}, {12, 9, 5, 8}}, {{8, 7, -1}, {2, 3, 15, 14}}, {{-7, -1, -8}, {92, 89, 85, 88}}}},
+   {"integer cube gather", CUBE_GATHER, {GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER, GL_CLAMP_TO_BORDER},
+    6, {{{8, -1, 7}, {512, 9, 5, 512}}, {{8, 7, -1}, {2, 3, 512, 512}}, {{-7, -1, -8}, {92, 512, 512, 88}},
+        {{8, -1, 7, 1}, {6, 2, 2, 6}}, {{8, 7, -1, 2}, {3, 3, 7, 7}}, {{-7, -1, -8, 3}, {4, 8, 8, 4}}}},
+};
+
+/* A gather of a cube map with seamless filtering turned off, on and off again.
+ * Turned off, it stays on its face. Turned on, it takes two of the texels from
+ * the next one, because each point lies beside an edge. */
+#define CUBE_COMPONENTS                                                        \
+   {{8, -1, 7, 1}, BORDER_ALL(2)}, {{8, 7, -1, 2}, BORDER_ALL(3)}, {{-7, -1, -8, 3}, BORDER_ALL(4)}
+static const struct border_case cube_edges[] = {
+   {"no border, integer cube gather on one face", CUBE_GATHER, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    6, {{{8, -1, 7}, {9, 9, 5, 5}}, {{8, 7, -1}, {2, 3, 3, 2}}, {{-7, -1, -8}, {92, 92, 88, 88}}, CUBE_COMPONENTS}},
+   {"no border, integer cube gather over an edge", CUBE_GATHER, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    6, {{{8, -1, 7}, {76, 9, 5, 72}}, {{8, 7, -1}, {2, 3, 40, 44}}, {{-7, -1, -8}, {92, 25, 21, 88}}, CUBE_COMPONENTS}},
 };
 
 static void
@@ -12962,23 +12985,25 @@ border_texture(const struct border_case *c)
    return name;
 }
 
-static void
-border_from_stage(const struct fetch_stage *stage, const struct border_case *c, GLuint target)
+static GLuint
+border_program(const struct fetch_stage *stage, const struct border_case *c, struct fetch_case *points)
 {
-   const GLuint texture = border_texture(c);
-   struct fetch_case points = c->source;
+   *points = c->source;
    for (int i = 0; i < c->count; ++i)
-      memcpy(points.points[i].p, c->points[i].p, sizeof(points.points[i].p));
-   points.points[c->count].id = FETCH_LAST;
-   points.name = c->name;
-   const GLuint prog = fetch_program(stage, &points);
+      memcpy(points->points[i].p, c->points[i].p, sizeof(points->points[i].p));
+   points->points[c->count].id = FETCH_LAST;
+   points->name = c->name;
+   return fetch_program(stage, points);
+}
+
+static void
+border_draw(const struct fetch_stage *stage, const struct border_case *c, const struct fetch_case *points, GLuint prog)
+{
    float got[FETCH_POINTS][4];
-   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
-   p_glUseProgram(prog);
    if (stage->mode)
-      fetch_draw_points(&points, prog, stage->mode, got);
+      fetch_draw_points(points, prog, stage->mode, got);
    else
-      fetch_dispatch_points(&points, prog, got);
+      fetch_dispatch_points(points, prog, got);
    for (int i = 0; i < c->count; ++i) {
       const float *want = c->points[i].want;
       bool same = true;
@@ -12987,11 +13012,44 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
       CHECK(same, "border %s, %s, point %d: %g,%g,%g,%g instead of %g,%g,%g,%g", c->name, stage->name, i,
             got[i][0], got[i][1], got[i][2], got[i][3], want[0], want[1], want[2], want[3]);
    }
+}
+
+static void
+border_finish(const struct fetch_stage *stage, const struct border_case *c, GLuint prog, GLuint texture)
+{
    p_glUseProgram(0);
    p_glDeleteProgram(prog);
    p_glDeleteTextures(1, &texture);
    const GLenum error = p_glGetError();
    CHECK(error == GL_NO_ERROR, "border %s, %s: GL error 0x%x", c->name, stage->name, error);
+}
+
+static void
+border_from_stage(const struct fetch_stage *stage, const struct border_case *c, GLuint target)
+{
+   const GLuint texture = border_texture(c);
+   struct fetch_case points;
+   const GLuint prog = border_program(stage, c, &points);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   border_draw(stage, c, &points, prog);
+   border_finish(stage, c, prog, texture);
+}
+
+static void
+cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
+{
+   const GLuint texture = border_texture(&cube_edges[0]);
+   struct fetch_case points;
+   const GLuint prog = border_program(stage, &cube_edges[0], &points);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glUseProgram(prog);
+   border_draw(stage, &cube_edges[0], &points, prog);
+   p_glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+   border_draw(stage, &cube_edges[1], &points, prog);
+   p_glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
+   border_draw(stage, &cube_edges[0], &points, prog);
+   border_finish(stage, &cube_edges[0], prog, texture);
 }
 
 /* One program draws with each of these settings in turn and then, linked again,
@@ -13020,12 +13078,27 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
 #define TURNS_BIASES                                                           \
    {{0, 0, -1000, 1000, {512, 129}}, {0, 3, -1000, 1000, {129, 129}}, {0, -3, -1000, 1000, {512, 65}}, \
     {0, 16, -1000, 1000, {129, 129}}, {0, -16, -1000, 1000, {512, 1}}}
+/* The four texels of a gather, two digits each, or the texel of a lookup. Only
+ * the lookup follows the bias and the range. */
+#define TURNS_GATHER(dimensions, sampler, at)                                  \
+   BORDER_WHOLE(dimensions, sampler,                                           \
+                "p.w==1?textureLod(tex," at ",0.0).rrrr:"                      \
+                "ivec4(dot(vec4(textureGather(tex," at ")),vec4(1,100,10000,1000000)))")
+#define TURNS_GATHERED 6071110
+#define TURNS_GATHERS                                                          \
+   {{0, 0, -1000, 1000, {TURNS_GATHERED, 11}}, {0, 0, 1, 1000, {TURNS_GATHERED, 70}},  \
+    {0, 1, -1000, 1000, {TURNS_GATHERED, 70}}}
+#define TURNS_CUBE_GATHERS                                                     \
+   {{0, 0, -1000, 1000, {TURNS_GATHERED, 11}}, {0, 0, 1, 1000, {TURNS_GATHERED, 70}},  \
+    {0, 1, -1000, 1000, {TURNS_GATHERED, 70}}, {0, 1, -1000, 1000, {TURNS_GATHERED, 70}, true},  \
+    {0, 0, 1, 1000, {TURNS_GATHERED, 70}, true}, {0, 0, -1000, 1000, {TURNS_GATHERED, 11}, true}}
 
 static const struct turns_case {
    struct border_case base;
    struct turn {
       GLenum format;   /* 0 for that of the case */
       float bias, min_lod, max_lod, want[2];
+      bool seamless;
    } turns[6];
    bool fragment_only;
 } turns_cases[] = {
@@ -13047,6 +13120,15 @@ static const struct turns_case {
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
    {{"two integer biases", TURNS_BIAS("isampler2D", WHOLE), TURNS_NEAREST, BORDER_EDGE,
      2, {{{-6, 0, 0, -1}}, {{-2, 0, 0, 4}}}}, TURNS_BIASES, .fragment_only = true},
+   {{"no border, integer gathers and a level range", TURNS_GATHER(2D, "isampler2D", "vec2(p.xy)/8.0"), TURNS_NEAREST,
+     TURNS_EDGE, 2, {{{4, 4, 0, 0}}, {{4, 4, 0, 1}}}}, TURNS_GATHERS},
+   {{"integer gathers and a level range", TURNS_GATHER(2D, "isampler2D", "vec2(p.xy)/8.0"), TURNS_NEAREST,
+     BORDER_EDGE, 2, {{{4, 4, 0, 0}}, {{4, 4, 0, 1}}}}, TURNS_GATHERS},
+   {{"no border, integer cube gathers and a level range", TURNS_GATHER(CUBE_MAP, "isamplerCube", "vec3(p.xyz)"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 0}}, {{8, -1, -1, 1}}}}, TURNS_CUBE_GATHERS},
+   {{"no border, integer cube array gathers and a level range",
+     TURNS_GATHER(CUBE_MAP_ARRAY, "isamplerCubeArray", "vec4(p.xyz,0)"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 0}}, {{8, -1, -1, 1}}}}, TURNS_CUBE_GATHERS},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
     * a nearest one without bias. That is no answer in general, but it is the
     * right one here. The geometry and tessellation stages fail instead. */
@@ -13096,10 +13178,13 @@ turns_draw(const struct fetch_stage *stage, const struct turns_case *c, const st
       memcpy(one.source.points[i].p, one.points[i].p, sizeof(one.points[i].p));
    one.source.points[one.count].id = FETCH_LAST;
    float got[FETCH_POINTS][4];
+   if (turn->seamless)
+      p_glEnable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
    if (stage->mode)
       fetch_draw_points(&one.source, prog, stage->mode, got);
    else
       fetch_dispatch_points(&one.source, prog, got);
+   p_glDisable(GL_TEXTURE_CUBE_MAP_SEAMLESS);
    for (int i = 0; i < one.count; ++i)
       CHECK(turn->want[i] == TURNS_ANY || got[i][0] == turn->want[i],
             "border %s, %s, %s, turn %d, point %d: %g instead of %g", one.name, stage->name, order,
@@ -13187,6 +13272,7 @@ sampled_stage_cases(const struct fetch_stage *stage, const char *context, GLuint
       offset_from_stage(stage, &offset_cases[i], context, target);
    for (unsigned i = 0; i < FETCH_COUNT(border_cases); ++i)
       border_from_stage(stage, &border_cases[i], target);
+   cube_edges_from_stage(stage, target);
    for (unsigned i = 0; i < FETCH_COUNT(turns_cases); ++i)
       if (stage == fetch_stages || !turns_cases[i].fragment_only)
          turns_from_stage(stage, &turns_cases[i], target);
