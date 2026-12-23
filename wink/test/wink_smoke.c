@@ -243,6 +243,12 @@ note(const char *fmt, ...)
    X(void, BindSampler, (GLuint, GLuint))                                        \
    X(void, SamplerParameteri, (GLuint, GLenum, GLint))                           \
    X(void, SamplerParameterf, (GLuint, GLenum, GLfloat))                         \
+   X(void, BindProgramARB, (GLenum, GLuint))                                     \
+   X(void, DeleteProgramsARB, (GLsizei, const GLuint *))                         \
+   X(void, GenProgramsARB, (GLsizei, GLuint *))                                  \
+   X(void, ProgramStringARB, (GLenum, GLenum, GLsizei, const void *))            \
+   X(void, ProgramLocalParameter4fARB,                                           \
+     (GLenum, GLuint, GLfloat, GLfloat, GLfloat, GLfloat))                       \
    X(void, SamplerParameterfv, (GLuint, GLenum, const GLfloat *))                \
    X(void, SamplerParameterIuiv, (GLuint, GLenum, const GLuint *))
 
@@ -13352,6 +13358,13 @@ static const struct turns_case {
      GL_LINEAR, GL_NEAREST, TURNS_EDGE, 2, {{{0, 0, 0, 8}}, {{1, 0, 0, 2}}}},
     {{0, 0, -1000, 1000, {1, 1}}, {0, 2, -1000, 1000, {1, 1.25f}}, {0, 4, -1000, 1000, {1, 1.25f}},
      {0, -4, -1000, 1000, {1, 1}}}, .fragment_only = true},
+   /* The same with 2, 1/2 and 1/8 texels for each pixel, so the levels are 1,
+    * -1 and -3. */
+   {{"no border, a rectangle with gradients", BORDER_COLOR(RECTANGLE, "sampler2DRect",
+      "textureGrad(tex,vec2(0.75,0.5),vec2(float(p.w)/8.0,0),vec2(0)).rrrr"),
+     GL_LINEAR, GL_NEAREST, TURNS_EDGE, 3, {{{0, 0, 0, 16}}, {{0, 0, 0, 4}}, {{0, 0, 0, 1}}}},
+    {{0, 0, -1000, 1000, {1.25f, 1, 1}}, {0, -2, -1000, 1000, {1, 1, 1}}, {0, 2, -1000, 1000, {1.25f, 1.25f, 1}},
+     {0, 4, -1000, 1000, {1.25f, 1.25f, 1}}, {0, -4, -1000, 1000, {1, 1, 1}}}},
    {{"no border, an integer rectangle with a bias",
      BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
      GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}},
@@ -13645,6 +13658,90 @@ texel_fetch_bounds(const char *context)
    p_glDeleteTextures(1, &target);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+/* GLSL has no bias for a rectangle texture, but a fragment program has. The
+ * values are those of the rectangle with a bias and two filters. */
+static void
+rectangle_program_bias(void)
+{
+   static const char vertex[] = "#version 130\nvoid main(){gl_Position=" FETCH_CORNER ";}";
+   static const char fragment[] =
+      "!!ARBfp1.0\nPARAM c=program.local[0];TEMP at;"
+      "MAD at.x,fragment.position.x,c.x,c.y;MOV at.y,c.w;MOV at.w,c.z;"
+      "TXB result.color,at,texture[0],RECT;END";
+   /* The level is log2(step) before the bias. */
+   static const struct {
+      float sampler_bias, shader_bias, step, want;
+   } cases[] = {
+      {4, -2, 0.5f, 1.25f}, {2, 2, 0.125f, 1}, {-4, 2, 2, 1}, {0, 4, 0.125f, 1}, {0, 2, 0.5f, 1.25f},
+      {0, -4, 8, 1.25f}, {0, -2, 2, 1}, {0, 0, 2, 1.25f}, {0, 0, 0.5f, 1}, {4, 0, 0.125f, 1},
+   };
+   static const struct border_case rectangle = {
+      "rectangle", {.sampler = "sampler2DRect", .target = GL_TEXTURE_RECTANGLE, .format = GL_RGBA16F},
+      GL_LINEAR, GL_NEAREST, TURNS_EDGE,
+   };
+   GLuint vao, target, fbo, program;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 1, 1, 0, GL_RGBA, GL_FLOAT, NULL);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glGenProgramsARB(1, &program);
+   p_glBindProgramARB(GL_FRAGMENT_PROGRAM_ARB, program);
+   p_glProgramStringARB(GL_FRAGMENT_PROGRAM_ARB, GL_PROGRAM_FORMAT_ASCII_ARB, sizeof(fragment) - 1, fragment);
+   p_glEnable(GL_FRAGMENT_PROGRAM_ARB);
+   const GLuint corners = p_glCreateProgram(), shader = compile(GL_VERTEX_SHADER, vertex);
+   p_glAttachShader(corners, shader);
+   p_glLinkProgram(corners);
+   p_glUseProgram(corners);
+   p_glViewport(0, 0, 1, 1);
+   const GLuint texture = border_texture(&rectangle);
+   for (unsigned i = 0; i < FETCH_COUNT(cases); ++i) {
+      float got[4];
+      p_glTexParameterf(GL_TEXTURE_RECTANGLE, GL_TEXTURE_LOD_BIAS, cases[i].sampler_bias);
+      p_glProgramLocalParameter4fARB(GL_FRAGMENT_PROGRAM_ARB, 0, cases[i].step, 0.75f - cases[i].step / 2,
+                                     cases[i].shader_bias, 0.5f);
+      p_glClearColor(fetch_nothing[0], fetch_nothing[1], fetch_nothing[2], fetch_nothing[3]);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, got);
+      CHECK(got[0] == cases[i].want, "rectangle program, biases %g and %g, step %g: %g instead of %g",
+            cases[i].sampler_bias, cases[i].shader_bias, cases[i].step, got[0], cases[i].want);
+   }
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "rectangle program: GL error 0x%x", error);
+   p_glUseProgram(0);
+   p_glDisable(GL_FRAGMENT_PROGRAM_ARB);
+   p_glDeleteProgramsARB(1, &program);
+   p_glDeleteShader(shader);
+   p_glDeleteProgram(corners);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteTextures(1, &target);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+static void
+rectangle_program_context(const char *label, wink_surface *surface)
+{
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_COMPAT;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: rectangle program context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   wink_make_current(ctx, surface, surface);
+   rectangle_program_bias();
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
 }
 
 static void
@@ -16161,6 +16258,7 @@ run_pass(const char *label)
    client_textures(label, surface);
    alphaless_targets(label, surface);
    texel_fetch_contexts(label, surface);
+   rectangle_program_context(label, surface);
    newest_core_context(label, surface);
    partial_store_context(label, surface);
 
