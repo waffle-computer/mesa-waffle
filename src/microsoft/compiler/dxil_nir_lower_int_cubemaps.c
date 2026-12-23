@@ -323,31 +323,36 @@ handle_cube_edge(nir_builder *b, nir_def *x, nir_def *y, nir_def *face, nir_def 
    return nir_vec3(b, x_result, y_result, nir_iadd(b, face_result, array_slice_cube_base));
 }
 
+/* Ask the *array* the variable has become, not the cube the op still says.
+ *
+ * This pass rewrites the variable's type to a 2D array, and every texture
+ * operation it emits is built in that form -- but nir_get_texture_size derives
+ * the query from the original cube op, so it asks for two components where an
+ * arrayed image gives three. A backend that checks rejects the module for it;
+ * SPIR-V says
+ *
+ *   Result Type has 2 components, but 3 expected
+ *
+ * and a rejected module fails the whole program. d3d12, this pass's other
+ * consumer, lowers the query further and never sees the mismatch.
+ *
+ * The third component counts the faces of all cubes. The cursor is left
+ * before the tex op. */
+static nir_def *
+get_array_texture_size(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_def *size = nir_get_texture_size(b, tex);
+   nir_tex_instr *query = nir_instr_as_tex(nir_def_instr(size));
+   query->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   query->is_array = true;
+   size->num_components = 3;
+   return size;
+}
+
 static nir_def *
 handle_cube_gather(nir_builder *b, nir_tex_instr *tex, nir_def *coord)
 {
-   nir_def *tex_size = nir_get_texture_size(b, tex);
-
-   /* Ask the *array* the variable has become, not the cube the op still says.
-    *
-    * This pass rewrites the variable's type to a 2D array, and every texture
-    * operation it emits below is built in that form -- but the size query
-    * above is derived from the original cube op, so it asks for two
-    * components where an arrayed image gives three. A backend that checks
-    * rejects the module for it; SPIR-V says
-    *
-    *   Result Type has 2 components, but 3 expected
-    *
-    * and a rejected module fails the whole program. d3d12, this pass's other
-    * consumer, lowers the query further and never sees the mismatch.
-    *
-    * Widening it is safe for every reader here: handle_cube_edge takes
-    * channel 0 and the texel-coordinate maths below trims to two, so the
-    * extra layer count goes unread. */
-   nir_tex_instr *size_query = nir_instr_as_tex(nir_def_instr(tex_size));
-   size_query->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   size_query->is_array = true;
-   tex_size->num_components = 3;
+   nir_def *tex_size = get_array_texture_size(b, tex);
 
    /* nir_get_texture_size puts the cursor before the tex op */
    b->cursor = nir_after_def(coord);
@@ -384,8 +389,25 @@ handle_cube_gather(nir_builder *b, nir_tex_instr *tex, nir_def *coord)
    return nir_vec(b, channels, 4);
 }
 
+/* The first face of the cube that a cube map array lookup selects.
+ *
+ * OpenGL 4.6, section 8.14.2 rounds the layer to the nearest cube and clamps
+ * it to the array. Both have to happen before the face is added: 6 * 0.4 + face
+ * is another face of the same cube, and a layer past the end would be clamped
+ * to the last face instead of the last cube. */
 static nir_def *
-lower_cube_coords(nir_builder *b, nir_def *coord, bool is_array, bool is_image)
+first_face_of_cube(nir_builder *b, nir_tex_instr *tex, nir_def *coord)
+{
+   nir_def *faces = nir_channel(b, get_array_texture_size(b, tex), 2);
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_def *last = nir_i2f32(b, nir_iadd_imm(b, faces, -6));
+   nir_def *layer = nir_fround_even(b, nir_channel(b, coord, 3));
+   nir_def *first = nir_fmul_imm(b, layer, 6.0f);
+   return nir_fmax(b, nir_fmin(b, first, last), nir_imm_float(b, 0.0f));
+}
+
+static nir_def *
+lower_cube_coords(nir_builder *b, nir_def *coord, nir_def *first_face, bool is_image)
 {
    coord_t coords;
    coords.image = is_image;
@@ -395,9 +417,7 @@ lower_cube_coords(nir_builder *b, nir_def *coord, bool is_array, bool is_image)
    coords.arx = nir_fabs(b, coords.rx);
    coords.ary = nir_fabs(b, coords.ry);
    coords.arz = nir_fabs(b, coords.rz);
-   coords.array = NULL;
-   if (is_array)
-      coords.array = nir_fmul_imm(b, nir_channel(b, coord, 3), 6.0f);
+   coords.array = first_face;
 
    nir_def *use_face_x = nir_iand(b,
                                       nir_fge(b, coords.arx, coords.ary),
@@ -435,7 +455,9 @@ lower_cube_sample(nir_builder *b, nir_tex_instr *tex)
 
    /* Evaluate the face and the xy coordinates for a 2D tex op */
    nir_def *coord = tex->src[coord_index].src.ssa;
-   nir_def *coord_and_face = lower_cube_coords(b, coord, tex->is_array, false);
+   nir_def *first_face = tex->is_array
+      ? first_face_of_cube(b, tex, coord) : NULL;
+   nir_def *coord_and_face = lower_cube_coords(b, coord, first_face, false);
 
    if (tex->op == nir_texop_tg4)
       return handle_cube_gather(b, tex, coord_and_face);

@@ -9935,6 +9935,7 @@ fetch_program(const struct fetch_stage *stage, const struct fetch_case *c)
       char fetched[512] = "", source[1536];
       if (strstr(body, "fetched()"))
          snprintf(fetched, sizeof(fetched), "#extension GL_ARB_gpu_shader5 : enable\n"
+                  "#extension GL_ARB_texture_cube_map_array : enable\n"
                   "#extension GL_ARB_texture_gather : enable\n"
                   "#extension GL_ARB_texture_query_lod : enable\nuniform %s tex; uniform ivec4 p;"
                   "vec4 fetched(){return vec4(%s);}", c->sampler, c->fetch);
@@ -10264,7 +10265,7 @@ static const struct border_case {
    GLenum min, mag, wrap[3];
    /* Coordinates in eighths and the level in halves. */
    int count;
-   struct { int p[4]; float want[4]; } points[3];
+   struct { int p[4]; float want[4]; } points[5];
    bool swizzled;   /* to alpha, one, red, green */
    bool one_level;
 } border_cases[] = {
@@ -10351,6 +10352,11 @@ static const struct border_case {
    {"no border, integer cube", BORDER_WHOLE(CUBE_MAP, "isamplerCube", "textureLod(tex,vec3(p.xyz),float(p.w)/2.0).rrrr"),
     GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
     3, {{{8, -1, -1, 0}, BORDER_ALL(11)}, {{1, 1, -8, 0}, BORDER_ALL(86)}, {{8, -1, -1, 2}, BORDER_ALL(70)}}},
+   /* The layer is rounded and clamped to the two cubes before the face is added. */
+   {"no border, integer cube array", BORDER_WHOLE(CUBE_MAP_ARRAY, "isamplerCubeArray", "textureLod(tex,vec4(p.xyz,float(p.w)/10.0),0.0).rrrr"),
+    GL_NEAREST, GL_NEAREST, {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE},
+    5, {{{8, -1, -1, 4}, BORDER_ALL(11)}, {{1, 1, -8, 6}, BORDER_ALL(182)}, {{8, -1, -1, 14}, BORDER_ALL(107)},
+        {{1, 1, -8, -10}, BORDER_ALL(86)}, {{8, -1, -1, 90}, BORDER_ALL(107)}}},
 };
 
 static void
@@ -10358,7 +10364,7 @@ border_level(const struct fetch_case *source, int level)
 {
    const GLenum target = source->target;
    const int size = 4 >> level;
-   enum { FACES = 6, TEXELS = FACES * 16 };
+   enum { FACES = 6, CUBES = 2, TEXELS = CUBES * FACES * 16 };
    float texels[TEXELS][4], depths[TEXELS];
    GLint integers[TEXELS][4];
    for (int i = 0; i < TEXELS; ++i) {
@@ -10384,6 +10390,8 @@ border_level(const struct fetch_case *source, int level)
    else if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY)
       p_glTexImage3D(target, level, source->format, size, size, target == GL_TEXTURE_3D ? size : 4, 0,
                      layout, type, pixels);
+   else if (target == GL_TEXTURE_CUBE_MAP_ARRAY)
+      p_glTexImage3D(target, level, source->format, size, size, CUBES * FACES, 0, layout, type, pixels);
    else if (target == GL_TEXTURE_CUBE_MAP)
       for (int face = 0; face < FACES; ++face)
          p_glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, level, source->format, size, size, 0, layout, type,
