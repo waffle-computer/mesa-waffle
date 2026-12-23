@@ -3348,10 +3348,11 @@ struct gex_wgpu_context {
     * See gex_wgpu_set_constant_buffer. */
    struct pipe_resource *constant_ring;
    unsigned constant_ring_offset;
-   /* What constant slots still named when the ring last began again, in
-    * order. Nothing new goes there until it begins again. */
+   /* What constant slots, and the one u_blitter keeps for later, still named
+    * when the ring last began again, in order. Nothing new goes there until it
+    * begins again. */
    struct gex_wgpu_ring_range
-      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS];
+      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS + 1];
    unsigned constant_held_count;
    /* Where a buffer_subdata into a buffer the pending batch reads is staged
     * until the copy recorded in the batch moves it -- see
@@ -21829,25 +21830,32 @@ gex_wgpu_ring_create(struct gex_wgpu_context *ctx)
    return ctx->constant_ring != NULL;
 }
 
+static void
+gex_wgpu_ring_hold(struct gex_wgpu_context *ctx,
+                   const struct pipe_constant_buffer *slot)
+{
+   if (slot->buffer != ctx->constant_ring)
+      return;
+   unsigned at = ctx->constant_held_count++;
+   for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
+      ctx->constant_held[at] = ctx->constant_held[at - 1];
+   ctx->constant_held[at] = (struct gex_wgpu_ring_range){
+      slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
+}
+
 /* Notes what the constant slots name in the ring. An application sets a
  * uniform once and draws with it for as long as it likes, so a slot can be
- * older than everything else in there. */
+ * older than everything else in there. So can the slot that
+ * gex_wgpu_clear_by_drawing puts back when its draw is done. */
 static void
 gex_wgpu_ring_hold_bound(struct gex_wgpu_context *ctx)
 {
    ctx->constant_held_count = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->constant_held); ++i) {
-      const struct pipe_constant_buffer *slot =
-         &ctx->constant_buffers[i / GEX_WGPU_MAX_CONSTANT_BUFFERS]
-                               [i % GEX_WGPU_MAX_CONSTANT_BUFFERS];
-      if (slot->buffer != ctx->constant_ring)
-         continue;
-      unsigned at = ctx->constant_held_count++;
-      for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
-         ctx->constant_held[at] = ctx->constant_held[at - 1];
-      ctx->constant_held[at] = (struct gex_wgpu_ring_range){
-         slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
-   }
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage)
+      for (unsigned i = 0; i < GEX_WGPU_MAX_CONSTANT_BUFFERS; ++i)
+         gex_wgpu_ring_hold(ctx, &ctx->constant_buffers[stage][i]);
+   if (ctx->blitter)
+      gex_wgpu_ring_hold(ctx, &ctx->blitter->saved_fs_constant_buffer);
 }
 
 /* The first place from `offset` on where `bytes` fit between what is held.
@@ -28753,6 +28761,49 @@ gex_wgpu_clear_encoder(struct gex_wgpu_context *ctx,
    return ctx->pending_encoder;
 }
 
+/* Clears all of a surface that WebGPU's own clear cannot, with u_blitter's
+ * rectangle through the ordinary draw path. The caller has already asked an
+ * active conditional render where it applies, so the draw must not. */
+static void
+gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
+                          struct pipe_surface *dst,
+                          const union pipe_color_union *color,
+                          unsigned width, unsigned height)
+{
+   if (!ctx->blitter) {
+      gex_decline(ctx);
+      return;
+   }
+   util_blitter_save_blend(ctx->blitter, ctx->blend);
+   util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
+   util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
+   util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
+   util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
+   util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
+   util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
+   util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
+   util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
+   util_blitter_save_vertex_elements(ctx->blitter, ctx->vertex_elements);
+   util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
+                                    ARRAY_SIZE(ctx->vertex_buffer_state));
+   util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
+   util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
+   util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
+   /* u_blitter asserts on this one rather than tolerating it --
+    * blitter_check_saved_vertex_states: Assertion
+    * `!ctx->has_stream_out || ctx->base.saved_num_so_targets != ~0u'
+    * -- and an assert inside Mesa takes the application with it. */
+   util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
+                                ctx->so_targets, MESA_PRIM_TRIANGLES);
+   util_blitter_save_fragment_constant_buffer_slot(
+      ctx->blitter, ctx->constant_buffers[MESA_SHADER_FRAGMENT]);
+   util_blitter_save_render_condition(ctx->blitter, ctx->render_cond_query,
+                                      ctx->render_cond_cond,
+                                      ctx->render_cond_mode);
+   util_blitter_clear_render_target(ctx->blitter, dst, color, 0, 0, width,
+                                    height);
+}
+
 static void
 gex_wgpu_clear_render_target(struct pipe_context *pipe,
                              struct pipe_surface *dst,
@@ -28806,33 +28857,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       if (getenv("GEX_WGPU_MSA_LOG"))
          log_dbg("gex-msa: tiled clear layer %u tile_x=%u\n",
                  dst->first_layer, ctx->ms_tile_x);
-      if (!ctx->blitter) {
-         gex_decline(ctx);
-         return;
-      }
-      util_blitter_save_blend(ctx->blitter, ctx->blend);
-      util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
-      util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
-      util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
-      util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
-      util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
-      util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
-      util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
-      util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
-      util_blitter_save_vertex_elements(ctx->blitter, ctx->vertex_elements);
-      util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
-                                       ARRAY_SIZE(ctx->vertex_buffer_state));
-      util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
-      util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
-      util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
-      /* u_blitter asserts on this one rather than tolerating it --
-       * blitter_check_saved_vertex_states: Assertion
-       * `!ctx->has_stream_out || ctx->base.saved_num_so_targets != ~0u'
-       * -- and an assert inside Mesa takes the application with it. */
-      util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
-                                   ctx->so_targets, MESA_PRIM_TRIANGLES);
-      util_blitter_clear_render_target(ctx->blitter, dst, color, dstx, dsty,
-                                       width, height);
+      gex_wgpu_clear_by_drawing(ctx, dst, color, width, height);
       return;
    }
 

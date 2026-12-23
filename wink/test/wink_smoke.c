@@ -243,6 +243,8 @@ note(const char *fmt, ...)
    X(void, EndTransformFeedback, (void))                                         \
    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
+   X(void, BeginConditionalRender, (GLuint, GLenum))                             \
+   X(void, EndConditionalRender, (void))                                         \
    X(void, ClearBufferiv, (GLenum, GLint, const GLint *))                        \
    X(void, GetInternalformativ, (GLenum, GLenum, GLenum, GLsizei, GLint *))      \
    X(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                      \
@@ -14382,20 +14384,22 @@ texel_fetch_contexts(const char *label, wink_surface *surface)
 /* The fragment shader's colour is set once. The vertex shader's block is sent
  * for every draw, until the driver has gone round its ring of constants a few
  * times. The colour must outlive that. */
+enum { BLOCK_VECTORS = 1000 };
+static const char once_vs[] = "#version 150 core\nuniform vec4 block[1000];\n"
+   "void main() { gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.0-1.0,0,1)+block[gl_VertexID*300]; }";
+static const char once_fs[] = "#version 150 core\nuniform vec4 once; out vec4 color; void main() { color=once; }";
+
 static void
 uniform_set_once(void)
 {
-   enum { BLOCK_VECTORS = 1000, DRAWS = 1700 };
+   enum { DRAWS = 1700 };
    static GLfloat block[BLOCK_VECTORS][4];
    GLint major = 0, vectors = 0;
    p_glGetIntegerv(GL_MAJOR_VERSION, &major);
    p_glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &vectors);
    if (major < 4 || vectors < BLOCK_VECTORS * 4)
       return;
-   const GLuint prog = link_program(
-      "#version 150 core\nuniform vec4 block[1000];\n"
-      "void main() { gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.0-1.0,0,1)+block[gl_VertexID*300]; }",
-      "#version 150 core\nuniform vec4 once; out vec4 color; void main() { color=once; }", "uniform set once");
+   const GLuint prog = link_program(once_vs, once_fs, "uniform set once");
    GLuint vao;
    p_glGenVertexArrays(1, &vao);
    p_glBindVertexArray(vao);
@@ -14416,6 +14420,145 @@ uniform_set_once(void)
    p_glDeleteProgram(prog);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+enum { DRAWN_CLEAR_SIZE = 8 };
+
+/* What the next draw uses and what a query counts are not changed by a clear
+ * that the driver has to draw. In a new context the ring of constants is empty:
+ * the draws with a new block nearly fill it, and the clears, each of which puts
+ * its colour in there, go past its end and on over where the draws began. */
+static void
+drawn_clear_keeps_state(const char *name, GLuint fbo, void (*clear)(void))
+{
+   enum { CANVAS = 4, BLOCKS = 518, CLEARS = 300 };
+   static GLfloat block[BLOCK_VECTORS][4];
+   GLint vectors = 0;
+   p_glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &vectors);
+   if (vectors < BLOCK_VECTORS * 4)
+      return;
+   const GLuint prog = link_program(once_vs, once_fs, name);
+   GLuint vao, canvas, target, query, samples = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenQueries(1, &query);
+   p_glGenTextures(1, &canvas);
+   p_glBindTexture(GL_TEXTURE_2D, canvas);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, CANVAS, CANVAS);
+   p_glGenFramebuffers(1, &target);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, canvas, 0);
+   p_glViewport(0, 0, CANVAS, CANVAS);
+   p_glUseProgram(prog);
+   p_glUniform4f(p_glGetUniformLocation(prog, "once"), 1, 0, 0, 1);
+   const GLint at = p_glGetUniformLocation(prog, "block");
+   for (unsigned i = 0; i < BLOCKS; ++i) {
+      block[BLOCK_VECTORS - 1][0] = 1.0f + (float)i;
+      p_glUniform4fv(at, BLOCK_VECTORS, block[0]);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (unsigned i = 0; i < CLEARS; ++i)
+      clear();
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   clear();
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   CHECK(!samples, "%s: a query around it counts %u samples", name, samples);
+   GLubyte px[4] = {0};
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(px[0] == 255 && !px[1] && !px[2], "%s: a draw after it is %u,%u,%u, not 255,0,0", name, px[0], px[1], px[2]);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &canvas);
+   p_glDeleteQueries(1, &query);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+}
+
+static void
+clear_to_green(void)
+{
+   p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){0, 1, 0, 1});
+}
+
+/* The colour of each layer of a multisampled array with two. */
+static void
+multisample_layers_hold(GLuint texture, const GLubyte want[2][4], const char *when)
+{
+   GLuint single, fbos[2];
+   p_glGenTextures(1, &single);
+   p_glBindTexture(GL_TEXTURE_2D, single);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, single, 0);
+   for (int layer = 0; layer < 2; ++layer) {
+      GLubyte got[4] = {0};
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+      p_glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+      p_glBlitFramebuffer(0, 0, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE, 0, 0, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[1]);
+      p_glReadPixels(5, 6, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      CHECK(!memcmp(got, want[layer], sizeof(got)), "clear of a multisampled array, %s: layer %d is %u,%u,%u,%u", when,
+            layer, got[0], got[1], got[2], got[3]);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(1, &single);
+}
+
+/* WebGPU has no multisampled array, so the layers lie side by side in one
+ * texture and each is cleared by drawing. */
+static void
+multisample_array_clears(void)
+{
+   if (!offers_gl(44))
+      return;
+   const char *const name = "clear of a multisampled array";
+   GLuint texture, fbos[2], query;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, texture);
+   p_glTexStorage3DMultisample(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 4, GL_RGBA8, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE, 2,
+                               GL_TRUE);
+   p_glGenFramebuffers(2, fbos);
+   for (int layer = 0; layer < 2; ++layer) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[layer]);
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+      p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){0, 0, 1, 1});
+   }
+   drawn_clear_keeps_state(name, fbos[1], clear_to_green);
+   multisample_layers_hold(texture, (const GLubyte[2][4]){{0, 0, 255, 255}, {0, 255, 0, 255}}, "one layer");
+   /* Conditional rendering is for glClearBuffer and not for glClearTexSubImage. */
+   p_glGenQueries(1, &query);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glBeginConditionalRender(query, GL_QUERY_WAIT);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   clear_to_green();
+   p_glClearTexSubImage(texture, 0, 0, 0, 1, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                        (const GLubyte[4]){255, 0, 0, 255});
+   p_glEndConditionalRender();
+   multisample_layers_hold(texture, (const GLubyte[2][4]){{0, 0, 255, 255}, {255, 0, 0, 255}}, "conditional");
+   p_glDeleteQueries(1, &query);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 0);
+   p_glDeleteTextures(1, &texture);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
 }
 
 /* An upload or a copy into a view converts to the view's format, whatever the
@@ -22632,6 +22775,7 @@ run_pass(const char *label, bool texture_lookups)
       rectangle_program_context(label, surface);
    }
    newest_core_context(label, surface, uniform_set_once);
+   newest_core_context(label, surface, multisample_array_clears);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
