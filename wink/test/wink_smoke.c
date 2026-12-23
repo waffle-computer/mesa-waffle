@@ -15748,6 +15748,135 @@ scratch_target_replaced(wink_context *original, wink_surface *surface)
 #endif
 }
 
+/* What draws leave in a square target whose pixels are the units of the
+ * vertices. A pixel holds the number a check gave it, or its primitive's from
+ * one on, and zero where nothing is drawn. A check that does not know the
+ * number asks for STATE_DRAWN. */
+enum { STATE_SIDE = 64, STATE_DRAWN = 254, STATE_ANY = 255 };
+struct state_scene {
+   GLuint numbered, vao, target, attachments[2];
+   GLuint positions, indices;
+   GLubyte want[STATE_SIDE][STATE_SIDE];
+};
+
+static const char *const state_vertex =
+   "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+   "layout(location=0) in vec2 pos;\n"
+   "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); }";
+
+static void
+state_positions(const struct state_scene *s, const GLfloat (*at)[2], unsigned count)
+{
+   p_glBindBuffer(GL_ARRAY_BUFFER, s->positions);
+   p_glBufferData(GL_ARRAY_BUFFER, count * sizeof(at[0]), at, GL_STREAM_DRAW);
+}
+
+/* The next draw starts with an empty target and expectation. */
+static void
+state_clear(struct state_scene *s, GLubyte want)
+{
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   memset(s->want, want, sizeof(s->want));
+}
+
+static void
+state_expect(struct state_scene *s, int x, int y, int width, int height, GLubyte number)
+{
+   for (int row = y; row < y + height; ++row)
+      memset(&s->want[row][x], number, (size_t)width);
+}
+
+static void
+state_compare(const struct state_scene *s, const char *what)
+{
+   static GLubyte px[STATE_SIDE][STATE_SIDE][4];
+   int wrong = 0, first = 0;
+   p_glReadPixels(0, 0, STATE_SIDE, STATE_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   for (int i = STATE_SIDE * STATE_SIDE - 1; i >= 0; --i) {
+      const GLubyte want = s->want[i / STATE_SIDE][i % STATE_SIDE];
+      const GLubyte got = px[i / STATE_SIDE][i % STATE_SIDE][0];
+      if (want == STATE_ANY || want == got || (want == STATE_DRAWN && got))
+         continue;
+      ++wrong;
+      first = i;
+   }
+   const int x = first % STATE_SIDE, y = first / STATE_SIDE;
+   CHECK(!wrong, "draw state, %s: %d pixels wrong, the first at %d, %d is %u and not %u", what, wrong, x, y,
+         px[y][x][0], s->want[y][x]);
+}
+
+/* Polygons drawn as points draw every corner, whatever the size of an index. */
+static void
+unfilled_points(struct state_scene *s)
+{
+   static const GLfloat corners[6][2] = {{8.5f, 8.5f}, {24.5f, 8.5f}, {8.5f, 24.5f},
+                                         {40.5f, 8.5f}, {56.5f, 8.5f}, {40.5f, 24.5f}};
+   static const GLushort narrow[6] = {0, 1, 2, 3, 4, 5};
+   static const GLuint wide[6] = {0, 1, 2, 3, 4, 5};
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   state_positions(s, corners, 6);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, s->indices);
+   polygon_mode(GL_FRONT_AND_BACK, GL_POINT);
+   for (unsigned i = 0; i < 2; ++i) {
+      state_clear(s, 0);
+      for (unsigned corner = 0; corner < 6; ++corner)
+         state_expect(s, (int)corners[corner][0], (int)corners[corner][1], 1, 1, STATE_ANY);
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, i ? sizeof(wide) : sizeof(narrow), i ? (const void *)wide : narrow,
+                     GL_STATIC_DRAW);
+      p_glDrawElements(GL_TRIANGLES, 6, i ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, NULL);
+      state_compare(s, i ? "points of polygons, 32-bit indices" : "points of polygons, 16-bit indices");
+      for (unsigned corner = 0; corner < 6; ++corner) {
+         GLubyte px[4] = {0};
+         p_glReadPixels((int)corners[corner][0], (int)corners[corner][1], 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+         CHECK(px[0], "draw state, points of polygons, %u-bit indices: corner %u is missing", i ? 32 : 16, corner);
+      }
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+}
+
+static void
+draw_state(void)
+{
+   static struct state_scene s;
+   s.numbered = link_program(
+      state_vertex,
+      "#version 150\nout vec4 color; void main() { color=vec4(float(gl_PrimitiveID+1)/255.0,0,0,1); }",
+      "draw state");
+   p_glGenTextures(2, s.attachments);
+   p_glGenFramebuffers(1, &s.target);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, s.target);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, s.attachments[i]);
+      p_glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_DEPTH_COMPONENT24 : GL_RGBA8, STATE_SIDE, STATE_SIDE, 0,
+                     i ? GL_DEPTH_COMPONENT : GL_RGBA, i ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE, NULL);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               s.attachments[i], 0);
+   }
+   GLuint buffers[2];
+   p_glGenBuffers(2, buffers);
+   s.positions = buffers[0];
+   s.indices = buffers[1];
+   p_glGenVertexArrays(1, &s.vao);
+   p_glBindVertexArray(s.vao);
+   p_glBindBuffer(GL_ARRAY_BUFFER, s.positions);
+   p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glUseProgram(s.numbered);
+   p_glViewport(0, 0, STATE_SIDE, STATE_SIDE);
+   p_glClearColor(0, 0, 0, 0);
+   unfilled_points(&s);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteVertexArrays(1, &s.vao);
+   p_glDeleteBuffers(2, buffers);
+   p_glDeleteFramebuffers(1, &s.target);
+   p_glDeleteTextures(2, s.attachments);
+   p_glDeleteProgram(s.numbered);
+   const GLenum error = p_glGetError();
+   CHECK(error == GL_NO_ERROR, "draw state: GL error 0x%x", error);
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -15874,6 +16003,7 @@ exercise(const char *label, int api, wink_surface *surface)
       run_from_gl(43, broadcast_color_targets, "broadcast color");
       if (offers_shader_images())
          gs_viewports_polygon_modes();
+      run_from_gl(32, draw_state, "draw state");
    }
 
    if (api == WINK_API_OPENGL_CORE) {

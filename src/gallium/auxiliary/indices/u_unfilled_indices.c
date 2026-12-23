@@ -134,10 +134,10 @@ u_unfilled_translator(enum mesa_prim prim,
          *out_translate = translate_ubyte_ushort;
          return U_TRANSLATE_NORMAL;
       case 2:
-         *out_translate = translate_memcpy_uint;
+         *out_translate = translate_memcpy_ushort;
          return U_TRANSLATE_MEMCPY;
       case 4:
-         *out_translate = translate_memcpy_ushort;
+         *out_translate = translate_memcpy_uint;
          return U_TRANSLATE_MEMCPY;
       default:
          *out_translate = translate_memcpy_uint;
