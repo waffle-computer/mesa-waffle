@@ -10144,6 +10144,14 @@ gex_wgpu_border_level(nir_builder *b,
    return sum;
 }
 
+/* The level a nearest mip filter picks. Halfway between two it is the lower
+ * one, which OpenGL prefers and GLSL prescribes for textureQueryLod. */
+static nir_def *
+gex_wgpu_nearest_level(nir_builder *b, nir_def *lod)
+{
+   return nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, lod, 0.5f)), -1.0f);
+}
+
 /* `lod` is NULL when the sampler makes nothing depend on it. */
 static nir_def *
 gex_wgpu_border_filter(nir_builder *b,
@@ -10160,7 +10168,7 @@ gex_wgpu_border_filter(nir_builder *b,
    nir_def *last = gex_wgpu_last_level(b, lookup->tex);
    lod = nir_fclamp(b, lod, nir_imm_float(b, 0.0f), nir_i2f32(b, last));
    if (lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST) {
-      nir_def *level = nir_f2i32(b, nir_ffloor(b, nir_fadd_imm(b, lod, 0.5f)));
+      nir_def *level = nir_f2i32(b, gex_wgpu_nearest_level(b, lod));
       return gex_wgpu_border_level(b, lookup, coord, level, linear);
    }
    nir_def *level = nir_f2i32(b, nir_ffloor(b, lod));
@@ -10280,7 +10288,7 @@ gex_wgpu_queried_level(nir_builder *b, nir_tex_instr *tex,
                                nir_imm_float(b, 0.0f),
                                nir_i2f32(b, gex_wgpu_last_level(b, tex)));
    return lower->mip_filter == PIPE_TEX_MIPFILTER_NEAREST
-      ? nir_ffloor(b, nir_fadd_imm(b, level, 0.5f)) : level;
+      ? gex_wgpu_nearest_level(b, level) : level;
 }
 
 /* textureQueryLod on a unit with a border. A query takes no array layer, so
