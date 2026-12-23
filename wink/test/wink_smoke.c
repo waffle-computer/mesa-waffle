@@ -15052,8 +15052,8 @@ scratch_target_many(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
-/* No scratch can stand in for a multisampled target. Drawing to one, or
- * clearing it, may do nothing, but must not take other draws with it. */
+/* No scratch can stand in for a multisampled target. Drawing to one may do
+ * nothing, but must not take other draws with it. Clearing it to zero needs none. */
 static void
 scratch_target_multisampled(bool clear)
 {
@@ -15094,9 +15094,9 @@ scratch_target_multisampled(bool clear)
    GLubyte got[4] = {0};
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[RESOLVED]);
    p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
-   CHECK((got[0] == 0 || got[0] == 255) && got[1] == got[0] && got[2] == got[0] && got[3] == got[0],
-         "%s: the texture holds %d,%d,%d,%d, neither its old texels nor the new ones", name,
-         got[0], got[1], got[2], got[3]);
+   CHECK((got[0] == 0 || (got[0] == 255 && !clear)) && got[1] == got[0] && got[2] == got[0] && got[3] == got[0],
+         "%s: the texture holds %d,%d,%d,%d%s", name, got[0], got[1], got[2], got[3],
+         clear ? ", wanted zeros" : ", neither its old texels nor the new ones");
    p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
    p_glBindTexture(GL_TEXTURE_2D, 0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -15170,6 +15170,74 @@ scratch_target_large(void)
    p_glDeleteTextures(2, textures);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+/* Clears through an R32UI view leave their bits in textures of other formats,
+ * whether the texture can be cleared to them itself or not. Without memory for
+ * a scratch, those that can still do, and the others leave the texture alone. */
+static void
+scratch_clear_bits(void)
+{
+   enum { SIZE = 4, TEXELS = SIZE * SIZE };
+   static const struct {
+      GLenum format;
+      const char *name;
+      bool zeroed; /* certainly a render target, so it can be cleared to zero */
+   } parents[] = {
+      {GL_R32F, "r32f", true}, {GL_R32I, "r32i", true}, {GL_RG16F, "rg16f", true},
+      {GL_RG16UI, "rg16ui", true}, {GL_RG16I, "rg16i", true}, {GL_RGBA8, "rgba8", true},
+      {GL_SRGB8_ALPHA8, "srgb8_alpha8", true}, {GL_RGBA8UI, "rgba8ui", true}, {GL_RGBA8I, "rgba8i", true},
+      {GL_RGB10_A2, "rgb10_a2", true}, {GL_RGB10_A2UI, "rgb10_a2ui", true},
+      {GL_RGBA8_SNORM, "rgba8_snorm", false}, {GL_R11F_G11F_B10F, "r11f_g11f_b10f", false},
+   };
+   static const GLuint words[] = {
+      0, 1, SCRATCH_ONLY_BITS, 0x3f800000, 0x80000000, 0xffffffff, 0x12345678, 0x7fc00000, 0x00ff00ff, 0x80ff0100,
+   };
+   const GLuint before = 0x40a00000;
+   GLuint old[TEXELS];
+   for (int i = 0; i < TEXELS; ++i)
+      old[i] = before;
+   GLuint fbo;
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (size_t p = 0; p < sizeof(parents) / sizeof(parents[0]); ++p) {
+      GLuint textures[2];
+      p_glGenTextures(2, textures);
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, parents[p].format, SIZE, SIZE);
+      p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 1, 0, 1);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE,
+            "cleared bits, %s: incomplete", parents[p].name);
+      enum { WORDS = sizeof(words) / sizeof(words[0]) };
+      for (int w = 0; w < 2 * WORDS; ++w) {
+         const GLuint word = words[w % WORDS];
+         const bool refused = w < WORDS; /* first, while there is no scratch to keep */
+         const bool own = (word == 0 && parents[p].zeroed) || parents[p].format == GL_R32I ||
+                          (parents[p].format == GL_R32F && word == 0x3f800000);
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIZE, SIZE, GL_RED_INTEGER, GL_UNSIGNED_INT, old);
+#ifdef __wasi__
+         wink_test_refused_creations = refused ? ~0ull : 0;
+#endif
+         scratch_clear_to(GL_R32UI, word);
+#ifdef __wasi__
+         wink_test_refused_creations = 0;
+#endif
+         GLuint got[TEXELS] = {0};
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+         int wrong = 0;
+         for (int i = 0; i < TEXELS; ++i)
+            wrong += got[i] != word && !(refused && !own && got[i] == before && got[0] == before);
+         CHECK(!wrong, "cleared bits, %s to %08x%s: %d texels wrong, the first holds %08x", parents[p].name, word,
+               refused ? " without a scratch" : "", wrong, got[0]);
+      }
+      p_glDeleteTextures(2, textures);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "cleared bits: context failed");
+   p_glDeleteFramebuffers(1, &fbo);
 }
 
 #ifdef __wasi__
@@ -15333,6 +15401,7 @@ scratch_target_batches(void)
    scratch_target_multisampled(false);
    scratch_target_multisampled(true);
    scratch_target_large();
+   scratch_clear_bits();
 #ifdef __wasi__
    for (int variant = 0; variant < 4; ++variant) {
       for (unsigned nth = 0; nth < 2; ++nth)

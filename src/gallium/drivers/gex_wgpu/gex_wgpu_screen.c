@@ -8350,6 +8350,8 @@ gex_wgpu_queue_submit_from(struct gex_wgpu_screen *screen, size_t count,
 
 /* Defined next to the sampler-view reinterpretation they share their
  * reasoning with; used by the clear paths, which come first. */
+static bool gex_wgpu_color_needs_scratch(enum pipe_format surface_format,
+                                         struct pipe_resource *texture);
 static enum gex_wgpu_scratch_answer
 gex_wgpu_scratch_acquire(struct gex_wgpu_context *ctx,
                          struct gex_wgpu_scratch_target *target,
@@ -27843,7 +27845,7 @@ gex_wgpu_finite_clear(float value)
  * WebGPU takes the number as given and lets it wrap. Both widths come from the
  * format's own description, read through its swizzle so a packed or reversed
  * layout reports the right component. */
-static uint64_t
+static uint32_t
 gex_wgpu_clamp_uint_clear(enum pipe_format format, unsigned component,
                           uint32_t value)
 {
@@ -27852,11 +27854,10 @@ gex_wgpu_clamp_uint_clear(enum pipe_format format, unsigned component,
                                      component);
    if (bits == 0 || bits >= 32)
       return value;
-   const uint64_t hi = (((uint64_t)1 << bits) - 1);
-   return value > hi ? hi : value;
+   return MIN2(value, (1u << bits) - 1);
 }
 
-static int64_t
+static int32_t
 gex_wgpu_clamp_sint_clear(enum pipe_format format, unsigned component,
                           int32_t value)
 {
@@ -27865,8 +27866,127 @@ gex_wgpu_clamp_sint_clear(enum pipe_format format, unsigned component,
                                      component);
    if (bits == 0 || bits >= 32)
       return value;
-   const int64_t hi = ((int64_t)1 << (bits - 1)) - 1;
-   return CLAMP((int64_t)value, -hi - 1, hi);
+   const int32_t hi = (1 << (bits - 1)) - 1;
+   return CLAMP(value, -hi - 1, hi);
+}
+
+/* What a clear of a `format` target to `color` stores, as far as the numbers
+ * go: `color` with each component made one that WebGPU takes.
+ *
+ * Which arm of the union carries the value depends on the target.
+ *
+ * pipe_color_union is a union, and for a pure-integer render target
+ * st/mesa fills `i` or `ui` rather than `f`. Reading `f` unconditionally
+ * reinterpreted the integer's bit pattern as a float: glClearBufferiv with
+ * 1 became the denormal 1.4e-45, which rounds to zero, so every integer
+ * clear produced 0,0,0,0.
+ *
+ * Clamped to what each component can hold, which GL requires of an integer
+ * clear and WebGPU does not do: rgb10a2uint's two-bit alpha handed 4 came
+ * back as zero, because the value wrapped rather than saturating.
+ * util_format_get_component_bits reads the width through the format's
+ * swizzle, so it is right for the packed and reversed layouts too. */
+static union pipe_color_union
+gex_wgpu_storable_clear(enum pipe_format format,
+                        const union pipe_color_union *color)
+{
+   union pipe_color_union stored;
+   for (unsigned c = 0; c < 4; ++c) {
+      if (util_format_is_pure_sint(format))
+         stored.i[c] = gex_wgpu_clamp_sint_clear(format, c, color->i[c]);
+      else if (util_format_is_pure_uint(format))
+         stored.ui[c] = gex_wgpu_clamp_uint_clear(format, c, color->ui[c]);
+      else
+         stored.f[c] = gex_wgpu_finite_clear(color->f[c]);
+   }
+   return stored;
+}
+
+/* The same as WebGPU takes it: WGPUColor is doubles, and Dawn takes the
+ * integer value in them for an integer attachment. */
+static WGPUColor
+gex_wgpu_clear_value(enum pipe_format format, const union pipe_color_union *color)
+{
+   double v[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      if (util_format_is_pure_sint(format))
+         v[c] = color->i[c];
+      else if (util_format_is_pure_uint(format))
+         v[c] = color->ui[c];
+      else
+         v[c] = color->f[c];
+   }
+   return (WGPUColor){v[0], v[1], v[2], v[3]};
+}
+
+/* Whether a texel of `format` is just its red, green, blue and alpha, as many
+ * as it has: none that is padding, and none that is a copy of another. */
+static bool
+gex_wgpu_channels_are_plain(enum pipe_format format)
+{
+   const struct util_format_description *desc = util_format_description(format);
+   for (unsigned c = 0; c < 4; ++c)
+      if ((c < desc->nr_channels) != (desc->swizzle[c] <= PIPE_SWIZZLE_W))
+         return false;
+   return true;
+}
+
+/* Whether WebGPU stores that component of a clear as it is given, bit for bit.
+ * Dawn limits an integer to an equal share of the texel's bits, so a 10-bit
+ * channel beside a 2-bit alpha stops at 255. A device may flush a denormal and
+ * drop the sign of a zero, no clear value can be a NaN, and devices do not all
+ * encode sRGB alike. */
+static bool
+gex_wgpu_clear_component_is_exact(enum pipe_format format, unsigned component,
+                                  const union pipe_color_union *color)
+{
+   if (util_format_is_pure_uint(format)) {
+      const unsigned share = util_format_get_blocksizebits(format) /
+                             util_format_get_nr_components(format);
+      return share >= 32 || color->ui[component] < 1u << share;
+   }
+   if (util_format_is_pure_sint(format))
+      return true;
+   const float value = color->f[component];
+   if (util_format_is_srgb(format) && component < 3)
+      return value == 0.0f || value == 1.0f;
+   if (!util_format_is_float(format))
+      return true;
+   if (value == 0.0f)
+      return !signbit(value);
+   const bool wide = util_format_get_component_bits(
+      format, UTIL_FORMAT_COLORSPACE_RGB, component) == 32;
+   const float smallest = wide ? 0x1p-126f : 0x1p-14f;
+   return isfinite(value) && fabsf(value) >= smallest;
+}
+
+/* Whether clearing `resource` as what it is leaves the bits that a clear of a
+ * `format` surface of it to `color` leaves, and with what value. Such a clear
+ * needs no scratch: no copies, and no memory that there may not be. */
+static bool
+gex_wgpu_clear_reinterpreted(struct pipe_resource *resource,
+                             enum pipe_format format,
+                             const union pipe_color_union *color,
+                             WGPUColor *value)
+{
+   const enum pipe_format own = resource->format;
+   if (!(gex_resource(resource)->texture_usage & WGPUTextureUsage_RenderAttachment) ||
+       gex_wgpu_stored_format(own) != own || !gex_wgpu_channels_are_plain(own))
+      return false;
+   uint32_t wanted[4] = {0}, left[4] = {0};
+   assert(util_format_get_blocksize(format) <= sizeof(wanted) &&
+          util_format_get_blocksize(own) <= sizeof(left));
+   util_format_pack_rgba(format, wanted, color, 1);
+   union pipe_color_union own_color;
+   util_format_unpack_rgba(own, &own_color, wanted, 1);
+   for (unsigned c = 0; c < 4; ++c)
+      if (!gex_wgpu_clear_component_is_exact(own, c, &own_color))
+         return false;
+   util_format_pack_rgba(own, left, &own_color, 1);
+   if (memcmp(wanted, left, sizeof(wanted)))
+      return false;
+   *value = gex_wgpu_clear_value(own, &own_color);
+   return true;
 }
 
 /* Clears go into the pending batch, as a render pass of their own recorded
@@ -27986,6 +28106,15 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
 
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
+   const union pipe_color_union stored =
+      gex_wgpu_storable_clear(dst->format, color);
+   WGPUColor value = gex_wgpu_clear_value(dst->format, &stored);
+   /* The format that is cleared: the texture's own where that comes to the
+    * same, or else the surface's. */
+   const enum pipe_format format =
+      gex_wgpu_color_needs_scratch(dst->format, resource) &&
+      gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, &value)
+         ? resource->format : dst->format;
    const bool clear_three_d = resource->target == PIPE_TEXTURE_3D;
    WGPUTextureViewDescriptor clear_view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    /* The *surface's* format, which the draw path has always named here and
@@ -28000,9 +28129,9 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
     * texture of the surface's format below, or is not a view WebGPU would
     * make: resource_create declares the sRGB counterpart in viewFormats and
     * nothing else. */
-   if (dst->format != resource->format &&
-       util_format_linear(dst->format) == util_format_linear(resource->format))
-      clear_view.format = gex_wgpu_texture_format(dst->format);
+   if (format != resource->format &&
+       util_format_linear(format) == util_format_linear(resource->format))
+      clear_view.format = gex_wgpu_texture_format(format);
    clear_view.dimension = clear_three_d ? WGPUTextureViewDimension_3D
                                         : WGPUTextureViewDimension_2D;
    clear_view.baseMipLevel = level;
@@ -28011,16 +28140,15 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       clear_view.baseArrayLayer = dst->first_layer;
       clear_view.arrayLayerCount = 1;
    }
-   /* Into the scratch, when the surface reinterprets the format: draws go
-    * there, so clearing the texture instead would be undone by the copy back
-    * at the next submit. The scratch's own format is the surface's, which is
-    * also what makes the clear value land under the right interpretation.
-    * See gex_wgpu_color_needs_scratch. */
+   /* Into a scratch where the texture's own format has no clear that leaves
+    * these bits: the scratch's format is the surface's, which makes the clear
+    * value land under the right interpretation. See
+    * gex_wgpu_color_needs_scratch. */
    struct gex_wgpu_pass_targets targets
       __attribute__((cleanup(gex_wgpu_pass_targets_release))) = {0};
    const enum gex_wgpu_scratch_answer answer =
-      gex_wgpu_scratch_acquire(ctx, &targets.scratches[0], resource,
-                               dst->format, level, dst->first_layer);
+      gex_wgpu_scratch_acquire(ctx, &targets.scratches[0], resource, format,
+                               level, dst->first_layer);
    if (answer == GEX_WGPU_SCRATCH_IMPOSSIBLE) {
       gex_decline(ctx);
       return;
@@ -28065,41 +28193,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       attachment.depthSlice = dst->first_layer;
    attachment.loadOp = WGPULoadOp_Clear;
    attachment.storeOp = WGPUStoreOp_Store;
-   /* Which arm of the union carries the value depends on the target.
-    *
-    * pipe_color_union is a union, and for a pure-integer render target
-    * st/mesa fills `i` or `ui` rather than `f`. Reading `f` unconditionally
-    * reinterpreted the integer's bit pattern as a float: glClearBufferiv with
-    * 1 became the denormal 1.4e-45, which rounds to zero, so every integer
-    * clear produced 0,0,0,0. WGPUColor is doubles, and Dawn takes the integer
-    * value in them for an integer attachment. */
-   /* Clamped to what each component can hold, which GL requires of an integer
-    * clear and WebGPU does not do: rgb10a2uint's two-bit alpha handed 4 came
-    * back as zero, because the value wrapped rather than saturating.
-    * util_format_get_component_bits reads the width through the format's
-    * swizzle, so it is right for the packed and reversed layouts too. */
-   if (util_format_is_pure_sint(dst->format)) {
-      double v[4];
-      for (unsigned c = 0; c < 4; ++c)
-         v[c] = (double)gex_wgpu_clamp_sint_clear(dst->format, c, color->i[c]);
-      attachment.clearValue.r = v[0];
-      attachment.clearValue.g = v[1];
-      attachment.clearValue.b = v[2];
-      attachment.clearValue.a = v[3];
-   } else if (util_format_is_pure_uint(dst->format)) {
-      double v[4];
-      for (unsigned c = 0; c < 4; ++c)
-         v[c] = (double)gex_wgpu_clamp_uint_clear(dst->format, c, color->ui[c]);
-      attachment.clearValue.r = v[0];
-      attachment.clearValue.g = v[1];
-      attachment.clearValue.b = v[2];
-      attachment.clearValue.a = v[3];
-   } else {
-      attachment.clearValue.r = gex_wgpu_finite_clear(color->f[0]);
-      attachment.clearValue.g = gex_wgpu_finite_clear(color->f[1]);
-      attachment.clearValue.b = gex_wgpu_finite_clear(color->f[2]);
-      attachment.clearValue.a = gex_wgpu_finite_clear(color->f[3]);
-   }
+   attachment.clearValue = value;
    WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
    pass_desc.colorAttachmentCount = 1;
    pass_desc.colorAttachments = &attachment;
