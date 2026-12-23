@@ -7001,7 +7001,8 @@ shared_persistent_map(wink_context *original, wink_surface *surface)
 }
 
 /* How the other context writes layer 0. The store goes through an image that is
- * packed into a buffer, in a draw to a target of its own that needs a scratch. */
+ * packed into a buffer, in a draw to a target of its own that needs a scratch.
+ * The shader has to read it too: one that is only written is a texture. */
 enum other_write { OTHER_DRAW, OTHER_COPY, OTHER_STORE, OTHER_WRITES };
 
 /* What a turn of view_follows_other_context makes in the other context. */
@@ -7026,7 +7027,7 @@ other_context_writes(struct other_writer *w, enum other_write how, GLuint progra
       p_glTextureView(w->target, GL_TEXTURE_2D, w->source, GL_R32UI, 0, 1, 0, 1);
       p_glGenTextures(1, &w->image);
       p_glTextureView(w->image, GL_TEXTURE_2D_ARRAY, array, GL_RG16, 0, 1, 0, 2);
-      p_glBindImageTexture(0, w->image, 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_RG16);
+      p_glBindImageTexture(0, w->image, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RG16);
    }
    /* So that only the write is pending. */
    p_glFinish();
@@ -7089,9 +7090,9 @@ view_follows_other_context(wink_context *original, wink_surface *surface, enum o
    const char *write = "#version 150 core\n"
       "uniform vec4 value; out vec4 color; void main() { color=value; }\n";
    const char *store = "#version 430 core\n"
-      "layout(rg16,binding=0) writeonly uniform image2D stored;\n"
+      "layout(rg16,binding=0) uniform image2D stored;\n"
       "uniform vec4 value; out uvec4 color;\n"
-      "void main() { color=uvec4(1);\n"
+      "void main() { color=uvec4(imageLoad(stored,ivec2(0)).x)+1u;\n"
       "imageStore(stored,ivec2(1),vec4(unpackUnorm2x16(floatBitsToUint(value.x)),0,1)); }\n";
    const char *show = "#version 150 core\n"
       "uniform sampler2DArray tex; uniform int layer; out vec4 color;\n"
