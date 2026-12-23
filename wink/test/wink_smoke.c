@@ -9262,6 +9262,14 @@ border_from_stage(const struct fetch_stage *stage, const struct border_case *c, 
    BORDER_##kind(2D, sampler, "textureOffset(tex,vec2(float(p.x)/8.0,gl_FragCoord.y/4.0),ivec2(1,0),float(p.w)).rrrr")
 #define TURNS_NEAREST GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST
 #define TURNS_EDGE {GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
+/* The two columns of a quad are one texture to either side of T = 0, so the
+ * query starts at level 3. Mirrored first, they would be the same. The level
+ * with the bias counts 4096 a quarter, the one that is read 1024. */
+#define TURNS_MIRROR {GL_CLAMP_TO_BORDER, GL_MIRROR_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE}
+#define TURNS_MIRROR_QUERY(level)                                              \
+   BORDER_COLOR(2D, "sampler2D",                                               \
+                "vec4(dot(floor(textureQueryLOD(tex,vec2(0.5,mod(gl_FragCoord.x,2.0)*2.0-2.0))*vec2(1,4)+0.5),"  \
+                "vec2(1024,4096))+textureLod(tex,vec2(p.xy)/8.0," level ").r)")
 #define TURNS_DEPTH                                                            \
    {{GL_DEPTH_COMPONENT16, 0, -1000, 1000, {1, 1}}, {GL_DEPTH_COMPONENT32F, 0, -1000, 1000, {0, 0}}}
 #define TURNS_RANGES                                                           \
@@ -9283,6 +9291,10 @@ static const struct turns_case {
    {{"depth formats, no border", BORDER_DEPTH(GL_DEPTH_COMPONENT16,
       "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"), TURNS_NEAREST,
      TURNS_EDGE, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
+   /* WebGPU has no sampler for this bias either. */
+   {{"depth formats, no border, a bias past the limit", BORDER_DEPTH(GL_DEPTH_COMPONENT16,
+      "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"), TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4, 0, 4}}}},
+    {{GL_DEPTH_COMPONENT16, 16, -1000, 1000, {1}}, {GL_DEPTH_COMPONENT32F, 16, -1000, 1000, {0}}}},
    {{"depth formats", BORDER_DEPTH(GL_DEPTH_COMPONENT16, "textureLod(tex,vec3(vec2(p.xy)/8.0,1.5),float(p.w)/2.0)"),
      TURNS_NEAREST, BORDER_EDGE, 2, {{{4, 4, 0, 4}}, {{-2, 4, 0, 4}}}}, TURNS_DEPTH},
    {{"level ranges", TURNS_LOD("sampler2D", COLOR), TURNS_NEAREST, BORDER_EDGE,
@@ -9309,6 +9321,12 @@ static const struct turns_case {
      2, {{{4, 4}}, {{-2, 4}}}},
     {{0, 16, -1000, 1000, {131, 514}}, {0, -16, -1000, 1000, {12, 513}}, {0, 0, -1000, 1000, {13, 514}},
      {0, 1, -1000, 1, {71, 513}}, {0, -1.75, -1000, 1000, {12, 513}}}, .fragment_only = true},
+   {{"a level query across a mirror", TURNS_MIRROR_QUERY("0.0"), TURNS_NEAREST, TURNS_MIRROR,
+     2, {{{4, 4}}, {{-2, 4}}}},
+    {{0, 16, -1000, 1000, {84097, 84480}}, {0, 0, -1000, 1000, {51211, 51712}},
+     {0, -1.75, -1000, 1000, {21515, 22016}}}, .fragment_only = true},
+   {{"a level query across a mirror, unlike filters", TURNS_MIRROR_QUERY("1.0"), GL_NEAREST_MIPMAP_NEAREST, GL_LINEAR,
+     TURNS_MIRROR, 2, {{{4, 4}}, {{-2, 4}}}}, {{0, 0, -1000, 1000, {51270, 51712}}}, .fragment_only = true},
 };
 
 static void
@@ -9381,8 +9399,10 @@ border_sampler_object(GLuint target)
    p_glSamplerParameterf(sampler, GL_TEXTURE_LOD_BIAS, 16);
    p_glSamplerParameterfv(sampler, GL_TEXTURE_BORDER_COLOR, color);
    for (int i = 0; i < 2; ++i) {
+      struct fetch_case source = cases[i].source;
+      source.name = cases[i].name;
       textures[i] = border_texture(&cases[i]);
-      programs[i] = fetch_program(&fetch_stages[0], &cases[i].source);
+      programs[i] = fetch_program(&fetch_stages[0], &source);
    }
    p_glBindFramebuffer(GL_FRAMEBUFFER, target);
    p_glBindSampler(0, sampler);

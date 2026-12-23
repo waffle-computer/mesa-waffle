@@ -9147,17 +9147,22 @@ gex_wgpu_view_reaches_border(const struct pipe_sampler_view *view,
 }
 
 /* `lowered` says that the shader has lookups in this slot that are lowered
- * whatever the sampler state is. A lookup that keeps WebGPU's own comparison
- * does not depend on the depth format. */
+ * whatever the sampler state is, and without any: then they take that of the
+ * default sampler. A lookup that keeps WebGPU's own comparison does not depend
+ * on the depth format. */
 static struct gex_wgpu_sampler_key
 gex_wgpu_slot_sampler_key(const struct gex_wgpu_sampler *sampler,
                           const struct pipe_sampler_view *view, bool lowered)
 {
-   return (struct gex_wgpu_sampler_key) {
-      .state = sampler->state,
-      .unorm_depth = (lowered || gex_wgpu_sampler_has_border(&sampler->state)) &&
-                     gex_wgpu_samples_unorm_depth(view),
-   };
+   struct gex_wgpu_sampler_key key = {0};
+   if (!view)
+      return key;
+   if (sampler) {
+      key.state = sampler->state;
+      lowered |= gex_wgpu_sampler_has_border(&sampler->state);
+   }
+   key.unorm_depth = lowered && gex_wgpu_samples_unorm_depth(view);
+   return key;
 }
 
 static bool
@@ -9172,11 +9177,11 @@ gex_wgpu_slot_sampler_key_matches(const struct gex_wgpu_sampler_key *cached_key,
    const bool want_present = view != NULL && sampler != NULL;
    if (cached_present != want_present)
       return false;
-   if (!want_present)
-      return true;
    const struct gex_wgpu_sampler_key key =
       gex_wgpu_slot_sampler_key(sampler, view, lowered_slots & (1u << slot));
-   return cached_key->unorm_depth == key.unorm_depth &&
+   if (cached_key->unorm_depth != key.unorm_depth)
+      return false;
+   return !want_present ||
           memcmp(&cached_key->state, &key.state, sizeof(key.state)) == 0;
 }
 
@@ -9188,14 +9193,12 @@ gex_wgpu_slot_sampler_key_store(struct gex_wgpu_sampler_key *cached_key,
                                 const struct gex_wgpu_sampler *sampler,
                                 const struct pipe_sampler_view *view)
 {
-   if (view && sampler) {
+   if (view && sampler)
       *cached_present_mask |= 1u << slot;
-      *cached_key = gex_wgpu_slot_sampler_key(sampler, view,
-                                              lowered_slots & (1u << slot));
-      return;
-   }
-   *cached_present_mask &= ~(1u << slot);
-   memset(cached_key, 0, sizeof(*cached_key));
+   else
+      *cached_present_mask &= ~(1u << slot);
+   *cached_key = gex_wgpu_slot_sampler_key(sampler, view,
+                                           lowered_slots & (1u << slot));
 }
 
 static uint8_t
@@ -10179,25 +10182,32 @@ gex_wgpu_queried_level(nir_builder *b, nir_tex_instr *tex,
       ? nir_ffloor(b, nir_fadd_imm(b, level, 0.5f)) : level;
 }
 
-/* textureQueryLod on a unit with a border. The level is computed from the
- * coordinate alone later on (gex_wgpu_lower_query_lod_instr), so what the
- * sampler does to it goes here: y is the level with the bias, x the one that
- * is read. A query takes no array layer, so all its coordinates wrap. */
+/* textureQueryLod on a unit with a border. A query takes no array layer, so
+ * all its coordinates wrap. */
+static bool
+gex_wgpu_is_border_query(const nir_tex_instr *tex,
+                         const struct gex_wgpu_slot_lowering *lower)
+{
+   if (tex->op != nir_texop_lod || lower->integer_cube)
+      return false;
+   for (unsigned axis = 0; axis < tex->coord_components; ++axis)
+      if (lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER)
+         return true;
+   return false;
+}
+
+/* The level of such a query is computed from the derivatives of its coordinate
+ * later on (gex_wgpu_lower_query_lod_instr). So no pass may wrap the
+ * coordinate, and what the sampler does to the level goes here: y is the level
+ * with the bias, x the one that is read. */
 static bool
 gex_wgpu_lower_border_query_instr(nir_builder *b, nir_instr *instr, void *data)
 {
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_lod)
-      return false;
    const struct gex_wgpu_slot_lowering *lower = gex_wgpu_sampler_slot(tex, data);
-   if (!lower || lower->integer_cube || lower->lod_bias == 0.0f)
-      return false;
-   bool border = false;
-   for (unsigned axis = 0; axis < tex->coord_components; ++axis)
-      border |= lower->wrap[axis] == PIPE_TEX_WRAP_CLAMP_TO_BORDER;
-   if (!border)
+   if (!lower || lower->lod_bias == 0.0f || !gex_wgpu_is_border_query(tex, lower))
       return false;
 
    tex->instr.pass_flags = GEX_WGPU_TEX_PASS_LOWERED;
@@ -11466,7 +11476,7 @@ gex_wgpu_lower_mirror_clamp_instr(nir_builder *b, nir_instr *instr, void *data)
       return false;
    const struct gex_wgpu_slot_lowering *lower = &table->slots[slot];
    const int coord_src = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-   if (coord_src < 0)
+   if (coord_src < 0 || gex_wgpu_is_border_query(tex, lower))
       return false;
    nir_def *coord = tex->src[coord_src].src.ssa;
    const unsigned components = coord->num_components;
@@ -12143,6 +12153,7 @@ gex_wgpu_init_default_texture_slot(struct gex_wgpu_texture_lowering *table,
                PIPE_TEX_WRAP_CLAMP_TO_EDGE},
       .mip_filter = PIPE_TEX_MIPFILTER_NEAREST,
       .compare_func = PIPE_FUNC_LEQUAL,
+      .unorm_depth = view && gex_wgpu_samples_unorm_depth(view),
       .max_lod = PIPE_MAX_TEXTURE_LEVELS,
    };
    for (unsigned channel = 0; channel < 4; ++channel)
