@@ -22024,6 +22024,46 @@ packed_stores_past_the_binding(void)
    p_glUseProgram(0);
    p_glDeleteProgram(program);
 }
+
+/* The same on the atomics' own layer. If the stores can't go to the buffer they
+ * are lost, and the driver says so once for the shader. */
+static void
+packed_stores_lost_are_said(void)
+{
+   enum { ROW = 256, HEIGHT = 16, LAYERS = 4, COUNTED = 1 };
+   static const char LOST[] = "a compute shader's stores through image unit 1 are lost";
+   const uint64_t own = *wink_test_storage_binding_size;
+   const struct {
+      uint64_t limit;
+      unsigned told;
+   } turns[] = {{own, 0}, {ROW * HEIGHT, 1}, {ROW * HEIGHT, 0}};
+   const GLuint program = view_compute_program(HALF_COMPUTE HALF_IMAGE "uniform uimage2D counters;\n"
+      "layout(r32ui, binding = 1) writeonly uniform uimage2DArray all;\n"
+      "void main() { imageAtomicAdd(counters, ivec2(0), 5u); imageStore(all, ivec3(0, 15, 1), uvec4(42)); }\n");
+   for (unsigned i = 0; i < sizeof(turns) / sizeof(turns[0]); ++i) {
+      const GLuint texture = word_array(HEIGHT, LAYERS, 7, 9);
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, COUNTED, GL_READ_WRITE, GL_R32UI);
+      p_glBindImageTexture(1, texture, 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R32UI);
+      p_glUseProgram(program);
+      *wink_test_storage_binding_size = turns[i].limit;
+      told_start();
+      p_glDispatchCompute(1, 1, 1);
+      p_glFinish();
+      const unsigned told = told_count(LOST);
+      *wink_test_storage_binding_size = own;
+      p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+      const uint32_t counted = word_at(texture, 0, COUNTED), stored = word_at(texture, HEIGHT - 1, COUNTED);
+      CHECK(told == turns[i].told, "packed stores: turn %u says %u times that a store is lost, not %u", i, told,
+            turns[i].told);
+      CHECK(counted == 5 && (i || stored == 42), "packed stores: turn %u on the atomics' layer: %u and %u", i, counted,
+            stored);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glBindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
 #endif
 
 static void
@@ -22066,6 +22106,7 @@ packed_stores(void)
    packed_stores_joined_beside_fetch(&programs);
 #ifdef __wasi__
    packed_stores_past_the_binding();
+   packed_stores_lost_are_said();
 #endif
    for (int levels = 1; levels <= 2; ++levels) {
       packed_stores_joined(levels, GL_R32UI, "layout(r32ui, binding = 1) writeonly uniform uimage2D other", "uvec4(value)");
