@@ -1181,7 +1181,7 @@ gex_wgpu_color_sample_cost(enum pipe_format format, unsigned *cost,
 
 /* Defined with the sampler views; a compute dispatch binds them too. */
 struct gex_wgpu_sampler_view;
-static void gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
+static bool gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
                                           struct gex_wgpu_sampler_view *view);
 
 /* Viewports, scissor boxes and depth ranges. ARB_viewport_array requires
@@ -31513,19 +31513,20 @@ gex_wgpu_decode_pipeline(struct gex_wgpu_screen *screen,
 uint64_t gex_wgpu_view_conversions;
 
 /* A decoded view's scratch brought up to date with its texture: every level
- * and layer of the view, if the texture was written since. */
-static void
+ * and layer of the view, if the texture was written since. False if it was
+ * not. */
+static bool
 gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
                              struct gex_wgpu_sampler_view *view)
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_resource *source = gex_resource(view->base.texture);
    if (!source->texture || view->decoded_serial == source->write_serial)
-      return;
+      return true;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    WGPURenderPipeline pipeline = gex_wgpu_decode_pipeline(screen, view->decoded_which);
    if (!pipeline)
-      return;
+      return false;
    /* The texture's writes have to reach the queue before they are read. */
    gex_wgpu_submit_pending(ctx);
    WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(pipeline, 0);
@@ -31534,8 +31535,9 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
    if (!encoder || !layout) {
       if (encoder) gex_wgpu_local_encoder_release(screen, encoder);
       if (layout) wgpuBindGroupLayoutRelease(layout);
-      return;
+      return false;
    }
+   bool decoded = true;
    for (uint32_t level = 0; level < view->decoded_levels; ++level) {
       for (uint32_t layer = 0; layer < view->decoded_layers; ++layer) {
          WGPUTextureViewDescriptor from_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
@@ -31556,6 +31558,7 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
          into_desc.arrayLayerCount = 1;
          into_desc.aspect = WGPUTextureAspect_All;
          WGPUTextureView into = wgpuTextureCreateView(view->decoded, &into_desc);
+         decoded = decoded && from && into;
          if (from && into) {
             WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
             entry.binding = 0;
@@ -31565,6 +31568,7 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
             bg_desc.entryCount = 1;
             bg_desc.entries = &entry;
             WGPUBindGroup group = wgpuDeviceCreateBindGroup(screen->device, &bg_desc);
+            decoded = decoded && group;
             WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
             color.view = into;
             color.loadOp = WGPULoadOp_Clear;
@@ -31586,14 +31590,16 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
       }
    }
    wgpuBindGroupLayoutRelease(layout);
-   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
+   WGPUCommandBuffer commands =
+      decoded ? wgpuCommandEncoderFinish(encoder, NULL) : NULL;
    gex_wgpu_local_encoder_release(screen, encoder);
    if (!commands)
-      return;
+      return false;
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
    view->decoded_serial = source->write_serial;
    ++gex_wgpu_view_conversions;
+   return true;
 }
 
 static bool gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
@@ -31684,48 +31690,63 @@ gex_wgpu_reinterpret_level(struct gex_wgpu_screen *screen,
    return true;
 }
 
-static void
-gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
-                              struct gex_wgpu_sampler_view *view)
+/* The same for a view whose copy has the texture's bytes in another format. */
+static bool
+gex_wgpu_sampler_view_reinterpret(struct pipe_context *pipe,
+                                  struct gex_wgpu_sampler_view *view)
 {
-   if (view && view->decoded && view->base.texture) {
-      gex_wgpu_sampler_view_decode(pipe, view);
-      return;
-   }
-   if (!view || !view->reinterpret || !view->base.texture)
-      return;
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_resource *source = gex_resource(view->base.texture);
    if (!source->texture || view->reinterpret_serial == source->write_serial)
-      return;
+      return true;
    /* The source's writes have to reach the queue before they are copied. */
    gex_wgpu_submit_pending(ctx);
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    if (!encoder)
-      return;
+      return false;
    bool converted = true;
    for (uint32_t level = 0; converted && level < view->reinterpret_levels; ++level)
       converted = gex_wgpu_reinterpret_level(screen, view, encoder, level);
    WGPUCommandBuffer commands =
       converted ? wgpuCommandEncoderFinish(encoder, NULL) : NULL;
    gex_wgpu_local_encoder_release(screen, encoder);
-   /* Without all of it the view keeps its last texels, and the next draw
-    * tries again. */
-   if (!commands) {
-      static bool said;
-      if (!said) {
-         said = true;
-         log_wrn("a view of a texture in another format could not be brought "
-                 "up to date\n");
-      }
-      return;
-   }
+   if (!commands)
+      return false;
    gex_wgpu_queue_submit(screen, 1, &commands);
    wgpuCommandBufferRelease(commands);
    view->reinterpret_serial = source->write_serial;
    ++gex_wgpu_view_conversions;
+   return true;
+}
+
+/* Whether the view samples a texture of its own, and not the one it is of. */
+static bool
+gex_wgpu_view_has_copy(const struct gex_wgpu_sampler_view *view)
+{
+   return view->reinterpret || view->decoded;
+}
+
+/* Brings the copy that the view samples up to date, if it has one. Where WebGPU
+ * refuses a part of it, the answer is false. Then the view keeps its last texels,
+ * and the next draw tries again. */
+static bool
+gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
+                              struct gex_wgpu_sampler_view *view)
+{
+   if (!view || !view->base.texture || !gex_wgpu_view_has_copy(view))
+      return true;
+   if (view->decoded ? gex_wgpu_sampler_view_decode(pipe, view)
+                     : gex_wgpu_sampler_view_reinterpret(pipe, view))
+      return true;
+   static bool said;
+   if (!said) {
+      said = true;
+      log_wrn("a view of a texture in another format could not be brought "
+              "up to date\n");
+   }
+   return false;
 }
 
 /* ---- glGenerateMipmap ----
@@ -52425,19 +52446,62 @@ gex_wgpu_draw_unfilled(struct pipe_context *pipe,
 }
 
 
+/* The colour target whose level and layer the view covers, or -1.
+ *
+ * The same *texture* is not yet a feedback loop. WebGPU's usage scope is per
+ * subresource and so is GL's rule, so sampling one mip level while rendering
+ * into another is legal and needs no snapshot -- and taking one anyway was
+ * wrong, not merely wasteful, because the snapshot is a single level.
+ *
+ * util_gen_mipmap generates a chain as a run of blits from level n to level n+1
+ * of one texture, which is exactly this shape. Every one of them was diverted
+ * to a copy of level 0, so a chain generated from a non-zero
+ * GL_TEXTURE_BASE_LEVEL came out holding level 0 everywhere. It went unnoticed
+ * because the ordinary case generates from level 0, where the wrong source and
+ * the right one are the same texels: `tri-fbo-tex-mip` is the one program in
+ * the sweep that does it the other way. */
+static int
+gex_wgpu_sampled_target(const struct gex_wgpu_context *ctx,
+                        const struct pipe_sampler_view *view)
+{
+   if (view->target == PIPE_BUFFER)
+      return -1;
+   for (unsigned c = 0; c < ctx->color_count; ++c) {
+      if (!ctx->colors[c] || view->texture != ctx->colors[c])
+         continue;
+      const unsigned level = ctx->color_levels[c];
+      const unsigned layer = ctx->color_layers[c];
+      const bool level_overlaps = level >= view->u.tex.first_level &&
+                                  level <= view->u.tex.last_level;
+      /* A 3D texture's attachment "layer" is a depth slice of the one volume
+       * the view covers, so any of them overlaps it. */
+      const bool layer_overlaps =
+         view->texture->target == PIPE_TEXTURE_3D ||
+         (layer >= view->u.tex.first_layer && layer <= view->u.tex.last_layer);
+      if (level_overlaps && layer_overlaps)
+         return c;
+   }
+   return -1;
+}
+
 /* The views this shader samples. A texture often stays bound while it is drawn
- * to, and converting its views for those draws would be for nothing. */
-static void
+ * to, and converting its views for those draws would be for nothing. False where
+ * a view of a target has old texels: the draw would write them back into it. */
+static bool
 gex_wgpu_refresh_sampled(struct gex_wgpu_context *ctx,
                          const struct gex_wgpu_shader *shader,
                          struct pipe_sampler_view *const *views)
 {
-   if (!shader)
-      return;
-   for (unsigned i = 0; i < shader->texture_count; ++i)
-      gex_wgpu_sampler_view_refresh(
-         &ctx->base,
-         (struct gex_wgpu_sampler_view *)views[shader->texture_slots[i]]);
+   bool current = true;
+   const unsigned count = shader ? shader->texture_count : 0;
+   for (unsigned i = 0; i < count; ++i) {
+      struct pipe_sampler_view *view = views[shader->texture_slots[i]];
+      if (!gex_wgpu_sampler_view_refresh(&ctx->base,
+                                         (struct gex_wgpu_sampler_view *)view) &&
+          gex_wgpu_sampled_target(ctx, view) >= 0)
+         current = false;
+   }
+   return current;
 }
 
 static void
@@ -52465,9 +52529,12 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
     * Dawn then faults inside ValidateCanEncodeOn at BeginRenderPass. Nothing
     * is recorded yet at the outermost entry, so it is safe here. The serial
     * check inside makes it free for a source nothing has written. */
-   if (ctx->draw_depth == 0) {
-      gex_wgpu_refresh_sampled(ctx, ctx->fs, ctx->sampler_views);
-      gex_wgpu_refresh_sampled(ctx, ctx->vs, ctx->vertex_sampler_views);
+   if (ctx->draw_depth == 0 &&
+       (!gex_wgpu_refresh_sampled(ctx, ctx->fs, ctx->sampler_views) ||
+        !gex_wgpu_refresh_sampled(ctx, ctx->vs, ctx->vertex_sampler_views))) {
+      ++gex_wgpu_draws_declined;
+      gex_decline(ctx);
+      return;
    }
 
    /* Bisection over a frame's draws; see gex_wgpu_frame_draw. Counted only at
@@ -56221,58 +56288,28 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * usually just stale, left over from a pass that really did sample it.
        * Declining this one draw is the narrow reading of "undefined".
        *
-       * A view in another format is no such binding: it samples a copy of its
-       * own, in its own format, that has the texels from before this draw. */
-      if (ctx->sampler_views[slot] &&
-          ctx->sampler_views[slot]->target != PIPE_BUFFER &&
-          !((struct gex_wgpu_sampler_view *)ctx->sampler_views[slot])->reinterpret) {
-         const struct pipe_sampler_view *sv = ctx->sampler_views[slot];
-         for (unsigned c = 0; c < ctx->color_count; ++c) {
-            if (!ctx->colors[c] || sv->texture != ctx->colors[c])
-               continue;
-            /* The same *texture* is not yet a feedback loop. WebGPU's usage
-             * scope is per subresource and so is GL's rule, so sampling one
-             * mip level while rendering into another is legal and needs no
-             * snapshot -- and taking one anyway was wrong, not merely
-             * wasteful, because the snapshot is a single level.
-             *
-             * util_gen_mipmap generates a chain as a run of blits from level
-             * n to level n+1 of one texture, which is exactly this shape.
-             * Every one of them was diverted to a copy of level 0, so a
-             * chain generated from a non-zero GL_TEXTURE_BASE_LEVEL came out
-             * holding level 0 everywhere. It went unnoticed because the
-             * ordinary case generates from level 0, where the wrong source
-             * and the right one are the same texels: `tri-fbo-tex-mip` is
-             * the one program in the sweep that does it the other way. */
-            const unsigned level = ctx->color_levels[c];
-            const unsigned layer = ctx->color_layers[c];
-            const bool level_overlaps = level >= sv->u.tex.first_level &&
-                                        level <= sv->u.tex.last_level;
-            /* A 3D texture's attachment "layer" is a depth slice of the one
-             * volume the view covers, so any of them overlaps it. */
-            const bool layer_overlaps =
-               sv->texture->target == PIPE_TEXTURE_3D ||
-               (layer >= sv->u.tex.first_layer &&
-                layer <= sv->u.tex.last_layer);
-            if (!level_overlaps || !layer_overlaps)
-               continue;
-            WGPUTextureView snapshot =
-               gex_wgpu_feedback_snapshot(ctx, ctx->colors[c],
-                                          sv->u.tex.first_level);
-            static bool said;
-            if (!said) {
-               said = true;
-               log_dbg("slot %u samples colour attachment %u at "
-                       "level %u -- a GL feedback loop; sampling a snapshot "
-                       "of it%s\n", slot, c, level,
-                       snapshot ? "" : " FAILED");
-            }
-            if (!snapshot)
-               GEX_BINDING_BAD(true, "samples a colour attachment");
-            else if (slot < GEX_WGPU_MAX_SAMPLERS)
-               ctx->feedback_view[slot] = snapshot;
-            break;
+       * A view with a copy of its own is no such binding. The copy is in the
+       * view's format, and has the texels from before this draw. */
+      const struct pipe_sampler_view *sv = ctx->sampler_views[slot];
+      const int target =
+         gex_wgpu_view_has_copy((const struct gex_wgpu_sampler_view *)sv)
+            ? -1 : gex_wgpu_sampled_target(ctx, sv);
+      if (target >= 0) {
+         WGPUTextureView snapshot =
+            gex_wgpu_feedback_snapshot(ctx, ctx->colors[target],
+                                       sv->u.tex.first_level);
+         static bool said;
+         if (!said) {
+            said = true;
+            log_dbg("slot %u samples colour attachment %u at "
+                    "level %u -- a GL feedback loop; sampling a snapshot "
+                    "of it%s\n", slot, (unsigned)target,
+                    ctx->color_levels[target], snapshot ? "" : " FAILED");
          }
+         if (!snapshot)
+            GEX_BINDING_BAD(true, "samples a colour attachment");
+         else if (slot < GEX_WGPU_MAX_SAMPLERS)
+            ctx->feedback_view[slot] = snapshot;
       }
       if (ctx->sampler_views[slot] && ctx->sampler_views[slot]->texture &&
           ctx->sampler_views[slot]->texture->target != PIPE_BUFFER &&

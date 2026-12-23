@@ -221,6 +221,7 @@ note(const char *fmt, ...)
    X(void, Uniform4i, (GLint, GLint, GLint, GLint, GLint))                       \
    X(GLint, GetAttribLocation, (GLuint, const GLchar *))                         \
    X(void, Uniform1i, (GLint, GLint))                                           \
+   X(void, TextureBarrier, (void))                                               \
    X(void, Uniform1ui, (GLint, GLuint))                                        \
    X(void, Uniform4ui, (GLint, GLuint, GLuint, GLuint, GLuint))                 \
    X(void, ClearBufferSubData, (GLenum, GLenum, GLintptr, GLsizeiptr, GLenum, GLenum, const void *)) \
@@ -16159,56 +16160,134 @@ scratch_target_fetched(void)
 }
 
 /* A target whose view is in another format, sampled through that same view. Each
- * draw reads the texel that the one before it wrote and writes the next. */
+ * draw reads the texel to its left and writes its word plus one. */
+struct sampled_target {
+   const char *name;
+   GLenum internal, format, type, view;
+   const char *declared, *one;
+   GLuint vao, fbo, textures[2], program;
+};
+
+enum { SAMPLED_TEXELS = 4 };
+
 static void
-scratch_target_sampled(void)
+sampled_target_begin(struct sampled_target *t)
 {
-   enum { TEXELS = 4, START = 0x40a00000 /* 5.0 */ };
-   const char *name = "scratch target sampled";
-   GLuint start[TEXELS] = {START}, got[TEXELS] = {0};
-   GLuint vao, fbo, textures[2];
-   p_glGenVertexArrays(1, &vao);
-   p_glBindVertexArray(vao);
-   p_glGenTextures(2, textures);
-   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
-   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, TEXELS, 1);
-   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, TEXELS, 1, GL_RED, GL_FLOAT, start);
-   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_R32UI, 0, 1, 0, 1);
-   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   char fs[256];
+   snprintf(fs, sizeof(fs), "#version 150 core\n%s\n"
+            "void main() { color=texelFetch(tex,ivec2(gl_FragCoord.xy)-ivec2(1,0),0)+%s; }\n", t->declared, t->one);
+   t->program = link_program(scratch_quad_vs, fs, t->name);
+   p_glGenVertexArrays(1, &t->vao);
+   p_glBindVertexArray(t->vao);
+   p_glGenTextures(2, t->textures);
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, t->internal, SAMPLED_TEXELS, 1);
+   p_glTextureView(t->textures[1], GL_TEXTURE_2D, t->textures[0], t->view, 0, 1, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[1]);
    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-   p_glGenFramebuffers(1, &fbo);
-   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
-   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
-   const GLuint program = link_program(scratch_quad_vs,
-      "#version 150 core\nuniform usampler2D tex; out uvec4 color;\n"
-      "void main() { color=texelFetch(tex,ivec2(gl_FragCoord.xy)-ivec2(1,0),0)+1u; }\n", name);
-   p_glViewport(0, 0, TEXELS, 1);
-   p_glUseProgram(program);
+   p_glGenFramebuffers(1, &t->fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->textures[1], 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", t->name);
+   p_glViewport(0, 0, SAMPLED_TEXELS, 1);
+   p_glUseProgram(t->program);
+}
+
+static void
+sampled_target_upload(const struct sampled_target *t, GLuint first)
+{
+   const GLuint words[SAMPLED_TEXELS] = {first};
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SAMPLED_TEXELS, 1, t->format, t->type, words);
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[1]);
+}
+
+static void
+sampled_target_draw(int texel)
+{
    p_glEnable(GL_SCISSOR_TEST);
-   for (int texel = 1; texel < TEXELS; ++texel) {
-      p_glScissor(texel, 0, 1, 1);
-      p_glDrawArrays(GL_TRIANGLES, 0, 3);
-      p_glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT);
-   }
+   p_glScissor(texel, 0, 1, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
    p_glDisable(GL_SCISSOR_TEST);
-   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
-   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
-   CHECK(got[0] == START && got[1] == START + 1 && got[2] == START + 2 && got[3] == START + 3,
-         "%s: reads %08x,%08x,%08x,%08x, wanted %08x and the next three", name, got[0], got[1], got[2],
-         got[3], START);
+}
+
+static void
+sampled_target_holds(const struct sampled_target *t, const GLuint want[SAMPLED_TEXELS], const char *when)
+{
+   GLuint got[SAMPLED_TEXELS] = {0};
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, t->format, t->type, got);
+   p_glBindTexture(GL_TEXTURE_2D, t->textures[1]);
+   CHECK(!memcmp(got, want, sizeof(got)), "%s %s: %08x,%08x,%08x,%08x, wanted %08x,%08x,%08x,%08x", t->name, when,
+         got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+}
+
+static void
+sampled_target_end(struct sampled_target *t)
+{
    p_glBindTexture(GL_TEXTURE_2D, 0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
    p_glViewport(0, 0, W, H);
-   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", t->name);
    p_glUseProgram(0);
-   p_glDeleteProgram(program);
-   p_glDeleteFramebuffers(1, &fbo);
-   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(t->program);
+   p_glDeleteFramebuffers(1, &t->fbo);
+   p_glDeleteTextures(2, t->textures);
    p_glBindVertexArray(0);
-   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteVertexArrays(1, &t->vao);
 }
+
+#define SAMPLED_NORM "uniform sampler2D tex; out vec4 color;", "vec4(1.0/65535.0,0,0,0)"
+
+/* The driver gives such a view a copy of its own, by a copy of the bytes or, for
+ * the second one, by a pass. */
+static void
+scratch_target_sampled(void)
+{
+   struct sampled_target targets[] = {
+      {"sampled target, r32ui over r32f", GL_R32F, GL_RED, GL_FLOAT, GL_R32UI,
+       "uniform usampler2D tex; out uvec4 color;", "1u"},
+      {"sampled target, rg16 over r32f", GL_R32F, GL_RED, GL_FLOAT, GL_RG16, SAMPLED_NORM},
+   };
+   const GLuint first = 0x40a00000; /* 5.0 */
+   for (unsigned i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+      sampled_target_begin(&targets[i]);
+      sampled_target_upload(&targets[i], first);
+      for (int texel = 1; texel < SAMPLED_TEXELS; ++texel) {
+         sampled_target_draw(texel);
+         p_glTextureBarrier();
+      }
+      sampled_target_holds(&targets[i], (const GLuint[]){first, first + 1, first + 2, first + 3}, "after three draws");
+      sampled_target_end(&targets[i]);
+   }
+}
+
+#ifdef __wasi__
+/* When WebGPU refuses to bring that copy up to date, the draw is left out. With the
+ * old texels it would write them back into the target. */
+static void
+scratch_target_sampled_refused(void)
+{
+   struct sampled_target target = {"sampled target, rg16 over rgba8", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_RG16,
+                                   SAMPLED_NORM};
+   const GLuint old = 0x11111111, first = 0x22222222;
+   sampled_target_begin(&target);
+   sampled_target_upload(&target, old);
+   sampled_target_draw(1);
+   sampled_target_holds(&target, (const GLuint[SAMPLED_TEXELS]){old, old + 1}, "at first");
+   sampled_target_upload(&target, first);
+   refused_conversions = 1;
+   sampled_target_draw(1);
+   CHECK(!refused_conversions, "%s: no conversion was asked for", target.name);
+   refused_conversions = 0;
+   sampled_target_holds(&target, (const GLuint[SAMPLED_TEXELS]){first}, "without its copy");
+   sampled_target_draw(1);
+   sampled_target_holds(&target, (const GLuint[SAMPLED_TEXELS]){first, first + 1}, "after that");
+   sampled_target_end(&target);
+}
+#endif
+#undef SAMPLED_NORM
 
 /* What cannot use the scratch that the texture already has. */
 static void
@@ -16235,6 +16314,7 @@ scratch_target_batches(void)
 #ifdef __wasi__
    for (size_t f = 0; f < sizeof(clear_families) / sizeof(clear_families[0]); ++f)
       scratch_clears_refused(&clear_families[f]);
+   scratch_target_sampled_refused();
    for (unsigned nth = 0; nth < 4; ++nth)
       scratch_target_split(nth);
    for (int variant = 0; variant < 4; ++variant) {
