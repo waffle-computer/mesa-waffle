@@ -2925,6 +2925,7 @@ struct gex_wgpu_context {
     * Set per draw, once the topology is final, because the topology rewrites
     * re-enter the draw path and only the terminal call knows it. */
    unsigned primitive_id_verts;
+#define GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE ~0u /* a quad for each primitive */
    /* Whether this draw is already the de-indexed rewrite, so the rewrite
     * cannot take itself. */
    bool primitive_id_rewritten;
@@ -11091,8 +11092,9 @@ gex_wgpu_emit_primitive_id(nir_shader *nir, unsigned location, unsigned verts)
     * rewrites it to the instance index. That rewrite is *correct* here too: an
     * expanded point draw is six vertices by N instances, and the point's own
     * number is the instance. */
-   nir_def *id = nir_load_vertex_id(&b);
-   if (verts > 1)
+   nir_def *id = verts == GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE
+      ? nir_load_instance_id(&b) : nir_load_vertex_id(&b);
+   if (verts > 1 && verts != GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE)
       id = nir_udiv_imm(&b, id, verts);
    nir_store_var(&b, out, id, 0x1);
    nir_progress(true, impl, nir_metadata_none);
@@ -55232,6 +55234,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    ctx->primitive_id_verts =
       (ctx->fs && ctx->fs->reads_primitive_id && !info->index_size)
          ? gex_wgpu_primitive_id_verts(info->mode) : 0u;
+   if (ctx->line_rewritten && ctx->primitive_id_verts)
+      ctx->primitive_id_verts = GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE;
    const WGPUPrimitiveTopology fs_topology = gex_wgpu_topology(info->mode);
    const bool fs_drawing_triangles =
       fs_topology == WGPUPrimitiveTopology_TriangleList ||

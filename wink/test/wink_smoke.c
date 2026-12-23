@@ -15978,6 +15978,28 @@ wide_point_instances(struct state_scene *s, bool indexed)
    state_compare(s, indexed ? "wide points of instances, indexed" : "wide points of instances");
 }
 
+/* Lines three pixels wide, and their numbers in each instance. */
+static void
+wide_lines(struct state_scene *s, unsigned instances)
+{
+   enum { LINES = 3, WIDTH = 3 };
+   static const GLfloat ends[2 * LINES][2] = {{4.25f, 4.5f}, {28.25f, 4.5f}, {32.25f, 4.5f},
+                                              {56.25f, 4.5f}, {4.25f, 12.5f}, {28.25f, 12.5f}};
+   void (*line_width)(GLfloat) = (void (*)(GLfloat))wink_get_proc_address("glLineWidth");
+   state_positions(s, ends, 2 * LINES);
+   state_clear(s, 0);
+   for (unsigned i = 0; i < instances * LINES; ++i) {
+      const GLfloat *at = ends[2 * (i % LINES)], *move = state_moves[i / LINES];
+      state_expect(s, (int)(at[0] + move[0]), (int)(at[1] + move[1]) - 1, 24, WIDTH, (GLubyte)(1 + i % LINES));
+   }
+   state_move_instances(instances > 1);
+   line_width(WIDTH);
+   p_glDrawArraysInstanced(GL_LINES, 0, 2 * LINES, (GLsizei)instances);
+   line_width(1);
+   state_move_instances(false);
+   state_compare(s, instances > 1 ? "wide lines of instances" : "wide lines");
+}
+
 static void
 draw_state(void)
 {
@@ -16019,6 +16041,7 @@ draw_state(void)
    first_primitive(&s);
    wide_point_instances(&s, false);
    wide_point_instances(&s, true);
+   wide_lines(&s, 1);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
