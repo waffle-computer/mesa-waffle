@@ -1047,7 +1047,9 @@ gex_wgpu_buffer_texture_code(enum pipe_format format)
 #define GEX_WGPU_GS_PARAM_STREAM_VERTS 2
 #define GEX_WGPU_GS_PARAM_STREAM_PRIMS 3
 #define GEX_WGPU_GS_PARAM_PER_INSTANCE 4
-#define GEX_WGPU_GS_PARAM_WORDS (GEX_WGPU_GS_PARAM_PER_INSTANCE + 1)
+/* Whether a primitive takes its flat values from its first vertex. */
+#define GEX_WGPU_GS_PARAM_PROVOKING_FIRST 5
+#define GEX_WGPU_GS_PARAM_WORDS (GEX_WGPU_GS_PARAM_PROVOKING_FIRST + 1)
 /* GL 4.0 requires at least this many and no GL version asks for more. */
 #define GEX_WGPU_MAX_VERTEX_STREAMS 4
 #define GEX_WGPU_GS_GROUP 32
@@ -2930,6 +2932,7 @@ struct gex_wgpu_context {
     * re-enter the draw path and only the terminal call knows it. */
    unsigned primitive_id_verts;
 #define GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE ~0u /* a quad for each primitive */
+#define GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT (~0u - 1u) /* see writes_primitive_id */
    /* Whether this draw is already the de-indexed rewrite, so the rewrite
     * cannot take itself. */
    bool primitive_id_rewritten;
@@ -2960,14 +2963,6 @@ struct gex_wgpu_context {
     * forgotten and the passthrough would read the *indexed* records in
     * de-indexed order. */
    bool deindex_records_gathered;
-   /* The rasterizing draw of an emulated stage whose record already carries
-    * VARYING_SLOT_PRIMITIVE_ID -- a geometry shader that writes
-    * gl_PrimitiveID declares it as an output, so it is a slot like any other
-    * and the passthrough forwards it. Set by the stage that built the
-    * record, and read by the de-index gate: a draw that already has the id
-    * must not be de-indexed to derive one, because the derived number would
-    * overwrite the value the shader actually wrote. */
-   bool passthrough_has_primitive_id;
    /* Where each segment of a stippled strip starts along its line, in
     * pixels, from the prefix pass. */
    struct pipe_resource *line_starts;
@@ -3733,6 +3728,12 @@ struct gex_wgpu_shader {
     * plain draw derives it from the vertex index -- so the base module is
     * suppressed and the variant is built once the location is known. */
    bool reads_primitive_id;
+   /* A vertex shader made here writes the number that an emulated geometry
+    * shader chose, which nothing may derive over. It is an output at
+    * VARYING_SLOT_PRIMITIVE_ID until a module is compiled: a variant moves it
+    * to where the fragment shader reads it, and the rest lose it, because
+    * Tint refuses the builtin. */
+   bool writes_primitive_id;
    /* Vertex stage: where this shader's clip-distance carriers were emitted,
     * and how many distances they hold. Chosen from *this shader's own*
     * outputs at creation time, which is what lets them be written before
@@ -11046,6 +11047,14 @@ gex_wgpu_primitive_id_location(const struct gex_wgpu_context *ctx)
    return slots[want - 1u];
 }
 
+/* Whether the fragment shader reads a number the vertex shader brings. */
+static bool
+gex_wgpu_draw_has_primitive_id(const struct gex_wgpu_context *ctx)
+{
+   return ctx->vs && ctx->vs->writes_primitive_id && ctx->fs &&
+          ctx->fs->reads_primitive_id;
+}
+
 /* Vertices per primitive for a topology whose primitive number a single
  * vertex can name, or 0. */
 static unsigned
@@ -11109,6 +11118,24 @@ gex_wgpu_relocate_primitive_id(nir_shader *nir, unsigned location)
    return any;
 }
 
+/* The primitive's number in a vertex shader, from what `verts` says. */
+static nir_def *
+gex_wgpu_primitive_id_value(nir_builder *b, unsigned verts)
+{
+   if (verts == GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE)
+      return nir_load_instance_id(b);
+   if (verts == GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT)
+      return nir_channel(b, nir_load_var(b, nir_find_variable_with_location(
+         b->shader, nir_var_shader_out, VARYING_SLOT_PRIMITIVE_ID)), 0);
+   /* The full form, not the zero-based one: the screen's nir_options do not
+    * ask for vertex_id_zero_based, so this is the intrinsic the rest of the
+    * driver produces and lowers -- notably the wide-point expansion, which
+    * rewrites it to the instance index. That rewrite is *correct* here too: an
+    * expanded point draw is six vertices by N instances, and the point's own
+    * number is the instance. */
+   return nir_udiv_imm(b, nir_load_vertex_id(b), verts);
+}
+
 /* The vertex half: write `gl_VertexID / verts` to the same location, flat.
  *
  * Only sound for a list topology on a de-indexed draw, which is the caller's
@@ -11128,21 +11155,31 @@ gex_wgpu_emit_primitive_id(nir_shader *nir, unsigned location, unsigned verts)
    out->data.location = VARYING_SLOT_VAR0 + location;
    out->data.driver_location = location;
    out->data.interpolation = INTERP_MODE_FLAT;
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
-   /* The full form, not the zero-based one: the screen's nir_options do not
-    * ask for vertex_id_zero_based, so this is the intrinsic the rest of the
-    * driver produces and lowers -- notably the wide-point expansion, which
-    * rewrites it to the instance index. That rewrite is *correct* here too: an
-    * expanded point draw is six vertices by N instances, and the point's own
-    * number is the instance. */
-   nir_def *id = verts == GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE
-      ? nir_load_instance_id(&b) : nir_load_vertex_id(&b);
-   if (verts > 1 && verts != GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE)
-      id = nir_udiv_imm(&b, id, verts);
+   /* An output has its value at the end. */
+   nir_builder b = nir_builder_at(verts == GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT
+                                     ? nir_after_impl(impl)
+                                     : nir_before_impl(impl));
+   nir_def *id = gex_wgpu_primitive_id_value(&b, verts);
    nir_store_var(&b, out, id, 0x1);
    nir_progress(true, impl, nir_metadata_none);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    return true;
+}
+
+/* No WGSL output is the primitive id's; see writes_primitive_id. */
+static void
+gex_wgpu_drop_primitive_id_output(nir_shader *nir)
+{
+   nir_variable *var = nir_find_variable_with_location(
+      nir, nir_var_shader_out, VARYING_SLOT_PRIMITIVE_ID);
+   if (!var)
+      return;
+   var->data.mode = nir_var_shader_temp;
+   nir_fixup_deref_modes(nir);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
 /* interpolateAtOffset, which WGSL does not have.
@@ -13610,6 +13647,8 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
 {
    NIR_PASS(_, nir, nir_shader_tex_pass, gex_wgpu_apply_fetch_bounds,
             nir_metadata_control_flow, NULL);
+   if (stage == MESA_SHADER_VERTEX)
+      gex_wgpu_drop_primitive_id_output(nir);
    /* NIR to WGSL is src/wink/compiler's, which the Vulkan driver shares;
     * what is left here is the module, and saying how long it all took. */
    struct gex_wgpu_wgsl_info out;
@@ -16106,6 +16145,11 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
     * takes that use of gl_SamplePosition with it, so a shader whose only use
     * was the offset no longer needs the sample-position variant at all. */
    gex_wgpu_lower_sample_interp(nir);
+
+   shader->writes_primitive_id =
+      expected_stage == MESA_SHADER_VERTEX &&
+      nir_find_variable_with_location(nir, nir_var_shader_out,
+                                      VARYING_SLOT_PRIMITIVE_ID);
 
    /* What this stage says about each varying's interpolation, recorded by the
     * @location ntv will emit. The fragment stage's is the one GL means; the
@@ -36436,7 +36480,8 @@ gex_wgpu_gs_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 
    /* The strip closes a triangle from this vertex and the previous two, with
-    * the winding flipped on every other one. Before there are two previous
+    * the winding flipped on every other one by swapping the two that are not
+    * the provoking vertex. Before there are two previous
     * vertices there is no triangle, and the three indices collapse to one, so
     * the slot holds a degenerate triangle until a real one overwrites it. */
    nir_def *in_prim = nir_load_var(b, verts_in_prim);
@@ -36445,9 +36490,18 @@ gex_wgpu_gs_emit(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def *first = nir_iadd(b, base, nir_iadd_imm(b, emitted, -2));
    nir_def *second = nir_iadd(b, base, nir_iadd_imm(b, emitted, -1));
    nir_def *third = slot;
-   nir_def *a = nir_bcsel(b, closes, nir_bcsel(b, odd, second, first), base);
-   nir_def *c = nir_bcsel(b, closes, nir_bcsel(b, odd, first, second), base);
-   nir_def *e = nir_bcsel(b, closes, third, base);
+   nir_def *keeps_first = nir_i2b(b, nir_load_deref(b, nir_build_deref_array_imm(
+      b, gex_wgpu_block_words(b, state->params),
+      GEX_WGPU_GS_PARAM_PROVOKING_FIRST)));
+   nir_def *flip_first = nir_iand(b, odd, nir_inot(b, keeps_first));
+   nir_def *flip_last = nir_iand(b, odd, keeps_first);
+   nir_def *middle = nir_bcsel(b, flip_last, third, second);
+   nir_def *a = nir_bcsel(b, closes, nir_bcsel(b, flip_first, second, first),
+                          base);
+   nir_def *c = nir_bcsel(b, closes, nir_bcsel(b, flip_first, first, middle),
+                          base);
+   nir_def *e = nir_bcsel(b, closes, nir_bcsel(b, flip_last, second, third),
+                          base);
 
    nir_def *triangle =
       nir_iadd(b, prim_base,
@@ -36625,6 +36679,16 @@ gex_wgpu_end_pulled_record(nir_builder *b, const struct gex_wgpu_varying_layout 
       nir_def *other = outputs->location[i] == VARYING_SLOT_POS ? outside : nothing;
       if (record[i])
          record[i] = nir_if_phi(b, record[i], other);
+   }
+}
+
+static const struct glsl_type *
+gex_wgpu_varying_slot_type(unsigned base_type)
+{
+   switch (base_type) {
+   case GEX_WGPU_VARYING_INT:  return glsl_ivec4_type();
+   case GEX_WGPU_VARYING_UINT: return glsl_uvec4_type();
+   default:                    return glsl_vec4_type();
    }
 }
 
@@ -36817,10 +36881,7 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
        * transform feedback with it: every integer builtin_functions case
        * read through a geometry shader came back zero. */
       const unsigned base = outputs->base_type[i];
-      const struct glsl_type *slot_type =
-         base == GEX_WGPU_VARYING_INT ? glsl_ivec4_type()
-         : base == GEX_WGPU_VARYING_UINT ? glsl_uvec4_type()
-                                         : glsl_vec4_type();
+      const struct glsl_type *slot_type = gex_wgpu_varying_slot_type(base);
       nir_variable *out = nir_variable_create(
          b.shader, nir_var_shader_out,
          is_clip ? glsl_array_type(glsl_float_type(),
@@ -37047,8 +37108,9 @@ gex_wgpu_line_quad_nir(struct pipe_context *pipe,
       for (unsigned i = 0; i < n; ++i) {
          char name[32];
          snprintf(name, sizeof(name), "gex_line_%c%u", which ? 'b' : 'a', i);
-         nir_variable *var = nir_variable_create(b.shader, nir_var_shader_in,
-                                                 glsl_vec4_type(), name);
+         nir_variable *var = nir_variable_create(
+            b.shader, nir_var_shader_in,
+            gex_wgpu_varying_slot_type(layout->base_type[i]), name);
          var->data.location = VERT_ATTRIB_GENERIC0 + which * n + i;
          var->data.driver_location = which * n + i;
          ends[which][i] = var;
@@ -37174,8 +37236,9 @@ gex_wgpu_line_quad_nir(struct pipe_context *pipe,
    for (unsigned i = 1; i < n; ++i) {
       char name[32];
       snprintf(name, sizeof(name), "gex_line_varying%u", i);
-      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                              glsl_vec4_type(), name);
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         gex_wgpu_varying_slot_type(layout->base_type[i]), name);
       out->data.location = layout->location[i];
       out->data.driver_location = i;
       nir_store_var(&b, out,
@@ -37239,7 +37302,8 @@ gex_wgpu_line_quad_get(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < n; ++i, ++at) {
          elements[at].src_offset = i * 16;
          elements[at].src_stride = segment_records * record;
-         elements[at].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+         elements[at].src_format = layout->base_type[i] == GEX_WGPU_VARYING_INT
+            ? PIPE_FORMAT_R32G32B32A32_SINT : PIPE_FORMAT_R32G32B32A32_FLOAT;
          elements[at].vertex_buffer_index = which;
          /* One segment per instance, which is what puts the two endpoints in
           * one invocation: the corners have to vary along the vertex index,
@@ -37488,6 +37552,11 @@ gex_wgpu_line_varyings(struct gex_wgpu_context *ctx,
       if (layout->count >= GEX_WGPU_MAX_VARYINGS)
          break;
       layout->location[layout->count++] = i;
+   }
+   if (gex_wgpu_draw_has_primitive_id(ctx) &&
+       layout->count < GEX_WGPU_MAX_VARYINGS) {
+      layout->location[layout->count] = VARYING_SLOT_PRIMITIVE_ID;
+      layout->base_type[layout->count++] = GEX_WGPU_VARYING_INT;
    }
 }
 
@@ -41726,7 +41795,8 @@ gex_wgpu_turns_to_provoking(const struct gex_wgpu_context *ctx, enum mesa_prim m
        (reduced == MESA_PRIM_TRIANGLES &&
         ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL))
       return false;
-   return gex_wgpu_shader_has_flat_varying(ctx->fs);
+   return gex_wgpu_shader_has_flat_varying(ctx->fs) ||
+          gex_wgpu_draw_has_primitive_id(ctx);
 }
 
 /* A GL viewport in WebGPU's terms. */
@@ -44600,6 +44670,8 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    gs_params[GEX_WGPU_GS_PARAM_ID_BASE] =
       (ctx->gs_primitive_base_active ? ctx->gs_primitive_base : 0u) +
       prim_start;
+   gs_params[GEX_WGPU_GS_PARAM_PROVOKING_FIRST] =
+      ctx->rasterizer && ctx->rasterizer->flatshade_first;
    struct gex_wgpu_bindings gs_group0 = {0}, gs_group1 = {0};
    struct pipe_resource *gs_param_buffer =
       gex_wgpu_params_buffer(ctx, gs_params, GEX_WGPU_GS_PARAM_WORDS);
@@ -45813,12 +45885,6 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
    ctx->vertex_elements = NULL;
    pipe_resource_reference(&ctx->passthrough_records, ctx->tess_vertices);
    ctx->records_stride = gex_wgpu_varying_stride(&tes->outputs);
-   /* An evaluation shader can write gl_PrimitiveID, in which case it is an
-    * output like any other and the record carries it. When it does not, the
-    * de-index gate below derives the id from the record order instead. */
-   const bool saved_has_pid = ctx->passthrough_has_primitive_id;
-   ctx->passthrough_has_primitive_id =
-      gex_wgpu_varying_slot(&tes->outputs, VARYING_SLOT_PRIMITIVE_ID) >= 0;
    ctx->tcs = NULL;
    ctx->tes = NULL;
 
@@ -45860,7 +45926,6 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
               (unsigned)raster.mode);
    gex_wgpu_draw_vbo(&ctx->base, &raster, drawid_offset, NULL, &raster_draw, 1);
    ctx->tess_rasterizing = saved_rasterizing;
-   ctx->passthrough_has_primitive_id = saved_has_pid;
 
    ctx->tcs = tcs;
    ctx->tes = tes;
@@ -54290,13 +54355,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * A geometry shader is a different matter and stays excluded: one that
     * writes gl_PrimitiveID declares it as an output, so the record carries
     * the value the shader chose, which need not resemble any primitive count.
-    * Deriving a number here would overwrite it. passthrough_has_primitive_id
-    * is what the producing stage sets to say so. */
+    * Deriving a number here would overwrite it. */
    if (!ctx->failed && info && draws && num_draws == 1 && !indirect &&
        !ctx->primitive_id_rewritten && ctx->fs && ctx->fs->reads_primitive_id &&
        !ctx->gs && !ctx->tcs && !ctx->tes &&
        !ctx->gs_rasterizing &&
-       !ctx->passthrough_has_primitive_id &&
        (info->index_size ||
         (draws[0].start && gex_wgpu_can_number_later_start(ctx, info)) ||
         !gex_wgpu_primitive_id_verts(info->mode)) &&
@@ -55522,6 +55585,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          ? gex_wgpu_primitive_id_verts(info->mode) : 0u;
    if (ctx->line_rewritten && ctx->primitive_id_verts)
       ctx->primitive_id_verts = GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE;
+   if (gex_wgpu_draw_has_primitive_id(ctx))
+      ctx->primitive_id_verts = GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT;
    const WGPUPrimitiveTopology fs_topology = gex_wgpu_topology(info->mode);
    const bool fs_drawing_triangles =
       fs_topology == WGPUPrimitiveTopology_TriangleList ||

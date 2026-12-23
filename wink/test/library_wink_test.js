@@ -30,5 +30,37 @@ var LibraryWinkTest = {
   wink_test_webgpu_errors: function () {
     return WINK.errors | 0;
   },
+
+  // How the page's query asks to lose the device, as enum loss in
+  // wink_smoke.c: not at all, ?loss=read or ?loss=map.
+  wink_test_loss: function () {
+    var loss = new URLSearchParams(location.search).get('loss');
+    return [null, 'read', 'map'].indexOf(loss);
+  },
+
+  // Lose the device the driver uses, as a crashed GPU process would.
+  wink_test_lose_device__deps: ['$WINK'],
+  wink_test_lose_device__postset:
+    "var winkTestDevice, winkTestMaps = 0, winkTestAdopt = WINK.adopt;" +
+    "WINK.adopt = function (device) { winkTestDevice = device; return winkTestAdopt(device); };",
+  wink_test_lose_device: function () {
+    winkTestDevice['destroy']();
+  },
+
+  // Count the buffer maps from here on, and lose the device while the first
+  // of them is pending if asked to.
+  wink_test_watch_maps__deps: ['wink_test_lose_device'],
+  wink_test_watch_maps: function (lose) {
+    var buffer = globalThis['GPUBuffer'].prototype, map = buffer['mapAsync'];
+    buffer['mapAsync'] = function () {
+      var pending = map.apply(this, arguments);
+      if (!winkTestMaps++ && lose) winkTestDevice['destroy']();
+      return pending;
+    };
+  },
+  wink_test_maps__deps: ['wink_test_lose_device'],
+  wink_test_maps: function () {
+    return winkTestMaps;
+  },
 };
 mergeInto(LibraryManager.library, LibraryWinkTest);
