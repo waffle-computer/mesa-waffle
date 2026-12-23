@@ -96,12 +96,80 @@ static struct gex_wgpu_made {
       render_passes;
 } gex_wgpu_made;
 #define GEX_WGPU_MADE(field, call) (++gex_wgpu_made.field, (call))
+
+/* For the smoke test, under names that a Mac's library exports: the compute
+ * pipelines made so far, and the layouts and compute pipelines alive now. A
+ * call that returned nothing counts for neither. Atomic, because two threads
+ * can let go of their programs at the same time. */
+uint64_t wink_test_compute_pipelines_made(void);
+uint64_t wink_test_layouts_and_compute_pipelines(void);
+static unsigned gex_wgpu_test_pipelines_made, gex_wgpu_test_alive;
+/* For wink_test_groups_share_a_layout, which has one on its own thread while
+ * it asks for its set: the last object that was released, as a number, because
+ * the pointer means nothing from then on, and how often it was looked up. */
+struct gex_wgpu_test_watch {
+   uintptr_t last_released;
+   unsigned stale_lookups;
+};
+static _Thread_local struct gex_wgpu_test_watch *gex_wgpu_test_watching;
+
+PUBLIC uint64_t
+wink_test_compute_pipelines_made(void)
+{
+   return p_atomic_read(&gex_wgpu_test_pipelines_made);
+}
+
+PUBLIC uint64_t
+wink_test_layouts_and_compute_pipelines(void)
+{
+   return p_atomic_read(&gex_wgpu_test_alive);
+}
+
+static inline void *
+gex_wgpu_test_acquired(void *object)
+{
+   if (object)
+      p_atomic_inc(&gex_wgpu_test_alive);
+   return object;
+}
+
+static inline void *
+gex_wgpu_test_acquired_pipeline(void *pipeline)
+{
+   if (pipeline)
+      p_atomic_inc(&gex_wgpu_test_pipelines_made);
+   return gex_wgpu_test_acquired(pipeline);
+}
+
+/* WebGPU ignores the release of nothing, and so does the count. */
+static inline void
+gex_wgpu_test_released(const void *object)
+{
+   if (!object)
+      return;
+   p_atomic_dec(&gex_wgpu_test_alive);
+   if (gex_wgpu_test_watching)
+      gex_wgpu_test_watching->last_released = (uintptr_t)object;
+}
+
+static inline void
+gex_wgpu_test_looked_up(const void *object)
+{
+   struct gex_wgpu_test_watch *watch = gex_wgpu_test_watching;
+   if (watch && object && (uintptr_t)object == watch->last_released)
+      ++watch->stale_lookups;
+}
+#define wgpuRenderPipelineGetBindGroupLayout(...) gex_wgpu_test_acquired(wgpuRenderPipelineGetBindGroupLayout(__VA_ARGS__))
+#define wgpuComputePipelineRelease(object) (gex_wgpu_test_released(object), wgpuComputePipelineRelease(object))
+#define wgpuPipelineLayoutRelease(object) (gex_wgpu_test_released(object), wgpuPipelineLayoutRelease(object))
+#define wgpuBindGroupLayoutRelease(object) (gex_wgpu_test_released(object), wgpuBindGroupLayoutRelease(object))
+
 #define wgpuDeviceCreateRenderPipeline(...) GEX_WGPU_MADE(render_pipelines, wgpuDeviceCreateRenderPipeline(__VA_ARGS__))
-#define wgpuDeviceCreateComputePipeline(...) GEX_WGPU_MADE(compute_pipelines, wgpuDeviceCreateComputePipeline(__VA_ARGS__))
+#define wgpuDeviceCreateComputePipeline(...) GEX_WGPU_MADE(compute_pipelines, gex_wgpu_test_acquired_pipeline(wgpuDeviceCreateComputePipeline(__VA_ARGS__)))
 #define wgpuDeviceCreateShaderModule(...) GEX_WGPU_MADE(shader_modules, wgpuDeviceCreateShaderModule(__VA_ARGS__))
 #define wgpuDeviceCreateBindGroup(...) GEX_WGPU_MADE(bind_groups, wgpuDeviceCreateBindGroup(__VA_ARGS__))
-#define wgpuDeviceCreateBindGroupLayout(...) GEX_WGPU_MADE(bind_group_layouts, wgpuDeviceCreateBindGroupLayout(__VA_ARGS__))
-#define wgpuDeviceCreatePipelineLayout(...) GEX_WGPU_MADE(pipeline_layouts, wgpuDeviceCreatePipelineLayout(__VA_ARGS__))
+#define wgpuDeviceCreateBindGroupLayout(...) GEX_WGPU_MADE(bind_group_layouts, gex_wgpu_test_acquired(wgpuDeviceCreateBindGroupLayout(__VA_ARGS__)))
+#define wgpuDeviceCreatePipelineLayout(...) GEX_WGPU_MADE(pipeline_layouts, gex_wgpu_test_acquired(wgpuDeviceCreatePipelineLayout(__VA_ARGS__)))
 #define wgpuDeviceCreateSampler(...) GEX_WGPU_MADE(samplers, wgpuDeviceCreateSampler(__VA_ARGS__))
 #define wgpuDeviceCreateBuffer(...) GEX_WGPU_MADE(buffers, wgpuDeviceCreateBuffer(__VA_ARGS__))
 #define wgpuDeviceCreateTexture(...) GEX_WGPU_MADE(textures, wgpuDeviceCreateTexture(__VA_ARGS__))
@@ -1996,6 +2064,13 @@ static_assert(GEX_WGPU_MAX_BUFFER_TEXTURES == GEX_WGPU_MAX_SAMPLERS,
  * + rt). Without those eight a draw that used every unit and read the
  * framebuffer would have found no cache slot wide enough. */
 #define GEX_WGPU_CACHE_MAX_ENTRIES (2 * GEX_WGPU_MAX_SAMPLERS + 10)
+/* The widest bind group layout of all: a compute shader has one group for
+ * everything it binds. An image is a storage texture or a packed buffer, never
+ * both, and a packed one takes two bindings, a read-only header and the texel
+ * data. */
+#define GEX_WGPU_LAYOUT_MAX_ENTRIES \
+   (GEX_WGPU_MAX_CONSTANT_BUFFERS + GEX_WGPU_MAX_SHADER_BUFFERS + \
+    3 * GEX_WGPU_MAX_SHADER_IMAGES + 2 * GEX_WGPU_MAX_SAMPLERS)
 #define GEX_WGPU_BG_CACHE_SLOTS 1024
 #define GEX_WGPU_BG_CACHE_WAYS 4
 #define GEX_WGPU_IMAGE_VIEW_SETS 64
@@ -2030,16 +2105,49 @@ enum gex_wgpu_decode_format {
    GEX_WGPU_DECODE_FORMATS,
 };
 
+/* A compute shader's module and the pipelines made from it.
+ *
+ * The browser keeps what it compiled only while something refers to it. A
+ * pipeline made for one dispatch and dropped is compiled again after the next
+ * garbage collection, which in a scene that maps megabytes a frame is every
+ * frame. So the module holds on to them.
+ *
+ * They go when it does: a program made later, at the same address even, starts
+ * with none. */
+struct gex_wgpu_dispatch_pipeline {
+   /* From gex_wgpu_screen::pl_cache, which keeps every layout for as long as
+    * the screen lives, so an address never comes to mean another layout. */
+   WGPUPipelineLayout layout;
+   WGPUComputePipeline pipeline;
+   struct gex_wgpu_dispatch_pipeline *next;
+};
+
+struct gex_wgpu_dispatch_module {
+   struct gex_wgpu_screen *screen;
+   WGPUShaderModule module;
+   /* One for each layout it was dispatched with: what is bound decides the
+    * sample types and formats in it. Guarded by gex_wgpu_screen::cache_lock,
+    * because contexts that share objects dispatch the same program. */
+   struct gex_wgpu_dispatch_pipeline *pipelines;
+};
+
+/* How many layouts and pipelines a screen keeps for dispatches. An EEVEE scene
+ * takes 250. WebGPU objects can be scarce, 16384 of every kind together in one
+ * implementation, and what is bound can give one program thousands of layouts,
+ * so past this many, a dispatch that finds one missing makes its own set and
+ * lets go of it afterwards. */
+#define GEX_WGPU_KEPT_COMPUTE 4096
+
 struct gex_wgpu_screen {
    struct pipe_screen base;
    /* The de-indexing gather shader, built on first use and kept: it is one
     * module for every layout, because the copy is by dword rather than by
     * attribute. See gex_wgpu_gather_indexed_vertices. */
-   WGPUShaderModule gather_module;
+   struct gex_wgpu_dispatch_module *gather_module;
    /* The prefix pass a stippled line strip needs; see
     * gex_wgpu_line_prefix_module. */
-   WGPUShaderModule line_prefix_module;
-   WGPUShaderModule gs_scan_module;
+   struct gex_wgpu_dispatch_module *line_prefix_module;
+   struct gex_wgpu_dispatch_module *gs_scan_module;
    WGPUDevice device;
    WGPUQueue queue;
    /* Reading depth back.
@@ -2198,6 +2306,9 @@ struct gex_wgpu_screen {
     * cache was full each draw would make all three again and keep them. */
    struct hash_table *bgl_cache;
    struct hash_table *pl_cache;
+   /* How many more layouts and pipelines dispatches may keep. Taken under
+    * cache_lock. A module gives its pipelines' places back without it. */
+   unsigned compute_room;
    /* Bind groups evicted this draw. Released at the start of the next one:
     * a draw builds up to four groups, two of them can land in the same slot,
     * and releasing the first while the second is being made would free a
@@ -4278,7 +4389,7 @@ struct gex_wgpu_gs_variant {
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
    uint8_t last_level[GEX_WGPU_MAX_SAMPLERS];
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    struct gex_wgpu_gs_variant *next;
 };
 
@@ -4355,7 +4466,7 @@ struct gex_wgpu_gs {
     * and a dispatch for one stream has no business binding another's targets
     * -- so a shared module would either be dispatched with entries unbound,
     * which kills the command buffer, or bound to buffers it must not write. */
-   WGPUShaderModule xfb_module[GEX_WGPU_MAX_VERTEX_STREAMS];
+   struct gex_wgpu_dispatch_module *xfb_module[GEX_WGPU_MAX_VERTEX_STREAMS];
    unsigned verts_per_input_prim;
    enum mesa_prim output_prim;
    /* The draw topology this shader's declared input primitive corresponds to.
@@ -4380,7 +4491,7 @@ struct gex_wgpu_gs {
    uint8_t ssbo_slots[GEX_WGPU_MAX_SHADER_BUFFERS];
    uint32_t ssbo_bindings[GEX_WGPU_MAX_SHADER_BUFFERS];
    uint32_t ssbo_readonly_mask;
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    /* The rasterization half: a vertex shader that reads the geometry output
     * buffer as a vertex buffer and passes it straight through, and the vertex
     * element state describing that buffer. */
@@ -4390,7 +4501,7 @@ struct gex_wgpu_gs {
     * first, and the pass that finds the viewports in use. Built when a draw
     * needs them. */
    struct gex_wgpu_shader *pull[2];
-   WGPUShaderModule mark_module;
+   struct gex_wgpu_dispatch_module *mark_module;
 };
 
 /* The tessellation-control shader, lowered to compute.
@@ -4413,7 +4524,7 @@ struct gex_wgpu_tcs_variant {
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
    uint8_t last_level[GEX_WGPU_MAX_SAMPLERS];
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    struct gex_wgpu_tcs_variant *next;
 };
 
@@ -4455,7 +4566,7 @@ struct gex_wgpu_tcs {
    uint8_t ssbo_slots[GEX_WGPU_MAX_SHADER_BUFFERS];
    uint32_t ssbo_bindings[GEX_WGPU_MAX_SHADER_BUFFERS];
    uint32_t ssbo_readonly_mask;
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
 };
 
 /* One compute variant of a tessellation-evaluation shader.
@@ -4488,7 +4599,7 @@ struct gex_wgpu_tes_variant {
    uint8_t last_level[GEX_WGPU_MAX_SAMPLERS];
    /* Bound state, so part of the key; see the geometry variant's copy. */
    uint8_t buftex_words[GEX_WGPU_MAX_BUFFER_TEXTURES];
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    struct gex_wgpu_tes_variant *next;
 };
 
@@ -4548,7 +4659,7 @@ struct gex_wgpu_tes {
     * shader has become a compute shader, and the capture pass is built
     * lazily on the first draw that records. */
    nir_xfb_info *xfb;
-   WGPUShaderModule xfb_module;
+   struct gex_wgpu_dispatch_module *xfb_module;
 };
 
 /* A vertex shader compiled to compute so that it writes its varyings to a
@@ -4557,7 +4668,7 @@ struct gex_wgpu_tes {
 struct gex_wgpu_varying_variant {
    struct gex_wgpu_capture_layout vertex_layout;
    struct gex_wgpu_varying_layout varyings;
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    unsigned vb_mask;
    /* The vertex shader's own textures, renumbered into the compute range and
     * bound into the dispatch's single group -- see the renumbering in
@@ -4643,7 +4754,7 @@ struct gex_wgpu_capture_variant {
     * which case the entry is what the image *unit* carried at the draw that
     * built this variant. */
    enum pipe_format packed_resolved[GEX_WGPU_MAX_SHADER_IMAGES];
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    unsigned so_mask;
    uint32_t so_bindings[GEX_WGPU_MAX_SO_BUFFERS];
    unsigned vb_mask;
@@ -8500,6 +8611,28 @@ static bool gex_wgpu_trace_buffer_aliasing(
    const char *where, const WGPUBindGroupLayoutEntry *layout,
    const WGPUBindGroupEntry *bindings, unsigned count);
 static void gex_wgpu_trace_buffer_aliasing_reset(void);
+/* One bind group of a dispatch, as its layout is made from. */
+struct gex_wgpu_dispatch_group {
+   const char *label;
+   const WGPUBindGroupLayoutEntry *entries;
+   unsigned count;
+};
+#define GEX_WGPU_DISPATCH_MAX_GROUPS 2
+/* What a dispatch runs with. `pipeline` is NULL if it could not be made. */
+struct gex_wgpu_dispatch_setup {
+   WGPUBindGroupLayout groups[GEX_WGPU_DISPATCH_MAX_GROUPS];
+   WGPUPipelineLayout layout;
+   WGPUComputePipeline pipeline;
+   /* All of it was made for this dispatch, and goes with it. */
+   bool temporary;
+};
+static struct gex_wgpu_dispatch_setup
+gex_wgpu_dispatch_setup_get(struct gex_wgpu_dispatch_module *module,
+                            const char *label,
+                            const struct gex_wgpu_dispatch_group *groups,
+                            unsigned count);
+static void
+gex_wgpu_dispatch_setup_release(struct gex_wgpu_dispatch_setup *setup);
 static WGPUBuffer gex_wgpu_alias_snapshot_ensure(
    struct gex_wgpu_context *ctx, struct pipe_resource *resource);
 static void gex_wgpu_alias_snapshot_copy(struct pipe_resource *resource,
@@ -13834,6 +13967,56 @@ gex_wgpu_compile_nir(struct pipe_context *pipe, nir_shader *nir,
    return module;
 }
 
+static void
+gex_wgpu_dispatch_module_release(struct gex_wgpu_dispatch_module *module)
+{
+   if (!module)
+      return;
+   for (struct gex_wgpu_dispatch_pipeline *p = module->pipelines; p;) {
+      struct gex_wgpu_dispatch_pipeline *next = p->next;
+      wgpuComputePipelineRelease(p->pipeline);
+      p_atomic_inc(&module->screen->compute_room);
+      FREE(p);
+      p = next;
+   }
+   wgpuShaderModuleRelease(module->module);
+   FREE(module);
+}
+
+/* Takes `module` over, and releases it if there is no memory. */
+static struct gex_wgpu_dispatch_module *
+gex_wgpu_dispatch_module_create(struct gex_wgpu_screen *screen,
+                                WGPUShaderModule module)
+{
+   if (!module)
+      return NULL;
+   struct gex_wgpu_dispatch_module *dispatch =
+      CALLOC_STRUCT(gex_wgpu_dispatch_module);
+   if (!dispatch) {
+      wgpuShaderModuleRelease(module);
+      return NULL;
+   }
+   dispatch->screen = screen;
+   dispatch->module = module;
+   return dispatch;
+}
+
+/* Compiles a compute shader, and a stage lowered to one. */
+static struct gex_wgpu_dispatch_module *
+gex_wgpu_compile_dispatch(struct pipe_context *pipe, nir_shader *nir,
+                          char **error_out)
+{
+   WGPUShaderModule module = gex_wgpu_compile_nir(
+      pipe, nir, MESA_SHADER_COMPUTE, false, false, error_out);
+   if (!module)
+      return NULL;
+   struct gex_wgpu_dispatch_module *dispatch =
+      gex_wgpu_dispatch_module_create(gex_screen(pipe->screen), module);
+   if (!dispatch)
+      *error_out = strdup("out of memory");
+   return dispatch;
+}
+
 /* Transform feedback, run as a compute pass.
  *
  * WGSL forbids a storage buffer with read_write access in the vertex stage,
@@ -17542,16 +17725,14 @@ gex_wgpu_delete_shader_state(struct pipe_context *pipe, void *state)
    struct gex_wgpu_varying_variant *varying = shader->varyings;
    while (varying) {
       struct gex_wgpu_varying_variant *next = varying->next;
-      if (varying->module)
-         wgpuShaderModuleRelease(varying->module);
+      gex_wgpu_dispatch_module_release(varying->module);
       FREE(varying);
       varying = next;
    }
    struct gex_wgpu_varying_variant *replay = shader->replay_varyings;
    while (replay) {
       struct gex_wgpu_varying_variant *next = replay->next;
-      if (replay->module)
-         wgpuShaderModuleRelease(replay->module);
+      gex_wgpu_dispatch_module_release(replay->module);
       FREE(replay);
       replay = next;
    }
@@ -17561,8 +17742,7 @@ gex_wgpu_delete_shader_state(struct pipe_context *pipe, void *state)
    struct gex_wgpu_capture_variant *capture = shader->captures;
    while (capture) {
       struct gex_wgpu_capture_variant *next = capture->next;
-      if (capture->module)
-         wgpuShaderModuleRelease(capture->module);
+      gex_wgpu_dispatch_module_release(capture->module);
       FREE(capture);
       capture = next;
    }
@@ -22537,6 +22717,22 @@ gex_wgpu_test_written_serial(struct pipe_resource *resource)
    if (!resource || !gex_resource(resource)->texture_written)
       return 0;
    return gex_resource(resource)->write_serial;
+}
+
+/* And what a dispatch that did not run may not leave: image copies that wait
+ * for a pass, and a buffer that counts as written. */
+unsigned gex_wgpu_test_queued_image_copies(struct pipe_context *);
+unsigned
+gex_wgpu_test_queued_image_copies(struct pipe_context *pipe)
+{
+   return ((struct gex_wgpu_context *)pipe)->packed_copy_count;
+}
+
+bool gex_wgpu_test_buffer_written(struct pipe_resource *);
+bool
+gex_wgpu_test_buffer_written(struct pipe_resource *resource)
+{
+   return resource && gex_resource(resource)->shadow_behind;
 }
 
 const void *gex_wgpu_test_bound_sampler(struct pipe_context *, unsigned);
@@ -29601,7 +29797,7 @@ struct gex_wgpu_compute_binding {
 };
 
 struct gex_wgpu_compute_state {
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    unsigned binding_count;
    struct gex_wgpu_compute_binding
       bindings[GEX_WGPU_MAX_CONSTANT_BUFFERS + GEX_WGPU_MAX_SHADER_BUFFERS];
@@ -29691,7 +29887,7 @@ struct gex_wgpu_compute_variant {
    uint8_t targets[GEX_WGPU_MAX_SAMPLERS];
    uint8_t first_level[GEX_WGPU_MAX_SAMPLERS];
    uint8_t last_level[GEX_WGPU_MAX_SAMPLERS];
-   WGPUShaderModule module;
+   struct gex_wgpu_dispatch_module *module;
    struct gex_wgpu_compute_variant *next;
 };
 
@@ -30104,7 +30300,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
    }
    char *error = NULL;
    compute->module =
-      gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
+      gex_wgpu_compile_dispatch(pipe, nir, &error);
    if (!compute->module) {
       log_err("compute shader rejected: %s\n",
               error ? error : "unknown");
@@ -30479,7 +30675,7 @@ gex_wgpu_share_compute_packed_images(nir_shader *nir, unsigned count,
    nir_remove_dead_variables(nir, nir_var_mem_ssbo, NULL);
 }
 
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
                         struct gex_wgpu_compute_state *compute,
                         const uint8_t *image_slots,
@@ -30617,8 +30813,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       }
    }
    char *error = NULL;
-   WGPUShaderModule module = gex_wgpu_compile_nir(
-      &ctx->base, clone, MESA_SHADER_COMPUTE, false, false, &error);
+   struct gex_wgpu_dispatch_module *module =
+      gex_wgpu_compile_dispatch(&ctx->base, clone, &error);
    if (!module) {
       static bool said;
       if (!said) {
@@ -30636,7 +30832,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
    if (!cached) {
       /* Usable but uncached: the module is the dispatch's, and leaking one
        * per dispatch is worse than compiling one per dispatch. */
-      wgpuShaderModuleRelease(module);
+      gex_wgpu_dispatch_module_release(module);
       return NULL;
    }
    for (unsigned i = 0; i < compute->texture_count; ++i) {
@@ -30746,13 +30942,11 @@ gex_wgpu_delete_compute_state(struct pipe_context *pipe, void *state)
    struct gex_wgpu_compute_state *compute = state;
    if (ctx->compute == compute)
       ctx->compute = NULL;
-   if (compute && compute->module)
-      wgpuShaderModuleRelease(compute->module);
    if (compute) {
+      gex_wgpu_dispatch_module_release(compute->module);
       for (struct gex_wgpu_compute_variant *v = compute->variants; v;) {
          struct gex_wgpu_compute_variant *next = v->next;
-         if (v->module)
-            wgpuShaderModuleRelease(v->module);
+         gex_wgpu_dispatch_module_release(v->module);
          FREE(v);
          v = next;
       }
@@ -30890,15 +31084,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       return;
    }
 
-   /* 3 * the image maximum: an image is either a storage texture or a packed
-    * buffer, never both, and a packed one takes two bindings -- a read-only
-    * header and the texel data. */
-   WGPUBindGroupLayoutEntry
-      entries[GEX_WGPU_MAX_CONSTANT_BUFFERS + GEX_WGPU_MAX_SHADER_BUFFERS +
-              3 * GEX_WGPU_MAX_SHADER_IMAGES + 2 * GEX_WGPU_MAX_SAMPLERS];
-   WGPUBindGroupEntry
-      bindings[GEX_WGPU_MAX_CONSTANT_BUFFERS + GEX_WGPU_MAX_SHADER_BUFFERS +
-               3 * GEX_WGPU_MAX_SHADER_IMAGES + 2 * GEX_WGPU_MAX_SAMPLERS];
+   WGPUBindGroupLayoutEntry entries[GEX_WGPU_LAYOUT_MAX_ENTRIES];
+   WGPUBindGroupEntry bindings[GEX_WGPU_LAYOUT_MAX_ENTRIES];
    WGPUTextureView image_views[GEX_WGPU_MAX_SHADER_IMAGES] = {0};
    struct gex_wgpu_image_aliases aliases = {0};
    unsigned image_view_count = 0;
@@ -31395,27 +31582,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          goto release_views;
       }
    }
-   WGPUBindGroupLayoutDescriptor layout_desc =
-      WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-   layout_desc.entryCount = count;
-   layout_desc.entries = entries;
-   layout_desc.label = (WGPUStringView){"launch_grid g0", WGPU_STRLEN};
-   WGPUBindGroupLayout layout =
-      wgpuDeviceCreateBindGroupLayout(screen->device, &layout_desc);
-   WGPUPipelineLayoutDescriptor pipeline_layout_desc =
-      WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-   pipeline_layout_desc.bindGroupLayoutCount = count ? 1 : 0;
-   pipeline_layout_desc.bindGroupLayouts = count ? &layout : NULL;
-   pipeline_layout_desc.label =
-      (WGPUStringView){"launch_grid layout", WGPU_STRLEN};
-   WGPUPipelineLayout pipeline_layout =
-      wgpuDeviceCreatePipelineLayout(screen->device, &pipeline_layout_desc);
-
-   WGPUComputePipelineDescriptor pipeline_desc =
-      WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-   pipeline_desc.label = (WGPUStringView){"launch_grid", WGPU_STRLEN};
-   pipeline_desc.layout = pipeline_layout;
-   WGPUShaderModule compute_module = gex_wgpu_compute_module(
+   struct gex_wgpu_dispatch_module *compute_module = gex_wgpu_compute_module(
       ctx, compute, image_slots, packed_total, packed_slot_of,
       packed_bind_slots);
    if (!compute_module) {
@@ -31427,70 +31594,71 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          log_wrn("dispatch declined (no compute module for "
                  "this sampler state)\n");
       }
-      wgpuBindGroupLayoutRelease(layout);
-      wgpuPipelineLayoutRelease(pipeline_layout);
       goto release_views;
    }
-   pipeline_desc.compute.module = compute_module;
-   pipeline_desc.compute.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
-   WGPUComputePipeline pipeline =
-      wgpuDeviceCreateComputePipeline(screen->device, &pipeline_desc);
+   const struct gex_wgpu_dispatch_group layout_group = {
+      "launch_grid g0", entries, count,
+   };
+   struct gex_wgpu_dispatch_setup setup = gex_wgpu_dispatch_setup_get(
+      compute_module, "launch_grid", &layout_group, count ? 1 : 0);
+   const WGPUComputePipeline pipeline = setup.pipeline;
 
    WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-   group_desc.layout = layout;
+   group_desc.layout = setup.groups[0];
    group_desc.entryCount = count;
    group_desc.entries = bindings;
    group_desc.label = (WGPUStringView){"launch_grid g0", WGPU_STRLEN};
-   WGPUBindGroup group =
-      count ? wgpuDeviceCreateBindGroup(screen->device, &group_desc) : NULL;
+   WGPUBindGroup group = count && pipeline
+      ? wgpuDeviceCreateBindGroup(screen->device, &group_desc) : NULL;
 
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
-   const bool built = pipeline && encoder && (!count || group);
-   if (!built)
-      gex_fail(ctx);
+   bool ok = pipeline && encoder && (!count || group);
    /* Without its images the dispatch is dropped with all that was recorded
     * for it. A partial submit would also mark what the shader never wrote. */
-   if (built && gex_wgpu_load_packed_images(ctx, encoder)) {
+   const bool loaded = ok && gex_wgpu_load_packed_images(ctx, encoder);
+   WGPUComputePassEncoder pass = NULL;
+   if (loaded) {
       /* Before the pass, on the same encoder, so the copy is ordered ahead of
        * the work that reads it without a separate submit. */
       for (unsigned i = 0; i < snapshot_count; ++i)
          gex_wgpu_alias_snapshot_copy(snapshot_of[i], encoder);
-      const struct gex_wgpu_stage_images *written_images = NULL;
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
-      WGPUComputePassEncoder pass =
-         wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
-      if (pass) {
-         wgpuComputePassEncoderSetPipeline(pass, pipeline);
-         if (group)
-            wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
-         wgpuComputePassEncoderDispatchWorkgroups(
-            pass, info->grid[0], info->grid[1], info->grid[2]);
-         written_images = &compute->images;
-         wgpuComputePassEncoderEnd(pass);
-         wgpuComputePassEncoderRelease(pass);
-         /* The pass is closed and the encoder still open, which is where a
-          * packed image's texels go back into its texture. */
-         gex_wgpu_flush_packed_images(ctx, encoder);
-         packed_flushed = true;
-         gex_wgpu_flush_image_aliases(ctx, encoder, &aliases);
-      }
-      WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-      if (commands) {
-         GEX_PERSIST_GUARD(screen);
-         gex_wgpu_persist_use_entries(screen, entries, bindings, count);
-         gex_wgpu_queue_submit_batch(screen, 1, &commands);
-         gex_wgpu_stage_image_writes(ctx, MESA_SHADER_COMPUTE, written_images);
-         wgpuCommandBufferRelease(commands);
-      }
+      pass = wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+      ok = pass != NULL;
    }
+   WGPUCommandBuffer commands = NULL;
+   if (pass) {
+      wgpuComputePassEncoderSetPipeline(pass, pipeline);
+      if (group)
+         wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
+      wgpuComputePassEncoderDispatchWorkgroups(
+         pass, info->grid[0], info->grid[1], info->grid[2]);
+      wgpuComputePassEncoderEnd(pass);
+      wgpuComputePassEncoderRelease(pass);
+      /* The pass is closed and the encoder still open, which is where a
+       * packed image's texels go back into its texture. */
+      gex_wgpu_flush_packed_images(ctx, encoder);
+      packed_flushed = true;
+      gex_wgpu_flush_image_aliases(ctx, encoder, &aliases);
+      commands = wgpuCommandEncoderFinish(encoder, NULL);
+      ok = commands != NULL;
+   }
+   if (commands) {
+      GEX_PERSIST_GUARD(screen);
+      gex_wgpu_persist_use_entries(screen, entries, bindings, count);
+      gex_wgpu_queue_submit_batch(screen, 1, &commands);
+      gex_wgpu_stage_image_writes(ctx, MESA_SHADER_COMPUTE, &compute->images);
+      wgpuCommandBufferRelease(commands);
+   }
+   /* WebGPU says nothing itself when it has no handle left for one of them. */
+   if (!ok)
+      gex_fail(ctx);
 
    if (encoder) gex_wgpu_local_encoder_release(screen, encoder);
    gex_wgpu_submit_idle(screen);
    if (group) wgpuBindGroupRelease(group);
-   if (pipeline) wgpuComputePipelineRelease(pipeline);
-   if (pipeline_layout) wgpuPipelineLayoutRelease(pipeline_layout);
-   if (layout) wgpuBindGroupLayoutRelease(layout);
+   gex_wgpu_dispatch_setup_release(&setup);
 
 release_views:
    if (!packed_flushed)
@@ -35707,8 +35875,7 @@ gex_wgpu_capture_variant_get(struct gex_wgpu_context *ctx,
       variant->vb_bindings[i] = GEX_WGPU_VB_FIRST_BINDING + i;
 
    char *error = NULL;
-   variant->module = gex_wgpu_compile_nir(&ctx->base, nir,
-                                          MESA_SHADER_COMPUTE, false, false, &error);
+   variant->module = gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!variant->module) {
       log_err("capture shader rejected: %s\n",
               error ? error : "unknown");
@@ -36224,8 +36391,7 @@ gex_wgpu_varying_variant_get(struct gex_wgpu_context *ctx,
                                  variant->ssbo_slots, variant->ssbo_bindings,
                                  &variant->ssbo_readonly_mask);
    char *error = NULL;
-   variant->module = gex_wgpu_compile_nir(&ctx->base, nir,
-                                          MESA_SHADER_COMPUTE, false, false, &error);
+   variant->module = gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!variant->module) {
       log_err("varying shader rejected: %s\n",
               error ? error : "unknown");
@@ -37068,7 +37234,7 @@ gex_wgpu_line_pixels(nir_builder *b, nir_def *x, nir_def *y, nir_def *by_length)
  * result is bound as an ordinary per-instance vertex attribute, which is why
  * the quad shader needs no storage bindings of its own.
  */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_line_prefix_module(struct gex_wgpu_context *ctx)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
@@ -37160,8 +37326,7 @@ gex_wgpu_line_prefix_module(struct gex_wgpu_context *ctx)
 
    char *error = NULL;
    screen->line_prefix_module =
-      gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false,
-                           false, &error);
+      gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!screen->line_prefix_module)
       log_err("line prefix shader failed to compile: %s\n",
               error ? error : "unknown");
@@ -37719,7 +37884,7 @@ gex_wgpu_blocks_to_group_one(nir_shader *nir)
 /* `pre` is a clone the caller has already lowered -- the integer-texture
  * variant path hands one in. NULL means take a fresh clone, which is what
  * shader creation does. Either way this owns it from here. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_gs_build_module(struct pipe_context *pipe, struct gex_wgpu_gs *gs,
                          nir_shader *pre)
 {
@@ -37849,8 +38014,8 @@ gex_wgpu_gs_build_module(struct pipe_context *pipe, struct gex_wgpu_gs *gs,
    nir->xfb_info = NULL;
 
    char *error = NULL;
-   WGPUShaderModule module =
-      gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
+   struct gex_wgpu_dispatch_module *module =
+      gex_wgpu_compile_dispatch(pipe, nir, &error);
    if (!module)
       log_err("geometry shader rejected: %s\n",
               error ? error : "unknown");
@@ -37939,7 +38104,7 @@ gex_wgpu_texture_keys_fill(unsigned count, const uint8_t *slots,
  *
  * Returns NULL only when a variant was needed and could not be built, which
  * the caller must treat as a decline rather than a failure. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
 {
    const int stage = gex_wgpu_compute_stage_index(MESA_SHADER_GEOMETRY);
@@ -37998,7 +38163,8 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
       ralloc_free(clone);
       return NULL;
    }
-   WGPUShaderModule module = gex_wgpu_gs_build_module(&ctx->base, gs, clone);
+   struct gex_wgpu_dispatch_module *module =
+      gex_wgpu_gs_build_module(&ctx->base, gs, clone);
    if (!module)
       return NULL;
 
@@ -38006,7 +38172,7 @@ gex_wgpu_gs_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
    if (!cached) {
       /* Uncached but usable would leak one module per draw, which is worse
        * than compiling one per draw; the compute path says the same. */
-      wgpuShaderModuleRelease(module);
+      gex_wgpu_dispatch_module_release(module);
       return NULL;
    }
    gex_wgpu_texture_keys_fill(gs->textures.count, gs->textures.slots,
@@ -38443,7 +38609,7 @@ gex_wgpu_tess_builtin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 
 /* Shared tail of both stages' module builders: bound the dispatch, drop the
  * shader in/out variables a compute shader may not have, and compile. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_tess_finish_module(struct pipe_context *pipe, nir_shader *nir,
                             struct gex_wgpu_tess_lowering *state,
                             unsigned limit_word, unsigned workgroup,
@@ -38505,8 +38671,8 @@ gex_wgpu_tess_finish_module(struct pipe_context *pipe, nir_shader *nir,
    nir->xfb_info = NULL;
 
    char *error = NULL;
-   WGPUShaderModule module =
-      gex_wgpu_compile_nir(pipe, nir, MESA_SHADER_COMPUTE, false, false, &error);
+   struct gex_wgpu_dispatch_module *module =
+      gex_wgpu_compile_dispatch(pipe, nir, &error);
    if (!module)
       log_err("%s rejected: %s\n", what,
               error ? error : "unknown");
@@ -38516,7 +38682,7 @@ gex_wgpu_tess_finish_module(struct pipe_context *pipe, nir_shader *nir,
 
 /* The control shader as compute: one workgroup per patch, `vertices_out`
  * invocations in it. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_tcs_module(struct pipe_context *pipe, nir_shader *nir,
                     struct gex_wgpu_tcs *tcs)
 {
@@ -38563,7 +38729,7 @@ gex_wgpu_tess_slot_of(nir_builder *b, struct gex_wgpu_capture *state)
 
 /* The evaluation shader as compute: one invocation per generated vertex,
  * writing its varyings for the passthrough vertex shader to rasterize. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_tes_module(struct pipe_context *pipe, nir_shader *nir,
                     struct gex_wgpu_tes *tes,
                     const struct gex_wgpu_varying_layout *tcs_outputs,
@@ -38677,14 +38843,14 @@ gex_wgpu_tes_variant_get(struct pipe_context *pipe, struct gex_wgpu_tes *tes,
       ralloc_free(nir);
       return NULL;
    }
-   WGPUShaderModule module =
+   struct gex_wgpu_dispatch_module *module =
       gex_wgpu_tes_module(pipe, nir, tes, producer, producer_patch);
    if (!module)
       return NULL;
    struct gex_wgpu_tes_variant *variant =
       CALLOC_STRUCT(gex_wgpu_tes_variant);
    if (!variant) {
-      wgpuShaderModuleRelease(module);
+      gex_wgpu_dispatch_module_release(module);
       return NULL;
    }
    variant->texture_specialized = key_textures;
@@ -38946,7 +39112,7 @@ gex_wgpu_create_tcs_state(struct pipe_context *pipe,
  *
  * Returns NULL only when a variant was needed and could not be built, which
  * the caller must treat as a decline. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
                             struct gex_wgpu_tcs *tcs)
 {
@@ -39000,7 +39166,8 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
       return NULL;
    }
    /* Consumes the clone on both paths, which is why it is a clone. */
-   WGPUShaderModule module = gex_wgpu_tcs_module(&ctx->base, clone, tcs);
+   struct gex_wgpu_dispatch_module *module =
+      gex_wgpu_tcs_module(&ctx->base, clone, tcs);
    if (!module)
       return NULL;
 
@@ -39008,7 +39175,7 @@ gex_wgpu_tcs_variant_module(struct gex_wgpu_context *ctx,
    if (!cached) {
       /* Uncached but usable would leak one module per draw, which is worse
        * than compiling one per draw; the geometry path says the same. */
-      wgpuShaderModuleRelease(module);
+      gex_wgpu_dispatch_module_release(module);
       return NULL;
    }
    gex_wgpu_texture_keys_fill(tcs->textures.count, tcs->textures.slots,
@@ -39039,13 +39206,11 @@ gex_wgpu_delete_tcs_state(struct pipe_context *pipe, void *state)
       return;
    if (ctx->tcs == tcs)
       ctx->tcs = NULL;
-   if (tcs->module)
-      wgpuShaderModuleRelease(tcs->module);
+   gex_wgpu_dispatch_module_release(tcs->module);
    struct gex_wgpu_tcs_variant *variant = tcs->variants;
    while (variant) {
       struct gex_wgpu_tcs_variant *next = variant->next;
-      if (variant->module)
-         wgpuShaderModuleRelease(variant->module);
+      gex_wgpu_dispatch_module_release(variant->module);
       FREE(variant);
       variant = next;
    }
@@ -39353,8 +39518,7 @@ gex_wgpu_delete_tes_state(struct pipe_context *pipe, void *state)
       ctx->tes = NULL;
    for (struct gex_wgpu_tes_variant *v = tes->variants; v;) {
       struct gex_wgpu_tes_variant *next = v->next;
-      if (v->module)
-         wgpuShaderModuleRelease(v->module);
+      gex_wgpu_dispatch_module_release(v->module);
       FREE(v);
       v = next;
    }
@@ -39362,8 +39526,7 @@ gex_wgpu_delete_tes_state(struct pipe_context *pipe, void *state)
       gex_wgpu_delete_shader_state(pipe, tes->passthrough);
    if (tes->nir)
       ralloc_free(tes->nir);
-   if (tes->xfb_module)
-      wgpuShaderModuleRelease(tes->xfb_module);
+   gex_wgpu_dispatch_module_release(tes->xfb_module);
    free(tes->xfb);
    FREE(tes);
 }
@@ -39728,8 +39891,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
             ? "gex_wgpu could not compile the geometry compute module"
             : "gex_wgpu could not build the geometry passthrough vertex "
               "shader");
-      if (gs->module)
-         wgpuShaderModuleRelease(gs->module);
+      gex_wgpu_dispatch_module_release(gs->module);
       if (gs->passthrough)
          gex_wgpu_delete_shader_state(pipe, gs->passthrough);
       ralloc_free(nir);
@@ -39754,25 +39916,21 @@ gex_wgpu_delete_gs_state(struct pipe_context *pipe, void *state)
       return;
    for (struct gex_wgpu_gs_variant *v = gs->variants; v;) {
       struct gex_wgpu_gs_variant *next = v->next;
-      if (v->module)
-         wgpuShaderModuleRelease(v->module);
+      gex_wgpu_dispatch_module_release(v->module);
       FREE(v);
       v = next;
    }
    gs->variants = NULL;
-   if (gs->module)
-      wgpuShaderModuleRelease(gs->module);
+   gex_wgpu_dispatch_module_release(gs->module);
    for (unsigned st = 0; st < GEX_WGPU_MAX_VERTEX_STREAMS; ++st)
-      if (gs->xfb_module[st])
-         wgpuShaderModuleRelease(gs->xfb_module[st]);
+      gex_wgpu_dispatch_module_release(gs->xfb_module[st]);
    free(gs->xfb);
    if (gs->passthrough)
       gex_wgpu_delete_shader_state(pipe, gs->passthrough);
    for (unsigned i = 0; i < ARRAY_SIZE(gs->pull); ++i)
       if (gs->pull[i])
          gex_wgpu_delete_shader_state(pipe, gs->pull[i]);
-   if (gs->mark_module)
-      wgpuShaderModuleRelease(gs->mark_module);
+   gex_wgpu_dispatch_module_release(gs->mark_module);
    if (gs->nir)
       ralloc_free(gs->nir);
    FREE(gs);
@@ -40346,8 +40504,9 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       ubo_entries[i].binding = ctx->vs->ubo_bindings[i];
       ubo_entries[i].visibility = WGPUShaderStage_Compute;
       ubo_entries[i].buffer.type = WGPUBufferBindingType_Uniform;
-      ubo_entries[i].buffer.minBindingSize =
-         gex_wgpu_constant_binding_size(constant, ctx->vs->ubo_required[i]);
+      /* What the shader declares, as in a draw's layout: with the size of the
+       * bound range here, each size would make a layout and a pipeline. */
+      ubo_entries[i].buffer.minBindingSize = ctx->vs->ubo_required[i];
       ubo_bindings[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       ubo_bindings[i].binding = ctx->vs->ubo_bindings[i];
       ubo_bindings[i].buffer = gex_resource(constant->buffer)->buffer;
@@ -40563,56 +40722,29 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
           gex_wgpu_max_workgroups_per_dim(screen), GEX_WGPU_CAPTURE_GROUP,
           &capture_gx, &capture_gy))
       GEX_CAPTURE_LIMIT("dispatch workgroups exceed device 2D grid limit");
-   WGPUBindGroupLayoutDescriptor layout_desc =
-      WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-   layout_desc.entryCount = count;
-   layout_desc.entries = entries;
-   layout_desc.label =
-      (WGPUStringView){"side-effect capture g0", WGPU_STRLEN};
-   WGPUBindGroupLayout group_layout =
-      wgpuDeviceCreateBindGroupLayout(screen->device, &layout_desc);
-   WGPUBindGroupLayoutDescriptor ubo_layout_desc =
-      WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-   ubo_layout_desc.entryCount = ubo_total;
-   ubo_layout_desc.entries = ubo_entries;
-   ubo_layout_desc.label =
-      (WGPUStringView){"side-effect capture g1", WGPU_STRLEN};
-   WGPUBindGroupLayout ubo_layout =
-      wgpuDeviceCreateBindGroupLayout(screen->device, &ubo_layout_desc);
-   WGPUBindGroupLayout group_layouts[2] = {group_layout, ubo_layout};
-   WGPUPipelineLayoutDescriptor pipeline_layout_desc =
-      WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-   pipeline_layout_desc.bindGroupLayoutCount = 2;
-   pipeline_layout_desc.bindGroupLayouts = group_layouts;
-   pipeline_layout_desc.label =
-      (WGPUStringView){"side-effect capture layout", WGPU_STRLEN};
-   WGPUPipelineLayout pipeline_layout =
-      wgpuDeviceCreatePipelineLayout(screen->device, &pipeline_layout_desc);
-
-   WGPUComputePipelineDescriptor pipeline_desc =
-      WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-   pipeline_desc.label =
-      (WGPUStringView){"side-effect capture", WGPU_STRLEN};
-   pipeline_desc.layout = pipeline_layout;
-   pipeline_desc.compute.module = variant->module;
-   pipeline_desc.compute.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
-   WGPUComputePipeline pipeline =
-      wgpuDeviceCreateComputePipeline(screen->device, &pipeline_desc);
+   const struct gex_wgpu_dispatch_group groups[2] = {
+      {"side-effect capture g0", entries, count},
+      {"side-effect capture g1", ubo_entries, ubo_total},
+   };
+   struct gex_wgpu_dispatch_setup setup = gex_wgpu_dispatch_setup_get(
+      variant->module, "side-effect capture", groups, 2);
+   const WGPUComputePipeline pipeline = setup.pipeline;
 
    WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-   group_desc.layout = group_layout;
+   group_desc.layout = setup.groups[0];
    group_desc.entryCount = count;
    group_desc.entries = bindings;
    group_desc.label = (WGPUStringView){"side-effect capture g0", WGPU_STRLEN};
-   WGPUBindGroup group = wgpuDeviceCreateBindGroup(screen->device, &group_desc);
+   WGPUBindGroup group = pipeline
+      ? wgpuDeviceCreateBindGroup(screen->device, &group_desc) : NULL;
    WGPUBindGroupDescriptor ubo_group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-   ubo_group_desc.layout = ubo_layout;
+   ubo_group_desc.layout = setup.groups[1];
    ubo_group_desc.entryCount = ubo_total;
    ubo_group_desc.entries = ubo_bindings;
    ubo_group_desc.label =
       (WGPUStringView){"side-effect capture g1", WGPU_STRLEN};
-   WGPUBindGroup ubo_group =
-      wgpuDeviceCreateBindGroup(screen->device, &ubo_group_desc);
+   WGPUBindGroup ubo_group = pipeline
+      ? wgpuDeviceCreateBindGroup(screen->device, &ubo_group_desc) : NULL;
 
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
@@ -40659,14 +40791,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       wgpuBindGroupRelease(group);
    if (ubo_group)
       wgpuBindGroupRelease(ubo_group);
-   if (pipeline)
-      wgpuComputePipelineRelease(pipeline);
-   if (pipeline_layout)
-      wgpuPipelineLayoutRelease(pipeline_layout);
-   if (group_layout)
-      wgpuBindGroupLayoutRelease(group_layout);
-   if (ubo_layout)
-      wgpuBindGroupLayoutRelease(ubo_layout);
+   gex_wgpu_dispatch_setup_release(&setup);
    if (!ok) {
       gex_fail(ctx);
       goto cleanup;
@@ -41232,11 +41357,10 @@ gex_wgpu_bind_varying_textures(struct gex_wgpu_context *ctx,
                                             "vertex varying pass", group);
 }
 
-static WGPUBindGroupLayout
-gex_wgpu_group_layout(WGPUDevice device, const char *label,
-                      const struct gex_wgpu_bindings *group)
+static void
+gex_wgpu_group_layout_entries(const struct gex_wgpu_bindings *group,
+                              WGPUBindGroupLayoutEntry *entries)
 {
-   WGPUBindGroupLayoutEntry entries[GEX_WGPU_MAX_GROUP_BINDINGS];
    for (unsigned i = 0; i < group->count; ++i) {
       entries[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
       entries[i].binding = group->binding[i];
@@ -41270,15 +41394,6 @@ gex_wgpu_group_layout(WGPUDevice device, const char *label,
             ? WGPUBufferBindingType_ReadOnlyStorage
             : WGPUBufferBindingType_Storage;
    }
-   WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-   desc.entryCount = group->count;
-   desc.entries = entries;
-   /* Named by the pass that asked for it. "Binding doesn't exist in
-    * [BindGroupLayoutInternal (unlabeled)]" names the group and the binding
-    * but not which of the fifteen internal dispatches built it, and bisecting
-    * that by reading cost most of an afternoon on the atomic-counter lead. */
-   desc.label = (WGPUStringView){label, WGPU_STRLEN};
-   return wgpuDeviceCreateBindGroupLayout(device, &desc);
 }
 
 static WGPUBindGroup
@@ -41383,7 +41498,7 @@ gex_wgpu_persist_use_group(struct gex_wgpu_screen *screen,
 
 static bool
 gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
-                       WGPUShaderModule module,
+                       struct gex_wgpu_dispatch_module *module,
                        const struct gex_wgpu_bindings *g0,
                        const struct gex_wgpu_bindings *g1,
                        struct pipe_resource *zero,
@@ -41441,37 +41556,28 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
     * callers. The buffers are locals: WGPUStringView does not own its bytes
     * and each create call copies during the call, so they need to outlive
     * that call and nothing more. */
-   char label_g0[72], label_g1[72], label_pl[72], label_pipe[72];
+   char label_g0[72], label_g1[72];
    snprintf(label_g0, sizeof(label_g0), "%s g0", what);
    snprintf(label_g1, sizeof(label_g1), "%s g1", what);
-   snprintf(label_pl, sizeof(label_pl), "%s layout", what);
-   snprintf(label_pipe, sizeof(label_pipe), "%s", what);
-   WGPUBindGroupLayout layout0 =
-      gex_wgpu_group_layout(screen->device, label_g0, g0);
-   WGPUBindGroupLayout layout1 =
-      gex_wgpu_group_layout(screen->device, label_g1, g1);
-   WGPUBindGroupLayout layouts[2] = {layout0, layout1};
-   WGPUPipelineLayoutDescriptor pipeline_layout_desc =
-      WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-   pipeline_layout_desc.bindGroupLayoutCount = 2;
-   pipeline_layout_desc.bindGroupLayouts = layouts;
-   pipeline_layout_desc.label = (WGPUStringView){label_pl, WGPU_STRLEN};
-   WGPUPipelineLayout pipeline_layout =
-      wgpuDeviceCreatePipelineLayout(screen->device, &pipeline_layout_desc);
-
-   WGPUComputePipelineDescriptor pipeline_desc =
-      WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
-   pipeline_desc.layout = pipeline_layout;
-   pipeline_desc.compute.module = module;
-   pipeline_desc.compute.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
-   pipeline_desc.label = (WGPUStringView){label_pipe, WGPU_STRLEN};
-   WGPUComputePipeline pipeline =
-      wgpuDeviceCreateComputePipeline(screen->device, &pipeline_desc);
-
-   WGPUBindGroup group0 =
-      gex_wgpu_group(screen->device, layout0, label_g0, g0);
-   WGPUBindGroup group1 =
-      gex_wgpu_group(screen->device, layout1, label_g1, g1);
+   WGPUBindGroupLayoutEntry entries0[GEX_WGPU_MAX_GROUP_BINDINGS];
+   WGPUBindGroupLayoutEntry entries1[GEX_WGPU_MAX_GROUP_BINDINGS];
+   gex_wgpu_group_layout_entries(g0, entries0);
+   gex_wgpu_group_layout_entries(g1, entries1);
+   /* Named by the pass that asked for them first. "Binding doesn't exist in
+    * [BindGroupLayoutInternal (unlabeled)]" names the group and the binding
+    * but not which of the fifteen internal dispatches built it, and bisecting
+    * that by reading cost most of an afternoon on the atomic-counter lead. */
+   const struct gex_wgpu_dispatch_group groups[2] = {
+      {label_g0, entries0, g0->count},
+      {label_g1, entries1, g1->count},
+   };
+   struct gex_wgpu_dispatch_setup setup =
+      gex_wgpu_dispatch_setup_get(module, what, groups, 2);
+   const WGPUComputePipeline pipeline = setup.pipeline;
+   WGPUBindGroup group0 = pipeline
+      ? gex_wgpu_group(screen->device, setup.groups[0], label_g0, g0) : NULL;
+   WGPUBindGroup group1 = pipeline
+      ? gex_wgpu_group(screen->device, setup.groups[1], label_g1, g1) : NULL;
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
 
@@ -41525,20 +41631,13 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       wgpuBindGroupRelease(group0);
    if (group1)
       wgpuBindGroupRelease(group1);
-   if (pipeline)
-      wgpuComputePipelineRelease(pipeline);
-   if (pipeline_layout)
-      wgpuPipelineLayoutRelease(pipeline_layout);
-   if (layout0)
-      wgpuBindGroupLayoutRelease(layout0);
-   if (layout1)
-      wgpuBindGroupLayoutRelease(layout1);
+   gex_wgpu_dispatch_setup_release(&setup);
    return ok;
 }
 
 static bool
 gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
-                  WGPUShaderModule module,
+                  struct gex_wgpu_dispatch_module *module,
                   const struct gex_wgpu_bindings *g0,
                   const struct gex_wgpu_bindings *g1,
                   struct pipe_resource *zero, unsigned workgroups)
@@ -41567,7 +41666,7 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
  * excuse the next dispatch that really fails. */
 static bool
 gex_wgpu_try_dispatch(struct gex_wgpu_context *ctx, const char *what,
-                      WGPUShaderModule module,
+                      struct gex_wgpu_dispatch_module *module,
                       const struct gex_wgpu_bindings *g0,
                       const struct gex_wgpu_bindings *g1, unsigned workgroups)
 {
@@ -42332,7 +42431,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
  * and no loop. One dispatch per vertex buffer, because 8 sources and 8
  * destinations would be sixteen storage bindings and the device offers ten.
  */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_gather_module(struct gex_wgpu_context *ctx)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
@@ -42399,8 +42498,7 @@ gex_wgpu_gather_module(struct gex_wgpu_context *ctx)
 
    char *error = NULL;
    screen->gather_module =
-      gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false,
-                           false, &error);
+      gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!screen->gather_module)
       log_err("gather shader failed to compile: %s\n",
               error ? error : "unknown");
@@ -42483,7 +42581,7 @@ gex_wgpu_gather_indexed_vertices(struct gex_wgpu_context *ctx,
                                  const struct pipe_draw_start_count_bias *draw,
                                  unsigned count)
 {
-   WGPUShaderModule module = gex_wgpu_gather_module(ctx);
+   struct gex_wgpu_dispatch_module *module = gex_wgpu_gather_module(ctx);
    if (!module)
       return false;
    uint32_t *indices =
@@ -43340,7 +43438,8 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
     * segments restart the counter and read a constant zero instead. */
    bool have_starts = false;
    if (stipple && edge_location != ~0u && segment_records == 1) {
-      WGPUShaderModule prefix = gex_wgpu_line_prefix_module(ctx);
+      struct gex_wgpu_dispatch_module *prefix =
+         gex_wgpu_line_prefix_module(ctx);
       if (prefix &&
           gex_wgpu_ensure_buffer(ctx, &ctx->line_starts,
                                  (uint64_t)segments * 4ull,
@@ -43589,7 +43688,7 @@ gex_wgpu_gs_input_vertex(enum mesa_prim mode, unsigned prim, unsigned vertex,
  *
  * The last entry written is the grand total, which is how many primitives the
  * capture recorded and what the queries want. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_gs_scan_module(struct gex_wgpu_context *ctx)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
@@ -43672,7 +43771,7 @@ gex_wgpu_gs_scan_module(struct gex_wgpu_context *ctx)
 
    char *error = NULL;
    screen->gs_scan_module =
-      gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false, false, &error);
+      gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!screen->gs_scan_module)
       log_err("geometry scan shader failed to compile: %s\n",
               error ? error : "unknown");
@@ -43691,7 +43790,7 @@ gex_wgpu_gs_scan_module(struct gex_wgpu_context *ctx)
  * indices it wrote: those already name the right vertices in the right order,
  * with a strip's winding alternation applied, so a triangle strip is recorded
  * as separate triangles without this pass knowing that strips exist. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_gs_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                        unsigned stream)
 {
@@ -43841,7 +43940,7 @@ gex_wgpu_gs_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
 
    char *error = NULL;
    gs->xfb_module[stream] =
-      gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false, false, &error);
+      gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!gs->xfb_module[stream])
       log_err("geometry capture shader for stream %u failed "
               "to compile: %s\n", stream, error ? error : "unknown");
@@ -43869,7 +43968,7 @@ static bool
 gex_wgpu_gs_scan(struct gex_wgpu_context *ctx, unsigned prims,
                  unsigned stream)
 {
-   WGPUShaderModule scan = gex_wgpu_gs_scan_module(ctx);
+   struct gex_wgpu_dispatch_module *scan = gex_wgpu_gs_scan_module(ctx);
    if (!scan) {
       gex_fail(ctx);
       return false;
@@ -43935,7 +44034,8 @@ gex_wgpu_gs_capture_stream(struct gex_wgpu_context *ctx,
                            unsigned stream, unsigned buffers)
 {
    const nir_xfb_info *xfb = gs->xfb;
-   WGPUShaderModule compact = gex_wgpu_gs_xfb_module(ctx, gs, stream);
+   struct gex_wgpu_dispatch_module *compact =
+      gex_wgpu_gs_xfb_module(ctx, gs, stream);
    if (!compact || !gex_wgpu_gs_scan(ctx, prims, stream)) {
       gex_fail(ctx);
       return false;
@@ -44429,7 +44529,7 @@ struct gex_wgpu_route {
 };
 
 /* The parts of the list as in gex_wgpu_pull_vertex. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_gs_mark_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
 {
    if (gs->mark_module)
@@ -44464,7 +44564,9 @@ gex_wgpu_gs_mark_module(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs)
    WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
    desc.nextInChain = &wgsl.chain;
    desc.label = (WGPUStringView){"gs mark", WGPU_STRLEN};
-   gs->mark_module = wgpuDeviceCreateShaderModule(gex_screen(ctx->base.screen)->device, &desc);
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   gs->mark_module = gex_wgpu_dispatch_module_create(
+      screen, wgpuDeviceCreateShaderModule(screen->device, &desc));
    return gs->mark_module;
 }
 
@@ -44842,7 +44944,8 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
                                   "geometry dispatch", gs->ssbo_count,
                                   gs->ssbo_slots, gs->ssbo_bindings,
                                   gs->ssbo_readonly_mask);
-   WGPUShaderModule gs_module = ok ? gex_wgpu_gs_module(ctx, gs) : NULL;
+   struct gex_wgpu_dispatch_module *gs_module =
+      ok ? gex_wgpu_gs_module(ctx, gs) : NULL;
    if (ok && !gs_module) {
       gex_wgpu_unwind_packed_copies(ctx, gs_saved_packed_copies,
                                     gs_saved_packed_serial);
@@ -45187,7 +45290,7 @@ gex_wgpu_restore_instance_divisors(struct gex_wgpu_context *ctx,
  * `per_prim` is a property of the evaluation shader rather than of the draw
  * (the topology is the domain's and point mode's, never the application's),
  * so one module serves every draw that shader takes part in. */
-static WGPUShaderModule
+static struct gex_wgpu_dispatch_module *
 gex_wgpu_tes_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
                         unsigned per_prim)
 {
@@ -45309,7 +45412,7 @@ gex_wgpu_tes_xfb_module(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
 
    char *error = NULL;
    tes->xfb_module =
-      gex_wgpu_compile_nir(&ctx->base, nir, MESA_SHADER_COMPUTE, false, false, &error);
+      gex_wgpu_compile_dispatch(&ctx->base, nir, &error);
    if (!tes->xfb_module)
       log_err("tessellation capture shader failed to "
               "compile: %s\n", error ? error : "unknown");
@@ -45329,7 +45432,8 @@ gex_wgpu_tes_capture(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
 {
    const nir_xfb_info *xfb = tes->xfb;
    const unsigned prims = per_prim ? index_count / per_prim : 0u;
-   WGPUShaderModule compact = gex_wgpu_tes_xfb_module(ctx, tes, per_prim);
+   struct gex_wgpu_dispatch_module *compact =
+      gex_wgpu_tes_xfb_module(ctx, tes, per_prim);
    if (!compact || !prims) {
       gex_fail(ctx);
       return false;
@@ -45405,7 +45509,7 @@ gex_wgpu_tes_capture(struct gex_wgpu_context *ctx, struct gex_wgpu_tes *tes,
 static bool
 gex_wgpu_tcs_dispatch_slice(struct gex_wgpu_context *ctx,
                             struct gex_wgpu_tcs *tcs,
-                            WGPUShaderModule tcs_module,
+                            struct gex_wgpu_dispatch_module *tcs_module,
                             unsigned patches, unsigned verts_in,
                             unsigned patches_per_instance, unsigned instances,
                             unsigned patch_base, uint32_t gx, uint32_t gy,
@@ -45483,7 +45587,8 @@ gex_wgpu_tcs_dispatch(struct gex_wgpu_context *ctx, struct gex_wgpu_tcs *tcs,
       ctx->dispatch_declined = true;
       return false;
    }
-   WGPUShaderModule tcs_module = gex_wgpu_tcs_variant_module(ctx, tcs);
+   struct gex_wgpu_dispatch_module *tcs_module =
+      gex_wgpu_tcs_variant_module(ctx, tcs);
    if (!tcs_module) {
       static bool said;
       if (!said) {
@@ -47039,6 +47144,22 @@ gex_wgpu_layout_cache_add(struct hash_table *cache, uint32_t hash,
    return false;
 }
 
+/* Takes a layout out again. False if it isn't in there. */
+static bool
+gex_wgpu_layout_cache_drop(struct hash_table *cache, const void *layout)
+{
+   gex_wgpu_test_looked_up(layout);
+   hash_table_foreach(cache, entry) {
+      if (entry->data != layout)
+         continue;
+      void *stored = (void *)entry->key;
+      _mesa_hash_table_remove(cache, entry);
+      ralloc_free(stored);
+      return true;
+   }
+   return false;
+}
+
 /* A layout entry as words, every field named and none of the padding, whose
  * bytes the language leaves undefined: a key that differed only there would
  * add a layout that is kept for good. The enums are WebGPU's own, which all
@@ -47060,43 +47181,142 @@ gex_wgpu_layout_entry_key(uint64_t *key, const WGPUBindGroupLayoutEntry *e)
    key[3] = e->storageTexture.format | (uint64_t)e->bindingArraySize << 32;
 }
 
-/* These two return a layout the cache owns, or NULL. */
+static WGPUBindGroupLayout
+gex_wgpu_make_bind_group_layout(struct gex_wgpu_screen *screen,
+                                const char *label,
+                                const WGPUBindGroupLayoutEntry *entries,
+                                unsigned count)
+{
+   WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+   desc.entryCount = count;
+   desc.entries = entries;
+   desc.label = (WGPUStringView){label, WGPU_STRLEN};
+   return wgpuDeviceCreateBindGroupLayout(screen->device, &desc);
+}
+
+static WGPUPipelineLayout
+gex_wgpu_make_pipeline_layout(struct gex_wgpu_screen *screen,
+                              const char *label,
+                              WGPUBindGroupLayout *layouts, unsigned count)
+{
+   WGPUPipelineLayoutDescriptor desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+   desc.bindGroupLayoutCount = count;
+   desc.bindGroupLayouts = layouts;
+   desc.label = (WGPUStringView){label, WGPU_STRLEN};
+   return wgpuDeviceCreatePipelineLayout(screen->device, &desc);
+}
+
+static WGPUComputePipeline
+gex_wgpu_make_dispatch_pipeline(const struct gex_wgpu_dispatch_module *module,
+                                const char *label, WGPUPipelineLayout layout)
+{
+   WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+   desc.label = (WGPUStringView){label, WGPU_STRLEN};
+   desc.layout = layout;
+   desc.compute.module = module->module;
+   desc.compute.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
+   return wgpuDeviceCreateComputePipeline(module->screen->device, &desc);
+}
+
+/* These three return an object that is kept, or NULL. A dispatch passes how
+ * many more may be kept, none to only look, and gets NULL when it needs one
+ * more. What a draw uses is always kept, and it passes NULL. Call them with
+ * cache_lock held.
+ *
+ * The label is *not* part of a layout's key, and deliberately: the key is the
+ * entry array, so two programs whose group 1 has the same shape share one
+ * layout and it keeps the name of whichever built it first. That is a
+ * diagnostic being approximate, not a correctness problem -- and it is still
+ * the difference between "(unlabeled)" and knowing the shape came from a
+ * draw's group 1 rather than from one of the internal passes. */
+static WGPUBindGroupLayout
+gex_wgpu_kept_bind_group_layout(struct gex_wgpu_screen *screen,
+                                const char *label,
+                                const WGPUBindGroupLayoutEntry *entries,
+                                unsigned count, unsigned *room)
+{
+   uint64_t key[GEX_WGPU_LAYOUT_MAX_ENTRIES * GEX_WGPU_LAYOUT_ENTRY_WORDS];
+   if (count > GEX_WGPU_LAYOUT_MAX_ENTRIES)
+      return NULL;
+   for (unsigned i = 0; i < count; ++i)
+      gex_wgpu_layout_entry_key(&key[i * GEX_WGPU_LAYOUT_ENTRY_WORDS], &entries[i]);
+   const size_t bytes = count * GEX_WGPU_LAYOUT_ENTRY_WORDS * sizeof(*key);
+   const uint32_t hash = gex_wgpu_cache_hash(key, bytes);
+   WGPUBindGroupLayout layout =
+      gex_wgpu_layout_cache_find(screen->bgl_cache, hash, key, bytes);
+   if (layout || (room && !p_atomic_read(room)))
+      return layout;
+   layout = gex_wgpu_make_bind_group_layout(screen, label, entries, count);
+   if (!layout)
+      return NULL;
+   if (!gex_wgpu_layout_cache_add(screen->bgl_cache, hash, key, bytes, layout)) {
+      wgpuBindGroupLayoutRelease(layout);
+      return NULL;
+   }
+   if (room)
+      p_atomic_dec(room);
+   return layout;
+}
+
+static WGPUPipelineLayout
+gex_wgpu_kept_pipeline_layout(struct gex_wgpu_screen *screen, const char *label,
+                              WGPUBindGroupLayout *layouts, unsigned count,
+                              unsigned *room)
+{
+   const size_t bytes = count * sizeof(*layouts);
+   const uint32_t hash = gex_wgpu_cache_hash(layouts, bytes);
+   WGPUPipelineLayout layout =
+      gex_wgpu_layout_cache_find(screen->pl_cache, hash, layouts, bytes);
+   if (layout || (room && !p_atomic_read(room)))
+      return layout;
+   layout = gex_wgpu_make_pipeline_layout(screen, label, layouts, count);
+   if (!layout)
+      return NULL;
+   if (!gex_wgpu_layout_cache_add(screen->pl_cache, hash, layouts, bytes, layout)) {
+      wgpuPipelineLayoutRelease(layout);
+      return NULL;
+   }
+   if (room)
+      p_atomic_dec(room);
+   return layout;
+}
+
+static WGPUComputePipeline
+gex_wgpu_kept_dispatch_pipeline(struct gex_wgpu_dispatch_module *module,
+                                const char *label, WGPUPipelineLayout layout,
+                                unsigned *room)
+{
+   for (const struct gex_wgpu_dispatch_pipeline *p = module->pipelines; p;
+        p = p->next)
+      if (p->layout == layout)
+         return p->pipeline;
+   if (!p_atomic_read(room))
+      return NULL;
+   struct gex_wgpu_dispatch_pipeline *made =
+      CALLOC_STRUCT(gex_wgpu_dispatch_pipeline);
+   if (!made)
+      return NULL;
+   made->pipeline = gex_wgpu_make_dispatch_pipeline(module, label, layout);
+   if (!made->pipeline) {
+      FREE(made);
+      return NULL;
+   }
+   made->layout = layout;
+   made->next = module->pipelines;
+   module->pipelines = made;
+   p_atomic_dec(room);
+   return made->pipeline;
+}
+
 static WGPUBindGroupLayout
 gex_wgpu_cached_bind_group_layout(struct gex_wgpu_screen *screen,
                                   const char *label,
                                   const WGPUBindGroupLayoutEntry *entries,
                                   unsigned count)
 {
-   uint64_t key[GEX_WGPU_CACHE_MAX_ENTRIES * GEX_WGPU_LAYOUT_ENTRY_WORDS];
-   if (count > GEX_WGPU_CACHE_MAX_ENTRIES)
-      return NULL;
-   for (unsigned i = 0; i < count; ++i)
-      gex_wgpu_layout_entry_key(&key[i * GEX_WGPU_LAYOUT_ENTRY_WORDS], &entries[i]);
-   const size_t bytes = count * GEX_WGPU_LAYOUT_ENTRY_WORDS * sizeof(*key);
-   const uint32_t hash = gex_wgpu_cache_hash(key, bytes);
    simple_mtx_lock(&screen->cache_lock);
    WGPUBindGroupLayout layout =
-      gex_wgpu_layout_cache_find(screen->bgl_cache, hash, key, bytes);
-   if (layout) {
-      simple_mtx_unlock(&screen->cache_lock);
-      return layout;
-   }
-   WGPUBindGroupLayoutDescriptor desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-   desc.entryCount = count;
-   desc.entries = entries;
-   /* The label is *not* part of the key, and deliberately: the key is the
-    * entry array, so two programs whose group 1 has the same shape share one
-    * layout and it keeps the name of whichever built it first. That is a
-    * diagnostic being approximate, not a correctness problem -- and it is
-    * still the difference between "(unlabeled)" and knowing the shape came
-    * from a draw's group 1 rather than from one of the internal passes. */
-   desc.label = (WGPUStringView){label, WGPU_STRLEN};
-   layout = wgpuDeviceCreateBindGroupLayout(screen->device, &desc);
-   if (layout &&
-       !gex_wgpu_layout_cache_add(screen->bgl_cache, hash, key, bytes, layout)) {
-      wgpuBindGroupLayoutRelease(layout);
-      layout = NULL;
-   }
+      gex_wgpu_kept_bind_group_layout(screen, label, entries, count, NULL);
    simple_mtx_unlock(&screen->cache_lock);
    return layout;
 }
@@ -47106,28 +47326,159 @@ gex_wgpu_cached_pipeline_layout(struct gex_wgpu_screen *screen,
                                 const char *label,
                                 WGPUBindGroupLayout *layouts, unsigned count)
 {
-   const size_t bytes = count * sizeof(*layouts);
-   const uint32_t hash = gex_wgpu_cache_hash(layouts, bytes);
    simple_mtx_lock(&screen->cache_lock);
    WGPUPipelineLayout layout =
-      gex_wgpu_layout_cache_find(screen->pl_cache, hash, layouts, bytes);
-   if (layout) {
-      simple_mtx_unlock(&screen->cache_lock);
-      return layout;
-   }
-   WGPUPipelineLayoutDescriptor desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-   desc.bindGroupLayoutCount = count;
-   desc.bindGroupLayouts = layouts;
-   /* Shared between programs with the same layouts, as above. */
-   desc.label = (WGPUStringView){label, WGPU_STRLEN};
-   layout = wgpuDeviceCreatePipelineLayout(screen->device, &desc);
-   if (layout &&
-       !gex_wgpu_layout_cache_add(screen->pl_cache, hash, layouts, bytes, layout)) {
-      wgpuPipelineLayoutRelease(layout);
-      layout = NULL;
-   }
+      gex_wgpu_kept_pipeline_layout(screen, label, layouts, count, NULL);
    simple_mtx_unlock(&screen->cache_lock);
    return layout;
+}
+
+/* Fills `setup` with what is kept already and returns how many are missing.
+ * Nothing is kept for a layout that is new. */
+static unsigned
+gex_wgpu_dispatch_setup_find(struct gex_wgpu_dispatch_module *module,
+                             const char *label,
+                             const struct gex_wgpu_dispatch_group *groups,
+                             unsigned count,
+                             struct gex_wgpu_dispatch_setup *setup)
+{
+   const unsigned pipeline = 1, layout_and_pipeline = 2;
+   struct gex_wgpu_screen *screen = module->screen;
+   unsigned none = 0, missing = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      setup->groups[i] = gex_wgpu_kept_bind_group_layout(
+         screen, groups[i].label, groups[i].entries, groups[i].count, &none);
+      missing += !setup->groups[i];
+   }
+   if (missing)
+      return missing + layout_and_pipeline;
+   setup->layout =
+      gex_wgpu_kept_pipeline_layout(screen, label, setup->groups, count, &none);
+   if (!setup->layout)
+      return layout_and_pipeline;
+   setup->pipeline =
+      gex_wgpu_kept_dispatch_pipeline(module, label, setup->layout, &none);
+   return setup->pipeline ? 0 : pipeline;
+}
+
+/* Lets go of what a set added to the kept objects, and of the places for it.
+ * cache_lock was held since, so nothing else uses them yet. */
+static void
+gex_wgpu_dispatch_setup_undo(struct gex_wgpu_screen *screen,
+                             const struct gex_wgpu_dispatch_setup *before,
+                             struct gex_wgpu_dispatch_setup *setup)
+{
+   /* Groups of the same shape share a layout, which is in there once. So all of
+    * them come out before the first is released: its pointer means nothing
+    * from then on, not even for a comparison. */
+   const bool new_layout =
+      setup->layout != before->layout &&
+      gex_wgpu_layout_cache_drop(screen->pl_cache, setup->layout);
+   bool new_groups[ARRAY_SIZE(setup->groups)];
+   for (unsigned i = 0; i < ARRAY_SIZE(setup->groups); ++i)
+      new_groups[i] =
+         setup->groups[i] != before->groups[i] &&
+         gex_wgpu_layout_cache_drop(screen->bgl_cache, setup->groups[i]);
+   if (new_layout) {
+      wgpuPipelineLayoutRelease(setup->layout);
+      p_atomic_inc(&screen->compute_room);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(setup->groups); ++i) {
+      if (!new_groups[i])
+         continue;
+      wgpuBindGroupLayoutRelease(setup->groups[i]);
+      p_atomic_inc(&screen->compute_room);
+   }
+   *setup = (struct gex_wgpu_dispatch_setup){0};
+}
+
+/* Makes what is missing in `setup` and keeps it, which has to fit. If WebGPU
+ * refuses one of the objects, none of them stays and `setup` is empty. */
+static void
+gex_wgpu_dispatch_setup_keep(struct gex_wgpu_dispatch_module *module,
+                             const char *label,
+                             const struct gex_wgpu_dispatch_group *groups,
+                             unsigned count,
+                             struct gex_wgpu_dispatch_setup *setup)
+{
+   struct gex_wgpu_screen *screen = module->screen;
+   unsigned *room = &screen->compute_room;
+   const struct gex_wgpu_dispatch_setup before = *setup;
+   bool ok = true;
+   for (unsigned i = 0; ok && i < count; ++i) {
+      setup->groups[i] = gex_wgpu_kept_bind_group_layout(
+         screen, groups[i].label, groups[i].entries, groups[i].count, room);
+      ok = setup->groups[i] != NULL;
+   }
+   if (ok)
+      setup->layout =
+         gex_wgpu_kept_pipeline_layout(screen, label, setup->groups, count, room);
+   if (setup->layout)
+      setup->pipeline =
+         gex_wgpu_kept_dispatch_pipeline(module, label, setup->layout, room);
+   if (!setup->pipeline)
+      gex_wgpu_dispatch_setup_undo(screen, &before, setup);
+}
+
+/* Makes all of it, whatever is kept already: a layout that goes with this
+ * dispatch must not become part of a key. */
+static struct gex_wgpu_dispatch_setup
+gex_wgpu_dispatch_setup_make(const struct gex_wgpu_dispatch_module *module,
+                             const char *label,
+                             const struct gex_wgpu_dispatch_group *groups,
+                             unsigned count)
+{
+   struct gex_wgpu_dispatch_setup setup = {.temporary = true};
+   for (unsigned i = 0; i < count; ++i) {
+      setup.groups[i] = gex_wgpu_make_bind_group_layout(
+         module->screen, groups[i].label, groups[i].entries, groups[i].count);
+      if (!setup.groups[i])
+         return setup;
+   }
+   setup.layout =
+      gex_wgpu_make_pipeline_layout(module->screen, label, setup.groups, count);
+   if (setup.layout)
+      setup.pipeline =
+         gex_wgpu_make_dispatch_pipeline(module, label, setup.layout);
+   return setup;
+}
+
+static struct gex_wgpu_dispatch_setup
+gex_wgpu_dispatch_setup_get(struct gex_wgpu_dispatch_module *module,
+                            const char *label,
+                            const struct gex_wgpu_dispatch_group *groups,
+                            unsigned count)
+{
+   struct gex_wgpu_screen *screen = module->screen;
+   struct gex_wgpu_dispatch_setup setup = {0};
+   simple_mtx_lock(&screen->cache_lock);
+   const unsigned missing =
+      gex_wgpu_dispatch_setup_find(module, label, groups, count, &setup);
+   /* All of a set is kept, or nothing more of it: a part would hold handles
+    * beside the temporary set, which the dispatch may not have. Places are
+    * taken under this lock only, so those counted here stay free. */
+   const bool fits = missing <= p_atomic_read(&screen->compute_room);
+   if (missing && fits)
+      gex_wgpu_dispatch_setup_keep(module, label, groups, count, &setup);
+   simple_mtx_unlock(&screen->cache_lock);
+   /* If WebGPU refused one of a set that fits, another set needs even more. */
+   if (fits)
+      return setup;
+   return gex_wgpu_dispatch_setup_make(module, label, groups, count);
+}
+
+static void
+gex_wgpu_dispatch_setup_release(struct gex_wgpu_dispatch_setup *setup)
+{
+   if (!setup->temporary)
+      return;
+   if (setup->pipeline)
+      wgpuComputePipelineRelease(setup->pipeline);
+   if (setup->layout)
+      wgpuPipelineLayoutRelease(setup->layout);
+   for (unsigned i = 0; i < ARRAY_SIZE(setup->groups); ++i)
+      if (setup->groups[i])
+         wgpuBindGroupLayoutRelease(setup->groups[i]);
 }
 
 /* Draws recorded but not yet handed to the queue.
@@ -59821,10 +60172,9 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
          wgpuRenderPipelineRelease(screen->msaa_depth[i]);
    if (screen->msaa_depth_layout)
       wgpuBindGroupLayoutRelease(screen->msaa_depth_layout);
-   if (screen->gather_module)
-      wgpuShaderModuleRelease(screen->gather_module);
-   if (screen->line_prefix_module)
-      wgpuShaderModuleRelease(screen->line_prefix_module);
+   gex_wgpu_dispatch_module_release(screen->gather_module);
+   gex_wgpu_dispatch_module_release(screen->line_prefix_module);
+   gex_wgpu_dispatch_module_release(screen->gs_scan_module);
    if (screen->queue)
       wgpuQueueRelease(screen->queue);
    FREE(screen);
@@ -60934,6 +61284,110 @@ gex_wgpu_init_nir_options(struct gex_wgpu_screen *screen)
       screen->base.nir_options[stage] = gex_wgpu_nir_options();
 }
 
+/* The places `asked` gives compute dispatches, at most the default. It is the
+ * environment's GEX_WGPU_KEPT_COMPUTE, or NULL. */
+static unsigned
+gex_wgpu_kept_compute_limit(const char *asked)
+{
+   if (!asked)
+      return GEX_WGPU_KEPT_COMPUTE;
+   const size_t digits = strspn(asked, "0123456789");
+   if (!digits || asked[digits]) {
+      log_wrn("GEX_WGPU_KEPT_COMPUTE=%s is not a whole number, using %u\n",
+              asked, GEX_WGPU_KEPT_COMPUTE);
+      return GEX_WGPU_KEPT_COMPUTE;
+   }
+   /* A number too long for strtoul comes back as the largest it has. */
+   const unsigned long limit = strtoul(asked, NULL, 10);
+   return MIN2(limit, GEX_WGPU_KEPT_COMPUTE);
+}
+
+/* For the smoke test, which can't tell a wrong limit from a high one. */
+unsigned wink_test_kept_compute_limit(const char *asked);
+
+PUBLIC unsigned
+wink_test_kept_compute_limit(const char *asked)
+{
+   return gex_wgpu_kept_compute_limit(asked);
+}
+
+/* A screen with nothing but the caches that a dispatch set comes from. */
+static struct gex_wgpu_screen *
+gex_wgpu_test_screen_create(WGPUDevice device, unsigned places)
+{
+   struct gex_wgpu_screen *screen = CALLOC_STRUCT(gex_wgpu_screen);
+   if (!screen)
+      return NULL;
+   screen->device = device;
+   screen->compute_room = places;
+   screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
+   screen->pl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
+   if (!screen->bgl_cache || !screen->pl_cache) {
+      _mesa_hash_table_destroy(screen->bgl_cache, NULL);
+      _mesa_hash_table_destroy(screen->pl_cache, NULL);
+      FREE(screen);
+      return NULL;
+   }
+   simple_mtx_init(&screen->cache_lock, mtx_plain);
+   return screen;
+}
+
+static void
+gex_wgpu_test_screen_destroy(struct gex_wgpu_screen *screen)
+{
+   hash_table_foreach(screen->pl_cache, entry)
+      wgpuPipelineLayoutRelease(entry->data);
+   _mesa_hash_table_destroy(screen->pl_cache, NULL);
+   hash_table_foreach(screen->bgl_cache, entry)
+      wgpuBindGroupLayoutRelease(entry->data);
+   _mesa_hash_table_destroy(screen->bgl_cache, NULL);
+   simple_mtx_destroy(&screen->cache_lock);
+   FREE(screen);
+}
+
+/* For the smoke test: a dispatch whose two groups have one new layout between
+ * them, on caches of its own that have room for it. No GL program is known to
+ * make one. Tells whether it got its pipeline, how many layouts are kept then,
+ * the places they take, and the lookups of a layout after its release. Returns
+ * false if there was no memory for the caches, and then tells nothing. */
+bool wink_test_groups_share_a_layout(void *device, bool *made, unsigned *kept,
+                                     unsigned *taken, unsigned *stale);
+
+PUBLIC bool
+wink_test_groups_share_a_layout(void *device, bool *made, unsigned *kept,
+                                unsigned *taken, unsigned *stale)
+{
+   /* A new layout counts for each group that has it. */
+   enum { GROUPS = 2, PLACES = GROUPS + 2 };
+   struct gex_wgpu_screen *screen = gex_wgpu_test_screen_create(device, PLACES);
+   if (!screen)
+      return false;
+   struct gex_wgpu_dispatch_module *module = CALLOC_STRUCT(gex_wgpu_dispatch_module);
+   if (!module) {
+      gex_wgpu_test_screen_destroy(screen);
+      return false;
+   }
+   module->screen = screen;
+   WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+   entry.visibility = WGPUShaderStage_Compute;
+   entry.buffer.type = WGPUBufferBindingType_Storage;
+   const struct gex_wgpu_dispatch_group groups[GROUPS] = {{"one", &entry, 1}, {"other", &entry, 1}};
+   struct gex_wgpu_test_watch watch = {0};
+   gex_wgpu_test_watching = &watch;
+   struct gex_wgpu_dispatch_setup setup =
+      gex_wgpu_dispatch_setup_get(module, "groups with one layout", groups, GROUPS);
+   gex_wgpu_test_watching = NULL;
+   *made = setup.pipeline != NULL;
+   *kept = screen->bgl_cache->entries + screen->pl_cache->entries;
+   *taken = PLACES - screen->compute_room;
+   *stale = watch.stale_lookups;
+   /* A refused set leaves nothing behind, but this one may have been made. */
+   gex_wgpu_dispatch_setup_release(&setup);
+   gex_wgpu_dispatch_module_release(module);
+   gex_wgpu_test_screen_destroy(screen);
+   return true;
+}
+
 #ifdef __wasi__
 /* GEX_WGPU_MIP_CENTRE=<n> replaces the measurement by n / 256 of a level:
  * 0 turns the correction off, and another number shows it at work where the
@@ -61263,6 +61717,8 @@ gex_wgpu_screen_create(WGPUDevice device)
            (int)screen->depth_clip_control, (int)screen->rg11b10_renderable,
            (int)screen->float32_filterable, (int)screen->float32_blendable,
            (int)screen->dual_source_blending, (int)screen->timestamp_query);
+   screen->compute_room =
+      gex_wgpu_kept_compute_limit(getenv("GEX_WGPU_KEPT_COMPUTE"));
    screen->queue = wgpuDeviceGetQueue(device);
    rb_tree_init(&screen->gpu_written);
    screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
