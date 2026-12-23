@@ -43322,7 +43322,6 @@ enum gex_wgpu_route_choice {
    GEX_WGPU_ROUTE_FETCH,             /* the same */
    GEX_WGPU_ROUTE_SAMPLED_TARGET,    /* the same */
    GEX_WGPU_ROUTE_SCRATCH,           /* see gex_wgpu_draws_through_scratch */
-   GEX_WGPU_ROUTE_UNSEEDED,          /* see gex_wgpu_writes_unseeded_image */
    GEX_WGPU_ROUTE_OCCLUSION,         /* a query takes a render pass per draw */
    GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE,  /* the vertex shader folds in one viewport */
    GEX_WGPU_ROUTE_DEPTH_REVERSED,    /* the same */
@@ -43354,7 +43353,6 @@ struct gex_wgpu_route_count {
    [GEX_WGPU_ROUTE_FETCH] = {"fetch", 0},
    [GEX_WGPU_ROUTE_SAMPLED_TARGET] = {"sampled target", 0},
    [GEX_WGPU_ROUTE_SCRATCH] = {"scratch", 0},
-   [GEX_WGPU_ROUTE_UNSEEDED] = {"unseeded image", 0},
    [GEX_WGPU_ROUTE_OCCLUSION] = {"occlusion", 0},
    [GEX_WGPU_ROUTE_VIEWPORT_OUTSIDE] = {"viewport outside", 0},
    [GEX_WGPU_ROUTE_DEPTH_REVERSED] = {"depth reversed", 0},
@@ -43447,25 +43445,6 @@ gex_wgpu_samples_a_target(const struct gex_wgpu_context *ctx)
    return false;
 }
 
-/* A packed image is copied back whole after the pass, but its buffer is filled
- * first only for a shader that also reads it. Here the pass starts even if no
- * triangle shows, so nothing would have been stored and the copy would replace
- * the texels with what the buffer last held. The CPU starts no pass for such a
- * draw. */
-static bool
-gex_wgpu_writes_unseeded_image(const struct gex_wgpu_context *ctx)
-{
-   const struct gex_wgpu_shader *fs = ctx->fs;
-   for (unsigned i = 0; i < fs->packed_image_count; ++i) {
-      const struct pipe_resource *image =
-         ctx->shader_images[MESA_SHADER_FRAGMENT][fs->packed_image_slots[i]].resource;
-      if (image && image->target != PIPE_BUFFER &&
-          fs->packed_image_write[i] && !fs->packed_image_read[i])
-         return true;
-   }
-   return false;
-}
-
 /* The state of all viewports, as a draw through each would take it. */
 static enum gex_wgpu_route_choice
 gex_wgpu_route_viewports(const struct gex_wgpu_context *ctx, struct gex_wgpu_route *route)
@@ -43542,8 +43521,6 @@ gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       return GEX_WGPU_ROUTE_SAMPLED_TARGET;
    if (gex_wgpu_draws_through_scratch(ctx))
       return GEX_WGPU_ROUTE_SCRATCH;
-   if (gex_wgpu_writes_unseeded_image(ctx))
-      return GEX_WGPU_ROUTE_UNSEEDED;
    if (ctx->active_queries[GEX_WGPU_QUERY_OCCLUSION][0])
       return GEX_WGPU_ROUTE_OCCLUSION;
    const enum gex_wgpu_route_choice viewports = gex_wgpu_route_viewports(ctx, route);

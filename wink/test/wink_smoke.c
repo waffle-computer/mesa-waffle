@@ -9907,13 +9907,13 @@ gs_viewports_each(struct gs_viewports *t)
 }
 
 /* A draw that shows nothing writes nothing: not to the target, and not to an
- * image its fragment shader would have stored to. The driver keeps an image in
- * one of three ways, and copies two of them back after the pass. */
+ * image its fragment shader would have stored to. One that shows writes the
+ * texels it stores to and no others. The driver keeps an image in one of three
+ * ways, and copies two of them back whole after the pass. */
 struct gs_viewports_image {
    const char *label;
    GLenum texture, image;
    const char *declares, *stores;      /* the fragment shader's */
-   const char *reason;                 /* it goes to the CPU for */
 };
 
 /* How the bytes of a texture are moved. */
@@ -9941,18 +9941,22 @@ gs_viewports_texel_bytes(GLenum texture)
 
 enum { GS_UNSEEN_SIDE = 4, GS_UNSEEN_BYTES = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * 4 };
 
+/* The bytes of the image that are not what its even and odd columns hold. */
 static unsigned
-gs_viewports_image_wrong(GLenum texture, uint8_t want)
+gs_viewports_image_wrong(GLenum texture, uint8_t even, uint8_t odd)
 {
-   const unsigned size = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * gs_viewports_texel_bytes(texture);
-   uint8_t got[GS_UNSEEN_BYTES];
+   const unsigned texel = gs_viewports_texel_bytes(texture), size = GS_UNSEEN_SIDE * GS_UNSEEN_SIDE * texel;
+   uint8_t want[GS_UNSEEN_BYTES], got[GS_UNSEEN_BYTES];
    unsigned wrong = 0;
-   /* A read that writes nothing has to show. */
-   memset(got, (uint8_t)~want, sizeof(got));
+   for (unsigned i = 0; i < size; ++i) {
+      want[i] = i / texel % 2 ? odd : even;
+      /* A read that writes nothing has to show. */
+      got[i] = (uint8_t)~want[i];
+   }
    p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
    p_glGetTexImage(GL_TEXTURE_2D, 0, gs_viewports_channels(texture), gs_viewports_component(texture), got);
    for (unsigned i = 0; i < size; ++i)
-      wrong += got[i] != want;
+      wrong += got[i] != want[i];
    return wrong;
 }
 
@@ -9972,7 +9976,12 @@ gs_viewports_image_program(const struct gs_viewports_image *image)
 {
    char fs[700];
    snprintf(fs, sizeof(fs), "#version 450 core\n%s\nout vec4 color;\n"
-            "void main() { ivec2 at = ivec2(gl_FragCoord.xy) & 3; %s color = vec4(1); }\n",
+            "layout(location=1) uniform int skipped;\n"
+            "void main() {\n"
+            "  ivec2 at = ivec2(gl_FragCoord.xy) & 3;\n"
+            "  if ((at.x & skipped) == 0) %s\n"
+            "  color = vec4(1);\n"
+            "}\n",
             image->declares, image->stores);
    return link_gs_program(
       "#version 450 core\nvoid main() { gl_Position = vec4(0, 0, 0, 1); }\n",
@@ -9995,9 +10004,9 @@ gs_viewports_unseen_draw(struct gs_viewports *t, const struct gs_viewports_image
    gs_viewports_begin();
    p_glUniform1i(0, viewport);
    p_glDrawArrays(GL_POINTS, 0, 1);
-   gs_routes_expect(image->label, image->reason, 1);
+   gs_routes_expect(image->label, GS_PULLED, 1);
    gs_viewports_read(t->pixels[0]);
-   const unsigned wrong = gs_viewports_image_wrong(image->texture, 0x37);
+   const unsigned wrong = gs_viewports_image_wrong(image->texture, 0x37, 0x37);
    unsigned painted = 0;
    for (unsigned i = 0; i < GS_VIEWPORTS_TEXELS; ++i)
       painted += t->pixels[0][i] != 0x80808080;
@@ -10008,23 +10017,23 @@ gs_viewports_unseen_draw(struct gs_viewports *t, const struct gs_viewports_image
 static void
 gs_viewports_unseen(struct gs_viewports *t)
 {
-   static const char UNSEEDED[] = "unseeded image";
    static const struct gs_viewports_image images[] = {
       {"stores to a packed image", GL_RG8, GL_RG8, "layout(rg8, binding=0) writeonly uniform image2D marks;",
-       "imageStore(marks, at, vec4(1));", UNSEEDED},
+       "imageStore(marks, at, vec4(1));"},
       {"reads a packed image as well", GL_RG8, GL_RG8, "layout(rg8, binding=0) uniform image2D marks;",
-       "imageStore(marks, at, imageLoad(marks, at) + vec4(1));", GS_PULLED},
+       "imageStore(marks, at, imageLoad(marks, at) + vec4(1));"},
       {"stores to an image", GL_RGBA8, GL_RGBA8, "layout(rgba8, binding=0) writeonly uniform image2D marks;",
-       "imageStore(marks, at, vec4(1));", GS_PULLED},
+       "imageStore(marks, at, vec4(1));"},
       {"stores to an image of another format", GL_R32F, GL_R32UI,
        "layout(r32ui, binding=0) writeonly uniform uimage2D marks;",
-       "imageStore(marks, at, uvec4(0x40404040u));", GS_PULLED},
+       "imageStore(marks, at, uvec4(0x40404040u));"},
    };
    p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
    p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
    p_glClearColor(0.502f, 0.502f, 0.502f, 0.502f);
    for (unsigned i = 0; i < sizeof(images) / sizeof(images[0]); ++i) {
       const struct gs_viewports_image *image = &images[i];
+      const uint8_t stored = image->texture == GL_R32F ? 0x40 : 0xff;
       const GLuint prog = gs_viewports_image_program(image);
       GLuint texture;
       p_glGenTextures(1, &texture);
@@ -10039,8 +10048,14 @@ gs_viewports_unseen(struct gs_viewports *t)
          gs_viewports_unseen_draw(t, image, "an empty viewport", 3);
          p_glUniform1i(0, 2);
          p_glDrawArrays(GL_POINTS, 0, 1);
-         CHECK(!gs_viewports_image_wrong(image->texture, image->texture == GL_R32F ? 0x40 : 0xff),
+         CHECK(!gs_viewports_image_wrong(image->texture, stored, stored),
                "gs viewports, %s: a draw that shows stored nothing", image->label);
+         gs_viewports_image_upload(image->texture);
+         p_glUniform1i(1, 1);
+         p_glDrawArrays(GL_POINTS, 0, 1);
+         p_glUniform1i(1, 0);
+         const unsigned wrong = gs_viewports_image_wrong(image->texture, stored, 0x37);
+         CHECK(!wrong, "gs viewports, %s: %u bytes wrong after storing to the even columns", image->label, wrong);
       }
       p_glDeleteTextures(1, &texture);
       p_glUseProgram(t->prog);
@@ -10084,7 +10099,7 @@ gs_viewports_refused_draw(const struct gs_viewports_image *image, const struct g
             image->label, refusal->how, viewport, i, copied ? "" : " not");
       p_glBindTexture(GL_TEXTURE_2D, textures[i]);
       const uint8_t want = copied && viewport >= 0 ? 0xff : 0x37;
-      const unsigned wrong = gs_viewports_image_wrong(image->texture, want);
+      const unsigned wrong = gs_viewports_image_wrong(image->texture, want, want);
       CHECK(!wrong, "gs viewports, %s, %s, viewport %d: %u bytes of image %d are not %02x",
             image->label, refusal->how, viewport, wrong, i, want);
    }
@@ -10097,10 +10112,14 @@ static void
 gs_viewports_refused(struct gs_viewports *t)
 {
    static const struct gs_viewports_image images[] = {
-      {"reads two converted images", GL_R16, GL_RG8,
+      {"stores to two converted images", GL_R16, GL_RG8,
+       "layout(rg8, binding=0) writeonly uniform image2D marks;"
+       " layout(rg8, binding=1) writeonly uniform image2D others;",
+       "{ imageStore(marks, at, vec4(1)); imageStore(others, at, vec4(1)); }"},
+      {"reads two converted images as well", GL_R16, GL_RG8,
        "layout(rg8, binding=0) uniform image2D marks; layout(rg8, binding=1) uniform image2D others;",
        "{ imageStore(marks, at, imageLoad(marks, at) + vec4(1));"
-       " imageStore(others, at, imageLoad(others, at) + vec4(1)); }", GS_PULLED},
+       " imageStore(others, at, imageLoad(others, at) + vec4(1)); }"},
    };
    static const struct gs_viewports_refusal refusals[] = {
       {"nothing refused", 0, {true, true}},
