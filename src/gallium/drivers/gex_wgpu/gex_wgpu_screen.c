@@ -3842,6 +3842,8 @@ struct gex_wgpu_shader {
     * reads only `.xyz` of something the vertex shader writes as a vec4 is
     * ordinary GLSL and an invalid WebGPU pipeline. */
    uint8_t varying_components[GEX_WGPU_MAX_VARYING_LOCATIONS];
+   /* And its type, as gex_wgpu_varying_layout names it. */
+   uint8_t varying_base_type[GEX_WGPU_MAX_VARYING_LOCATIONS];
    uint64_t varying_interp_mask;
    struct gex_wgpu_interp_variant *interp_variants;
 };
@@ -4174,6 +4176,16 @@ struct gex_wgpu_varying_layout {
    uint8_t base_type[GEX_WGPU_MAX_VARYINGS];
    uint8_t interpolation[GEX_WGPU_MAX_VARYINGS];
 };
+
+static uint8_t
+gex_wgpu_varying_base_type(const struct glsl_type *type)
+{
+   switch (glsl_get_base_type(type)) {
+   case GLSL_TYPE_INT:  return GEX_WGPU_VARYING_INT;
+   case GLSL_TYPE_UINT: return GEX_WGPU_VARYING_UINT;
+   default:             return GEX_WGPU_VARYING_FLOAT;
+   }
+}
 
 static unsigned
 gex_wgpu_varying_stride(const struct gex_wgpu_varying_layout *layout)
@@ -16262,6 +16274,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
                       (var->data.sample ? 2u : 0u));
          shader->varying_components[var->data.location] =
             (uint8_t)glsl_get_vector_elements(type);
+         shader->varying_base_type[var->data.location] =
+            gex_wgpu_varying_base_type(type);
          shader->varying_interp_mask |= 1ull << var->data.location;
       }
    }
@@ -36652,10 +36666,7 @@ gex_wgpu_collect_varyings(nir_shader *nir, nir_variable_mode mode,
          --at;
       }
       layout->location[at] = var->data.location;
-      layout->base_type[at] =
-         glsl_get_base_type(type) == GLSL_TYPE_INT    ? GEX_WGPU_VARYING_INT
-         : glsl_get_base_type(type) == GLSL_TYPE_UINT ? GEX_WGPU_VARYING_UINT
-                                                      : GEX_WGPU_VARYING_FLOAT;
+      layout->base_type[at] = gex_wgpu_varying_base_type(type);
       layout->interpolation[at] = (uint8_t)var->data.interpolation;
       ++layout->count;
       /* A merged clip/cull array occupies *two* varying slots.
@@ -36758,6 +36769,16 @@ gex_wgpu_varying_slot_type(unsigned base_type)
    case GEX_WGPU_VARYING_INT:  return glsl_ivec4_type();
    case GEX_WGPU_VARYING_UINT: return glsl_uvec4_type();
    default:                    return glsl_vec4_type();
+   }
+}
+
+static enum pipe_format
+gex_wgpu_varying_slot_format(unsigned base_type)
+{
+   switch (base_type) {
+   case GEX_WGPU_VARYING_INT:  return PIPE_FORMAT_R32G32B32A32_SINT;
+   case GEX_WGPU_VARYING_UINT: return PIPE_FORMAT_R32G32B32A32_UINT;
+   default:                    return PIPE_FORMAT_R32G32B32A32_FLOAT;
    }
 }
 
@@ -36919,8 +36940,9 @@ gex_wgpu_gs_passthrough_nir(struct pipe_context *pipe,
       snprintf(name, sizeof(name), "gex_gs_varying%u", i);
       nir_variable *in = NULL;
       if (!storage) {
-         in = nir_variable_create(b.shader, nir_var_shader_in,
-                                  glsl_vec4_type(), name);
+         in = nir_variable_create(
+            b.shader, nir_var_shader_in,
+            gex_wgpu_varying_slot_type(outputs->base_type[i]), name);
          in->data.location = VERT_ATTRIB_GENERIC0 + i;
          in->data.driver_location = element_of[i];
       }
@@ -37371,8 +37393,8 @@ gex_wgpu_line_quad_get(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < n; ++i, ++at) {
          elements[at].src_offset = i * 16;
          elements[at].src_stride = segment_records * record;
-         elements[at].src_format = layout->base_type[i] == GEX_WGPU_VARYING_INT
-            ? PIPE_FORMAT_R32G32B32A32_SINT : PIPE_FORMAT_R32G32B32A32_FLOAT;
+         elements[at].src_format =
+            gex_wgpu_varying_slot_format(layout->base_type[i]);
          elements[at].vertex_buffer_index = which;
          /* One segment per instance, which is what puts the two endpoints in
           * one invocation: the corners have to vary along the vertex index,
@@ -37457,8 +37479,9 @@ gex_wgpu_clip_replay_nir(struct pipe_context *pipe,
    for (unsigned i = 0; i < n; ++i) {
       char name[32];
       snprintf(name, sizeof(name), "gex_clip_a%u", i);
-      first[i] = nir_variable_create(b.shader, nir_var_shader_in,
-                                     glsl_vec4_type(), name);
+      first[i] = nir_variable_create(
+         b.shader, nir_var_shader_in,
+         gex_wgpu_varying_slot_type(outputs->base_type[i]), name);
       first[i]->data.location = VERT_ATTRIB_GENERIC0 + at;
       first[i]->data.driver_location = at;
       ++at;
@@ -37481,8 +37504,9 @@ gex_wgpu_clip_replay_nir(struct pipe_context *pipe,
    for (unsigned i = 0; i < n; ++i) {
       char name[32];
       snprintf(name, sizeof(name), "gex_clip_out%u", i);
-      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                              glsl_vec4_type(), name);
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         gex_wgpu_varying_slot_type(outputs->base_type[i]), name);
       out->data.location = outputs->location[i];
       out->data.driver_location = i;
       nir_def *a = nir_load_var(&b, first[i]);
@@ -37564,7 +37588,8 @@ gex_wgpu_flat_replay_get(struct gex_wgpu_context *ctx,
       const bool is_flat = (flat_mask >> i) & 1u;
       elements[at].src_offset = i * 16;
       elements[at].src_stride = record;
-      elements[at].src_format = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      elements[at].src_format =
+         gex_wgpu_varying_slot_format(layout->base_type[i]);
       /* Without mixing, binding zero is the vertex's own record and binding
        * one the provoking vertex's. With it, bindings zero and one are the
        * two ends of the original edge, two is the mix factor and *three* is
@@ -37620,7 +37645,8 @@ gex_wgpu_line_varyings(struct gex_wgpu_context *ctx,
          continue;
       if (layout->count >= GEX_WGPU_MAX_VARYINGS)
          break;
-      layout->location[layout->count++] = i;
+      layout->location[layout->count] = i;
+      layout->base_type[layout->count++] = ctx->fs->varying_base_type[i];
    }
    if (gex_wgpu_draw_has_primitive_id(ctx) &&
        layout->count < GEX_WGPU_MAX_VARYINGS) {
@@ -41866,6 +41892,11 @@ gex_wgpu_turns_to_provoking(const struct gex_wgpu_context *ctx, enum mesa_prim m
        (reduced == MESA_PRIM_TRIANGLES &&
         ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL))
       return false;
+   /* A geometry shader's triangles are split first where their faces differ,
+    * and each half comes back with a mode of its own. */
+   if (ctx->gs_rasterizing && reduced == MESA_PRIM_TRIANGLES &&
+       ctx->rasterizer->fill_front != ctx->rasterizer->fill_back)
+      return false;
    return gex_wgpu_shader_has_flat_varying(ctx->fs) ||
           gex_wgpu_draw_has_primitive_id(ctx);
 }
@@ -42649,6 +42680,9 @@ gex_wgpu_has_instanced_attribute(const struct gex_wgpu_context *ctx)
 static bool
 gex_wgpu_draw_is_recorded(const struct gex_wgpu_context *ctx)
 {
+   /* The geometry shader's own passes recorded what is rasterized here. */
+   if (ctx->gs_rasterizing)
+      return false;
    return ctx->so_target_count || ctx->vs->writes_storage ||
           gex_wgpu_query_active(ctx, GEX_WGPU_QUERY_GENERATED);
 }
@@ -42699,6 +42733,29 @@ gex_wgpu_points_set_size(const struct gex_wgpu_context *ctx)
 {
    return ctx->rasterizer->point_size_per_vertex && ctx->vs->original_nir &&
           (ctx->vs->original_nir->info.outputs_written & VARYING_BIT_PSIZ);
+}
+
+/* Why a polygon's edges or corners cannot be drawn from a capture, or NULL. The
+ * capture has no clip and cull distances. Corners only come from it where a
+ * geometry shader put out the polygon: a vertex shader's may have instances and
+ * strips, for which each corner keeps its own flat values. */
+static const char *
+gex_wgpu_unfilled_replay_refusal(const struct gex_wgpu_context *ctx,
+                                 enum mesa_prim mode, bool clipped)
+{
+   if (!ctx->gs_rasterizing) {
+      if (mode == MESA_PRIM_POINTS)
+         return "corners of a vertex shader's polygons";
+      return ctx->so_target_count ? "transform feedback is recording" : NULL;
+   }
+   if (ctx->vs->cull_distances)
+      return "culled by distance";
+   if (ctx->fs->reads_clip_dist)
+      return "the fragment shader reads the distances";
+   if (!clipped && ctx->vs->original_nir &&
+       ctx->vs->original_nir->info.clip_distance_array_size)
+      return "clipped";
+   return NULL;
 }
 
 /* Whether points may be larger than the one pixel that WebGPU draws. */
@@ -44296,7 +44353,6 @@ gex_wgpu_gs_write_point_sentinel(struct gex_wgpu_context *ctx,
 enum gex_wgpu_route_choice {
    GEX_WGPU_ROUTE_PULLED,
    GEX_WGPU_ROUTE_UNRESOLVED,        /* not through the multi-draw, indirect and restart splits */
-   GEX_WGPU_ROUTE_FACING_SPLIT,      /* one of two passes with a polygon mode each */
    GEX_WGPU_ROUTE_CULL_DISTANCE,     /* the CPU culls the list */
    GEX_WGPU_ROUTE_LAYERS,            /* the sort takes the layer along */
    GEX_WGPU_ROUTE_DISCARD,
@@ -44326,7 +44382,6 @@ struct gex_wgpu_route_count {
 } gex_wgpu_routes[] = {
    [GEX_WGPU_ROUTE_PULLED] = {"pulled", 0},
    [GEX_WGPU_ROUTE_UNRESOLVED] = {"unresolved", 0},
-   [GEX_WGPU_ROUTE_FACING_SPLIT] = {"facing split", 0},
    [GEX_WGPU_ROUTE_CULL_DISTANCE] = {"cull distance", 0},
    [GEX_WGPU_ROUTE_LAYERS] = {"layers", 0},
    [GEX_WGPU_ROUTE_DISCARD] = {"discard", 0},
@@ -44474,8 +44529,6 @@ gex_wgpu_gs_choose_route(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    const struct gex_wgpu_rasterizer *raster = ctx->rasterizer;
    if (!resolved)
       return GEX_WGPU_ROUTE_UNRESOLVED;
-   if (ctx->facing_split)
-      return GEX_WGPU_ROUTE_FACING_SPLIT;
    if (gs->passthrough->cull_distances)
       return GEX_WGPU_ROUTE_CULL_DISTANCE;
    if (gs->layer_slot >= 0 && ctx->fb_layer_count > 1)
@@ -51549,6 +51602,51 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
    return true;
 }
 
+/* Draws what gl_CullDistance leaves of a draw; `*any` is false if that is
+ * nothing. Returns false if the filter could not decide. */
+static bool
+gex_wgpu_draw_distance_culled(struct pipe_context *pipe,
+                              const struct pipe_draw_info *info,
+                              unsigned drawid_offset,
+                              const struct pipe_draw_start_count_bias *draw,
+                              bool *any)
+{
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   uint32_t *survivors = NULL;
+   unsigned survivor_count = 0;
+   if (!gex_wgpu_cull_distance_filter(pipe, info, draw, &survivors,
+                                      &survivor_count))
+      return false;
+   *any = survivor_count != 0;
+   if (!*any) {
+      FREE(survivors);
+      return true;
+   }
+   struct pipe_draw_info culled = *info;
+   culled.index_size = 4;
+   culled.has_user_indices = true;
+   culled.index.user = survivors;
+   culled.primitive_restart = false;
+   culled.index_bounds_valid = false;
+   culled.min_index = 0;
+   culled.max_index = ~0u;
+   struct pipe_draw_start_count_bias culled_draw = *draw;
+   culled_draw.start = 0;
+   culled_draw.count = survivor_count;
+   /* The filter resolved real vertex numbers, so the bias is already
+    * in them and must not be applied a second time. */
+   culled_draw.index_bias = 0;
+   /* Cleared across the re-entry, or it would cull the same primitives
+    * again against the list it has just produced. */
+   struct gex_wgpu_shader *saved_vs = ctx->vs;
+   const uint8_t saved_cull = saved_vs->cull_distances;
+   saved_vs->cull_distances = 0;
+   gex_wgpu_draw_vbo(pipe, &culled, drawid_offset, NULL, &culled_draw, 1);
+   saved_vs->cull_distances = saved_cull;
+   FREE(survivors);
+   return true;
+}
+
 /* CPU polygon clipping, for glPolygonMode's benefit.
  *
  * GL clips a polygon and *then* applies polygon mode, so an unfilled polygon
@@ -51573,10 +51671,11 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
  */
 #define GEX_WGPU_CLIP_RING_MAX 32
 
-/* The edges of the polygons a clip plane actually cut, which cannot go in an
- * index list: their vertices are points *along* original edges. Parallel
- * arrays, two entries per edge, holding the original edge and the parameter
- * along it, plus the polygon's provoking vertex for flat shading. */
+/* The edges or corners of the polygons a clip plane actually cut, which cannot
+ * go in an index list: their vertices are points *along* original edges.
+ * Parallel arrays, two entries per edge or one per corner, holding the original
+ * edge and the parameter along it, plus the polygon's provoking vertex for flat
+ * shading. */
 struct gex_wgpu_clip_edges {
    uint32_t *a, *b, *flat;
    float *t;
@@ -51702,6 +51801,84 @@ gex_wgpu_clip_ring(struct gex_wgpu_clip_vertex *ring, unsigned *ring_count,
       return false;   /* a degenerate sliver; leave the polygon alone */
    memcpy(ring, out, out_n * sizeof(*ring));
    *ring_count = out_n;
+   return true;
+}
+
+static bool
+gex_wgpu_clip_edges_reserve(struct gex_wgpu_clip_edges *edges, unsigned want)
+{
+   if (want <= edges->capacity)
+      return true;
+   /* Grown on first use: a draw that cuts nothing pays nothing. */
+   unsigned cap = edges->capacity ? edges->capacity * 2 : 64;
+   while (cap < want)
+      cap *= 2;
+   uint32_t *na = realloc(edges->a, cap * sizeof(*na));
+   uint32_t *nb = realloc(edges->b, cap * sizeof(*nb));
+   uint32_t *nf = realloc(edges->flat, cap * sizeof(*nf));
+   float *nt = realloc(edges->t, cap * sizeof(*nt));
+   if (na) edges->a = na;
+   if (nb) edges->b = nb;
+   if (nf) edges->flat = nf;
+   if (nt) edges->t = nt;
+   if (!na || !nb || !nf || !nt)
+      return false;
+   edges->capacity = cap;
+   return true;
+}
+
+static void
+gex_wgpu_clip_edges_add(struct gex_wgpu_clip_edges *edges,
+                        const struct gex_wgpu_clip_vertex *v,
+                        uint32_t provoking)
+{
+   const unsigned at = edges->count++;
+   edges->a[at] = v->a;
+   edges->b[at] = v->b;
+   edges->t[at] = v->t;
+   edges->flat[at] = provoking;
+}
+
+/* Clips one polygon and puts what a plane cut into `edges`. Returns whether the
+ * polygon is done: put there, or outside. One that is whole stays with the
+ * others, and so does one that cannot be clipped here.
+ *
+ * A geometry shader's polygons all go to `edges`, so that they are drawn in
+ * their order.
+ *
+ * An edge that a plane adds has no edge flag of its own and GL always draws it,
+ * while the others keep theirs. Polygons with flags are left to the hardware's
+ * clipping. */
+static bool
+gex_wgpu_clip_polygon(const struct gex_wgpu_context *ctx,
+                      struct gex_wgpu_clip_edges *edges,
+                      const uint32_t *ring, unsigned ring_count,
+                      const float *captured, unsigned low,
+                      unsigned stride_floats, unsigned clip_offset,
+                      unsigned components, uint32_t provoking)
+{
+   struct gex_wgpu_clip_vertex clipped[GEX_WGPU_CLIP_RING_MAX];
+   unsigned count = ring_count;
+   bool ok = ring_count <= GEX_WGPU_CLIP_RING_MAX, cut = false;
+   for (unsigned k = 0; ok && k < ring_count; ++k) {
+      clipped[k].a = clipped[k].b = ring[k];
+      clipped[k].t = 0.0f;
+   }
+   for (unsigned c = 0; ok && c < components; ++c) {
+      if (!count && ctx->gs_rasterizing)
+         break;   /* another plane left nothing */
+      ok = gex_wgpu_clip_ring(clipped, &count, captured, low, stride_floats,
+                              clip_offset, c, &cut);
+   }
+   if (!ok || (!cut && !ctx->gs_rasterizing) ||
+       !gex_wgpu_clip_edges_reserve(edges, edges->count + 2 * count))
+      return false;
+   const bool lines = ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE;
+   for (unsigned k = 0; k < count; ++k) {
+      gex_wgpu_clip_edges_add(edges, &clipped[k], provoking);
+      if (lines)
+         gex_wgpu_clip_edges_add(edges, &clipped[(k + 1) % count], provoking);
+   }
    return true;
 }
 
@@ -51873,6 +52050,10 @@ gex_wgpu_cull_polygons(struct pipe_context *pipe,
          }
       }
 
+      /* One that a geometry shader could have put out and did not. */
+      if (ctx->gs_rasterizing && corner[0] == corner[1] && corner[1] == corner[2])
+         continue;
+
       float x[3], y[3];
       bool usable = true;
       for (unsigned k = 0; k < 3; ++k) {
@@ -51940,70 +52121,14 @@ gex_wgpu_cull_polygons(struct pipe_context *pipe,
          : source[p * walk.step +
                   (ctx->rasterizer->flatshade_first ? 0 : walk.verts - 1)];
 
-      /* A polygon a clip plane cuts is outlined from its *clipped* ring, so
-       * the edge the plane introduced gets drawn -- which is what GL does and
-       * what the ordinary index path cannot express. Only when a plane
-       * actually crosses this polygon: one that is wholly inside is left to
-       * the cheap path, and one wholly outside contributes nothing.
-       *
-       * Edge flags are excluded rather than combined. An introduced edge has
-       * no flag of its own and GL always draws it, while the original edges
-       * keep theirs; carrying that through the clipper is work with no
-       * demand behind it, since a program that sets edge flags *and* user
-       * clip planes on the same unfilled draw is not one that has turned up.
-       */
+      /* A polygon a clip plane cuts is drawn from its *clipped* ring, so the
+       * edge and the corners the plane introduced get drawn -- which is what
+       * GL does and what the ordinary index path cannot express. */
       if (clip_components && !have_edges &&
-          fill_mode == PIPE_POLYGON_MODE_LINE) {
-         struct gex_wgpu_clip_vertex clipped[GEX_WGPU_CLIP_RING_MAX];
-         unsigned clipped_count = ring_count;
-         bool ok = ring_count <= GEX_WGPU_CLIP_RING_MAX, cut = false;
-         for (unsigned k = 0; ok && k < ring_count; ++k) {
-            clipped[k].a = clipped[k].b = ring[k];
-            clipped[k].t = 0.0f;
-         }
-         for (unsigned c = 0; ok && c < clip_components; ++c)
-            ok = gex_wgpu_clip_ring(clipped, &clipped_count, captured, low,
-                                    stride_floats, clip_offset, c, &cut);
-         if (ok && cut) {
-            if (!clipped_count)
-               continue;   /* the planes removed it entirely */
-            const unsigned want = out_clip->count + 2 * clipped_count;
-            if (want > out_clip->capacity) {
-               /* Grown on first use: a draw that cuts nothing pays nothing. */
-               unsigned cap = out_clip->capacity ? out_clip->capacity * 2 : 64;
-               while (cap < want)
-                  cap *= 2;
-               uint32_t *na = realloc(out_clip->a, cap * sizeof(*na));
-               uint32_t *nb = realloc(out_clip->b, cap * sizeof(*nb));
-               uint32_t *nf = realloc(out_clip->flat, cap * sizeof(*nf));
-               float *nt = realloc(out_clip->t, cap * sizeof(*nt));
-               if (na) out_clip->a = na;
-               if (nb) out_clip->b = nb;
-               if (nf) out_clip->flat = nf;
-               if (nt) out_clip->t = nt;
-               if (!na || !nb || !nf || !nt) {
-                  /* Out of memory: stop clipping and let this polygon and
-                   * the rest go through the ordinary path. */
-                  out_clip->capacity = 0;
-                  goto no_clip;
-               }
-               out_clip->capacity = cap;
-            }
-            for (unsigned k = 0; k < clipped_count; ++k) {
-               const struct gex_wgpu_clip_vertex *v0 = &clipped[k];
-               const struct gex_wgpu_clip_vertex *v1 =
-                  &clipped[(k + 1) % clipped_count];
-               unsigned at = out_clip->count;
-               out_clip->a[at] = v0->a; out_clip->b[at] = v0->b;
-               out_clip->t[at] = v0->t; out_clip->flat[at] = provoking;
-               out_clip->a[at + 1] = v1->a; out_clip->b[at + 1] = v1->b;
-               out_clip->t[at + 1] = v1->t; out_clip->flat[at + 1] = provoking;
-               out_clip->count = at + 2;
-            }
-            continue;
-         }
-      }
-no_clip:
+          gex_wgpu_clip_polygon(ctx, out_clip, ring, ring_count, captured, low,
+                                stride_floats, clip_offset, clip_components,
+                                provoking))
+         continue;
       if (emit_lines || emit_points) {
          for (unsigned k = 0; k < ring_count; ++k) {
             const float *v =
@@ -52089,10 +52214,10 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
                             const struct pipe_draw_start_count_bias *draw,
                             const uint32_t *edges, const uint32_t *second,
                             const float *factors, const uint32_t *provoking,
-                            unsigned count)
+                            unsigned count, enum mesa_prim mode)
 {
-   /* With `second` and `factors` the draw is a clipped polygon's outline:
-    * each vertex is a point along the original edge edges[i] -> second[i] at
+   /* With `second` and `factors` the draw is of the edges or corners of
+    * polygons that a clip plane cut: each vertex is a point along the original edge edges[i] -> second[i] at
     * factors[i], and the replay shader mixes the two captured records. */
    const bool lerp = second && factors;
    const unsigned sections = lerp ? 3u : 2u;
@@ -52106,16 +52231,20 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
       return false;                                                           \
    } while (0)
 
-   if (!count || (count & 1))
+   if (!count || (mode == MESA_PRIM_LINES && (count & 1)))
       GEX_FLAT_DECLINE("not a whole number of edges");
    if (ctx->failed || ctx->flat_unfilled_rewritten)
       GEX_FLAT_DECLINE("already rewritten");
-   if (!ctx->vs || !ctx->fs || !ctx->vertex_elements)
-      GEX_FLAT_DECLINE("no shader or no vertex elements");
+   if (!ctx->vs || !ctx->fs)
+      GEX_FLAT_DECLINE("no shader");
+   /* What passes an emulated stage's records on reads no vertex elements. */
+   if (!ctx->vertex_elements && !ctx->vs->reads_passthrough_records)
+      GEX_FLAT_DECLINE("no vertex elements");
    if (ctx->gs || ctx->tes || ctx->tcs)
       GEX_FLAT_DECLINE("another stage is bound");
-   if (ctx->so_target_count)
-      GEX_FLAT_DECLINE("transform feedback is recording");
+   const char *refusal = gex_wgpu_unfilled_replay_refusal(ctx, mode, lerp);
+   if (refusal)
+      GEX_FLAT_DECLINE(refusal);
    if (info->instance_count > 1)
       GEX_FLAT_DECLINE("instanced");
    /* Same rule as the other two captures: a vertex shader that samples a
@@ -52128,8 +52257,14 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    gex_wgpu_line_varyings(ctx, &varyings);
    uint32_t flat_mask = 0;
    for (unsigned i = 1; i < varyings.count; ++i)
-      if (ctx->fs->varying_interp[varyings.location[i]] == INTERP_MODE_FLAT)
+      if (varyings.location[i] == VARYING_SLOT_PRIMITIVE_ID ||
+          ctx->fs->varying_interp[varyings.location[i]] == INTERP_MODE_FLAT)
          flat_mask |= 1u << i;
+   if (mode == MESA_PRIM_POINTS && gex_wgpu_points_set_size(ctx)) {
+      if (varyings.count == GEX_WGPU_MAX_VARYINGS)
+         GEX_FLAT_DECLINE("no slot for the point size");
+      varyings.location[varyings.count++] = VARYING_SLOT_PSIZ;
+   }
    /* Nothing flat means nothing to move, and the ordinary draw is already
     * right -- which is the common case and must stay free. A clipped outline
     * is different: its geometry is what the replay is for, so it runs whether
@@ -52145,7 +52280,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    struct gex_wgpu_capture_layout layout;
    memset(&layout, 0, sizeof(layout));
    layout.index_table = 1;
-   layout.count = ctx->vertex_elements->count;
+   layout.count = ctx->vertex_elements ? ctx->vertex_elements->count : 0;
    for (unsigned i = 0; i < layout.count; ++i) {
       const struct pipe_vertex_element *ve = &ctx->vertex_elements->elements[i];
       if (ve->instance_divisor)
@@ -52309,7 +52444,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    ctx->flat_unfilled_rewritten = true;
 
    struct pipe_draw_info raster = *info;
-   raster.mode = MESA_PRIM_LINES;
+   raster.mode = mode;
    raster.index_size = 0;
    raster.has_user_indices = false;
    raster.index.user = NULL;
@@ -52607,6 +52742,80 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
 #undef GEX_REPLAY_DECLINE
 }
 
+/* Triangles a geometry shader could have put out and did not are three equal
+ * indices, which only as points would draw something. Returns how many
+ * indices are left. */
+static unsigned
+gex_wgpu_drop_unused_triangles(void *indices, unsigned index_size,
+                               unsigned count)
+{
+   char *const base = indices;
+   unsigned kept = 0;
+   for (unsigned i = 0; i + 3 <= count; i += 3) {
+      const char *triangle = base + (size_t)i * index_size;
+      if (!memcmp(triangle, triangle + index_size, 2 * index_size))
+         continue;
+      memmove(base + (size_t)kept * index_size, triangle, 3 * index_size);
+      kept += 3;
+   }
+   return kept;
+}
+
+/* How many consecutive indices a polygon has in an unfilled list, or 0 if they
+ * do not say which polygon a vertex is for: points of a strip or a fan are its
+ * vertices, once each. */
+static unsigned
+gex_wgpu_unfilled_polygon_indices(enum mesa_prim polygons, enum mesa_prim mode,
+                                  unsigned count)
+{
+   struct gex_wgpu_polygon_walk walk;
+   if (!gex_wgpu_polygon_walk(polygons, &walk))
+      return 0;
+   if (walk.single)
+      return count;
+   if (mode == MESA_PRIM_LINES)
+      return 2 * walk.verts;
+   return walk.step == walk.verts ? walk.verts : 0;
+}
+
+/* Draws the edges or corners in `list` with the flat values of their polygons.
+ * False if it cannot or need not. */
+static bool
+gex_wgpu_draw_unfilled_flat(struct pipe_context *pipe,
+                            const struct pipe_draw_info *info,
+                            unsigned drawid_offset,
+                            const struct pipe_draw_start_count_bias *draw,
+                            const struct pipe_draw_info *list, unsigned count)
+{
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   const unsigned size =
+      gex_wgpu_unfilled_polygon_indices(info->mode, list->mode, count);
+   if (!size || count % size || ctx->flat_unfilled_rewritten || !ctx->fs ||
+       gex_wgpu_unfilled_replay_refusal(ctx, list->mode, false))
+      return false;
+   uint32_t *vertices = MALLOC(2 * (size_t)count * sizeof(*vertices));
+   if (!vertices)
+      return false;
+   uint32_t *provoking = vertices + count;
+   for (unsigned i = 0; i < count; ++i)
+      vertices[i] = list->index_size == 2
+         ? ((const uint16_t *)list->index.user)[i]
+         : ((const uint32_t *)list->index.user)[i];
+   /* The last vertex begins the last edge. GL_POLYGON takes vertex one, not
+    * its last; see the note in gex_wgpu_cull_polygons. */
+   const unsigned last = size - (list->mode == MESA_PRIM_LINES ? 2 : 1);
+   const unsigned at =
+      info->mode == MESA_PRIM_POLYGON || ctx->rasterizer->flatshade_first
+         ? 0 : last;
+   for (unsigned i = 0; i < count; ++i)
+      provoking[i] = vertices[i - i % size + at];
+   const bool drawn =
+      gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset, draw, vertices,
+                                  NULL, NULL, provoking, count, list->mode);
+   FREE(vertices);
+   return drawn;
+}
+
 static bool
 gex_wgpu_draw_unfilled(struct pipe_context *pipe,
                        const struct pipe_draw_info *info,
@@ -52685,6 +52894,12 @@ gex_wgpu_draw_unfilled(struct pipe_context *pipe,
       generate(start, out_nr, out);
    if (transfer)
       pipe_buffer_unmap(pipe, transfer);
+   if (ctx->gs_rasterizing && out_prim == MESA_PRIM_POINTS)
+      out_nr = gex_wgpu_drop_unused_triangles(out, out_index_size, out_nr);
+   if (!out_nr) {
+      FREE(out);
+      return true;
+   }
 
    struct pipe_draw_info rewritten = *info;
    rewritten.mode = out_prim;
@@ -52741,48 +52956,102 @@ gex_wgpu_draw_unfilled(struct pipe_context *pipe,
     * topology needs a case of its own here, and none needs the source index
     * list resolved a second time.
     */
-   if (out_prim == MESA_PRIM_LINES && !ctx->flat_unfilled_rewritten &&
-       ctx->rasterizer && ctx->fs && (out_nr & 1) == 0) {
-      struct gex_wgpu_polygon_walk walk;
-      if (gex_wgpu_polygon_walk(info->mode, &walk)) {
-         const unsigned ring = walk.single ? out_nr / 2 : walk.verts;
-         if (ring >= 3 && out_nr % (2 * ring) == 0) {
-            const unsigned polygons = out_nr / (2 * ring);
-            uint32_t *edges = MALLOC((size_t)out_nr * sizeof(*edges));
-            uint32_t *provoking =
-               MALLOC((size_t)out_nr * sizeof(*provoking));
-            if (edges && provoking) {
-               const unsigned width = rewritten.index_size;
-               for (unsigned i = 0; i < out_nr; ++i)
-                  edges[i] = width == 2 ? ((const uint16_t *)out)[i]
-                                        : ((const uint32_t *)out)[i];
-               for (unsigned p = 0; p < polygons; ++p) {
-                  const unsigned base = p * 2 * ring;
-                  /* GL_POLYGON takes vertex one, not its last; see the note
-                   * in gex_wgpu_cull_polygons. */
-                  const unsigned at =
-                     (walk.single || ctx->rasterizer->flatshade_first)
-                     ? base : base + 2 * (ring - 1);
-                  for (unsigned k = 0; k < 2 * ring; ++k)
-                     provoking[base + k] = edges[at];
-               }
-               if (gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset,
-                                               draw, edges, NULL, NULL,
-                                               provoking, out_nr)) {
-                  FREE(edges);
-                  FREE(provoking);
-                  FREE(out);
-                  return true;
-               }
-            }
-            FREE(edges);
-            FREE(provoking);
-         }
-      }
-   }
-   gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw, 1);
+   if (!gex_wgpu_draw_unfilled_flat(pipe, info, drawid_offset, draw, &rewritten,
+                                    out_nr))
+      gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw,
+                        1);
    FREE(out);
    return true;
+}
+
+/* Draws the polygons that gex_wgpu_cull_polygons left. */
+static bool
+gex_wgpu_draw_filtered_list(struct pipe_context *pipe,
+                            const struct pipe_draw_info *info,
+                            unsigned drawid_offset,
+                            const struct pipe_draw_start_count_bias *draw,
+                            const uint32_t *indices, const uint32_t *flat,
+                            unsigned count, enum mesa_prim mode)
+{
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   struct pipe_draw_info culled = *info;
+   culled.mode = mode;
+   culled.index_size = 4;
+   culled.has_user_indices = true;
+   culled.index.user = indices;
+   culled.primitive_restart = false;
+   culled.index_bounds_valid = false;
+   culled.min_index = 0;
+   culled.max_index = ~0u;
+   struct pipe_draw_start_count_bias culled_draw = *draw;
+   culled_draw.start = 0;
+   culled_draw.count = count;
+   /* The filter resolved real vertex numbers, so the bias is
+    * already in the indices and must not be applied twice. */
+   culled_draw.index_bias = 0;
+   if (mode != MESA_PRIM_LINES && mode != MESA_PRIM_POINTS)
+      return gex_wgpu_draw_unfilled(pipe, &culled, drawid_offset, &culled_draw,
+                                    ctx->rasterizer->fill_mode);
+   /* A LINES or POINTS list is already the thing to rasterize -- the edge
+    * flags decided it per edge, which the unfilled translator cannot be told.
+    * It picks up the wide, smooth and stippled line rewrites on the way, which
+    * is where GL_LINE_SMOOTH on an unfilled polygon gets honoured.
+    *
+    * A flat-shaded wireframe needs the polygon's own colour on every edge and
+    * corner, which this list cannot express -- the same reason the translator
+    * route needs the replay. */
+   if (!gex_wgpu_flat_unfilled_draw(pipe, &culled, drawid_offset, &culled_draw,
+                                    indices, NULL, NULL, flat, count, mode))
+      gex_wgpu_draw_vbo(pipe, &culled, drawid_offset, NULL, &culled_draw, 1);
+   return true;
+}
+
+/* Draws an unfilled draw that has polygons to drop, edges to leave out or, with
+ * `clip`, polygons to cut. Returns false if it could not. */
+static bool
+gex_wgpu_draw_filtered_polygons(struct pipe_context *pipe,
+                                const struct pipe_draw_info *info,
+                                unsigned drawid_offset,
+                                const struct pipe_draw_start_count_bias *draw,
+                                bool clip)
+{
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   const unsigned fill = ctx->rasterizer->fill_mode;
+   uint32_t *indices = NULL;
+   /* Parallel to `indices`: each emitted edge vertex's polygon's provoking
+    * vertex, which only the filter knows. */
+   uint32_t *flat = NULL;
+   struct gex_wgpu_clip_edges cut = {0};
+   unsigned count = 0;
+   enum mesa_prim mode = MESA_PRIM_TRIANGLES;
+   if (!gex_wgpu_cull_polygons(pipe, info, draw, ctx->rasterizer->cull_face,
+                               fill, &indices, &count, &mode, &flat,
+                               clip ? &cut : NULL))
+      return false;
+   if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
+      log_dbg("unfilled filtered mode=%u count=%u cut=%u "
+              "(from mode=%u fill=%u cull=%u)\n", mode, count, cut.count,
+              info->mode, fill, ctx->rasterizer->cull_face);
+   /* What was cut is a draw of its own, issued whatever became of the rest: a
+    * draw can be all cut polygons and no whole ones. */
+   bool drawn = !cut.count ||
+      gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset, draw, cut.a, cut.b,
+                                  cut.t, cut.flat, cut.count,
+                                  fill == PIPE_POLYGON_MODE_LINE
+                                     ? MESA_PRIM_LINES : MESA_PRIM_POINTS);
+   if (!drawn && !ctx->gs_rasterizing) {
+      if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
+         log_wrn("%u clipped outline vertices went undrawn\n", cut.count);
+      drawn = true;
+   }
+   free(cut.a); free(cut.b);
+   free(cut.flat); free(cut.t);
+   if (drawn && count)
+      drawn = gex_wgpu_draw_filtered_list(pipe, info, drawid_offset, draw,
+                                          indices, flat, count, mode);
+   FREE(indices);
+   FREE(flat);
+   return drawn;
 }
 
 
@@ -54053,6 +54322,26 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       GEX_DRAW_DROP();
    }
 
+   /* Polygon mode is for the polygons that are rasterized. With a geometry
+    * shader those are the ones it puts out, whose draw comes back through
+    * here without it (gex_wgpu_gs_draw_slice). */
+   const bool draws_polygons =
+      info && !ctx->gs && u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
+   /* Edges and corners do not say whether gl_CullDistance drops their
+    * polygon, so those of a geometry shader go first. */
+   if (ctx->gs_rasterizing && draws_polygons && !ctx->failed && draws &&
+       num_draws == 1 && !indirect && ctx->rasterizer &&
+       ctx->vs->cull_distances &&
+       (ctx->rasterizer->fill_front != PIPE_POLYGON_MODE_FILL ||
+        ctx->rasterizer->fill_back != PIPE_POLYGON_MODE_FILL)) {
+      bool any;
+      if (gex_wgpu_draw_distance_culled(pipe, info, drawid_offset, &draws[0], &any)) {
+         if (!any)
+            return;   /* every polygon was culled */
+         GEX_DRAW_DROP();
+      }
+   }
+
    /* GL's default provoking vertex is the last of the primitive and WGSL's
     * flat interpolation always takes the first, so the indices are rewritten
     * to put the one GL calls provoking first. Only when the fragment shader
@@ -54141,10 +54430,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     *
     * This is the last rasterizer state the driver refused: eight programs in
     * the app sweep, every one of them a differing pair. */
-   if (!ctx->failed && info && draws && ctx->rasterizer &&
+   if (!ctx->failed && draws_polygons && draws && ctx->rasterizer &&
        !ctx->facing_split &&
-       ctx->rasterizer->fill_front != ctx->rasterizer->fill_back &&
-       u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) {
+       ctx->rasterizer->fill_front != ctx->rasterizer->fill_back) {
       struct gex_wgpu_rasterizer *const saved = ctx->rasterizer;
       const unsigned cull = saved->cull_face;
       if (!ctx->facing_pass)
@@ -54198,10 +54486,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     *
     * gs_rasterizing is deliberately *not* excluded here: GL does apply
     * polygon mode to a geometry shader's output primitives. */
-   if (!no_unfilled && !ctx->failed && info && draws && num_draws == 1 &&
-       !indirect && ctx->rasterizer && !ctx->line_rewritten &&
-       ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL &&
-       u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES) {
+   if (!no_unfilled && !ctx->failed && draws_polygons && draws &&
+       num_draws == 1 && !indirect && ctx->rasterizer &&
+       !ctx->line_rewritten &&
+       ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL) {
       /* Culling has to be applied here rather than left to the rasterizer.
        * WebGPU's cullMode acts only on triangle topology and the rewrite
        * below turns these polygons into lines or points, so the cull would
@@ -54211,18 +54499,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * post-vertex-shader positions and hands on only the polygons that
        * survive. When it cannot decide, the draw goes through unculled,
        * which is the behaviour this had before it existed. */
-      const struct pipe_draw_info *unfilled_info = info;
-      const struct pipe_draw_start_count_bias *unfilled_draw = &draws[0];
-      struct pipe_draw_info culled_info;
-      struct pipe_draw_start_count_bias culled_draw;
-      uint32_t *culled_indices = NULL;
-      /* Parallel to culled_indices: each emitted edge vertex's polygon's
-       * provoking vertex, which only this filter still knows. */
-      uint32_t *culled_flat = NULL;
-      /* The outlines of polygons a user clip plane cut, which have to be
-       * drawn from the capture: their vertices are points along original
-       * edges, so no index list can name them. */
-      struct gex_wgpu_clip_edges clip_edges = {0};
       /* Edge flags need the same pass whether or not anything is culled: it
        * is the only place the per-vertex flag can be read. */
       const bool want_edges = ctx->vs && ctx->vs->original_nir &&
@@ -54232,111 +54508,38 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (no_facing < 0)
          no_facing = GEX_GETENV_ONCE("GEX_WGPU_NO_FACING_CULL") ? 1 : 0;
       /* A user clip plane needs the same pass, for a different reason: GL
-       * clips a polygon *before* applying polygon mode, so the outline of a
-       * cut polygon has an edge along the plane that this driver drew nowhere
-       * -- and deciding where that edge is needs the per-vertex clip
+       * clips a polygon *before* applying polygon mode, so a cut polygon has
+       * an edge along the plane, and corners at its ends, that this driver
+       * drew nowhere -- and deciding where they are needs the per-vertex clip
        * distances, which only the capture has. */
       static int no_clip = -1;
       if (no_clip < 0)
          no_clip = GEX_GETENV_ONCE("GEX_WGPU_NO_POLYGON_CLIP") ? 1 : 0;
       const bool want_clip = !no_clip &&
-         ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE &&
-         ctx->vs && ctx->vs->original_nir &&
-         ctx->vs->original_nir->info.clip_distance_array_size > 0;
-      if (!no_facing && (want_edges || want_clip ||
+         ctx->vs && ctx->fs && ctx->vs->original_nir &&
+         ctx->vs->original_nir->info.clip_distance_array_size > 0 &&
+         (ctx->gs_rasterizing
+             ? !gex_wgpu_unfilled_replay_refusal(ctx, MESA_PRIM_POINTS, true)
+             : ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE);
+      const bool filtered = !no_facing && (want_edges || want_clip ||
           ctx->rasterizer->cull_face == PIPE_FACE_FRONT ||
-          ctx->rasterizer->cull_face == PIPE_FACE_BACK)) {
-         unsigned culled_count = 0;
-         enum mesa_prim culled_mode = MESA_PRIM_TRIANGLES;
-         if (gex_wgpu_cull_polygons(pipe, info, &draws[0],
-                                    ctx->rasterizer->cull_face,
-                                    ctx->rasterizer->fill_mode,
-                                    &culled_indices, &culled_count,
-                                    &culled_mode, &culled_flat,
-                                    want_clip ? &clip_edges : NULL)) {
-            /* The clipped outlines are a draw of their own, issued whatever
-             * became of the rest: a draw can be all cut polygons and no
-             * whole ones. */
-            if (clip_edges.count) {
-               if (!gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset,
-                                                &draws[0], clip_edges.a,
-                                                clip_edges.b, clip_edges.t,
-                                                clip_edges.flat,
-                                                clip_edges.count) &&
-                   GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-                  log_wrn("%u clipped outline vertices "
-                          "went undrawn\n", clip_edges.count);
-            }
-            free(clip_edges.a); free(clip_edges.b);
-            free(clip_edges.flat); free(clip_edges.t);
-            if (!culled_count) {
-               FREE(culled_indices);
-               FREE(culled_flat);
-               return;   /* nothing whole survived the cull, clip and flags */
-            }
-            culled_info = *info;
-            culled_info.mode = culled_mode;
-            culled_info.index_size = 4;
-            culled_info.has_user_indices = true;
-            culled_info.index.user = culled_indices;
-            culled_info.primitive_restart = false;
-            culled_info.index_bounds_valid = false;
-            culled_info.min_index = 0;
-            culled_info.max_index = ~0u;
-            culled_draw = draws[0];
-            culled_draw.start = 0;
-            culled_draw.count = culled_count;
-            /* The filter resolved real vertex numbers, so the bias is
-             * already in the indices and must not be applied twice. */
-            culled_draw.index_bias = 0;
-            unfilled_info = &culled_info;
-            unfilled_draw = &culled_draw;
-            /* A LINES or POINTS list is already the thing to rasterize --
-             * the edge flags decided it per edge, which the unfilled
-             * translator cannot be told. Re-entering the draw path with a
-             * non-polygon topology does not come back through this hook, and
-             * it picks up the wide, smooth and stippled line rewrites on the
-             * way, which is where GL_LINE_SMOOTH on an unfilled polygon gets
-             * honoured. */
-            if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-               log_dbg("unfilled filtered mode=%u count=%u "
-                       "(from mode=%u fill=%u cull=%u edges=%d)\n",
-                       culled_mode, culled_count, info->mode,
-                       ctx->rasterizer->fill_mode, ctx->rasterizer->cull_face,
-                       (int)want_edges);
-            if (culled_mode == MESA_PRIM_LINES ||
-                culled_mode == MESA_PRIM_POINTS) {
-               /* A flat-shaded wireframe needs the polygon's own colour on
-                * every edge, which this list cannot express -- the same
-                * reason the translator route needs the replay. Points are
-                * left alone: a point is one vertex, so its own value is
-                * already its provoking one. */
-               if (culled_mode != MESA_PRIM_LINES || !culled_flat ||
-                   !gex_wgpu_flat_unfilled_draw(pipe, &culled_info,
-                                                drawid_offset, &culled_draw,
-                                                culled_indices, NULL, NULL,
-                                                culled_flat, culled_count))
-                  gex_wgpu_draw_vbo(pipe, &culled_info, drawid_offset, NULL,
-                                    &culled_draw, 1);
-               FREE(culled_indices);
-               FREE(culled_flat);
-               GEX_DRAW_DROP();
-            }
-         }
+          ctx->rasterizer->cull_face == PIPE_FACE_BACK);
+      const uint64_t before = gex_wgpu_draws_recorded;
+      bool drawn = filtered &&
+         gex_wgpu_draw_filtered_polygons(pipe, info, drawid_offset, &draws[0],
+                                         want_clip);
+      /* Where the pieces of a geometry shader's polygons cannot be drawn, the
+       * hardware clips the edges and corners of the whole ones. */
+      if (!drawn && want_clip && filtered && ctx->gs_rasterizing)
+         drawn = gex_wgpu_draw_filtered_polygons(pipe, info, drawid_offset,
+                                                 &draws[0], false);
+      if (drawn) {
+         if (gex_wgpu_draws_recorded == before)
+            return;   /* nothing survived the cull, clip and flags */
+         GEX_DRAW_DROP();
       }
-      if (GEX_GETENV_ONCE("GEX_WGPU_UNFILLED_LOG"))
-         log_dbg("unfilled mode=%u fill=%u cull=%u "
-                 "want_edges=%d filtered=%s count=%u\n", info->mode,
-                 ctx->rasterizer->fill_mode, ctx->rasterizer->cull_face,
-                 (int)want_edges,
-                 unfilled_info == &culled_info ? "yes" : "no",
-                 unfilled_draw->count);
-      const bool drawn =
-         gex_wgpu_draw_unfilled(pipe, unfilled_info, drawid_offset,
-                                unfilled_draw, ctx->rasterizer->fill_mode);
-      FREE(culled_indices);
-      FREE(culled_flat);
-      if (drawn)
+      if (gex_wgpu_draw_unfilled(pipe, info, drawid_offset, &draws[0],
+                                 ctx->rasterizer->fill_mode))
          GEX_DRAW_DROP();
       static bool said;
       if (!said) {
@@ -54608,36 +54811,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * below, which re-enters this path with its own index list. */
    if (info && draws && num_draws == 1 && !indirect && !ctx->failed &&
        ctx->vs && ctx->vs->cull_distances) {
-      uint32_t *survivors = NULL;
-      unsigned survivor_count = 0;
-      if (gex_wgpu_cull_distance_filter(pipe, info, &draws[0], &survivors,
-                                        &survivor_count)) {
-         if (!survivor_count) {
-            FREE(survivors);
+      bool any;
+      if (gex_wgpu_draw_distance_culled(pipe, info, drawid_offset, &draws[0], &any)) {
+         if (!any)
             return;   /* every primitive was culled */
-         }
-         struct pipe_draw_info culled = *info;
-         culled.index_size = 4;
-         culled.has_user_indices = true;
-         culled.index.user = survivors;
-         culled.primitive_restart = false;
-         culled.index_bounds_valid = false;
-         culled.min_index = 0;
-         culled.max_index = ~0u;
-         struct pipe_draw_start_count_bias culled_draw = draws[0];
-         culled_draw.start = 0;
-         culled_draw.count = survivor_count;
-         /* The filter resolved real vertex numbers, so the bias is already
-          * in them and must not be applied a second time. */
-         culled_draw.index_bias = 0;
-         /* Cleared across the re-entry, or it would cull the same primitives
-          * again against the list it has just produced. */
-         struct gex_wgpu_shader *saved_vs = ctx->vs;
-         const uint8_t saved_cull = saved_vs->cull_distances;
-         saved_vs->cull_distances = 0;
-         gex_wgpu_draw_vbo(pipe, &culled, drawid_offset, NULL, &culled_draw, 1);
-         saved_vs->cull_distances = saved_cull;
-         FREE(survivors);
          GEX_DRAW_DROP();
       }
    }
@@ -59182,6 +59359,43 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
 }
 
+#define GEX_WGPU_MARKER_BYTES 4
+
+/* Records a write to a buffer of its own as the last thing of the pending
+ * batch, for gex_wgpu_wait_for_marker. In the batch and not after it, because
+ * a submit costs more than what it would carry here. NULL when there is no
+ * memory for the buffer. */
+static WGPUBuffer
+gex_wgpu_record_marker(struct gex_wgpu_context *ctx)
+{
+   WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   desc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+   desc.size = GEX_WGPU_MARKER_BYTES;
+   WGPUBuffer marker = gex_wgpu_create_buffer(gex_screen(ctx->base.screen), &desc);
+   if (!marker)
+      return NULL;
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_SUBMIT);
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (encoder)
+      wgpuCommandEncoderClearBuffer(encoder, marker, 0, GEX_WGPU_MARKER_BYTES);
+   return marker;
+}
+
+/* Waits until the GPU has done the batch the marker was recorded in and all
+ * before it, the way a readback waits for its bytes: a buffer cannot be mapped
+ * before the writes to it are done. */
+static void
+gex_wgpu_wait_for_marker(WGPUBuffer marker)
+{
+   if (!marker)
+      return;
+   struct gex_wgpu_map_state state = {WGPUMapAsyncStatus_Success, false};
+   gex_wgpu_map_read_blocking(marker, 0, GEX_WGPU_MARKER_BYTES, &state);
+   wgpuBufferUnmap(marker);
+   gex_wgpu_free_buffer(marker);
+}
+
 static void
 gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                unsigned flags)
@@ -59191,6 +59405,9 @@ gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * would keep everything let go of from being destroyed (gex_wgpu_reap). */
    assert(gex_screen(pipe->screen)->local_encoders == 0);
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   WGPUBuffer marker = NULL;
+   if (flags & PIPE_FLUSH_HINT_FINISH)
+      marker = gex_wgpu_record_marker(ctx);
    gex_wgpu_submit_pending(ctx);
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    ++screen->flushes;
@@ -59207,7 +59424,7 @@ gex_wgpu_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       may have written since the last flush, which a streaming vertex or
       uniform ring is not, so the common pool costs nothing. */
    gex_wgpu_refresh_persistent_maps(ctx, false);
-   (void)flags;
+   gex_wgpu_wait_for_marker(marker);
    if (fence)
       *fence = NULL;
 }
@@ -59603,8 +59820,9 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
 /* Fences.
  *
  * gex_wgpu_flush never produces one -- every submission this driver makes is
- * already ordered on the WebGPU queue and readback waits on it explicitly --
- * so a fence handle is always NULL.  These still have to exist: st/mesa's
+ * already ordered on the WebGPU queue, and a readback and glFinish wait in
+ * the driver -- so a fence handle is always NULL, and glClientWaitSync says a
+ * sync object is signalled while the GPU still works.  These still have to exist: st/mesa's
  * throttling holds a ring of fence slots and releases them at context
  * teardown through screen->fence_reference, without null-checking it.
  */
