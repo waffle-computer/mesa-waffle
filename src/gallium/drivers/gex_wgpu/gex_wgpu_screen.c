@@ -682,8 +682,7 @@ extern void gex_wgpu_jspi_signal(void);
  * Blender 5.2 refuses to start without this extension. */
 #define GEX_WGPU_DRAW_PARAMS_BINDING \
    (GEX_WGPU_BUFTEX_FIRST_BINDING + GEX_WGPU_MAX_BUFFER_TEXTURES)
-/* Words of that block: base vertex, base instance, draw id, and a pad to the
- * vec4 the emitter gives a word array. */
+/* Words of that block, padded to the vec4 the emitter gives a word array. */
 #define GEX_WGPU_DRAW_PARAM_BASE_VERTEX 0
 #define GEX_WGPU_DRAW_PARAM_BASE_INSTANCE 1
 #define GEX_WGPU_DRAW_PARAM_DRAW_ID 2
@@ -694,7 +693,9 @@ extern void gex_wgpu_jspi_signal(void);
  * gl_VertexID is computed from, and that one *is* `first`. Folding them
  * together made glDrawArrays report its first vertex as the base vertex. */
 #define GEX_WGPU_DRAW_PARAM_FIRST_VERTEX 3
-#define GEX_WGPU_DRAW_PARAM_WORDS 4
+/* How many triangles an instance has, for gex_wgpu_emit_split_before. */
+#define GEX_WGPU_DRAW_PARAM_TRIANGLES 4
+#define GEX_WGPU_DRAW_PARAM_WORDS 8
 #define GEX_WGPU_BUFTEX_FIRST_BINDING \
    (GEX_WGPU_IMAGE_FIRST_BINDING + GEX_WGPU_MAX_SHADER_IMAGES)
 /* Textures and samplers for a *compute* shader. The graphics stages number
@@ -2146,8 +2147,12 @@ struct gex_wgpu_dispatch_module {
  * passes. */
 #define GEX_SCOPE_FILTERS 3
 #define GEX_SPLIT_FORMATS 2
-#define GEX_SPLIT_SCOPES 4
+#define GEX_SPLIT_SCOPES 5
 #define GEX_SPLIT_GROUPS 4
+/* The locations that gex_wgpu_free_varying_locations gives out, and what stands
+ * for none of them where a draw has one instance. */
+#define GEX_SPLIT_LOCATIONS 15
+#define GEX_SPLIT_ONE_INSTANCE GEX_SPLIT_LOCATIONS
 
 struct gex_wgpu_scope_answer {
    bool done;    /* atomic, set last: another thread may answer */
@@ -2250,7 +2255,7 @@ struct gex_wgpu_screen {
    bool split_supported;
    struct gex_wgpu_split_check split_checks[GEX_SPLIT_FORMATS];
    mtx_t split_lock;
-   WGPUShaderModule split_key_module;
+   WGPUShaderModule split_key_modules[GEX_SPLIT_LOCATIONS + 1];
    WGPUBindGroupLayout split_empty_layout;
    struct gex_wgpu_scope *scope;
    bool texture_compression_bc;
@@ -4200,6 +4205,8 @@ struct gex_wgpu_interp_variant {
     * bakes in the divisor, which is the topology's vertices per primitive. */
    unsigned primitive_id_location;
    unsigned primitive_id_verts;
+   /* See struct gex_wgpu_split. */
+   unsigned split_before;
    uint8_t interp[GEX_WGPU_MAX_VARYING_LOCATIONS];
    uint8_t aux[GEX_WGPU_MAX_VARYING_LOCATIONS];
    /* The fragment stage's varying widths this module was reshaped to. */
@@ -4258,6 +4265,7 @@ struct gex_wgpu_early_test_key {
     * last because the shader takes derivatives. */
    bool split;
    bool split_keeps_quads;
+   uint8_t split_before;   /* see struct gex_wgpu_split */
    uint8_t samples;
    uint8_t depth_func;
    uint8_t depth_quant;
@@ -4276,6 +4284,9 @@ struct gex_wgpu_early_test_key {
 struct gex_wgpu_split {
    bool on;
    bool cached;
+   /* The location at which the vertex shader says how many triangles the
+    * instances before this one have, or GEX_SPLIT_ONE_INSTANCE. */
+   unsigned before;
    unsigned scope_count;
    struct gex_wgpu_scope scopes[GEX_SPLIT_SCOPES];
    WGPURenderPipeline visibility;
@@ -11590,10 +11601,8 @@ gex_wgpu_emit_clip_distance_carriers(nir_shader *nir, unsigned count,
 
 
 
-/* Both defined further down, beside the lowerings they belong to. */
+/* Defined further down, beside the lowering it belongs to. */
 static bool gex_wgpu_interp_is_current_sample(nir_intrinsic_instr *intr);
-static bool gex_wgpu_free_varying_locations(const struct gex_wgpu_context *ctx,
-                                            unsigned want, unsigned *out);
 
 /* Where 1/w lands for interpolateAtOffset, computed identically by both
  * stages from the same context so neither has to be told what the other
@@ -16049,6 +16058,36 @@ gex_wgpu_lower_draw_params(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* How many triangles the instances before this one have, for the number of a
+ * split draw's triangle (gex_wgpu_depth_split.h). The driver folds the base
+ * instance into the buffers' offsets, so the instances count from zero. */
+static void
+gex_wgpu_emit_split_before(nir_shader *nir, unsigned location)
+{
+   nir_variable *block = NULL;
+   nir_foreach_variable_with_modes(var, nir, nir_var_mem_ssbo)
+      if (var->data.binding == GEX_WGPU_DRAW_PARAMS_BINDING)
+         block = var;
+   if (!block) {
+      block = gex_wgpu_word_block(nir, "gex_draw_params",
+                                  GEX_WGPU_DRAW_PARAMS_BINDING, 0, true);
+      block->data.descriptor_set = 1;
+   }
+   nir_variable *before = nir_variable_create(nir, nir_var_shader_out,
+                                              glsl_uint_type(), "gex_split_before");
+   before->data.location = VARYING_SLOT_VAR0 + location;
+   before->data.driver_location = location;
+   before->data.interpolation = INTERP_MODE_FLAT;
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_def *triangles = nir_load_deref(&b, nir_build_deref_array(
+      &b, gex_wgpu_block_words(&b, block),
+      nir_imm_int(&b, GEX_WGPU_DRAW_PARAM_TRIANGLES)));
+   nir_store_var(&b, before, nir_imul(&b, nir_load_instance_id(&b), triangles), 0x1);
+   nir_progress(true, impl, nir_metadata_none);
+   nir_shader_gather_info(nir, impl);
+}
+
 /* Whether this shader reads any of the three. Scanned rather than read off
  * info.system_values_read, for the reason gl_PointCoord was: the bits are not
  * reliable for every one of them, and a missed read is a rejected module
@@ -19318,13 +19357,19 @@ gex_wgpu_early_eval_stencil(nir_builder *b,
    return nir_bcsel(b, nir_load_front_face(b, 1), front, back);
 }
 
-/* Whether the key of a split draw names this fragment's triangle: the lowest
- * or highest that passed, or the third one. With more, or where the key has no
- * sum, any between them that passes the emulated test too. Its number is
- * @builtin(primitive_index), counted from 1. */
+/* The number of this fragment's triangle in a split draw, counted from 1. */
 static nir_def *
-gex_wgpu_split_passes(nir_builder *b, nir_def *coord, nir_def *guard)
+gex_wgpu_split_number(nir_builder *b, unsigned split_before)
 {
+   nir_def *before = nir_imm_int(b, 0);
+   if (split_before != GEX_SPLIT_ONE_INSTANCE) {
+      nir_variable *var = nir_variable_create(
+         b->shader, nir_var_shader_in, glsl_uint_type(), "gex_split_before");
+      var->data.location = VARYING_SLOT_VAR0 + split_before;
+      var->data.driver_location = split_before;
+      var->data.interpolation = INTERP_MODE_FLAT;
+      before = nir_load_var(b, var);
+   }
    /* The translator makes the builtin of an input with this name. */
    nir_variable *index = nir_variable_create(
       b->shader, nir_var_shader_in, glsl_uint_type(), "wink_primitive_index");
@@ -19332,6 +19377,16 @@ gex_wgpu_split_passes(nir_builder *b, nir_def *coord, nir_def *guard)
       VARYING_SLOT_VAR0 +
       gex_wgpu_last_free_location(gex_wgpu_input_locations(b->shader));
    index->data.interpolation = INTERP_MODE_FLAT;
+   return nir_iadd_imm(b, nir_iadd(b, before, nir_load_var(b, index)), 1);
+}
+
+/* Whether the key of a split draw names this fragment's triangle: the lowest
+ * or highest that passed, or the third one. With more, or where the key has no
+ * sum, any between them that passes the emulated test too. */
+static nir_def *
+gex_wgpu_split_passes(nir_builder *b, unsigned split_before, nir_def *coord,
+                      nir_def *guard)
+{
    nir_variable *var = nir_variable_create(
       b->shader, nir_var_uniform,
       glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT),
@@ -19341,7 +19396,7 @@ gex_wgpu_split_passes(nir_builder *b, nir_def *coord, nir_def *guard)
    var->data.explicit_binding = true;
    var->data.driver_location = GEX_WGPU_MAX_SAMPLERS;
 
-   nir_def *id = nir_u2f32(b, nir_iadd_imm(b, nir_load_var(b, index), 1));
+   nir_def *id = nir_u2f32(b, gex_wgpu_split_number(b, split_before));
    nir_def *key = gex_wgpu_early_texel_load(b, var, coord, NULL, false,
                                             nir_type_float32);
    nir_def *highest = nir_channel(b, key, 0);
@@ -19463,7 +19518,7 @@ gex_wgpu_lower_early_fragment_tests(nir_shader *nir,
    }
 
    if (key->split)
-      pass = gex_wgpu_split_passes(&b, coord, pass);
+      pass = gex_wgpu_split_passes(&b, key->split_before, coord, pass);
    const nir_cursor after_test = b.cursor;
 
    util_dynarray_foreach(&side_effects, nir_intrinsic_instr *, item)
@@ -47444,7 +47499,8 @@ gex_wgpu_vs_base_module(struct gex_wgpu_context *ctx, struct gex_wgpu_shader *vs
 static WGPUShaderModule
 gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
                             const float viewport[6],
-                            const struct gex_wgpu_wide_point *wide)
+                            const struct gex_wgpu_wide_point *wide,
+                            unsigned split_before)
 {
    struct gex_wgpu_shader *vs = ctx->vs;
    struct gex_wgpu_shader *fs = ctx->fs;
@@ -47598,7 +47654,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
    if (!differs && !fold_viewport && !unpack_attribs && !lower_textures &&
        !wide && !has_buftex && !want_halfz &&
        !vs->has_double_inputs &&
-       !vs->query_only_slots && !ctx->primitive_id_verts)
+       !vs->query_only_slots && !ctx->primitive_id_verts &&
+       split_before == GEX_SPLIT_ONE_INSTANCE)
    {
       if (!GEX_PLAIN())
          gex_wgpu_say_no_base_module(vs, "vertex", __LINE__);
@@ -47646,6 +47703,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
                    v->inv_w_location == want_inv_w &&
                    v->primitive_id_location == want_pid &&
                    v->primitive_id_verts == want_pid_verts &&
+                   v->split_before == split_before &&
                     v->clip_carrier[0] == want_clip_carrier[0] &&
                     v->clip_carrier[1] == want_clip_carrier[1] &&
                     memcmp(v->buftex_words, want_buftex,
@@ -47774,6 +47832,8 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
        * this one is not in that table. */
       if (want_pid != ~0u)
          gex_wgpu_emit_primitive_id(clone, want_pid, want_pid_verts);
+      if (split_before != GEX_SPLIT_ONE_INSTANCE)
+         gex_wgpu_emit_split_before(clone, split_before);
       /* Before the viewport fold, which is what makes the offset's scale a
        * viewport rather than a framebuffer one -- see
        * gex_wgpu_lower_wide_point. */
@@ -47885,6 +47945,7 @@ gex_wgpu_interp_variant_get(struct gex_wgpu_context *ctx, bool flipped,
       variant->inv_w_location = want_inv_w;
       variant->primitive_id_location = want_pid;
       variant->primitive_id_verts = want_pid_verts;
+      variant->split_before = split_before;
       variant->clip_carrier[0] = want_clip_carrier[0];
       variant->clip_carrier[1] = want_clip_carrier[1];
       variant->next = vs->interp_variants;
@@ -58007,12 +58068,16 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       wide_point.coord_location = ctx->point_expand.coord_location;
       wide_point.per_vertex_size = ctx->point_expand.per_vertex_size;
    }
+   gex_wgpu_split_enter(screen, &split);
    WGPUShaderModule vertex_module = memo_skip ? memo_val.vs_module
       : gex_wgpu_interp_variant_get(
            ctx, window.flipped, window.folded ? window.fold : NULL,
-           ctx->point_expand.active ? &wide_point : NULL);
+           ctx->point_expand.active ? &wide_point : NULL, split.before);
+   gex_wgpu_split_leave(screen, &split);
    if (memo_check && vertex_module != memo_val.vs_module)
       gex_wgpu_pipe_memo_mismatch_note(ctx, info, "vertex module");
+   if (!vertex_module && split.before != GEX_SPLIT_ONE_INSTANCE)
+      GEX_SPLIT_REFUSE();
    if (!vertex_module)
       GEX_DRAW_DROP();
    pipeline_desc.vertex.module = vertex_module;
@@ -58657,9 +58722,12 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * storage blocks and no uniform blocks still needs the group. */
    /* ARB_shader_draw_parameters: the three per-draw scalars, staged into the
     * constant ring so the binding stays one stable buffer. Only for a shader
-    * that reads them, which is the condition on the whole feature's cost. */
+    * that reads them, which is the condition on the whole feature's cost, and
+    * for a split draw of several instances (gex_wgpu_emit_split_before). */
+   const bool binds_draw_params =
+      ctx->vs->reads_draw_params || split.before != GEX_SPLIT_ONE_INSTANCE;
    unsigned draw_params_offset = ~0u;
-   if (ctx->vs->reads_draw_params) {
+   if (binds_draw_params) {
       uint32_t words[GEX_WGPU_DRAW_PARAM_WORDS] = {0};
       /* gl_BaseVertexARB is the basevertex parameter, and *zero* where the
        * command has none -- glDrawArrays' `first` is not it. The internal
@@ -58669,6 +58737,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       words[GEX_WGPU_DRAW_PARAM_FIRST_VERTEX] = ctx->draw_first_vertex;
       words[GEX_WGPU_DRAW_PARAM_BASE_INSTANCE] = ctx->draw_base_instance;
       words[GEX_WGPU_DRAW_PARAM_DRAW_ID] = drawid_offset;
+      words[GEX_WGPU_DRAW_PARAM_TRIANGLES] = draws[0].count / 3;
       if (GEX_GETENV_ONCE("GEX_WGPU_DRAW_PARAMS_LOG"))
          log_dbg("draw params base_vertex=%u "
                  "base_instance=%u draw_id=%u first_vertex=%u "
@@ -58705,7 +58774,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    const unsigned vertex_group_count =
       ctx->vs->ubo_count + ctx->vs->ssbo_count + ctx->vs->buftex_count +
       vs_packed_entries + ctx->vs->image_count +
-      (ctx->vs->reads_draw_params ? 1u : 0u) + (vs_records ? 1u : 0u) +
+      (binds_draw_params ? 1u : 0u) + (vs_records ? 1u : 0u) +
       (vs_list ? 1u : 0u);
    struct gex_wgpu_packed_bindings fs_packed;
    gex_wgpu_shader_packed_bindings(ctx, ctx->fs, &fs_packed);
@@ -58744,7 +58813,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    const unsigned want_dynamic_storage = vs_spilled + fs_spilled;
    const unsigned want_dynamic_uniform =
       (ctx->vs->ubo_count - vs_spilled) + (ctx->fs->ubo_count - fs_spilled) +
-      (ctx->vs->reads_draw_params ? 1u : 0u);
+      (binds_draw_params ? 1u : 0u);
    const struct gex_wgpu_screen *dyn_screen = gex_screen(pipe->screen);
    const bool static_constant_offsets =
       want_dynamic_uniform > dyn_screen->max_dynamic_uniform_buffers ||
@@ -59470,7 +59539,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          ctx->vs->image_dimensions[i];
       vertex_layout_entries[at].texture.multisampled = false;
    }
-   if (ctx->vs->reads_draw_params) {
+   if (binds_draw_params) {
       const unsigned at = ctx->vs->ubo_count + ctx->vs->ssbo_count +
                           ctx->vs->buftex_count + vs_packed_entries +
                           ctx->vs->image_count;
@@ -59490,7 +59559,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       const unsigned at = ctx->vs->ubo_count + ctx->vs->ssbo_count +
                           ctx->vs->buftex_count + vs_packed_entries +
                           ctx->vs->image_count +
-                          (ctx->vs->reads_draw_params ? 1u : 0u);
+                          (binds_draw_params ? 1u : 0u);
       vertex_layout_entries[at] =
          (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
       vertex_layout_entries[at].binding = GEX_WGPU_PASSTHROUGH_BINDING;
@@ -60309,7 +60378,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          if (owned && image_view_count < ARRAY_SIZE(image_views))
             image_views[image_view_count++] = view;
       }
-      if (ctx->vs->reads_draw_params) {
+      if (binds_draw_params) {
          const unsigned at = ctx->vs->ubo_count + ctx->vs->ssbo_count +
                              ctx->vs->buftex_count + vs_packed_entries +
                              ctx->vs->image_count;
@@ -60328,7 +60397,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned at = ctx->vs->ubo_count + ctx->vs->ssbo_count +
                              ctx->vs->buftex_count + vs_packed_entries +
                              ctx->vs->image_count +
-                             (ctx->vs->reads_draw_params ? 1u : 0u);
+                             (binds_draw_params ? 1u : 0u);
          /* The de-indexed copy when the point expansion made one: the draw
             is no longer indexed, so a record's number is its place in draw
             order. See gex_wgpu_gather_indexed_vertices. */
