@@ -20600,6 +20600,82 @@ outlines_drawn_together(void)
    p_glDeleteProgram(program);
 }
 
+/* The outlines of a geometry shader's polygons are the same in a multi draw as in
+ * draws of their own, with everything that makes them take another step: wide
+ * lines, culling, a restart, small indices and a base vertex. */
+static void
+geometry_outlines_drawn_together(void)
+{
+   enum { SIDE = 64, DRAWS = 2, COUNT = 7, BASE = 8, OUTLINES = 2 };
+   static const GLubyte indices[COUNT] = {0, 1, 2, 255, 3, 4, 5};
+   static const GLsizei counts[DRAWS] = {COUNT, COUNT};
+   static const GLint bases[DRAWS] = {0, BASE};
+   static const void *const starts[DRAWS] = {NULL, NULL};
+   static const struct { GLenum front, back; const char *name; } modes[OUTLINES] = {
+      {GL_LINE, GL_LINE, "edges"}, {GL_LINE, GL_POINT, "edges and corners"},
+   };
+   void (*const polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   void (*const draw_together)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *) =
+      (void (*)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei, const GLint *))
+         wink_get_proc_address("glMultiDrawElementsBaseVertex");
+   GLuint vao, target, texture, elements;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &elements);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   culled_target(SIDE, &target, &texture);
+   /* Four triangles in the quarters of the target, every second one facing back. */
+   const GLuint program = link_gs_program(
+      "#version 450 core\nvoid main() { int v=gl_VertexID%8, one=v/3, corner=v%3;\n"
+      " vec2 at=corner==0 ? vec2(5) : corner==1 ? vec2(26,6) : vec2(8,25); if (one==1) at=at.yx;\n"
+      " gl_Position=vec4((at+vec2(32*one,32*(gl_VertexID/8)))/32.0-1.0,0,1); }",
+      "#version 450 core\nlayout(triangles) in; layout(triangle_strip,max_vertices=3) out;\n"
+      "void main() { for (int i=0;i<3;i++) { gl_PrimitiveID=gl_PrimitiveIDIn; gl_Position=gl_in[i].gl_Position; EmitVertex(); } }",
+      "#version 450 core\nout vec4 color; void main() { color=vec4(float(1+gl_PrimitiveID%2)/255.0); }",
+      "outlines of a geometry shader drawn together");
+   p_glUseProgram(program);
+   p_glLineWidth(3);
+   p_glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+   for (unsigned i = 0; i < 2 * OUTLINES; ++i) {
+      const unsigned mode = i / 2, culled = i % 2;
+      static GLubyte wanted[SIDE * SIDE][4], drawn[SIDE * SIDE][4];
+      unsigned lit = 0, different = 0;
+      if (culled)
+         p_glEnable(GL_CULL_FACE);
+      else
+         p_glDisable(GL_CULL_FACE);
+      polygon_mode(GL_FRONT, modes[mode].front);
+      polygon_mode(GL_BACK, modes[mode].back);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      for (unsigned one = 0; one < DRAWS; ++one)
+         p_glDrawElementsBaseVertex(GL_TRIANGLES, COUNT, GL_UNSIGNED_BYTE, NULL, bases[one]);
+      p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, wanted);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      draw_together(GL_TRIANGLES, counts, GL_UNSIGNED_BYTE, starts, DRAWS, bases);
+      p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, drawn);
+      for (unsigned at = 0; at < SIDE * SIDE; ++at) {
+         lit += wanted[at][0] != 0;
+         different += wanted[at][0] != drawn[at][0];
+      }
+      CHECK(lit && !different, "%s of a geometry shader's polygons in a multi draw, %s: %u of %u pixels differ", modes[mode].name,
+            culled ? "culled" : "not culled", different, lit);
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glLineWidth(1);
+   p_glDisable(GL_CULL_FACE);
+   p_glDisable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+   p_glUseProgram(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteBuffers(1, &elements);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
 /* The edges and corners of a shape are the same from whichever vertex it starts,
  * and those of a strip or fan are the ones of its triangles. */
 static void
@@ -25732,6 +25808,7 @@ exercise(const char *label, int api, wink_surface *surface)
          shared_vertices_recorded();
          shapes_know_their_draw();
          outlines_drawn_together();
+         geometry_outlines_drawn_together();
          shape_edges();
          wide_lines_culled();
          wide_lines_face_front();

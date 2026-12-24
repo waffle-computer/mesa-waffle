@@ -61826,6 +61826,14 @@ gex_wgpu_command_draw(const struct pipe_draw_info *info, unsigned drawid_offset,
       info, &draws[i], drawid_offset + (info->increment_draw_id ? i : 0)};
 }
 
+static bool
+gex_wgpu_unfilled_faces(const struct gex_wgpu_context *ctx)
+{
+   return ctx->rasterizer &&
+          (ctx->rasterizer->fill_front != PIPE_POLYGON_MODE_FILL ||
+           ctx->rasterizer->fill_back != PIPE_POLYGON_MODE_FILL);
+}
+
 /* Whether a draw makes edges or corners of polygons that lose some of them in a
  * list: the triangles of a quad have edges that the quad does not. Those of a fan
  * have not, and its list keeps the value of the provoking vertex. */
@@ -61833,17 +61841,16 @@ static bool
 gex_wgpu_outlines_polygons(const struct gex_wgpu_context *ctx,
                            const struct pipe_draw_info *info)
 {
-   return ctx->rasterizer &&
-          (ctx->rasterizer->fill_front != PIPE_POLYGON_MODE_FILL ||
-           ctx->rasterizer->fill_back != PIPE_POLYGON_MODE_FILL) &&
+   return gex_wgpu_unfilled_faces(ctx) &&
           !ctx->gs && !ctx->tcs && !ctx->tes &&
           info->mode != MESA_PRIM_PATCHES &&
           info->mode != MESA_PRIM_TRIANGLE_FAN &&
           u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
 }
 
-/* Whether a command has to be drawn in parts. Two things take it as a whole and
- * would do it wrong: what makes the edges of polygons takes a restart for a
+/* Whether a command has to be drawn in parts. The outlines of a geometry shader's
+ * polygons take so many steps inside each other that none is left for the draws of
+ * a command. And two things take it as a whole and would do it wrong: what makes the edges of polygons takes a restart for a
  * vertex, and what makes a list of a primitive that WebGPU does not have knows
  * neither the edges of the polygons nor gl_DrawID and gl_BaseVertex of the later
  * draws. */
@@ -61856,8 +61863,11 @@ gex_wgpu_draws_in_parts(const struct gex_wgpu_context *ctx,
    if (info->primitive_restart && info->index_size &&
        gex_wgpu_outlines_polygons(ctx, info))
       return true;
-   if ((!indirect && num_draws <= 1) ||
-       GEX_WGPU_PRIM_MODES & BITFIELD_BIT(info->mode))
+   if (!indirect && num_draws <= 1)
+      return false;
+   if (ctx->gs && gex_wgpu_unfilled_faces(ctx))
+      return true;
+   if (GEX_WGPU_PRIM_MODES & BITFIELD_BIT(info->mode))
       return false;
    return (ctx->vs && ctx->vs->reads_draw_params) ||
           gex_wgpu_outlines_polygons(ctx, info);
