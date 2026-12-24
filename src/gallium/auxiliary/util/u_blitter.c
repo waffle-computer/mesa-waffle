@@ -2883,6 +2883,12 @@ util_blitter_stencil_fallback(struct blitter_context *blitter,
    struct pipe_sampler_view src_templ, *src_view;
    util_blitter_default_src_texture(blitter, &src_templ, src, src_level);
    src_templ.format = util_format_stencil_only(src_templ.format);
+   if (src->target == PIPE_TEXTURE_2D_ARRAY) {
+      /* The shader samples a 2D texture, which is the layer to read. */
+      src_templ.target = PIPE_TEXTURE_2D;
+      src_templ.u.tex.first_layer = srcbox->z;
+      src_templ.u.tex.last_layer = srcbox->z;
+   }
    src_view = pipe->create_sampler_view(pipe, src, &src_templ);
 
    /* bind states */
