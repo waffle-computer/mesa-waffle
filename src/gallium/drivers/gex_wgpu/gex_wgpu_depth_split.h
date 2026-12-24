@@ -197,19 +197,21 @@ gex_wgpu_scope_settle(struct gex_wgpu_scope *scope)
 
 /* ---- Depth history ----
  *
- * Whether every value of a depth texture came from a full clear or from draws
- * that the hardware tested. A draw whose fragment shader stores leaves its
- * own position.z behind, and a plain draw of the same triangles does not
- * equal that.
+ * Whether every value of a layer of a depth texture came from a full clear or
+ * from draws that the hardware tested. A draw whose fragment shader stores
+ * leaves its own position.z behind, and a plain draw of the same triangles does
+ * not equal that.
  *
- * A texture has one generation, so only one of a single layer and level can
- * be clean. It starts unknown. A later plain draw does not repair it. */
+ * The generation says which context the history belongs to, and the bits of
+ * depth_clean_layers which layers are clean. A layer starts unknown, and a later
+ * plain draw does not repair it. Where another context draws, the whole texture
+ * is unknown. */
 
-static bool
-gex_wgpu_depth_one_slice(const struct pipe_resource *depth)
+/* The bit of a layer. None in a texture with more levels, or past the last bit. */
+static uint64_t
+gex_wgpu_depth_layer_bit(const struct pipe_resource *depth, unsigned layer)
 {
-   return depth->last_level == 0 && depth->array_size <= 1 &&
-          depth->depth0 <= 1 && depth->target != PIPE_TEXTURE_CUBE;
+   return depth->last_level == 0 && layer < 64 ? BITFIELD64_BIT(layer) : 0;
 }
 
 static uint64_t
@@ -221,11 +223,14 @@ gex_wgpu_depth_generation(struct gex_wgpu_context *ctx)
    return ctx->depth_generation;
 }
 
+/* Of the layer that is attached. */
 static bool
-gex_wgpu_depth_is_clean(struct gex_wgpu_context *ctx,
-                        struct pipe_resource *depth)
+gex_wgpu_depth_is_clean(struct gex_wgpu_context *ctx)
 {
-   return gex_resource(depth)->depth_generation == gex_wgpu_depth_generation(ctx);
+   const struct gex_wgpu_resource *depth = gex_resource(ctx->depth);
+   return depth->depth_generation == gex_wgpu_depth_generation(ctx) &&
+          (depth->depth_clean_layers &
+           gex_wgpu_depth_layer_bit(ctx->depth, ctx->depth_layer));
 }
 
 static void
@@ -234,13 +239,17 @@ gex_wgpu_depth_unknown(struct pipe_resource *depth)
    gex_resource(depth)->depth_generation = 0;
 }
 
-/* A clear of all the depth, once it is recorded. */
+/* A clear of all the depth of a layer, once it is recorded. */
 static void
 gex_wgpu_depth_cleared(struct gex_wgpu_context *ctx,
-                       struct pipe_resource *depth)
+                       struct pipe_resource *resource, unsigned layer)
 {
-   if (gex_wgpu_depth_one_slice(depth))
-      gex_resource(depth)->depth_generation = gex_wgpu_depth_generation(ctx);
+   struct gex_wgpu_resource *depth = gex_resource(resource);
+   const uint64_t generation = gex_wgpu_depth_generation(ctx);
+   if (depth->depth_generation != generation)
+      depth->depth_clean_layers = 0;
+   depth->depth_generation = generation;
+   depth->depth_clean_layers |= gex_wgpu_depth_layer_bit(resource, layer);
 }
 
 static bool
@@ -263,9 +272,12 @@ gex_wgpu_depth_drawn(struct gex_wgpu_context *ctx,
    if (!ctx->depth || !pipeline->depthStencil ||
        pipeline->depthStencil->depthWriteEnabled != WGPUOptionalBool_True)
       return;
-   if (!gex_wgpu_draw_keeps_depth_clean(ctx, pipeline) ||
-       !gex_wgpu_depth_is_clean(ctx, ctx->depth))
+   struct gex_wgpu_resource *depth = gex_resource(ctx->depth);
+   if (depth->depth_generation != gex_wgpu_depth_generation(ctx))
       gex_wgpu_depth_unknown(ctx->depth);
+   else if (!gex_wgpu_draw_keeps_depth_clean(ctx, pipeline))
+      depth->depth_clean_layers &=
+         ~gex_wgpu_depth_layer_bit(ctx->depth, ctx->depth_layer);
 }
 
 /* ---- What a fragment shader does ---- */
@@ -1447,8 +1459,7 @@ gex_wgpu_split_state_ok(struct gex_wgpu_context *ctx)
 {
    const struct gex_wgpu_rasterizer *rast = ctx->rasterizer;
    if (ctx->depth->nr_samples || ctx->fb_samples > 1 || ctx->fb_layer_count > 1 ||
-       !gex_wgpu_depth_one_slice(ctx->depth) ||
-       !gex_wgpu_depth_is_clean(ctx, ctx->depth))
+       !gex_wgpu_depth_is_clean(ctx))
       return false;
    if (rast && (rast->depth_bias_enabled || rast->unclipped_depth ||
                 (rast->poly_stipple && ctx->poly_stipple_set)))

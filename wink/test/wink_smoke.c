@@ -27116,6 +27116,288 @@ early_depth_strip(const char *label, GLuint plain, GLuint store, const char *sto
    p_glDeleteProgram(strip_store);
 }
 
+/* How many pixels of `want` a drawn picture or its stores have lost, and how many
+ * have another value. The number of each triangle is `more` than in `want`. */
+static void
+early_count_wrong(const char *label, const char *name, uint8_t (*got)[4], const GLuint *stored,
+                  uint8_t (*want)[4], unsigned more, bool may_lose)
+{
+   unsigned passing = 0, lost = 0, wrong = 0;
+   for (int i = 0; i < EARLY_PIXELS; ++i) {
+      const GLuint number = want[i][0] ? want[i][0] + more : 0;
+      const bool blank = !got[i][3] && !stored[i];
+      passing += number != 0;
+      lost += number && blank;
+      wrong += !blank && (got[i][0] != number || stored[i] != number);
+   }
+   CHECK(!wrong && (!lost || may_lose), "%s: early depth, %s: %u of %u pixels lost, %u wrong",
+         label, name, lost, passing, wrong);
+   note("%s: depth split, %s: %u of %u lost", label, name, lost, passing);
+}
+
+/* Draws over the depth that is attached, with stores. Without a split it may lose
+ * pixels on a device that needs one. */
+static void
+early_layer_draw(const char *label, const char *name, GLuint store, const GLuint *textures,
+                 uint8_t (*want)[4], unsigned more, bool splits, bool needs_split)
+{
+   static uint8_t got[EARLY_PIXELS][4];
+   static GLuint stored[EARLY_PIXELS];
+   static const GLuint none[EARLY_PIXELS];
+   const uint64_t before = gex_wgpu_depth_splits;
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   p_glBindImageTexture(0, textures[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EARLY_SIZE, EARLY_SIZE,
+                     GL_RED_INTEGER, GL_UNSIGNED_INT, none);
+   early_depth_picture(store, got);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, stored);
+   CHECK(gex_wgpu_depth_splits - before == splits, "%s: early depth, %s: it is%s split",
+         label, name, splits ? " not" : "");
+   if (want)
+      early_count_wrong(label, name, got, stored, want, more, needs_split && !splits);
+}
+
+/* The depth is one layer of a texture with several. What the driver knows of a
+ * layer's depth is about that layer alone: a draw that leaves its own depth in
+ * one of them spoils only that one. The driver follows the first 64 layers. */
+static void
+early_depth_layers(const char *label, GLuint plain, GLuint store, const GLuint *textures,
+                   uint8_t (*want)[4], bool split)
+{
+   enum { FAR_LAYER = 3, FOLLOWED = 64, FACES = 6 };
+   enum texture { ARRAY, CUBE, TEXTURES };
+   static const GLenum targets[TEXTURES] = {GL_TEXTURE_2D_ARRAY, GL_TEXTURE_CUBE_MAP};
+   static const struct {
+      const char *name;
+      enum texture texture;
+      GLint layer;
+      bool spoiled, unfollowed;
+   } cases[] = {
+      {"layer 0", ARRAY, 0},
+      {"layer 1, spoiled", ARRAY, 1, .spoiled = true},
+      {"layer 2", ARRAY, 2},
+      {"layer 63", ARRAY, FOLLOWED - 1},
+      {"layer 64", ARRAY, FOLLOWED, .unfollowed = true},
+      {"cube face 0", CUBE, 0},
+      {"cube face 3, spoiled", CUBE, 3, .spoiled = true},
+      {"cube face 5", CUBE, FACES - 1},
+   };
+   enum { CASES = sizeof(cases) / sizeof(cases[0]) };
+   /* Reads the layer that is attached, and another one that is only cleared. */
+   static const char *vs = EARLY_VERTICES("", "gl_VertexID", "uint(gl_VertexID / 3) + 1u");
+   static const char *sampling_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r32ui, binding = 0) writeonly uniform uimage2D dst;\n"
+      "layout(binding = 1) uniform sampler2DArray depths;\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() {\n"
+      "  ivec2 at = ivec2(gl_FragCoord.xy);\n"
+      "  uint own = uint(texelFetch(depths, ivec3(at, 0), 0).r < 1.0);\n"
+      "  uint cleared = uint(texelFetch(depths, ivec3(at, 3), 0).r == 1.0);\n"
+      "  uint sum = number + own + 2u * cleared;\n"
+      "  imageStore(dst, at, uvec4(sum));\n"
+      "  color = vec4(float(sum) / 255.0, 0, 0, 1);\n"
+      "}\n";
+   const bool needs_split = early_needs_split(split);
+   GLuint depths[TEXTURES];
+   p_glGenTextures(TEXTURES, depths);
+   p_glBindTexture(targets[CUBE], depths[CUBE]);
+   p_glTexStorage2D(targets[CUBE], 1, GL_DEPTH_COMPONENT32F, EARLY_SIZE, EARLY_SIZE);
+   p_glBindTexture(targets[ARRAY], depths[ARRAY]);
+   p_glTexStorage3D(targets[ARRAY], 1, GL_DEPTH_COMPONENT32F, EARLY_SIZE, EARLY_SIZE, FOLLOWED + 1);
+   p_glTexParameteri(targets[ARRAY], GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(targets[ARRAY], GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   p_glClearColor(0, 0, 0, 0);
+   /* Every layer gets its depth before the first storing draw. */
+   for (unsigned draw = 0; draw < 2 * CASES; ++draw) {
+      const unsigned i = draw % CASES;
+      const bool prepass = draw < CASES;
+      if (cases[i].texture == ARRAY)
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, depths[ARRAY], 0, cases[i].layer);
+      else
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                                  GL_TEXTURE_CUBE_MAP_POSITIVE_X + cases[i].layer, depths[CUBE], 0);
+      p_glDepthMask(prepass);
+      p_glDepthFunc(prepass ? GL_LESS : GL_EQUAL);
+      if (!prepass) {
+         early_layer_draw(label, cases[i].name, store, textures, cases[i].spoiled ? NULL : want, 0,
+                          split && !cases[i].spoiled && !cases[i].unfollowed, needs_split);
+         continue;
+      }
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glUseProgram(cases[i].spoiled ? store : plain);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   }
+
+   p_glDepthMask(GL_TRUE);
+   p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, depths[ARRAY], 0, FAR_LAYER);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glDepthMask(GL_FALSE);
+   p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, depths[ARRAY], 0, 0);
+   const GLuint sampling = link_program(vs, sampling_fs, "early depth sampled layers");
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(targets[ARRAY], depths[ARRAY]);
+   p_glActiveTexture(GL_TEXTURE0);
+   early_layer_draw(label, "samples its layer and another", sampling, textures, want, 3, false, needs_split);
+   p_glActiveTexture(GL_TEXTURE1);
+   p_glBindTexture(targets[ARRAY], 0);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glDeleteProgram(sampling);
+
+   /* A copy brings depth that the driver knows nothing about. */
+   p_glCopyImageSubData(depths[ARRAY], targets[ARRAY], 0, 0, 0, 1, depths[ARRAY], targets[ARRAY], 0, 0, 0, 0,
+                        EARLY_SIZE, EARLY_SIZE, 1);
+   early_layer_draw(label, "layer 0 after a copy", store, textures, NULL, 0, false, needs_split);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
+   p_glDeleteTextures(TEXTURES, depths);
+}
+
+/* A geometry shader draws the triangles into every layer of the targets at once,
+ * with other numbers in each. The driver issues that layer by layer, so each layer
+ * has the history of the triangles that went there. A draw with a geometry shader
+ * is itself never split. */
+static void
+early_depth_geometry(const char *label, GLuint plain, GLuint store, const GLuint *textures, bool split)
+{
+   enum { LAYERS = 3, SPOILED = 2 };
+   enum texture { COLOR, DEPTH, STORED, TEXTURES };
+   static const GLenum formats[TEXTURES] = {GL_RGBA8, GL_DEPTH_COMPONENT32F, GL_R32UI};
+   static const GLenum stages[] = {GL_VERTEX_SHADER, GL_GEOMETRY_SHADER, GL_FRAGMENT_SHADER};
+   static const char *vs = EARLY_VERTICES("", "gl_VertexID", "uint(gl_VertexID / 3) + 1u");
+   static const char *gs = "#version 430 core\n"
+      "layout(triangles) in; layout(triangle_strip, max_vertices = 9) out;\n"
+      "invariant gl_Position;\n"
+      "uniform int first;\n"
+      "flat in uint number[]; flat out uvec2 drawn;\n"
+      "void main() {\n"
+      "  for (int i = 3 * first; i < 9; ++i) {\n"
+      "    gl_Position = gl_in[i % 3].gl_Position;\n"
+      "    gl_Layer = i / 3;\n"
+      "    drawn = uvec2(number[0] + 64u * uint(i / 3), i / 3);\n"
+      "    EmitVertex();\n"
+      "    if (i % 3 == 2) EndPrimitive();\n"
+      "  }\n"
+      "}\n";
+   static const char *plain_fs = "#version 430 core\n"
+      "flat in uvec2 drawn; out vec4 color;\n"
+      "void main() { color = vec4(float(drawn.x) / 255.0, 0, 0, 1); }\n";
+   static const char *store_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r32ui, binding = 0) writeonly uniform uimage2DArray dst;\n"
+      "flat in uvec2 drawn; out vec4 color;\n"
+      "void main() {\n"
+      "  imageStore(dst, ivec3(gl_FragCoord.xy, drawn.y), uvec4(drawn.x));\n"
+      "  color = vec4(float(drawn.x) / 255.0, 0, 0, 1);\n"
+      "}\n";
+   static const char *const names[LAYERS] = {
+      "geometry shader, layer 0", "geometry shader, layer 1", "geometry shader, layer 2"};
+   static uint8_t want[LAYERS][EARLY_PIXELS][4], got[LAYERS][EARLY_PIXELS][4], own[EARLY_PIXELS][4];
+   static GLuint stored[LAYERS][EARLY_PIXELS];
+   static const GLuint none[LAYERS][EARLY_PIXELS];
+   const bool needs_split = early_needs_split(split);
+   const GLuint layered = link_stages(stages, (const char *[]){vs, gs, plain_fs}, 3, "early depth geometry");
+   const GLuint storing = link_stages(stages, (const char *[]){vs, gs, store_fs}, 3, "early depth geometry store");
+   GLuint arrays[TEXTURES];
+   p_glGenTextures(TEXTURES, arrays);
+   for (int i = 0; i < TEXTURES; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, arrays[i]);
+      p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, formats[i], EARLY_SIZE, EARLY_SIZE, LAYERS);
+   }
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, EARLY_SIZE, EARLY_SIZE, LAYERS,
+                     GL_RED_INTEGER, GL_UNSIGNED_INT, none);
+   p_glBindImageTexture(0, arrays[STORED], 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R32UI);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arrays[COLOR], 0);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, arrays[DEPTH], 0);
+   p_glClearColor(0, 0, 0, 0);
+
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glUseProgram(layered);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, arrays[COLOR]);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, want);
+   const uint64_t before = gex_wgpu_depth_splits;
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(storing);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   CHECK(gex_wgpu_depth_splits == before, "%s: early depth, geometry shader: it is split", label);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, arrays[STORED]);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, stored);
+   for (int layer = 0; layer < LAYERS; ++layer)
+      early_count_wrong(label, names[layer], got[layer], stored[layer], want[layer], 0, needs_split);
+
+   /* A storing draw writes its own depth into the last layer only. */
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LEQUAL);
+   p_glUniform1i(p_glGetUniformLocation(storing, "first"), SPOILED);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   static const char *const after[LAYERS] = {
+      "layer 0 after a geometry shader", "layer 1 after a geometry shader", "layer 2 after its stores"};
+   for (int layer = 0; layer < LAYERS; ++layer) {
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, arrays[DEPTH], 0, layer);
+      early_depth_picture(plain, own);
+      early_layer_draw(label, after[layer], store, textures, layer == SPOILED ? NULL : own, 0,
+                       split && layer != SPOILED, needs_split);
+   }
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
+   p_glDeleteTextures(TEXTURES, arrays);
+   p_glDeleteProgram(layered);
+   p_glDeleteProgram(storing);
+}
+
+/* Another context leaves a shader's own depth in a texture that both have. What the
+ * first context knew of it is no longer true. */
+static void
+early_depth_other_context(const char *label, wink_context *ctx, wink_surface *surface, GLuint plain,
+                          GLuint store, const GLuint *textures, uint8_t (*want)[4], bool split)
+{
+   const bool needs_split = early_needs_split(split);
+   GLuint vao, fbo;
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   early_layer_draw(label, "before another context", store, textures, want, 0, split, needs_split);
+   p_glFinish();
+
+   wink_context *other = shared_context(ctx, "early depth other context");
+   if (!other)
+      return;
+   wink_make_current(other, surface, surface);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
+   p_glBindImageTexture(0, textures[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   p_glViewport(0, 0, EARLY_SIZE, EARLY_SIZE);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LEQUAL);
+   p_glUseProgram(store);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   CHECK(p_glGetError() == GL_NO_ERROR, "%s: early depth: the other context failed", label);
+   p_glFinish();
+   wink_make_current(ctx, surface, surface);
+   wink_context_destroy(other);
+   early_layer_draw(label, "after another context", store, textures, NULL, 0, false, needs_split);
+}
+
 /* A fragment shader that stores, with the depth tested before it, draws over
  * its own prepass with GL_EQUAL. The GPU may then test the depth from the
  * shader, which is not always the prepass's, and the driver has to split the
@@ -27233,6 +27515,9 @@ early_depth_stores(const char *label, wink_surface *surface)
    early_depth_atomics(label, want, splits == 1);
    early_depth_instances(label, want, splits == 1);
    early_depth_strip(label, plain, store, store_fs, textures, splits == 1);
+   early_depth_layers(label, plain, store, textures, want, splits == 1);
+   early_depth_geometry(label, plain, store, textures, splits == 1);
+   early_depth_other_context(label, ctx, surface, plain, store, textures, want, splits == 1);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
 
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
