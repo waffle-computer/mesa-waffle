@@ -4074,11 +4074,14 @@ struct gex_wgpu_shader {
     * and whether they leave clean depth. */
    struct gex_wgpu_fs_effects {
       /* The application's accesses, by buffer slot and image unit. */
-      uint32_t ssbo_read, ssbo_write;
-      uint32_t image_read, image_write;
+      uint32_t ssbo_read, ssbo_write, ssbo_atomic;
+      uint32_t image_read, image_write, image_atomic;
+      nir_atomic_op atomic_op;
+      /* An atomic of the application's whose effect depends on the order, or
+       * whose result it uses. */
+      bool ordered_atomics;
       /* Taken after images were lowered to buffers. */
       bool stores;
-      bool atomics;
       bool derivatives;
       bool discards;
       bool helper;
@@ -19243,9 +19246,9 @@ gex_wgpu_early_eval_stencil(nir_builder *b,
 }
 
 /* Whether the key of a split draw names this fragment's triangle: the lowest
- * or highest that passed, or with three or more one between them that passes
- * the emulated test too. Its number is @builtin(primitive_index), counted
- * from 1. */
+ * or highest that passed, or the third one. With more, or where the key has no
+ * sum, any between them that passes the emulated test too. Its number is
+ * @builtin(primitive_index), counted from 1. */
 static nir_def *
 gex_wgpu_split_passes(nir_builder *b, nir_def *coord, nir_def *guard)
 {
@@ -19273,8 +19276,16 @@ gex_wgpu_split_passes(nir_builder *b, nir_def *coord, nir_def *guard)
                               nir_channel(b, key, 1));
    nir_def *between = nir_iand(b, nir_flt(b, lowest, id),
                                nir_flt(b, id, highest));
-   nir_def *many = nir_fge(b, nir_channel(b, key, 3), nir_imm_float(b, 3.0f));
-   nir_def *middle = nir_iand(b, nir_iand(b, many, between), guard);
+   nir_def *count = nir_ffloor(b, nir_channel(b, key, 3));
+   nir_def *sum = nir_fmul_imm(b, nir_fsub(b, nir_channel(b, key, 3), count),
+                               GEX_SPLIT_SUM_UNITS);
+   nir_def *third = nir_fsub(b, nir_fsub(b, sum, highest), lowest);
+   nir_def *known = nir_iand(
+      b, nir_feq_imm(b, count, 3.0),
+      nir_fge(b, nir_imm_float(b, (float)GEX_SPLIT_SUM_TOP), highest));
+   nir_def *many = nir_fge(b, count, nir_imm_float(b, 3.0f));
+   nir_def *middle = nir_bcsel(b, known, nir_feq(b, id, third),
+                               nir_iand(b, nir_iand(b, many, between), guard));
    return nir_ior(b, middle, nir_ior(b, nir_feq(b, id, highest),
                                      nir_feq(b, id, lowest)));
 }

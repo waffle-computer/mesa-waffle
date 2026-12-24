@@ -22652,8 +22652,9 @@ extern bool gex_wgpu_depth_split_supported;
 
 enum { EARLY_SIZE = 128, EARLY_PIXELS = EARLY_SIZE * EARLY_SIZE, EARLY_TRIANGLES = 64, EARLY_ANSWER_DRAWS = 100000 };
 
-/* The triangles. `number` is the shader's expression for what one of them
- * draws and stores, and `inputs` declares what that reads. */
+/* The triangles, which start again after the last one. `number` is the shader's
+ * expression for what one of them draws and stores, and `inputs` declares what
+ * that reads. */
 #define EARLY_VERTICES(inputs, number)                                        \
    "#version 430 core\n"                                                      \
    "invariant gl_Position;\n"                                                 \
@@ -22665,7 +22666,7 @@ enum { EARLY_SIZE = 128, EARLY_PIXELS = EARLY_SIZE * EARLY_SIZE, EARLY_TRIANGLES
    "  return low + (high - low) * float(seed >> 8) / 16777216.0;\n"           \
    "}\n"                                                                      \
    "void main() {\n"                                                          \
-   "  seed = uint(gl_VertexID) * 2654435761u;\n"                              \
+   "  seed = uint(gl_VertexID % 192) * 2654435761u;\n"                        \
    "  float w = between(0.6, 12.0);\n"                                        \
    "  float x = between(-1.2, 1.2);\n"                                        \
    "  float y = between(-1.2, 1.2);\n"                                        \
@@ -22752,6 +22753,103 @@ early_depth_own_target(const char *label, const char *store_fs, GLuint target,
       note("%s: depth split, own target, %s: %u lost", label, names[draw], lost);
    }
    p_glDeleteProgram(prog);
+}
+
+/* The triangles up to four times in one draw, so that as many fragments pass at
+ * each pixel. Each one stores a byte in a layer of its own, next to its
+ * neighbours' in one word, and counts itself for its pixel and in total. The
+ * driver stores the byte with atomics. Those don't keep a draw from being
+ * split, and neither do counters. An atomic whose order matters does.
+ *
+ * Of four fragments, a split knows only the first and the last for certain. */
+static void
+early_depth_atomics(const char *label, uint8_t (*want)[4], bool split)
+{
+   enum { COPIES = 4, COPIES_EXACT = 3 };
+   static const char *vs = EARLY_VERTICES("", "uint(gl_VertexID / 3)");
+   static const char *count_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r8ui, binding = 0) writeonly uniform uimage2DArray bytes;\n"
+      "layout(r32ui, binding = 1) uniform uimage2D counts;\n"
+      "layout(std430, binding = 0) buffer Total { uint total; };\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() {\n"
+      "  ivec2 at = ivec2(gl_FragCoord.xy);\n"
+      "  uint copy = number / 64u;\n"
+      "  imageStore(bytes, ivec3(at, copy), uvec4(number % 64u + 1u));\n"
+      "  imageAtomicAdd(counts, at, 1u << (8u * copy));\n"
+      "  atomicAdd(total, 1u);\n"
+      "  color = vec4(1);\n"
+      "}\n";
+   static const char *order_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r32ui, binding = 1) uniform uimage2D counts;\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() {\n"
+      "  imageAtomicExchange(counts, ivec2(gl_FragCoord.xy), number);\n"
+      "  color = vec4(1);\n"
+      "}\n";
+   static uint8_t bytes[COPIES][EARLY_PIXELS], counts[EARLY_PIXELS][COPIES];
+   static const uint8_t none[COPIES * EARLY_PIXELS];
+   const GLuint count = link_program(vs, count_fs, "early depth count");
+   const GLuint order = link_program(vs, order_fs, "early depth order");
+   GLuint textures[2], total;
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_R8UI, EARLY_SIZE, EARLY_SIZE, COPIES);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, EARLY_SIZE, EARLY_SIZE);
+   p_glBindImageTexture(0, textures[0], 0, GL_TRUE, 0, GL_WRITE_ONLY, GL_R8UI);
+   p_glBindImageTexture(1, textures[1], 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32UI);
+   p_glGenBuffers(1, &total);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, total);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   for (GLuint copies = 1; copies <= COPIES; ++copies) {
+      const uint64_t before = gex_wgpu_depth_splits;
+      GLuint sum = 0, passing = 0;
+      p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, EARLY_SIZE, EARLY_SIZE, COPIES,
+                        GL_RED_INTEGER, GL_UNSIGNED_BYTE, none);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EARLY_SIZE, EARLY_SIZE,
+                        GL_RED_INTEGER, GL_UNSIGNED_INT, none);
+      p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(sum), &sum, GL_DYNAMIC_DRAW);
+      p_glUseProgram(count);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES * copies);
+      CHECK(gex_wgpu_depth_splits - before == split, "%s: early depth, %u with atomics: it is%s split",
+            label, copies, split ? " not" : "");
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, bytes);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, counts);
+      p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sum), &sum);
+      unsigned lost = 0, wrong = 0;
+      for (unsigned i = 0; i < COPIES * EARLY_PIXELS; ++i) {
+         const unsigned copy = i / EARLY_PIXELS, pixel = i % EARLY_PIXELS;
+         const uint8_t byte = copy < copies ? want[pixel][0] : 0;
+         const bool middle = copy && copy + 1 < copies;
+         passing += byte != 0;
+         if (bytes[copy][pixel] == byte && counts[pixel][copy] == (byte != 0))
+            continue;
+         if (copies > COPIES_EXACT && middle && !bytes[copy][pixel] && !counts[pixel][copy])
+            ++lost;
+         else
+            ++wrong;
+      }
+      CHECK(!wrong && (!lost || split), "%s: early depth, %u with atomics: %u fragments wrong and %u lost of %u",
+            label, copies, wrong, lost, passing);
+      CHECK(sum == passing - lost, "%s: early depth, %u with atomics: %u counted of %u", label, copies, sum, passing);
+      note("%s: depth split, %u with atomics: %u of %u lost", label, copies, lost, passing);
+   }
+   const uint64_t before = gex_wgpu_depth_splits;
+   p_glUseProgram(order);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   CHECK(gex_wgpu_depth_splits == before, "%s: early depth: a draw with atomics whose order matters is split", label);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   p_glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &total);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(count);
+   p_glDeleteProgram(order);
 }
 
 /* A fragment shader that stores, with the depth tested before it, draws over
@@ -22863,6 +22961,7 @@ early_depth_stores(const char *label, wink_surface *surface)
    CHECK(gex_wgpu_depth_splits - before == 2 * splits,
          "%s: early depth: the draw to a scratch target is%s split", label, splits ? " not" : "");
    early_depth_own_target(label, store_fs, textures[0], want, splits == 1);
+   early_depth_atomics(label, want, splits == 1);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
 
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
