@@ -19754,6 +19754,404 @@ sample_masks(void)
    p_glViewport(0, 0, W, H);
 }
 
+/* Multisampled depth arrays, which WebGPU does not have: each layer keeps a depth
+ * and a stencil value for each sample of its own. */
+enum msdepth_color { MSDEPTH_ALONE, MSDEPTH_SAME_LAYER, MSDEPTH_COLORS };
+enum msdepth_draw { MSDEPTH_FLAT, MSDEPTH_FROM_OWN, MSDEPTH_LAYERED };
+enum { MSDEPTH_SIDE = 4, MSDEPTH_SAMPLES = 4, MSDEPTH_MASK = 5, MSDEPTH_DEPTH = 204, MSDEPTH_STENCIL = 200 };
+
+struct msdepth {
+   const char *name;
+   GLenum storage;
+   int layers, drawn;
+   enum msdepth_color color;
+   enum msdepth_draw how;
+};
+
+/* The depth in 255ths, or the stencil. The draw covers the left half, and two of
+ * the samples there. */
+static int
+msdepth_wants(const struct msdepth *t, bool stencil, int layer, int x, int sample, bool drawn)
+{
+   const bool covered = drawn && x < MSDEPTH_SIDE / 2 && (MSDEPTH_MASK >> sample & 1) &&
+                        (layer == t->drawn || t->how == MSDEPTH_LAYERED);
+   if (covered && stencil)
+      return MSDEPTH_STENCIL;
+   if (covered)
+      return t->how == MSDEPTH_FROM_OWN ? 51 * t->layers + 10 : MSDEPTH_DEPTH;
+   return stencil ? 16 * (layer + 1) : 51 * (layer + 1);
+}
+
+/* Compares every sample of the array with what it should have. */
+static void
+msdepth_check(const struct msdepth *t, GLuint program, bool stencil, bool drawn)
+{
+   const GLint place = p_glGetUniformLocation(program, "place");
+   p_glUseProgram(program);
+   p_glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_DEPTH_STENCIL_TEXTURE_MODE,
+                     stencil ? GL_STENCIL_INDEX : GL_DEPTH_COMPONENT);
+   for (int layer = 0; layer < t->layers; ++layer) {
+      GLubyte got[MSDEPTH_SIDE * MSDEPTH_SIDE][4] = {{0}};
+      p_glUniform1i(place, layer);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glReadPixels(0, 0, MSDEPTH_SIDE, MSDEPTH_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      int wrong = 0;
+      for (int i = 0; i < MSDEPTH_SIDE * MSDEPTH_SIDE * MSDEPTH_SAMPLES; ++i) {
+         const int texel = i / MSDEPTH_SAMPLES, sample = i % MSDEPTH_SAMPLES;
+         const int want = msdepth_wants(t, stencil, layer, texel % MSDEPTH_SIDE, sample, drawn);
+         if (abs(got[texel][sample] - want) > (stencil ? 0 : 1) && !wrong++)
+            note("%s: %s %d of texel %d in layer %d is %d, not %d", t->name, stencil ? "stencil" : "depth", sample, texel,
+                 layer, got[texel][sample], want);
+      }
+      CHECK(!wrong, "%s: %d %s samples of layer %d wrong %s", t->name, wrong, stencil ? "stencil" : "depth", layer,
+            drawn ? "after the draw" : "after the clears");
+   }
+   p_glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+   p_glUseProgram(0);
+}
+
+static void
+msdepth_attach(const struct msdepth *t, const GLuint textures[2], GLenum point, int layer)
+{
+   if (t->how == MSDEPTH_LAYERED && layer < 0) {
+      p_glFramebufferTexture(GL_FRAMEBUFFER, point, textures[0], 0);
+      if (t->color)
+         p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0);
+      return;
+   }
+   p_glFramebufferTextureLayer(GL_FRAMEBUFFER, point, textures[0], 0, layer < 0 ? t->drawn : layer);
+   if (t->color)
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, layer < 0 ? t->drawn : layer);
+}
+
+/* GL takes one sample of the source, and here the first of them is drawn. */
+static void
+msdepth_blit(const struct msdepth *t, GLuint source, GLenum point, bool stencil)
+{
+   GLuint texture, fbos[2];
+   GLfloat depth[MSDEPTH_SIDE * MSDEPTH_SIDE] = {0};
+   GLubyte stencils[MSDEPTH_SIDE * MSDEPTH_SIDE] = {0};
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, t->storage, MSDEPTH_SIDE, MSDEPTH_SIDE);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+   p_glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, point, source, 0, t->drawn);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, point, GL_TEXTURE_2D, texture, 0);
+   p_glBlitFramebuffer(0, 0, MSDEPTH_SIDE, MSDEPTH_SIDE, 0, 0, MSDEPTH_SIDE, MSDEPTH_SIDE,
+                       GL_DEPTH_BUFFER_BIT | (stencil ? GL_STENCIL_BUFFER_BIT : 0), GL_NEAREST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 1);
+   p_glReadPixels(0, 0, MSDEPTH_SIDE, MSDEPTH_SIDE, GL_DEPTH_COMPONENT, GL_FLOAT, depth);
+   if (stencil)
+      p_glReadPixels(0, 0, MSDEPTH_SIDE, MSDEPTH_SIDE, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, stencils);
+   p_glPixelStorei(GL_PACK_ALIGNMENT, 4);
+   for (int i = 0; i < MSDEPTH_SIDE * MSDEPTH_SIDE; ++i) {
+      const int want = msdepth_wants(t, false, t->drawn, i % MSDEPTH_SIDE, 0, true);
+      const int want_stencil = msdepth_wants(t, true, t->drawn, i % MSDEPTH_SIDE, 0, true);
+      CHECK(fabsf(depth[i] * 255 - want) < 1, "%s: blitted depth %d is %g, not %d", t->name, i, depth[i] * 255, want);
+      CHECK(!stencil || stencils[i] == want_stencil, "%s: blitted stencil %d is %d, not %d", t->name, i, stencils[i], want_stencil);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(1, &texture);
+}
+
+static void
+msdepth_clear(const struct msdepth *t, const GLuint textures[2], GLenum point, bool stencil)
+{
+   for (int layer = 0; layer < t->layers; ++layer) {
+      msdepth_attach(t, textures, point, layer);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: layer %d incomplete", t->name, layer);
+      p_glClearDepth(msdepth_wants(t, false, layer, 0, 0, false) / 255.0);
+      p_glClearStencil(msdepth_wants(t, true, layer, 0, 0, false));
+      p_glClear(GL_DEPTH_BUFFER_BIT | (stencil ? GL_STENCIL_BUFFER_BIT : 0) | (t->color ? GL_COLOR_BUFFER_BIT : 0));
+   }
+   p_glClearDepth(1);
+   p_glClearStencil(0);
+}
+
+static GLuint
+msdepth_draw_program(const struct msdepth *t)
+{
+   static const char vs[] = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0.6,1); }\n";
+   static const char gs[] = "#version 430 core\n"
+      "layout(triangles,invocations=3) in; layout(triangle_strip,max_vertices=3) out;\n"
+      "void main() { for (int i=0; i<3; ++i) { gl_Position=gl_in[i].gl_Position; gl_Layer=gl_InvocationID; EmitVertex(); } }\n";
+   static const char flat_fs[] = "#version 430 core\nout vec4 color;\n"
+      "void main() { color=vec4(1); gl_SampleMask[0]=5; }\n";
+   static const char own_fs[] = "#version 430 core\nlayout(binding=0) uniform sampler2DMSArray own; out vec4 color;\n"
+      "void main() { color=vec4(1); gl_SampleMask[0]=5;\n"
+      "gl_FragDepth=texelFetch(own,ivec3(gl_FragCoord.xy,textureSize(own).z-1),3).r+10.0/255.0; }\n";
+   if (t->how != MSDEPTH_LAYERED)
+      return link_program(vs, t->how == MSDEPTH_FROM_OWN ? own_fs : flat_fs, t->name);
+   const GLuint program = p_glCreateProgram(), shaders[3] = {
+      compile(GL_VERTEX_SHADER, vs), compile(GL_GEOMETRY_SHADER, gs), compile(GL_FRAGMENT_SHADER, flat_fs)};
+   for (int i = 0; i < 3; ++i) {
+      p_glAttachShader(program, shaders[i]);
+      p_glDeleteShader(shaders[i]);
+   }
+   p_glLinkProgram(program);
+   GLint linked = 0;
+   p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+   CHECK(linked, "%s: program not linked", t->name);
+   return program;
+}
+
+static void
+multisampled_depth_array(const struct msdepth *t)
+{
+   static const char vs[] = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char nearer_vs[] = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0.25,1); }\n";
+   static const char none_fs[] = "#version 430 core\nvoid main() {}\n";
+#define MSDEPTH_READER(type, scale) "#version 430 core\nlayout(binding=0) uniform " type "sampler2DMSArray own;\n" \
+   "uniform int place; out vec4 color;\nvoid main() { ivec3 p=ivec3(gl_FragCoord.xy,place);\n" \
+   "color=vec4(texelFetch(own,p,0).r,texelFetch(own,p,1).r,texelFetch(own,p,2).r,texelFetch(own,p,3).r)" scale ";\n" \
+   "if (textureSize(own).x!=4 || textureSize(own).z<=place) color=vec4(0); }\n"
+   static const char depth_fs[] = MSDEPTH_READER("", ""), stencil_fs[] = MSDEPTH_READER("u", "/255.0");
+#undef MSDEPTH_READER
+   const GLenum array = GL_TEXTURE_2D_MULTISAMPLE_ARRAY;
+   const bool stencil = t->storage == GL_DEPTH24_STENCIL8 || t->storage == GL_DEPTH32F_STENCIL8;
+   const GLenum point = stencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+   const GLuint draw = msdepth_draw_program(t), nearer = link_program(nearer_vs, none_fs, t->name);
+   const GLuint checks[2] = {link_program(vs, depth_fs, t->name), link_program(vs, stencil_fs, t->name)};
+   GLuint textures[3], fbos[2], query, passed = ~0u;
+   p_glGenTextures(3, textures);
+   p_glGenFramebuffers(2, fbos);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(array, textures[1]);
+   p_glTexStorage3DMultisample(array, MSDEPTH_SAMPLES, GL_RGBA8, MSDEPTH_SIDE, MSDEPTH_SIDE, t->layers, GL_TRUE);
+   p_glBindTexture(array, textures[0]);
+   p_glTexStorage3DMultisample(array, MSDEPTH_SAMPLES, t->storage, MSDEPTH_SIDE, MSDEPTH_SIDE, t->layers, GL_TRUE);
+   CHECK(p_glGetError() == GL_NO_ERROR, "%s: no such texture", t->name);
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, MSDEPTH_SIDE, MSDEPTH_SIDE);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[2], 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   p_glViewport(0, 0, MSDEPTH_SIDE, MSDEPTH_SIDE);
+   msdepth_clear(t, textures, point, stencil);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   for (int part = 0; part <= stencil; ++part)
+      msdepth_check(t, checks[part], part, false);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   msdepth_attach(t, textures, point, -1);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_ALWAYS);
+   if (stencil)
+      p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_ALWAYS, MSDEPTH_STENCIL, 0xff);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, MSDEPTH_SIDE / 2, MSDEPTH_SIDE);
+   p_glUseProgram(draw);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   /* At 159, which of all samples only the drawn ones are behind. */
+   p_glUseProgram(nearer);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_LESS);
+   p_glGenQueries(1, &query);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &passed);
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_ALWAYS, 0, 0xff);
+   GLuint behind = 0;
+   const int seen = t->how == MSDEPTH_LAYERED ? 0 : t->drawn;
+   for (int i = 0; i < MSDEPTH_SIDE * MSDEPTH_SAMPLES; ++i)
+      behind += msdepth_wants(t, false, seen, i / MSDEPTH_SAMPLES, i % MSDEPTH_SAMPLES, true) > 159 ? MSDEPTH_SIDE : 0;
+   /* WebGPU promises zero or not zero, and Metal gives no more. A count is never too high. */
+   CHECK(passed <= behind && !passed == !behind, "%s: %u samples passed the depth test, not %u", t->name, passed, behind);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   for (int part = 0; part <= stencil; ++part)
+      msdepth_check(t, checks[part], part, true);
+   msdepth_blit(t, textures[0], point, stencil);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", t->name);
+   p_glBindTexture(array, 0);
+   p_glUseProgram(0);
+   p_glDeleteQueries(1, &query);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(3, textures);
+   p_glDeleteProgram(draw);
+   p_glDeleteProgram(nearer);
+   p_glDeleteProgram(checks[0]);
+   p_glDeleteProgram(checks[1]);
+   p_glViewport(0, 0, W, H);
+}
+
+/* Reads the samples of one pixel of a layer. */
+static void
+layer_samples_check(const char *name, GLuint program, GLenum target, GLuint texture, int layer, bool stencil, const int want[4])
+{
+   GLubyte got[4];
+   p_glUseProgram(program);
+   p_glUniform1i(p_glGetUniformLocation(program, "place"), layer);
+   p_glBindTexture(target, texture);
+   if (stencil)
+      p_glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glReadPixels(3, 3, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+   if (stencil)
+      p_glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+   int wrong = 0;
+   for (int s = 0; s < 4; ++s)
+      wrong += abs(got[s] - want[s]) > !stencil;
+   CHECK(!wrong, "%s: the samples are %d,%d,%d,%d and not %d,%d,%d,%d", name, got[0], got[1], got[2], got[3], want[0], want[1],
+         want[2], want[3]);
+}
+
+/* Blits between textures with four samples take each sample to its own, and
+ * leave the other layers of an array. */
+enum { BLIT_COLOR, BLIT_DEPTH, BLIT_PARTS };
+
+static void
+multisampled_layer_blits(void)
+{
+   static const char vs[] = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0.6,1); }\n";
+   static const char fs[] = "#version 430 core\nout vec4 color; void main() { color=vec4(1); gl_SampleMask[0]=5; }\n";
+#define LAYER_READER(type, at, scale) "#version 430 core\nlayout(binding=0) uniform " type " own; uniform int place; out vec4 color;\n" \
+   "void main() { ivec3 p=ivec3(gl_FragCoord.xy,place); color=vec4(texelFetch(own," at ",0).r,texelFetch(own," at ",1).r," \
+   "texelFetch(own," at ",2).r,texelFetch(own," at ",3).r)" scale "; }\n"
+   static const char *const readers[4] = {
+      LAYER_READER("sampler2DMS", "p.xy", ""), LAYER_READER("usampler2DMS", "p.xy", "/255.0"),
+      LAYER_READER("sampler2DMSArray", "p", ""), LAYER_READER("usampler2DMSArray", "p", "/255.0")};
+#undef LAYER_READER
+   static const char *const names[4] = {"plain to plain", "layer to plain", "plain to layer", "layer to layer"};
+   static const int color[4] = {255, 0, 255, 0}, depth[4] = {204, 51, 204, 51}, stencil[4] = {200, 16, 200, 16};
+   static const int clear[2] = {0, 102}, clear_stencil = 48;
+   const GLenum storages[BLIT_PARTS] = {GL_RGBA8, GL_DEPTH24_STENCIL8}, points[BLIT_PARTS] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT};
+   const GLenum targets[2] = {GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_2D_MULTISAMPLE_ARRAY};
+   GLuint programs[5], sources[2][BLIT_PARTS], results[2][BLIT_PARTS], shown, fbos[5];
+   for (int i = 0; i < 4; ++i)
+      programs[i] = link_program(vs, readers[i], "multisampled layer blits");
+   programs[4] = link_program(vs, fs, "multisampled layer blits");
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glGenFramebuffers(5, fbos);
+   p_glGenTextures(4, sources[0]);
+   p_glGenTextures(4, results[0]);
+   p_glGenTextures(1, &shown);
+   p_glBindTexture(GL_TEXTURE_2D, shown);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 4, 4);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[4]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, shown, 0);
+   for (int i = 0; i < 4 * BLIT_PARTS; ++i) {
+      const int part = i % BLIT_PARTS, layered = i / BLIT_PARTS % 2, result = i / BLIT_PARTS / 2;
+      const GLuint texture = result ? results[layered][part] : sources[layered][part];
+      p_glBindTexture(targets[layered], texture);
+      if (layered)
+         p_glTexStorage3DMultisample(targets[1], 4, storages[part], 4, 4, 3, GL_TRUE);
+      else
+         p_glTexStorage2DMultisample(targets[0], 4, storages[part], 4, 4, GL_TRUE);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[2 * result + layered]);
+      if (layered)
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, points[part], texture, 0, 1 + result);
+      else
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, points[part], targets[0], texture, 0);
+   }
+   p_glViewport(0, 0, 4, 4);
+   p_glClearColor(0, 0, 0, 0);
+   p_glClearDepth(0.2);
+   p_glClearStencil(16);
+   p_glUseProgram(programs[4]);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_ALWAYS);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_ALWAYS, 200, 0xff);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glStencilFunc(GL_ALWAYS, 0, 0xff);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glClearDepth(clear[1] / 255.0);
+   p_glClearStencil(clear_stencil);
+   for (int i = 0; i < 4; ++i) {
+      const int layered = i / 2;
+      const GLuint *got = results[layered];
+      const GLuint *read = &programs[2 * layered];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[2 + layered]);
+      for (int layer = 0; layered && layer < 2; ++layer) {
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, points[BLIT_COLOR], got[BLIT_COLOR], 0, 2 * layer);
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, points[BLIT_DEPTH], got[BLIT_DEPTH], 0, 2 * layer);
+         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      }
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[i % 2]);
+      p_glBlitFramebuffer(0, 0, 4, 4, 0, 0, 4, 4, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[4]);
+      layer_samples_check(names[i], read[0], targets[layered], got[BLIT_COLOR], 2, false, color);
+      layer_samples_check(names[i], read[0], targets[layered], got[BLIT_DEPTH], 2, false, depth);
+      layer_samples_check(names[i], read[1], targets[layered], got[BLIT_DEPTH], 2, true, stencil);
+      if (!layered)
+         continue;
+      const int others[3][4] = {{clear[0], clear[0], clear[0], clear[0]}, {clear[1], clear[1], clear[1], clear[1]},
+                                {clear_stencil, clear_stencil, clear_stencil, clear_stencil}};
+      layer_samples_check(names[i], read[0], targets[1], got[BLIT_COLOR], 0, false, others[0]);
+      layer_samples_check(names[i], read[0], targets[1], got[BLIT_DEPTH], 0, false, others[1]);
+      layer_samples_check(names[i], read[1], targets[1], got[BLIT_DEPTH], 0, true, others[2]);
+   }
+   p_glClearDepth(1);
+   p_glClearStencil(0);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "multisampled layer blits: context failed");
+   p_glUseProgram(0);
+   p_glBindTexture(targets[0], 0);
+   p_glBindTexture(targets[1], 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(5, fbos);
+   p_glDeleteTextures(4, sources[0]);
+   p_glDeleteTextures(4, results[0]);
+   p_glDeleteTextures(1, &shown);
+   for (int i = 0; i < 5; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glViewport(0, 0, W, H);
+}
+
+static void
+multisampled_depth_arrays(void)
+{
+   static const struct msdepth arrays[] = {
+      {"multisampled depth array", GL_DEPTH_COMPONENT32F, 3, 2},
+      {"multisampled depth array, 16 bits", GL_DEPTH_COMPONENT16, 3, 1},
+      {"multisampled depth array, 24 bits", GL_DEPTH_COMPONENT24, 3, 1},
+      {"multisampled depth array of one layer", GL_DEPTH_COMPONENT32F, 1, 0},
+      {"multisampled depth and stencil array", GL_DEPTH24_STENCIL8, 3, 1},
+      {"multisampled float depth and stencil array", GL_DEPTH32F_STENCIL8, 3, 0},
+      {"multisampled depth array beside colors", GL_DEPTH_COMPONENT32F, 3, 2, MSDEPTH_SAME_LAYER},
+      {"multisampled depth and stencil array beside colors", GL_DEPTH24_STENCIL8, 3, 1, MSDEPTH_SAME_LAYER},
+      {"multisampled depth array, layer 0 samples layer 2", GL_DEPTH_COMPONENT32F, 3, 0, MSDEPTH_ALONE, MSDEPTH_FROM_OWN},
+      {"multisampled depth array, drawn in layers", GL_DEPTH_COMPONENT32F, 3, 0, MSDEPTH_ALONE, MSDEPTH_LAYERED},
+      {"multisampled depth and stencil array beside colors, drawn in layers", GL_DEPTH24_STENCIL8, 3, 0, MSDEPTH_SAME_LAYER, MSDEPTH_LAYERED},
+   };
+   if (!offers_gl(43))
+      return;
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   for (size_t i = 0; i < sizeof(arrays) / sizeof(arrays[0]); ++i)
+      multisampled_depth_array(&arrays[i]);
+   multisampled_layer_blits();
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* The same for the depth and stencil of a target. The draw covers the left half of
  * it, and what it reads goes to a color target. A part that the draw doesn't write
  * can be sampled from the target itself, without a copy. */
@@ -26273,6 +26671,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, same_positions);
    newest_core_context(label, surface, depth_targets);
    newest_core_context(label, surface, sample_masks);
+   newest_core_context(label, surface, multisampled_depth_arrays);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);

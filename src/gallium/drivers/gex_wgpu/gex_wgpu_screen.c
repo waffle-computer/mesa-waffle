@@ -3376,6 +3376,9 @@ struct gex_wgpu_context {
     * fragment operations are gated on this rather than on the count. */
    bool fb_multisample;
    bool viewport_set;
+   /* The depth that a drawn clear is writing. */
+   bool clears_depth;
+   float clear_depth;
    /* Slots one and above of the viewport and scissor arrays. Slot zero lives
     * in ctx->viewport / ctx->scissor above, because every draw uses it and
     * nothing downstream should have to index for the common case. */
@@ -23633,7 +23636,8 @@ gex_wgpu_is_format_supported(struct pipe_screen *screen,
        * Arrays and cube maps are here for the same reason they are for
        * colour: WGSL has texture_depth_2d_array and texture_depth_cube, so a
        * cascaded shadow map and a cube shadow map are both expressible.
-       * Multisampling stays 2D-only, which is also all WebGPU offers. */
+       * WebGPU multisamples 2D alone. An array has its layers side by side in
+       * one such texture (gex_wgpu_resource::ms_tile_layers), as for colour. */
       /* 1D and 1D array are here because refusing them **aborts the
        * application**, not because WebGPU has a 1D depth texture.
        *
@@ -23655,11 +23659,11 @@ gex_wgpu_is_format_supported(struct pipe_screen *screen,
        * Serving it costs nothing: this driver already creates every non-3D
        * texture as `WGPUTextureDimension_2D`, so a 1D depth texture is a 2D
        * one a single row tall, which is exactly how the sampled path already
-       * treats 1D colour textures. Multisampling stays 2D-only, as before. */
+       * treats 1D colour textures. */
       const bool depth_target_ok =
-         target == PIPE_TEXTURE_2D ||
+         target == PIPE_TEXTURE_2D || target == PIPE_TEXTURE_2D_ARRAY ||
          (depth_samples == 1 &&
-          (target == PIPE_TEXTURE_RECT || target == PIPE_TEXTURE_2D_ARRAY ||
+          (target == PIPE_TEXTURE_RECT ||
            target == PIPE_TEXTURE_CUBE || target == PIPE_TEXTURE_CUBE_ARRAY ||
            target == PIPE_TEXTURE_1D || target == PIPE_TEXTURE_1D_ARRAY));
       return depth_target_ok &&
@@ -25475,8 +25479,9 @@ gex_wgpu_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
       u_default_clear_texture(pipe, res, level, box, data);
       return;
    }
-   if (util_format_is_depth_or_stencil(res->format) ||
-       util_format_is_compressed(res->format)) {
+   if (res->nr_samples <= 1 &&
+       (util_format_is_depth_or_stencil(res->format) ||
+        util_format_is_compressed(res->format))) {
       util_clear_texture_sw(pipe, res, level, box, data);
       return;
    }
@@ -29057,18 +29062,15 @@ gex_wgpu_clear_encoder(struct gex_wgpu_context *ctx,
    return ctx->pending_encoder;
 }
 
-/* Clears all of a surface that WebGPU's own clear cannot, with u_blitter's
- * rectangle through the ordinary draw path. The caller has already asked an
- * active conditional render where it applies, so the draw must not. */
-static void
-gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
-                          struct pipe_surface *dst,
-                          const union pipe_color_union *color,
-                          unsigned width, unsigned height)
+/* Saves what u_blitter's rectangle changes, for a clear that WebGPU's own can't
+ * do. The caller has already asked an active conditional render where it applies,
+ * so the draw must not. */
+static bool
+gex_wgpu_begin_drawn_clear(struct gex_wgpu_context *ctx)
 {
    if (!ctx->blitter) {
       gex_decline(ctx);
-      return;
+      return false;
    }
    util_blitter_save_blend(ctx->blitter, ctx->blend);
    util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
@@ -29097,8 +29099,18 @@ gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
    util_blitter_save_render_condition(ctx->blitter, ctx->render_cond_query,
                                       ctx->render_cond_cond,
                                       ctx->render_cond_mode);
-   util_blitter_clear_render_target(ctx->blitter, dst, color, 0, 0, width,
-                                    height);
+   return true;
+}
+
+static void
+gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
+                          struct pipe_surface *dst,
+                          const union pipe_color_union *color,
+                          unsigned width, unsigned height)
+{
+   if (gex_wgpu_begin_drawn_clear(ctx))
+      util_blitter_clear_render_target(ctx->blitter, dst, color, 0, 0, width,
+                                       height);
 }
 
 static void
@@ -29357,6 +29369,17 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
         * through to depthClearValue, where the browser rejects the pass. */
        ((clear_flags & PIPE_CLEAR_DEPTH) && !(depth >= 0.0 && depth <= 1.0))) {
       gex_decline(ctx);
+      return;
+   }
+   /* As for colour: loadOp would clear the layers beside it as well. */
+   if (gex_resource(resource)->ms_tile_layers) {
+      if (!gex_wgpu_begin_drawn_clear(ctx))
+         return;
+      ctx->clears_depth = clear_flags & PIPE_CLEAR_DEPTH;
+      ctx->clear_depth = depth;
+      util_blitter_clear_depth_stencil(ctx->blitter, dst, clear_flags, depth,
+                                       stencil, 0, 0, width, height);
+      ctx->clears_depth = false;
       return;
    }
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
@@ -36065,13 +36088,18 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     *
     * u_blitter's resolve is a textured draw whose fetches
     * gex_wgpu_flatten_ms_array rewrites, so it lands on the right tile
-    * without knowing anything about tiling. */
+    * without knowing anything about tiling. Nor can a copy reach a tile:
+    * WebGPU copies a multisampled texture whole. */
    if (info->src.resource && info->dst.resource &&
-       gex_resource(info->src.resource)->ms_tile_layers) {
+       (gex_resource(info->src.resource)->ms_tile_layers ||
+        gex_resource(info->dst.resource)->ms_tile_layers)) {
       if (getenv("GEX_WGPU_MSA_LOG"))
          log_dbg("gex-msa: tiled resolve src layer %u -> dst %ux%u\n",
                  info->src.box.z, info->dst.box.width, info->dst.box.height);
-      gex_wgpu_blit_with_blitter(ctx, info);
+      if (util_format_is_depth_or_stencil(info->src.format))
+         gex_wgpu_blit_depth_stencil(ctx, info);
+      else
+         gex_wgpu_blit_with_blitter(ctx, info);
       return;
    }
 
@@ -36430,6 +36458,9 @@ gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
          return;
       }
    }
+   const struct gex_wgpu_resource *depth = ctx->depth ? gex_resource(ctx->depth) : NULL;
+   if (depth && depth->ms_tile_layers)
+      ctx->ms_tile_x = ctx->depth_layer * depth->ms_tile_width;
 }
 
 static void
@@ -43354,6 +43385,10 @@ gex_wgpu_viewport_window(const struct gex_wgpu_context *ctx,
    const bool halfz = ctx->rasterizer && ctx->rasterizer->clip_halfz;
    float min_depth = halfz ? viewport->translate[2] : viewport->translate[2] - sz;
    float max_depth = viewport->translate[2] + sz;
+   /* u_blitter's depth range is -1 to 1, which would move the depth. A range
+    * of only that depth gives it without rounding. */
+   if (ctx->clears_depth)
+      min_depth = max_depth = ctx->clear_depth;
    window->flipped = sy > 0.0f;
    /* WebGPU takes a depth range inside [0, 1]. glDepthRange clamps to that
     * already, so a viewport outside it never came from an application:
@@ -60061,7 +60096,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       view_desc.dimension = WGPUTextureViewDimension_2D;
       view_desc.baseMipLevel = ctx->depth_level;
       view_desc.mipLevelCount = 1;
-      view_desc.baseArrayLayer = ctx->depth_layer;
+      view_desc.baseArrayLayer =
+         gex_resource(ctx->depth)->ms_tile_layers ? 0u : ctx->depth_layer;
       view_desc.arrayLayerCount = 1;
       targets.depth_view = gex_wgpu_attachment_view(
          ctx, gex_wgpu_texture_id(gex_resource(ctx->depth)), &view_desc);
