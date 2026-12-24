@@ -22758,15 +22758,15 @@ cull_distance_of_shapes(void)
    enum { SIDE = 64, PLAIN = 0, KEPT, CUT, STATES };
    static const char *const states[STATES] = {"no distance", "no negative distance", "a negative distance"};
    static const char *const written[STATES] = {"", "gl_CullDistance[0]=1.0;", "gl_CullDistance[0]=gl_VertexID<4?-1.0:1.0;"};
-   static const GLenum targets[2] = {GL_SAMPLES_PASSED, GL_PRIMITIVES_GENERATED};
    void (*const polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
-   GLuint vao, target, texture, elements, queries[2], programs[STATES];
+   GLuint vao, target, texture, elements, query, programs[STATES];
    p_glGenVertexArrays(1, &vao);
    p_glBindVertexArray(vao);
    p_glGenBuffers(1, &elements);
    p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
-   p_glGenQueries(2, queries);
+   p_glGenQueries(1, &query);
    culled_target(SIDE, &target, &texture);
+   static GLubyte pixels[SIDE * SIDE][4];
    for (unsigned state = 0; state < STATES; ++state) {
       char vertex[600];
       snprintf(vertex, sizeof(vertex), "#version 450 core\nout gl_PerVertex { vec4 gl_Position; %s };\nflat out int tint;\n"
@@ -22778,23 +22778,25 @@ cull_distance_of_shapes(void)
    for (unsigned i = 0; i < SHAPES * SHAPE_FACES; ++i) {
       const struct shape *shape = &shapes[i / SHAPE_FACES];
       const unsigned face = i % SHAPE_FACES;
-      GLuint samples[STATES] = {0}, generated[STATES] = {0};
+      unsigned lit[STATES] = {0};
+      GLuint generated[STATES] = {0};
       for (unsigned state = 0; state < STATES; ++state) {
          p_glUseProgram(programs[state]);
          polygon_mode(GL_FRONT, shape_faces[face].front);
          polygon_mode(GL_BACK, shape_faces[face].back);
-         for (unsigned q = 0; q < 2; ++q)
-            p_glBeginQuery(targets[q], queries[q]);
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glBeginQuery(GL_PRIMITIVES_GENERATED, query);
          draw_shape_twice(shape, SHAPE_MULTI_RESTARTED);
-         for (unsigned q = 0; q < 2; ++q)
-            p_glEndQuery(targets[q]);
-         p_glGetQueryObjectuiv(queries[0], GL_QUERY_RESULT, &samples[state]);
-         p_glGetQueryObjectuiv(queries[1], GL_QUERY_RESULT, &generated[state]);
+         p_glEndQuery(GL_PRIMITIVES_GENERATED);
+         p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &generated[state]);
+         p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+         for (unsigned p = 0; p < SIDE * SIDE; ++p)
+            lit[state] += pixels[p][0] != 0;
       }
-      CHECK(samples[PLAIN] && samples[KEPT] == samples[PLAIN], "cull distance of a %s, %s: %u of %u samples are left",
-            shape->name, shape_faces[face].name, samples[KEPT], samples[PLAIN]);
-      CHECK(samples[CUT] < samples[PLAIN] || shape->mode == 9, "cull distance of a %s, %s: %u of %u samples are left with %s",
-            shape->name, shape_faces[face].name, samples[CUT], samples[PLAIN], states[CUT]);
+      CHECK(lit[PLAIN] && lit[KEPT] == lit[PLAIN], "cull distance of a %s, %s: %u of %u pixels are left",
+            shape->name, shape_faces[face].name, lit[KEPT], lit[PLAIN]);
+      CHECK(lit[CUT] < lit[PLAIN] || shape->mode == 9, "cull distance of a %s, %s: %u of %u pixels are left with %s",
+            shape->name, shape_faces[face].name, lit[CUT], lit[PLAIN], states[CUT]);
       CHECK(generated[PLAIN] == 2 * shape->triangles && generated[KEPT] == generated[PLAIN] && generated[CUT] == generated[PLAIN],
             "cull distance of a %s, %s: %u, %u and %u triangles", shape->name, shape_faces[face].name, generated[PLAIN],
             generated[KEPT], generated[CUT]);
@@ -22805,7 +22807,7 @@ cull_distance_of_shapes(void)
    p_glViewport(0, 0, W, H);
    p_glDeleteFramebuffers(1, &target);
    p_glDeleteTextures(1, &texture);
-   p_glDeleteQueries(2, queries);
+   p_glDeleteQueries(1, &query);
    p_glDeleteBuffers(1, &elements);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
@@ -23621,7 +23623,7 @@ recorded_polygons(struct state_scene *s)
 
 /* A restart between two polygons is no vertex, also where they are drawn as
  * edges or captured, and each keeps the flat value of its last vertex. One that
- * gl_CullDistance drops is captured and counted. */
+ * gl_CullDistance drops is captured and counted, from OpenGL 4.3 on. */
 static void
 restarted_polygons(struct state_scene *s)
 {
@@ -23632,16 +23634,18 @@ restarted_polygons(struct state_scene *s)
    static const char *const varying = "captured";
    void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
    void (*restart_index)(GLuint) = (void (*)(GLuint))wink_get_proc_address("glPrimitiveRestartIndex");
-   GLuint programs[2], buffer, query;
-   for (unsigned dropped = 0; dropped < 2; ++dropped) {
-      char vertex[500];
+   const unsigned kinds = offers_gl(43) ? 2 : 1;
+   GLuint programs[2] = {0}, buffer, query;
+   for (unsigned dropped = 0; dropped < kinds; ++dropped) {
+      char vertex[600];
       snprintf(vertex, sizeof(vertex),
-               "#version 430 core\n%s\nlayout(location=0) in vec2 pos; out float captured; flat out int number;\n"
+               "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n%s\n"
+               "layout(location=0) in vec2 pos; out float captured; flat out int number;\n"
                "void main() { number=gl_VertexID+1; captured=float(number); gl_Position=vec4(pos/32.0-1.0,0,1);%s }",
                dropped ? "#extension GL_ARB_cull_distance : require\nout float gl_CullDistance[1];" : "",
                dropped ? " gl_CullDistance[0]=gl_VertexID<3 ? 1.0 : -1.0;" : "");
       programs[dropped] = link_program(
-         vertex, "#version 430 core\nflat in int number; out vec4 color; void main() { color=vec4(float(number)/255.0); }",
+         vertex, "#version 150\nflat in int number; out vec4 color; void main() { color=vec4(float(number)/255.0); }",
          "restarted polygons");
       p_glTransformFeedbackVaryings(programs[dropped], 1, &varying, GL_INTERLEAVED_ATTRIBS);
       p_glLinkProgram(programs[dropped]);
@@ -23654,7 +23658,7 @@ restarted_polygons(struct state_scene *s)
    p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STREAM_DRAW);
    p_glEnable(GL_PRIMITIVE_RESTART);
    restart_index(UINT32_MAX);
-   for (unsigned i = 0; i < 8; ++i) {
+   for (unsigned i = 0; i < 4 * kinds; ++i) {
       const bool unfilled = i & 1, captured = i & 2, dropped = i & 4;
       GLfloat got[6] = {0};
       GLuint generated = 0;
@@ -27494,6 +27498,20 @@ packed_units(void)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "packed units: context failed");
 }
 
+/* Quads, quad strips, polygons and a mode for each face exist in the
+ * compatibility profile only. */
+static void
+shapes_of_polygons(void)
+{
+   shared_vertices_recorded();
+   shapes_know_their_draw();
+   shapes_drawn_together();
+   leftover_vertices_draw_nothing();
+   geometry_outlines_drawn_together();
+   shape_edges();
+   cull_distance_of_shapes();
+}
+
 static void
 exercise(const char *label, int api, wink_surface *surface)
 {
@@ -27621,6 +27639,8 @@ exercise(const char *label, int api, wink_surface *surface)
       if (offers_shader_images())
          gs_viewports_polygon_modes();
       run_from_gl(32, draw_state, "draw state");
+      if (offers_gl(45))
+         shapes_of_polygons();
    }
 
    if (api == WINK_API_OPENGL_CORE) {
@@ -27656,12 +27676,6 @@ exercise(const char *label, int api, wink_surface *surface)
 #endif
          polygons_recorded_once();
          stores_beside_feedback();
-         shared_vertices_recorded();
-         shapes_know_their_draw();
-         shapes_drawn_together();
-         leftover_vertices_draw_nothing();
-         geometry_outlines_drawn_together();
-         shape_edges();
          wide_lines_culled();
          wide_lines_face_front();
          restarted_draws_numbered();
@@ -27671,7 +27685,6 @@ exercise(const char *label, int api, wink_surface *surface)
          atomic_shapes_like_plain_ones();
          wide_lines_before_geometry();
          restarted_draws_know_their_base();
-         cull_distance_of_shapes();
          recorded_culled_draws();
          culled_point_instances();
          stage_image_alias(GL_VERTEX_SHADER, "vertex alias");
