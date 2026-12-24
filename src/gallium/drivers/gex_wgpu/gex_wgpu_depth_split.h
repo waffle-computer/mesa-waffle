@@ -72,36 +72,24 @@ extern void *wink_waffle_webgpu_instance(void);
 #define GEX_SCOPE_CALLBACK_MODE WGPUCallbackMode_WaitAnyOnly
 
 static void
-gex_wgpu_wait_for(WGPUFuture future, const bool *done, uint64_t timeout_ns)
+gex_wgpu_wait_for(WGPUFuture future, const bool *done)
 {
    WGPUInstance instance = (WGPUInstance)wink_waffle_webgpu_instance();
    if (p_atomic_read(done) || !instance || !future.id)
       return;
    WGPUFutureWaitInfo info = WGPU_FUTURE_WAIT_INFO_INIT;
    info.future = future;
-   wgpuInstanceWaitAny(instance, 1, &info, timeout_ns);
+   wgpuInstanceWaitAny(instance, 1, &info, UINT64_MAX);
 }
 #else
 #define GEX_SCOPE_CALLBACK_MODE WGPUCallbackMode_AllowSpontaneous
 #endif
 
-/* Whether an answer is there. Asks for it and does not wait. */
-static bool
-gex_wgpu_poll(WGPUFuture future, const bool *done)
-{
-#ifdef __wasi__
-   gex_wgpu_wait_for(future, done, 0);
-#else
-   (void)future;
-#endif
-   return p_atomic_read(done);
-}
-
 static bool
 gex_wgpu_await(WGPUFuture future, const bool *done)
 {
 #ifdef __wasi__
-   gex_wgpu_wait_for(future, done, UINT64_MAX);
+   gex_wgpu_wait_for(future, done);
 #else
    (void)future;
    while (!p_atomic_read(done))
@@ -1009,7 +997,9 @@ gex_wgpu_check_run(struct gex_wgpu_screen *screen,
    run->complete = run->readback && gex_wgpu_check_encode(screen, run, format);
 }
 
-/* Records and submits the check and asks for its result, without waiting. */
+/* Records and submits the check and asks for its result, without waiting. Under
+ * the device's guard: a context that comes meanwhile finds the state unknown,
+ * and the check running once it has the guard. */
 static void
 gex_wgpu_split_check_start(struct gex_wgpu_screen *screen, unsigned slot)
 {
@@ -1017,10 +1007,11 @@ gex_wgpu_split_check_start(struct gex_wgpu_screen *screen, unsigned slot)
    if (!screen->split_supported ||
        p_atomic_read(&check->state) != GEX_SPLIT_UNKNOWN)
       return;
-   p_atomic_set(&check->state, GEX_SPLIT_REFUSED);
    struct gex_wgpu_split_run *run = CALLOC_STRUCT(gex_wgpu_split_run);
-   if (!run)
+   if (!run) {
+      p_atomic_set(&check->state, GEX_SPLIT_REFUSED);
       return;
+   }
    run->started = os_time_get_nano();
    gex_wgpu_scope_enter(screen, &run->scope);
    gex_wgpu_scope_open(screen);
@@ -1204,33 +1195,25 @@ gex_wgpu_check_release(struct gex_wgpu_split_run *run)
    if (run->module) wgpuShaderModuleRelease(run->module);
 }
 
-static bool
-gex_wgpu_check_answered(struct gex_wgpu_split_run *run)
-{
-   if (run->complete && !gex_wgpu_poll(run->map, &run->mapped.done))
-      return false;
-   struct gex_wgpu_scope *scope = &run->scope;
-   for (unsigned i = 0; scope->answers && i < GEX_SCOPE_FILTERS; ++i)
-      if (!gex_wgpu_poll(scope->futures[i], &scope->answers[i].done))
-         return false;
-   return true;
-}
-
 static const char *const gex_wgpu_split_verdicts[] = {
    [GEX_SPLIT_NOT_NEEDED] = "not needed",
    [GEX_SPLIT_REPAIRS] = "split storage draws",
    [GEX_SPLIT_REFUSED] = "refused",
 };
 
-/* The verdict of a check that is answered. */
+/* Waits for the check's answers and takes the verdict. */
 static void
 gex_wgpu_check_settle(struct gex_wgpu_split_check *check, unsigned slot)
 {
    struct gex_wgpu_split_run *run = check->run;
-   const int64_t from = os_time_get_nano();
+   const int64_t asked = os_time_get_nano();
    const bool clean = gex_wgpu_scope_settle(&run->scope) && run->complete;
+   const bool answered =
+      !run->complete || gex_wgpu_await(run->map, &run->mapped.done);
+   const int64_t from = os_time_get_nano();
    struct gex_wgpu_check_totals totals = {0};
-   const bool read = run->mapped.clean && gex_wgpu_check_read(run, &totals);
+   const bool read = answered && run->mapped.clean &&
+                     gex_wgpu_check_read(run, &totals);
    const int64_t now = os_time_get_nano();
    const enum gex_wgpu_split_state state =
       clean && read ? gex_wgpu_check_verdict(&totals) : GEX_SPLIT_REFUSED;
@@ -1238,31 +1221,33 @@ gex_wgpu_check_settle(struct gex_wgpu_split_check *check, unsigned slot)
    p_atomic_set(&check->state, state);
    log_dbg("depth split check %s: %s (EQUAL passes %u fragments, "
            "storing loses %u, %u pixels of three, inverse differs on %u, wrong "
-           "%u); %.1f ms to start, %.1f ms to read, seen after %.1f ms, %u draws "
-           "before it\n",
+           "%u); %.1f ms to start, %.1f ms to wait, %.1f ms to read, asked for "
+           "after %.1f ms\n",
            slot ? "depth32float-stencil8" : "depth32float",
            gex_wgpu_split_verdicts[state], totals.passing, totals.lost,
            totals.overlapping, totals.inverse, totals.wrong,
-           run->start_ns / 1e6, (now - from) / 1e6,
-           (now - run->started) / 1e6,
-           (unsigned)gex_wgpu_depth_early_draws);
+           run->start_ns / 1e6, (from - asked) / 1e6, (now - from) / 1e6,
+           (asked - run->started) / 1e6);
    gex_wgpu_check_release(run);
-   FREE(run);
+   /* An answer that never came may still be written: its device is lost. */
+   if (answered)
+      FREE(run);
 }
 
-/* Takes the check's result if it is there. Nothing waits for it: until then
- * the draws take the emulated test, which leaves the depth as it was. The
- * lock is not the device's, so a context that asks holds up no other. */
+/* Has the verdict when it returns. Only the first draw waits: without the
+ * answer it could lose pixels, and which draw that is would depend on the
+ * device's speed. A context that comes meanwhile waits for the same answer. */
 static void
-gex_wgpu_split_check_poll(struct gex_wgpu_screen *screen, unsigned slot)
+gex_wgpu_split_check_finish(struct gex_wgpu_screen *screen, unsigned slot)
 {
+   {
+      GEX_DEVICE_GUARD(screen);
+      gex_wgpu_split_check_start(screen, slot);
+   }
    struct gex_wgpu_split_check *check = &screen->split_checks[slot];
    mtx_lock(&screen->split_lock);
-   if (check->run && !gex_wgpu_depth_hold_answer &&
-       gex_wgpu_check_answered(check->run))
-      gex_wgpu_check_settle(check, slot);
    if (check->run)
-      ++gex_wgpu_depth_early_draws;
+      gex_wgpu_check_settle(check, slot);
    mtx_unlock(&screen->split_lock);
 }
 
@@ -1287,13 +1272,10 @@ gex_wgpu_split_prepare(struct gex_wgpu_context *ctx)
    const int slot = gex_wgpu_split_format_slot(ctx->depth->format);
    if (slot < 0)
       return;
-   const enum gex_wgpu_split_state *state = &screen->split_checks[slot].state;
-   if (p_atomic_read(state) == GEX_SPLIT_UNKNOWN) {
-      GEX_DEVICE_GUARD(screen);
-      gex_wgpu_split_check_start(screen, slot);
-   }
-   if (p_atomic_read(state) == GEX_SPLIT_RUNNING)
-      gex_wgpu_split_check_poll(screen, slot);
+   const enum gex_wgpu_split_state state =
+      p_atomic_read(&screen->split_checks[slot].state);
+   if (state == GEX_SPLIT_UNKNOWN || state == GEX_SPLIT_RUNNING)
+      gex_wgpu_split_check_finish(screen, slot);
 }
 
 static const struct pipe_resource *
@@ -1366,6 +1348,8 @@ gex_wgpu_reads_own_stores(const struct gex_wgpu_context *ctx)
    return false;
 }
 
+/* In the fragment shader. A vertex shader may read them, since both passes find
+ * them as they were before the draw. */
 static bool
 gex_wgpu_reads_attachment(const struct gex_wgpu_context *ctx)
 {
@@ -1454,6 +1438,8 @@ gex_wgpu_any_query(const struct gex_wgpu_context *ctx)
    return false;
 }
 
+/* What a geometry shader made is rasterized by a draw without `gs`. It is split
+ * if it has as many corners as the application's draw. */
 static bool
 gex_wgpu_split_state_ok(struct gex_wgpu_context *ctx)
 {

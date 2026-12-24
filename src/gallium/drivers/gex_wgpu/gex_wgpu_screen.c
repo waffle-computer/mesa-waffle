@@ -2182,12 +2182,9 @@ enum gex_wgpu_split_state {
    GEX_SPLIT_REFUSED,
 };
 
-/* For wink_smoke: how many draws were split, how many came before the device
- * had answered, whether to leave its answer untaken, whether to refuse a split
- * that is ready, and whether the last device has the features for it. */
+/* For wink_smoke: how many draws were split, whether to refuse a split that is
+ * ready, and whether the last device has the features for it. */
 uint64_t gex_wgpu_depth_splits;
-uint64_t gex_wgpu_depth_early_draws;
-bool gex_wgpu_depth_hold_answer;
 bool gex_wgpu_depth_refuse_ready;
 bool gex_wgpu_depth_split_supported;
 
