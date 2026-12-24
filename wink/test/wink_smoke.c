@@ -243,6 +243,8 @@ note(const char *fmt, ...)
    X(void, EndTransformFeedback, (void))                                         \
    X(void, TransformFeedbackVaryings, (GLuint, GLsizei, const GLchar *const *, GLenum)) \
    X(void, ClearBufferuiv, (GLenum, GLint, const GLuint *))                      \
+   X(void, BeginConditionalRender, (GLuint, GLenum))                             \
+   X(void, EndConditionalRender, (void))                                         \
    X(void, ClearBufferiv, (GLenum, GLint, const GLint *))                        \
    X(void, GetInternalformativ, (GLenum, GLenum, GLenum, GLsizei, GLint *))      \
    X(void, ClearBufferfv, (GLenum, GLint, const GLfloat *))                      \
@@ -2719,12 +2721,15 @@ extern int64_t gex_wgpu_test_live_pipelines(void);
 /* Which of the next conversions the driver gets no pass for, the lowest bit
  * being the next one. */
 static uint64_t refused_conversions;
+/* And how many it asked for so far. */
+static unsigned asked_conversions;
 
 bool wink_test_refuse_conversion(void);
 bool
 wink_test_refuse_conversion(void)
 {
    const bool refused = refused_conversions & 1;
+   ++asked_conversions;
    refused_conversions >>= 1;
    return refused;
 }
@@ -14382,20 +14387,22 @@ texel_fetch_contexts(const char *label, wink_surface *surface)
 /* The fragment shader's colour is set once. The vertex shader's block is sent
  * for every draw, until the driver has gone round its ring of constants a few
  * times. The colour must outlive that. */
+enum { BLOCK_VECTORS = 1000 };
+static const char once_vs[] = "#version 150 core\nuniform vec4 block[1000];\n"
+   "void main() { gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.0-1.0,0,1)+block[gl_VertexID*300]; }";
+static const char once_fs[] = "#version 150 core\nuniform vec4 once; out vec4 color; void main() { color=once; }";
+
 static void
 uniform_set_once(void)
 {
-   enum { BLOCK_VECTORS = 1000, DRAWS = 1700 };
+   enum { DRAWS = 1700 };
    static GLfloat block[BLOCK_VECTORS][4];
    GLint major = 0, vectors = 0;
    p_glGetIntegerv(GL_MAJOR_VERSION, &major);
    p_glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &vectors);
    if (major < 4 || vectors < BLOCK_VECTORS * 4)
       return;
-   const GLuint prog = link_program(
-      "#version 150 core\nuniform vec4 block[1000];\n"
-      "void main() { gl_Position=vec4(vec2(gl_VertexID%2,gl_VertexID/2)*4.0-1.0,0,1)+block[gl_VertexID*300]; }",
-      "#version 150 core\nuniform vec4 once; out vec4 color; void main() { color=once; }", "uniform set once");
+   const GLuint prog = link_program(once_vs, once_fs, "uniform set once");
    GLuint vao;
    p_glGenVertexArrays(1, &vao);
    p_glBindVertexArray(vao);
@@ -14416,6 +14423,255 @@ uniform_set_once(void)
    p_glDeleteProgram(prog);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+enum { DRAWN_CLEAR_SIZE = 8 };
+
+/* What the next draw uses and what a query counts are not changed by a clear
+ * that the driver has to draw. In a new context the ring of constants is empty:
+ * the draws with a new block nearly fill it, and the clears, each of which puts
+ * its colour in there, go past its end and on over where the draws began. */
+static void
+drawn_clear_keeps_state(const char *name, GLuint fbo, void (*clear)(void))
+{
+   enum { CANVAS = 4, BLOCKS = 518, CLEARS = 300 };
+   static GLfloat block[BLOCK_VECTORS][4];
+   GLint vectors = 0;
+   p_glGetIntegerv(GL_MAX_VERTEX_UNIFORM_COMPONENTS, &vectors);
+   if (vectors < BLOCK_VECTORS * 4)
+      return;
+   const GLuint prog = link_program(once_vs, once_fs, name);
+   GLuint vao, canvas, target, query, samples = 0;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenQueries(1, &query);
+   p_glGenTextures(1, &canvas);
+   p_glBindTexture(GL_TEXTURE_2D, canvas);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, CANVAS, CANVAS);
+   p_glGenFramebuffers(1, &target);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, canvas, 0);
+   p_glViewport(0, 0, CANVAS, CANVAS);
+   p_glUseProgram(prog);
+   p_glUniform4f(p_glGetUniformLocation(prog, "once"), 1, 0, 0, 1);
+   const GLint at = p_glGetUniformLocation(prog, "block");
+   for (unsigned i = 0; i < BLOCKS; ++i) {
+      block[BLOCK_VECTORS - 1][0] = 1.0f + (float)i;
+      p_glUniform4fv(at, BLOCK_VECTORS, block[0]);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (unsigned i = 0; i < CLEARS; ++i)
+      clear();
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   clear();
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   CHECK(!samples, "%s: a query around it counts %u samples", name, samples);
+   GLubyte px[4] = {0};
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+   CHECK(px[0] == 255 && !px[1] && !px[2], "%s: a draw after it is %u,%u,%u, not 255,0,0", name, px[0], px[1], px[2]);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glDeleteTextures(1, &canvas);
+   p_glDeleteQueries(1, &query);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+}
+
+static void
+clear_to_green(void)
+{
+   p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){0, 1, 0, 1});
+}
+
+/* The colour of each layer of a multisampled array with two. */
+static void
+multisample_layers_hold(GLuint texture, const GLubyte want[2][4], const char *when)
+{
+   GLuint single, fbos[2];
+   p_glGenTextures(1, &single);
+   p_glBindTexture(GL_TEXTURE_2D, single);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, single, 0);
+   for (int layer = 0; layer < 2; ++layer) {
+      GLubyte got[4] = {0};
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+      p_glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+      p_glBlitFramebuffer(0, 0, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE, 0, 0, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[1]);
+      p_glReadPixels(5, 6, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      CHECK(!memcmp(got, want[layer], sizeof(got)), "clear of a multisampled array, %s: layer %d is %u,%u,%u,%u", when,
+            layer, got[0], got[1], got[2], got[3]);
+   }
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(1, &single);
+}
+
+/* WebGPU has no multisampled array, so the layers lie side by side in one
+ * texture and each is cleared by drawing. */
+static void
+multisample_array_clears(void)
+{
+   if (!offers_gl(44))
+      return;
+   const char *const name = "clear of a multisampled array";
+   GLuint texture, fbos[2], query;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, texture);
+   p_glTexStorage3DMultisample(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 4, GL_RGBA8, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE, 2,
+                               GL_TRUE);
+   p_glGenFramebuffers(2, fbos);
+   for (int layer = 0; layer < 2; ++layer) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[layer]);
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", name);
+      p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){0, 0, 1, 1});
+   }
+   drawn_clear_keeps_state(name, fbos[1], clear_to_green);
+   multisample_layers_hold(texture, (const GLubyte[2][4]){{0, 0, 255, 255}, {0, 255, 0, 255}}, "one layer");
+   /* Conditional rendering is for glClearBuffer and not for glClearTexSubImage. */
+   p_glGenQueries(1, &query);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glBeginConditionalRender(query, GL_QUERY_WAIT);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   clear_to_green();
+   p_glClearTexSubImage(texture, 0, 0, 0, 1, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                        (const GLubyte[4]){255, 0, 0, 255});
+   p_glEndConditionalRender();
+   multisample_layers_hold(texture, (const GLubyte[2][4]){{0, 0, 255, 255}, {255, 0, 0, 255}}, "conditional");
+   p_glDeleteQueries(1, &query);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE_ARRAY, 0);
+   p_glDeleteTextures(1, &texture);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+}
+
+static void
+clear_to_all_ones(void)
+{
+   p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){1023, 1023, 1023, 3});
+}
+
+enum rgb10_target { RGB10_WHOLE, RGB10_LEVEL, RGB10_LAYER, RGB10_LAYERS, RGB10_SLICE, RGB10_VIEW, RGB10_TARGETS };
+
+/* Clears one part of an RGB10_A2UI texture, whose colours go to 1023. The rest
+ * keeps what it held. */
+static void
+rgb10_a2ui_clear(enum rgb10_target kind, const GLuint value[4])
+{
+   enum { SIZE = 4, LAYERS = 3, TEXELS = SIZE * SIZE * LAYERS };
+   static const struct {
+      const char *name;
+      GLenum target;
+      int level, layer;
+   } kinds[RGB10_TARGETS] = {
+      [RGB10_WHOLE] = {"a texture", GL_TEXTURE_2D, 0, 0},
+      [RGB10_LEVEL] = {"a level", GL_TEXTURE_2D, 1, 0},
+      [RGB10_LAYER] = {"a layer", GL_TEXTURE_2D_ARRAY, 0, 1},
+      [RGB10_LAYERS] = {"all layers", GL_TEXTURE_2D_ARRAY, 0, 0},
+      [RGB10_SLICE] = {"a slice", GL_TEXTURE_3D, 0, 1},
+      [RGB10_VIEW] = {"a view of r32f", GL_TEXTURE_2D, 0, 0},
+   };
+   const char *const name = kinds[kind].name;
+   const GLenum target = kinds[kind].target;
+   const int levels = kind == RGB10_LEVEL ? 2 : 1;
+   const bool flat = target == GL_TEXTURE_2D;
+   const GLuint before = 0x12345678;
+   GLuint old[TEXELS], textures[2], fbo;
+   for (int i = 0; i < TEXELS; ++i)
+      old[i] = before;
+   p_glGenTextures(2, textures);
+   p_glBindTexture(target, textures[0]);
+   if (kind == RGB10_VIEW) {
+      p_glTexStorage2D(target, 1, GL_R32F, SIZE, SIZE);
+      p_glTextureView(textures[1], target, textures[0], GL_RGB10_A2UI, 0, 1, 0, 1);
+      p_glBindTexture(target, textures[1]);
+   } else if (flat) {
+      p_glTexStorage2D(target, levels, GL_RGB10_A2UI, SIZE, SIZE);
+   } else {
+      p_glTexStorage3D(target, 1, GL_RGB10_A2UI, SIZE, SIZE, LAYERS);
+   }
+   for (int level = 0; level < levels; ++level)
+      if (flat)
+         p_glTexSubImage2D(target, level, 0, 0, SIZE >> level, SIZE >> level, GL_RGBA_INTEGER,
+                           GL_UNSIGNED_INT_2_10_10_10_REV, old);
+      else
+         p_glTexSubImage3D(target, level, 0, 0, 0, SIZE, SIZE, LAYERS, GL_RGBA_INTEGER,
+                           GL_UNSIGNED_INT_2_10_10_10_REV, old);
+   const GLuint cleared = textures[kind == RGB10_VIEW];
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   if (flat || kind == RGB10_LAYERS)
+      p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cleared, kinds[kind].level);
+   else
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, cleared, 0, kinds[kind].layer);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "rgb10_a2ui clear, %s: incomplete", name);
+   p_glClearBufferuiv(GL_COLOR, 0, value);
+   GLuint want = 0;
+   for (int c = 0; c < 4; ++c) {
+      const GLuint most = c < 3 ? 1023 : 3;
+      want |= (value[c] < most ? value[c] : most) << 10 * c;
+   }
+   for (int level = 0; level < levels; ++level) {
+      GLuint got[TEXELS] = {0};
+      const int size = SIZE >> level, texels = size * size * (flat ? 1 : LAYERS);
+      int wrong = 0, first = -1;
+      p_glGetTexImage(target, level, GL_RGBA_INTEGER, GL_UNSIGNED_INT_2_10_10_10_REV, got);
+      for (int i = 0; i < texels; ++i) {
+         const bool in = level == kinds[kind].level && (kind == RGB10_LAYERS || i / (size * size) == kinds[kind].layer);
+         if (got[i] == (in ? want : before))
+            continue;
+         first = wrong++ ? first : i;
+      }
+      CHECK(!wrong, "rgb10_a2ui clear, %s to %u,%u,%u,%u: %d texels of level %d wrong, texel %d is %08x", name,
+            value[0], value[1], value[2], value[3], wrong, level, first, got[first < 0 ? 0 : first]);
+   }
+   p_glBindTexture(target, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "rgb10_a2ui clear, %s: context failed", name);
+}
+
+static void
+rgb10_a2ui_clears(void)
+{
+   static const GLuint values[][4] = {
+      {1023, 1023, 1023, 3}, {255, 256, 1, 2}, {5000, 0, 700, 9}, {255, 255, 255, 3},
+   };
+   if (!offers_gl(43))
+      return;
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB10_A2UI, DRAWN_CLEAR_SIZE, DRAWN_CLEAR_SIZE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+   drawn_clear_keeps_state("clear of rgb10_a2ui to all ones", fbo, clear_to_all_ones);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   for (int kind = 0; kind < RGB10_TARGETS; ++kind)
+      for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); ++v)
+         rgb10_a2ui_clear(kind, values[v]);
 }
 
 /* An upload or a copy into a view converts to the view's format, whatever the
@@ -18070,6 +18326,79 @@ scratch_target_sampled_refused(void)
 #endif
 #undef SAMPLED_NORM
 
+/* Clears of one texture through more formats than it keeps scratches for, each
+ * to a value that needs one, while another context has a batch open that is
+ * older than they are. What they let go of does not wait for that batch
+ * without end. */
+static void
+scratch_clears_beside_open_batch(wink_context *original, wink_surface *surface)
+{
+   enum { SIZE = 512, CLEARS = 64 };
+   static const GLenum formats[] = {GL_R32UI, GL_R32I, GL_RG16UI, GL_RG16I, GL_RGBA8UI};
+   enum { FORMATS = sizeof(formats) / sizeof(formats[0]) };
+   const char *const name = "scratch clears beside an open batch";
+   /* The driver submits an idle batch at 64 MiB, and a clear adds two or three. */
+   const uint64_t most = 72ull << 20;
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, name);
+   if (!other)
+      return;
+   wink_make_current(original, surface, surface);
+   GLuint textures[1 + FORMATS], fbos[FORMATS];
+   p_glGenTextures(1 + FORMATS, textures);
+   p_glGenFramebuffers(FORMATS, fbos);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, SIZE, SIZE);
+   for (int f = 0; f < FORMATS; ++f) {
+      p_glTextureView(textures[1 + f], GL_TEXTURE_2D, textures[0], formats[f], 0, 1, 0, 1);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[f]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1 + f], 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: %d incomplete", name, f);
+   }
+   p_glFinish();
+   wink_make_current(other, surface, surface);
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   wink_make_current(original, surface, surface);
+   uint64_t held = 0;
+   for (int i = 0; i < CLEARS; ++i) {
+      const int f = i % FORMATS;
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[f]);
+      /* As a float all of these are denormals. */
+      if (formats[f] == GL_R32I || formats[f] == GL_RG16I)
+         p_glClearBufferiv(GL_COLOR, 0, (const GLint[4]){1 + i});
+      else
+         p_glClearBufferuiv(GL_COLOR, 0, (const GLuint[4]){1 + i});
+      held = held > gex_wgpu_doomed_bytes ? held : gex_wgpu_doomed_bytes;
+   }
+   CHECK(held < most, "%s: up to %llu bytes wait to be destroyed", name, (unsigned long long)held);
+   GLfloat *got = malloc(SIZE * SIZE * sizeof(*got));
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED, GL_FLOAT, got);
+   int wrong = 0;
+   for (int i = 0; i < SIZE * SIZE; ++i) {
+      GLuint bits;
+      memcpy(&bits, &got[i], sizeof(bits));
+      wrong += bits != CLEARS;
+   }
+   CHECK(!wrong, "%s: %d texels are not the last clear's", name, wrong);
+   free(got);
+   wink_make_current(other, surface, surface);
+   bystanders_end(&others, name);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: the other context failed", name);
+   wink_make_current(original, surface, surface);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(FORMATS, fbos);
+   p_glDeleteTextures(1 + FORMATS, textures);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   wink_context_destroy(other);
+}
+
 /* What cannot use the scratch that the texture already has. */
 static void
 scratch_target_batches(void)
@@ -20954,6 +21283,130 @@ packed_binding_at_the_limit(wink_context *original, wink_surface *surface)
    wink_context_destroy(other);
 #undef ADD_TO
 }
+
+enum {
+   CONVERTED_WIDTH = 60, /* 512 bytes for a row that is stored wider, and 256 for GL's */
+   CONVERTED_MOST_ROWS = 5,
+   CONVERTED_LAYERS = 2,
+   CONVERTED_LAYER = CONVERTED_WIDTH * CONVERTED_MOST_ROWS,
+};
+
+/* An array in one of the formats that hold a word in a texel. No two are alike. */
+static GLuint
+converted_words(GLenum internal, GLenum format, GLenum type, int rows, uint32_t *words)
+{
+   for (int i = 0; i < CONVERTED_LAYERS * CONVERTED_WIDTH * rows; ++i)
+      words[i] = 0x10203040u + (uint32_t)i * 0x00070003u;
+   GLuint texture = 0;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, internal, CONVERTED_WIDTH, rows, CONVERTED_LAYERS);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, CONVERTED_WIDTH, rows, CONVERTED_LAYERS, format, type, words);
+   return texture;
+}
+
+static int
+first_wrong_word(const uint32_t *got, const uint32_t *want, int count)
+{
+   int at = 0;
+   while (at < count && got[at] == want[at])
+      ++at;
+   return at;
+}
+
+/* A 16-bit image that a shader has atomics on goes through a buffer, and the
+ * conversion on the way binds another one, with twice the bytes in a row. Where
+ * the device binds less than a layer of that, the rows go in steps. */
+static void
+packed_conversion_in_steps(void)
+{
+   static const struct {
+      int rows;
+      uint64_t limit;
+      unsigned steps;
+   } cases[] = {{4, 2048, 1}, {4, 2047, 2}, {4, 1024, 2}, {3, 1024, 2}, {5, 1536, 2}, {5, 1280, 3}};
+   const uint64_t own = *wink_test_storage_binding_size;
+   const GLuint program = view_compute_program(
+      "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(r32ui, binding = 0) uniform uimage2D words;\n"
+      "void main() { imageAtomicAdd(words, ivec2(gl_GlobalInvocationID.xy) * ivec2(29, 1), 5u); }\n");
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      uint32_t want[CONVERTED_LAYERS * CONVERTED_LAYER], got[CONVERTED_LAYERS * CONVERTED_LAYER] = {0};
+      const int rows = cases[i].rows, count = CONVERTED_WIDTH * rows;
+      const GLuint texture = converted_words(GL_RG16, GL_RG, GL_UNSIGNED_SHORT, rows, want);
+      for (int at = 0; at < count; ++at)
+         want[count + at] += at % CONVERTED_WIDTH % 29 ? 0 : 5;
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, 1, GL_READ_WRITE, GL_R32UI);
+      p_glUseProgram(program);
+      *wink_test_storage_binding_size = cases[i].limit;
+      asked_conversions = 0;
+      p_glDispatchCompute(3, rows, 1);
+      p_glFinish();
+      const unsigned into = asked_conversions;
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RG, GL_UNSIGNED_SHORT, got);
+      const unsigned back = asked_conversions - into;
+      *wink_test_storage_binding_size = own;
+      CHECK(into == cases[i].steps && back == cases[i].steps,
+            "packed conversion %u: %u steps into the buffer and %u back, wanted %u", i, into, back, cases[i].steps);
+      const int wrong = first_wrong_word(got, want, 2 * count);
+      CHECK(wrong == 2 * count, "packed conversion %u: word %d is %08x, wanted %08x", i, wrong,
+            got[wrong % (2 * count)], want[wrong % (2 * count)]);
+      CHECK(p_glGetError() == GL_NO_ERROR, "packed conversion %u: a GL error was left", i);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
+
+/* A 16-bit image that a shader only stores to is a texture of its own, and its
+ * texels are converted on the way back. A dispatch for which the device can't
+ * bind them is dropped with GL_OUT_OF_MEMORY, and the next one runs. */
+static void
+image_conversion_at_the_limit(void)
+{
+   enum { ROWS = 4, COUNT = CONVERTED_WIDTH * ROWS, STORED = 0x4321a987 };
+   static const uint64_t limits[] = {2048, 2047};
+   const uint64_t own = *wink_test_storage_binding_size;
+   const GLuint program = view_compute_program(
+      "#version 430 core\nlayout(local_size_x = 1) in;\nlayout(rg16, binding = 0) writeonly uniform image2D image;\n"
+      "uniform int column;\nvoid main() { imageStore(image, ivec2(column, gl_GlobalInvocationID.y),\n"
+      "   vec4(unpackUnorm2x16(0x4321a987u), 0, 1)); }\n");
+   const GLint column = p_glGetUniformLocation(program, "column");
+   for (unsigned i = 0; i < sizeof(limits) / sizeof(limits[0]); ++i) {
+      uint32_t want[CONVERTED_LAYERS * COUNT], got[CONVERTED_LAYERS * COUNT] = {0};
+      const bool fits = limits[i] == limits[0];
+      const GLuint texture = converted_words(GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, ROWS, want);
+      for (int row = 0; row < ROWS; ++row) {
+         uint32_t *words = &want[COUNT + row * CONVERTED_WIDTH];
+         words[2] = fits ? STORED : words[2];
+         words[7] = STORED;
+      }
+      p_glBindImageTexture(0, texture, 0, GL_FALSE, 1, GL_WRITE_ONLY, GL_RG16);
+      p_glUseProgram(program);
+      p_glUniform1i(column, 2);
+      *wink_test_storage_binding_size = limits[i];
+      p_glDispatchCompute(1, ROWS, 1);
+      p_glFinish();
+      *wink_test_storage_binding_size = own;
+      CHECK(fits ? p_glGetError() == GL_NO_ERROR : ran_out_of_memory(), "image conversion %u: %s", i,
+            fits ? "an error for one that fits" : "not one GL_OUT_OF_MEMORY");
+      p_glUniform1i(column, 7);
+      p_glDispatchCompute(1, ROWS, 1);
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      const int wrong = first_wrong_word(got, want, 2 * COUNT);
+      CHECK(wrong == 2 * COUNT, "image conversion %u: word %d is %08x, wanted %08x", i, wrong,
+            got[wrong % (2 * COUNT)], want[wrong % (2 * COUNT)]);
+      CHECK(p_glGetError() == GL_NO_ERROR, "image conversion %u: a GL error was left", i);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+      p_glDeleteTextures(1, &texture);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+}
 #endif
 
 /* A coordinate outside a packed image names no texel. In the buffer it can be
@@ -22412,11 +22865,14 @@ exercise(const char *label, int api, wink_surface *surface)
          packed_buffer_past_the_limit();
 #ifdef __wasi__
          packed_binding_at_the_limit(ctx, surface);
+         packed_conversion_in_steps();
+         image_conversion_at_the_limit();
 #endif
          scratch_target_layers();
          scratch_target_replaced(ctx, surface);
          scratch_target_batches();
          finish_keeps_upload();
+         scratch_clears_beside_open_batch(ctx, surface);
          packed_halves(2);
          packed_halves(1);
          packed_halves_in_one_pass(2);
@@ -22558,6 +23014,8 @@ run_pass(const char *label, bool texture_lookups)
       rectangle_program_context(label, surface);
    }
    newest_core_context(label, surface, uniform_set_once);
+   newest_core_context(label, surface, multisample_array_clears);
+   newest_core_context(label, surface, rgb10_a2ui_clears);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);

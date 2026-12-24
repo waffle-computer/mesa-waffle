@@ -3348,10 +3348,11 @@ struct gex_wgpu_context {
     * See gex_wgpu_set_constant_buffer. */
    struct pipe_resource *constant_ring;
    unsigned constant_ring_offset;
-   /* What constant slots still named when the ring last began again, in
-    * order. Nothing new goes there until it begins again. */
+   /* What constant slots, and the one u_blitter keeps for later, still named
+    * when the ring last began again, in order. Nothing new goes there until it
+    * begins again. */
    struct gex_wgpu_ring_range
-      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS];
+      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS + 1];
    unsigned constant_held_count;
    /* Where a buffer_subdata into a buffer the pending batch reads is staged
     * until the copy recorded in the batch moves it -- see
@@ -8577,10 +8578,10 @@ static void gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx,
  * go of: a window that waits for a render held 24 GB of that render's.
  *
  * Called where the current context has closed its pending encoder, so that
- * context is never the idle one: after a batch and after a dispatch. No lock
- * keeps another thread out of the idle context, so only one this thread
- * recorded into is submitted. Where GL calls run on one driver thread
- * (wink_kick), that is every context.
+ * context is never the idle one: after a batch, after a dispatch and after a
+ * clear that had an encoder of its own. No lock keeps another thread out of
+ * the idle context, so only one this thread recorded into is submitted. Where
+ * GL calls run on one driver thread (wink_kick), that is every context.
  * Elsewhere a context is flushed as a thread lets go of it, and opens its next
  * encoder on the new one. With WINK_CONTEXT_RELEASE_NONE it is not: its open
  * batch still counts as the old thread's, so moving one with a batch open is
@@ -21829,25 +21830,32 @@ gex_wgpu_ring_create(struct gex_wgpu_context *ctx)
    return ctx->constant_ring != NULL;
 }
 
+static void
+gex_wgpu_ring_hold(struct gex_wgpu_context *ctx,
+                   const struct pipe_constant_buffer *slot)
+{
+   if (slot->buffer != ctx->constant_ring)
+      return;
+   unsigned at = ctx->constant_held_count++;
+   for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
+      ctx->constant_held[at] = ctx->constant_held[at - 1];
+   ctx->constant_held[at] = (struct gex_wgpu_ring_range){
+      slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
+}
+
 /* Notes what the constant slots name in the ring. An application sets a
  * uniform once and draws with it for as long as it likes, so a slot can be
- * older than everything else in there. */
+ * older than everything else in there. So can the slot that
+ * gex_wgpu_clear_by_drawing puts back when its draw is done. */
 static void
 gex_wgpu_ring_hold_bound(struct gex_wgpu_context *ctx)
 {
    ctx->constant_held_count = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->constant_held); ++i) {
-      const struct pipe_constant_buffer *slot =
-         &ctx->constant_buffers[i / GEX_WGPU_MAX_CONSTANT_BUFFERS]
-                               [i % GEX_WGPU_MAX_CONSTANT_BUFFERS];
-      if (slot->buffer != ctx->constant_ring)
-         continue;
-      unsigned at = ctx->constant_held_count++;
-      for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
-         ctx->constant_held[at] = ctx->constant_held[at - 1];
-      ctx->constant_held[at] = (struct gex_wgpu_ring_range){
-         slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
-   }
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage)
+      for (unsigned i = 0; i < GEX_WGPU_MAX_CONSTANT_BUFFERS; ++i)
+         gex_wgpu_ring_hold(ctx, &ctx->constant_buffers[stage][i]);
+   if (ctx->blitter)
+      gex_wgpu_ring_hold(ctx, &ctx->blitter->saved_fs_constant_buffer);
 }
 
 /* The first place from `offset` on where `bytes` fit between what is held.
@@ -28680,6 +28688,21 @@ gex_wgpu_clear_component_is_exact(enum pipe_format format, unsigned component,
    return isfinite(value) && fabsf(value) >= smallest;
 }
 
+/* Whether WebGPU's clear of a `format` target would store less than `stored`,
+ * which gex_wgpu_storable_clear made: rgb10a2uint's colours above 255. */
+static bool
+gex_wgpu_clear_falls_short(enum pipe_format format,
+                           const union pipe_color_union *stored)
+{
+   if (!util_format_is_pure_uint(format))
+      return false;
+   for (unsigned c = 0; c < 4; ++c)
+      if (util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, c) &&
+          !gex_wgpu_clear_component_is_exact(format, c, stored))
+         return true;
+   return false;
+}
+
 /* Whether clearing `resource` as what it is leaves the bits that a clear of a
  * `format` surface of it to `color` leaves, and with what value. Such a clear
  * needs no scratch: no copies, and no memory that there may not be.
@@ -28753,6 +28776,49 @@ gex_wgpu_clear_encoder(struct gex_wgpu_context *ctx,
    return ctx->pending_encoder;
 }
 
+/* Clears all of a surface that WebGPU's own clear cannot, with u_blitter's
+ * rectangle through the ordinary draw path. The caller has already asked an
+ * active conditional render where it applies, so the draw must not. */
+static void
+gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
+                          struct pipe_surface *dst,
+                          const union pipe_color_union *color,
+                          unsigned width, unsigned height)
+{
+   if (!ctx->blitter) {
+      gex_decline(ctx);
+      return;
+   }
+   util_blitter_save_blend(ctx->blitter, ctx->blend);
+   util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
+   util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
+   util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
+   util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
+   util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
+   util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
+   util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
+   util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
+   util_blitter_save_vertex_elements(ctx->blitter, ctx->vertex_elements);
+   util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
+                                    ARRAY_SIZE(ctx->vertex_buffer_state));
+   util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
+   util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
+   util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
+   /* u_blitter asserts on this one rather than tolerating it --
+    * blitter_check_saved_vertex_states: Assertion
+    * `!ctx->has_stream_out || ctx->base.saved_num_so_targets != ~0u'
+    * -- and an assert inside Mesa takes the application with it. */
+   util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
+                                ctx->so_targets, MESA_PRIM_TRIANGLES);
+   util_blitter_save_fragment_constant_buffer_slot(
+      ctx->blitter, ctx->constant_buffers[MESA_SHADER_FRAGMENT]);
+   util_blitter_save_render_condition(ctx->blitter, ctx->render_cond_query,
+                                      ctx->render_cond_cond,
+                                      ctx->render_cond_mode);
+   util_blitter_clear_render_target(ctx->blitter, dst, color, 0, 0, width,
+                                    height);
+}
+
 static void
 gex_wgpu_clear_render_target(struct pipe_context *pipe,
                              struct pipe_surface *dst,
@@ -28806,33 +28872,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       if (getenv("GEX_WGPU_MSA_LOG"))
          log_dbg("gex-msa: tiled clear layer %u tile_x=%u\n",
                  dst->first_layer, ctx->ms_tile_x);
-      if (!ctx->blitter) {
-         gex_decline(ctx);
-         return;
-      }
-      util_blitter_save_blend(ctx->blitter, ctx->blend);
-      util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
-      util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
-      util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
-      util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
-      util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
-      util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
-      util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
-      util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
-      util_blitter_save_vertex_elements(ctx->blitter, ctx->vertex_elements);
-      util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
-                                       ARRAY_SIZE(ctx->vertex_buffer_state));
-      util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
-      util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
-      util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
-      /* u_blitter asserts on this one rather than tolerating it --
-       * blitter_check_saved_vertex_states: Assertion
-       * `!ctx->has_stream_out || ctx->base.saved_num_so_targets != ~0u'
-       * -- and an assert inside Mesa takes the application with it. */
-      util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
-                                   ctx->so_targets, MESA_PRIM_TRIANGLES);
-      util_blitter_clear_render_target(ctx->blitter, dst, color, dstx, dsty,
-                                       width, height);
+      gex_wgpu_clear_by_drawing(ctx, dst, color, width, height);
       return;
    }
 
@@ -28846,6 +28886,10 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       gex_wgpu_color_needs_scratch(dst->format, resource) &&
       gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, true, &value)
          ? resource->format : dst->format;
+   if (format == dst->format && gex_wgpu_clear_falls_short(format, &stored)) {
+      gex_wgpu_clear_by_drawing(ctx, dst, &stored, width, height);
+      return;
+   }
    const bool clear_three_d = resource->target == PIPE_TEXTURE_3D;
    WGPUTextureViewDescriptor clear_view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    /* The *surface's* format, which the draw path has always named here and
@@ -28964,6 +29008,8 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
+   /* A scratch may have been let go of for this one. */
+   gex_wgpu_submit_idle(screen);
 }
 
 static void
@@ -48628,13 +48674,13 @@ gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
    return ctx->packed_image_headers;
 }
 
-/* The rows of a packed image are padded to 256 bytes, so a narrow texture that
- * the device takes can need a larger buffer, or a larger binding, than it
- * allows. The driver asks for neither, so the device can't say that it ran
- * out. */
+/* The texels of a shader image can go through a buffer whose rows are padded to
+ * 256 bytes, or that holds them in a wider format. So a texture that the device
+ * takes can need a larger buffer, or a larger binding, than it allows. The
+ * driver asks for neither, so the device can't say that it ran out. */
 static bool
-gex_wgpu_packed_size_fits(const struct gex_wgpu_screen *screen,
-                          uint64_t level_bytes, uint64_t bound_bytes)
+gex_wgpu_image_size_fits(const struct gex_wgpu_screen *screen,
+                         uint64_t level_bytes, uint64_t bound_bytes)
 {
    if (level_bytes <= screen->max_buffer_size &&
        bound_bytes <= screen->max_storage_binding_size)
@@ -48682,8 +48728,8 @@ gex_wgpu_packed_level_ensure(struct gex_wgpu_screen *screen,
       align(packed->width * util_format_get_blocksize(resource->format), 256);
    const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
    const unsigned bound = MIN2(gex_wgpu_image_texels(iv).layers, packed->layers);
-   if (!gex_wgpu_packed_size_fits(screen, slice_bytes * packed->layers,
-                                  slice_bytes * bound))
+   if (!gex_wgpu_image_size_fits(screen, slice_bytes * packed->layers,
+                                 slice_bytes * bound))
       return NULL;
    if (packed->buffer)
       return packed;
@@ -49668,7 +49714,68 @@ wink_test_packed_copies(void)
    return gex_wgpu_packed_copies;
 }
 
-/* Record a copy of some layers into `half` from the other one. */
+/* How many of a layer's rows are converted at once. The pass binds the buffer of
+ * the wider texels, which can take more bytes than the image that was let
+ * through. */
+static uint32_t
+gex_wgpu_norm16_step_rows(const struct gex_wgpu_screen *screen, uint32_t rows,
+                          uint32_t wide_row_bytes)
+{
+   const uint64_t bytes =
+      MIN2(screen->max_buffer_size, screen->max_storage_binding_size);
+   return MIN2(rows, bytes / wide_row_bytes);
+}
+
+/* gex_wgpu_copy_to_half for a layer of 16-bit normalized texels. The shaders
+ * pack GL's bytes and the texture is stored wider, so each step converts them
+ * on the way. */
+static bool
+gex_wgpu_convert_to_half(struct gex_wgpu_context *ctx,
+                         struct gex_wgpu_resource *gex, unsigned level,
+                         unsigned layer, enum gex_wgpu_half half,
+                         WGPUBuffer data, uint64_t offset,
+                         WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   const enum pipe_format format = gex->base.format;
+   const uint32_t wide_row = align(packed->width *
+      util_format_get_blocksize(gex_wgpu_stored_format(format)), 256);
+   const uint32_t step =
+      gex_wgpu_norm16_step_rows(screen, packed->height, wide_row);
+   struct gex_wgpu_norm16 *norm = &ctx->packed_norm16;
+   if (!step || !gex_wgpu_prepare_packed_norm16(screen, norm, format,
+                                                packed->width, step, wide_row))
+      return false;
+   WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   texture.texture = gex_wgpu_texture_id(gex);
+   texture.mipLevel = level;
+   texture.origin.z = layer;
+   texture.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyBufferInfo wide = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   wide.buffer = norm->staging;
+   wide.layout.bytesPerRow = wide_row;
+   wide.layout.rowsPerImage = step;
+   const WGPUExtent3D extent = {packed->width, step, 1};
+   const bool pack = half == GEX_WGPU_HALF_BUFFER;
+   for (uint32_t y = 0; y < packed->height; y += step) {
+      /* Every pass converts `step` rows, so the last one takes a few again. */
+      texture.origin.y = MIN2(y, packed->height - step);
+      if (pack)
+         gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &wide, &extent);
+      if (!gex_wgpu_norm16_convert_range(
+             screen, norm, data,
+             offset + (uint64_t)texture.origin.y * packed->row_bytes,
+             (uint64_t)step * packed->row_bytes, encoder, pack))
+         return false;
+      if (!pack)
+         wgpuCommandEncoderCopyBufferToTexture(encoder, &wide, &texture, &extent);
+   }
+   return true;
+}
+
+/* Record a copy of some layers into `half` from the other one. Texels that need
+ * converting come one layer at a time (gex_wgpu_stale_run). */
 static bool
 gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
                       struct gex_wgpu_resource *gex, unsigned level,
@@ -49677,9 +49784,12 @@ gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
-   const enum pipe_format format = gex->base.format;
    const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
    const uint64_t offset = first_layer * slice_bytes;
+   ++gex_wgpu_packed_copies;
+   if (gex_wgpu_norm16_mode(gex->base.format) != GEX_WGPU_NORM16_NONE)
+      return gex_wgpu_convert_to_half(ctx, gex, level, first_layer, half,
+                                      packed->buffer, offset, encoder);
    WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    texture.texture = gex_wgpu_texture_id(gex);
    texture.mipLevel = level;
@@ -49691,29 +49801,10 @@ gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
    buffer.layout.bytesPerRow = packed->row_bytes;
    buffer.layout.rowsPerImage = packed->height;
    const WGPUExtent3D extent = {packed->width, packed->height, layers};
-   /* The shaders pack GL's bytes. A texture stored wider needs them converted. */
-   const bool convert = gex_wgpu_norm16_mode(format) != GEX_WGPU_NORM16_NONE;
-   struct gex_wgpu_norm16 *norm = &ctx->packed_norm16;
-   if (convert) {
-      const uint32_t wide_row = align(packed->width *
-         util_format_get_blocksize(gex_wgpu_stored_format(format)), 256);
-      if (!gex_wgpu_prepare_packed_norm16(screen, norm, format, packed->width,
-                                          packed->height * layers, wide_row))
-         return false;
-      buffer.buffer = norm->staging;
-      buffer.layout.offset = 0;
-      buffer.layout.bytesPerRow = wide_row;
-   }
-   ++gex_wgpu_packed_copies;
-   if (half == GEX_WGPU_HALF_BUFFER) {
+   if (half == GEX_WGPU_HALF_BUFFER)
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &buffer, &extent);
-      return !convert || gex_wgpu_norm16_convert_range(
-         screen, norm, packed->buffer, offset, slice_bytes * layers, encoder, true);
-   }
-   if (convert && !gex_wgpu_norm16_convert_range(
-          screen, norm, packed->buffer, offset, slice_bytes * layers, encoder, false))
-      return false;
-   wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
+   else
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
    return true;
 }
 
@@ -50233,6 +50324,11 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
       gex, iv->format, level, first_layer, layers, writable);
    if (!alias) {
+      /* A conversion binds the buffer whole, and a plain copy doesn't. */
+      const uint64_t buffer_bytes = (uint64_t)row_bytes * height * layers;
+      if (!gex_wgpu_image_size_fits(screen, buffer_bytes,
+                                    convert ? buffer_bytes : 0))
+         return NULL;
       alias = gex_wgpu_alloc_image_alias_slot(screen, gex);
       if (!alias)
          return NULL;
