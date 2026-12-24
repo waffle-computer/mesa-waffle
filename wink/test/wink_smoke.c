@@ -11466,6 +11466,68 @@ deleted_index_buffers(wink_context *original, wink_surface *surface)
 }
 #endif
 
+/* Another context copies other indices into the buffer of a kept list. Until it
+ * has finished, a draw may use either. After that only the new ones are right,
+ * whatever the draws in between have kept. */
+static void
+flat_indices_follow_other_context(wink_context *original, wink_surface *surface)
+{
+   static const char *label = "flat indices of another context";
+   static const GLuint triangles[2][3] = {{0, 1, 2}, {3, 4, 5}};
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
+   if (!other)
+      return;
+   const GLuint draw = link_program(flat_corners_vs, flat_corners_fs, label);
+   GLuint vao, indices, sources[2];
+   uint8_t px[4];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, sources);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_COPY_READ_BUFFER, sources[i]);
+      p_glBufferData(GL_COPY_READ_BUFFER, sizeof(triangles[i]), triangles[i], GL_STATIC_DRAW);
+   }
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(triangles[0]), triangles[0], GL_STATIC_DRAW);
+   p_glUseProgram(draw);
+   p_glViewport(0, 0, W, H);
+   p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+   read_center(px, W, H);
+   CHECK(near(px, 255, 0, 0), "%s: first draw is %u,%u,%u", label, px[0], px[1], px[2]);
+   for (unsigned turn = 1; turn < 4; ++turn) {
+      const unsigned now = turn & 1;
+      wink_make_current(other, surface, surface);
+      p_glBindBuffer(GL_COPY_READ_BUFFER, sources[now]);
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, indices);
+      p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(triangles[0]));
+      wink_make_current(original, surface, surface);
+      for (unsigned i = 0; i < 2; ++i) {
+         p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+         read_center(px, W, H);
+         CHECK(near(px, 255, 0, 0) || near(px, 0, 255, 0), "%s: turn %u, draw %u is %u,%u,%u", label, turn, i,
+               px[0], px[1], px[2]);
+      }
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      wink_make_current(original, surface, surface);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+      p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+      read_center(px, W, H);
+      CHECK(near(px, now ? 0 : 255, now ? 255 : 0, 0), "%s: turn %u ends with %u,%u,%u", label, turn,
+            px[0], px[1], px[2]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glUseProgram(0);
+   p_glDeleteProgram(draw);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &indices);
+   p_glDeleteBuffers(2, sources);
+   wink_context_destroy(other);
+}
+
 /* A buffer no device takes is GL_OUT_OF_MEMORY, and larger than what GL says a
  * storage block can be. */
 static void
@@ -26171,6 +26233,7 @@ exercise(const char *label, int api, wink_surface *surface)
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
       rewritten_flat_indices(false);
+      flat_indices_follow_other_context(ctx, surface);
 #ifdef __wasi__
       deleted_index_buffers(ctx, surface);
 #endif

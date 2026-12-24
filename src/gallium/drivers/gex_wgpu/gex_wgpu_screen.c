@@ -53103,6 +53103,17 @@ gex_wgpu_draw_turned(struct gex_wgpu_context *ctx,
    ctx->command.elements = elements;
 }
 
+/* Whether its bytes are the ones bytes_written counts, for every context. A
+ * write counts when it is recorded, and until its batch is submitted another
+ * context may still read the bytes from before it. */
+static bool
+gex_wgpu_index_writes_known(const struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_resource *gex)
+{
+   return gex_wgpu_writes_counted(gex) && !gex->unsent_writes &&
+          !gex_wgpu_shadow_is_ahead(ctx, gex);
+}
+
 /* GL's default provoking vertex, which WGSL cannot name.
  *
  * A flat-shaded primitive takes its value from one vertex, and GL's default
@@ -53168,7 +53179,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
     * that is most of its cost. Keyed on everything the output depends on,
     * including how many bytes have ever been written to the source buffer --
     * a rewritten list is only valid for the bytes it was built from. Where
-    * that count does not tell, as for a buffer the GPU writes or for the
+    * that count does not tell (gex_wgpu_index_writes_known), and for the
     * application's own memory, each draw is rewritten. */
    struct pipe_resource *key_source =
       info->index_size && !info->has_user_indices ? info->index.resource : NULL;
@@ -53176,7 +53187,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    const uint64_t key_writes =
       key_source ? gex_resource(key_source)->bytes_written : 0;
    const bool reusable = !info->has_user_indices &&
-      (!key_source || gex_wgpu_writes_counted(gex_resource(key_source)));
+      (!key_source || gex_wgpu_index_writes_known(ctx, gex_resource(key_source)));
    uint32_t key_hash = _mesa_hash_data(&key_id, sizeof(key_id));
    const uint32_t key_scalars[6] = {
       draw->start, count, info->index_size, info->mode,
