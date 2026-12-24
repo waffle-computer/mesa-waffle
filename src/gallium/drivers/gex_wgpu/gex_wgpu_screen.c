@@ -2681,6 +2681,10 @@ struct gex_wgpu_image_alias {
    uint32_t pinned;
    uint64_t use_serial;
    struct gex_wgpu_norm16 norm16;
+   /* The draw that stores to the alias also colours its texture. `copies` has
+    * the texture's texels before that draw, then after it. */
+   bool colored;
+   WGPUBuffer copies;
 };
 
 /* Where the texels of a packed shader image are. Its shaders use a buffer, and
@@ -8850,7 +8854,8 @@ static void gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
                                          struct gex_wgpu_image_alias *alias);
 static WGPUTexture gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                         const struct pipe_image_view *iv,
-                                        struct gex_wgpu_image_aliases *writes);
+                                        struct gex_wgpu_image_aliases *writes,
+                                        bool colored);
 static bool gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
                                         const struct pipe_resource *resource,
                                         bool compute);
@@ -30744,7 +30749,8 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
        (images->access[i] != WGPUStorageTextureAccess_ReadOnly &&
         gex_wgpu_image_also_sampled(ctx, iv->resource, true))) {
       image_texture = gex_wgpu_image_alias(
-         ctx, iv, images->access[i] == WGPUStorageTextureAccess_ReadOnly ? NULL : writes);
+         ctx, iv, images->access[i] == WGPUStorageTextureAccess_ReadOnly ? NULL : writes,
+         false);
       if (!image_texture) {
          log_wrn("%s declined (no alias for image %u at %s "
                  "over %s)\n", stage_name, slot,
@@ -49252,7 +49258,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
       format to view; see the fragment group. */
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
        gex_wgpu_texture_format(gex_wgpu_stored_format(iv->resource->format))) {
-      texture = gex_wgpu_image_alias(ctx, iv, NULL);
+      texture = gex_wgpu_image_alias(ctx, iv, NULL, false);
       if (!texture)
          return false;
    }
@@ -49533,6 +49539,21 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
             return true;
       }
    }
+   return false;
+}
+
+/* Whether this draw also has a layer of the image as a colour target. WebGPU
+ * takes no texture as both in one pass. */
+static bool
+gex_wgpu_image_also_colored(const struct gex_wgpu_context *ctx,
+                            const struct pipe_image_view *iv)
+{
+   const struct gex_wgpu_texels image = gex_wgpu_image_texels(iv);
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (ctx->colors[i] == iv->resource && ctx->color_levels[i] == image.level &&
+          ctx->color_layers[i] >= image.first_layer &&
+          ctx->color_layers[i] < image.first_layer + image.layers)
+         return true;
    return false;
 }
 
@@ -49941,16 +49962,16 @@ gex_wgpu_stale_run(const struct gex_wgpu_resource *gex,
    return layer - first;
 }
 
-/* A texture keeps the texels it has if WebGPU refuses to convert the ones that
- * a shader stored in a copy of it, and the copy is gone after that. */
+/* A texture keeps the texels it has if WebGPU refuses the pass that brings back
+ * the ones that a shader stored in a copy of it, and the copy is gone after
+ * that. */
 static void
 gex_wgpu_say_store_lost(void)
 {
    static bool said;
    if (p_atomic_xchg(&said, true))
       return;
-   log_wrn("an image store is lost: its 16-bit normalized texels "
-           "could not be converted\n");
+   log_wrn("an image store is lost: its texels could not be copied back\n");
 }
 
 /* The half with the newest texels keeps them here, so nothing is lost unless
@@ -50148,6 +50169,16 @@ gex_wgpu_add_shared_layers(struct gex_wgpu_texels *shared,
    shared->layers = shared_end - shared->first_layer;
 }
 
+/* Whether anything that this draw's shader puts out can reach a target. */
+static bool
+gex_wgpu_draw_colors(const struct gex_wgpu_context *ctx, unsigned target)
+{
+   const struct pipe_blend_state *blend = ctx->blend;
+   return (ctx->fs->color_output_mask & BITFIELD_BIT(target)) &&
+          (!blend ||
+           blend->rt[blend->independent_blend_enable ? target : 0].colormask);
+}
+
 /* The layers of a packed image that this draw also writes as a texture. */
 static struct gex_wgpu_texels
 gex_wgpu_draw_shared_layers(const struct gex_wgpu_context *ctx,
@@ -50157,7 +50188,7 @@ gex_wgpu_draw_shared_layers(const struct gex_wgpu_context *ctx,
    const struct gex_wgpu_texels packed = gex_wgpu_image_texels(iv);
    struct gex_wgpu_texels shared = {.level = packed.level, .levels = 1};
    for (unsigned i = 0; i < ctx->color_count; ++i)
-      if (ctx->colors[i] == iv->resource)
+      if (ctx->colors[i] == iv->resource && gex_wgpu_draw_colors(ctx, i))
          gex_wgpu_add_shared_layers(
             &shared, packed,
             (struct gex_wgpu_texels){ctx->color_levels[i], 1,
@@ -50229,27 +50260,25 @@ gex_wgpu_begin_layer_merges(struct gex_wgpu_layer_merges *merges)
    }
 }
 
+/* Take the bytes that differ between the two halves of `copies`, `bytes` each,
+ * from the second one to `texels`. `groups` are the 256-byte pieces of a row,
+ * the rows and the layers. */
 static bool
-gex_wgpu_finish_layer_merge(struct gex_wgpu_context *ctx,
-                            const struct gex_wgpu_layer_merge *merge,
-                            WGPUCommandEncoder encoder)
+gex_wgpu_record_layer_merge(struct gex_wgpu_screen *screen,
+                            WGPUCommandEncoder encoder, WGPUBuffer copies,
+                            uint64_t bytes, WGPUBuffer texels, uint64_t offset,
+                            WGPUExtent3D groups)
 {
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   const struct gex_wgpu_packed_level *packed =
-      &merge->gex->packed_levels[merge->texels.level];
-   const uint64_t bytes = gex_wgpu_layer_merge_bytes(merge);
-   if (!gex_wgpu_layer_merge_copy(ctx, merge, bytes, encoder))
-      return false;
    WGPUBindGroupEntry bindings[3];
    for (unsigned i = 0; i < ARRAY_SIZE(bindings); ++i) {
       bindings[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
       bindings[i].binding = i;
-      bindings[i].buffer = merge->copies;
+      bindings[i].buffer = copies;
       bindings[i].offset = i * bytes;
       bindings[i].size = bytes;
    }
-   bindings[2].buffer = packed->buffer;
-   bindings[2].offset = merge->texels.first_layer * (bytes / merge->texels.layers);
+   bindings[2].buffer = texels;
+   bindings[2].offset = offset;
    WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
    group_desc.layout = screen->layer_merge_layout;
    group_desc.entryCount = ARRAY_SIZE(bindings);
@@ -50264,13 +50293,30 @@ gex_wgpu_finish_layer_merge(struct gex_wgpu_context *ctx,
       wgpuComputePassEncoderSetPipeline(pass, screen->layer_merge);
       wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
       wgpuComputePassEncoderDispatchWorkgroups(
-         pass, packed->row_bytes / GEX_WGPU_LAYER_MERGE_ROW_BYTES,
-         packed->height, merge->texels.layers);
+         pass, groups.width, groups.height, groups.depthOrArrayLayers);
       wgpuComputePassEncoderEnd(pass);
       wgpuComputePassEncoderRelease(pass);
    }
    wgpuBindGroupRelease(group);
    return pass != NULL;
+}
+
+static bool
+gex_wgpu_finish_layer_merge(struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_layer_merge *merge,
+                            WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_packed_level *packed =
+      &merge->gex->packed_levels[merge->texels.level];
+   const uint64_t bytes = gex_wgpu_layer_merge_bytes(merge);
+   if (!gex_wgpu_layer_merge_copy(ctx, merge, bytes, encoder))
+      return false;
+   return gex_wgpu_record_layer_merge(
+      screen, encoder, merge->copies, bytes, packed->buffer,
+      merge->texels.first_layer * (bytes / merge->texels.layers),
+      (WGPUExtent3D){packed->row_bytes / GEX_WGPU_LAYER_MERGE_ROW_BYTES,
+                     packed->height, merge->texels.layers});
 }
 
 /* After the draw: bring what it wrote as a texture into the buffers. They were
@@ -50341,6 +50387,7 @@ gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
 {
    gex_wgpu_doom_texture(screen, alias->texture);
    gex_wgpu_doom_buffer(screen, alias->staging);
+   gex_wgpu_doom_buffer(screen, alias->copies);
    gex_wgpu_norm16_release(screen, &alias->norm16);
    memset(alias, 0, sizeof(*alias));
 }
@@ -50438,7 +50485,7 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
    WGPUBufferDescriptor staging = WGPU_BUFFER_DESCRIPTOR_INIT;
    staging.size = (uint64_t)row_bytes * height * layers;
    staging.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
-                   (convert ? WGPUBufferUsage_Storage : 0);
+                   (convert || writable ? WGPUBufferUsage_Storage : 0);
    alias->staging = gex_wgpu_create_buffer(screen, &staging);
    if (!alias->staging) {
       gex_wgpu_free_texture(alias->texture);
@@ -50464,6 +50511,39 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
    alias->layers = layers;
    alias->writable = writable;
    return true;
+}
+
+/* The rows and the layers of an alias as its texture has them, in a buffer. */
+static uint32_t
+gex_wgpu_image_alias_row_bytes(const struct gex_wgpu_image_alias *alias)
+{
+   return alias->norm16.mode ? alias->norm16.narrow_row_bytes : alias->row_bytes;
+}
+
+static uint64_t
+gex_wgpu_image_alias_bytes(const struct gex_wgpu_image_alias *alias)
+{
+   return (uint64_t)gex_wgpu_image_alias_row_bytes(alias) * alias->height *
+          alias->layers;
+}
+
+/* What gex_wgpu_image_alias_take_colors needs. */
+static bool
+gex_wgpu_image_alias_copies(struct gex_wgpu_screen *screen,
+                            struct gex_wgpu_image_alias *alias)
+{
+   if (!gex_wgpu_layer_merge_pipeline(screen))
+      return false;
+   if (alias->copies)
+      return true;
+   const uint64_t bytes = gex_wgpu_image_alias_bytes(alias);
+   if (!gex_wgpu_image_size_fits(screen, 2 * bytes, bytes))
+      return false;
+   WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   desc.size = 2 * bytes;
+   desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+   alias->copies = gex_wgpu_create_buffer(screen, &desc);
+   return alias->copies != NULL;
 }
 
 /* False if the alias does not have the texture's texels. */
@@ -50493,7 +50573,9 @@ gex_wgpu_image_alias_seed(struct gex_wgpu_context *ctx,
    through.layout.rowsPerImage = alias->height;
    const WGPUExtent3D extent = {alias->width, alias->height, alias->layers};
    bool converted = true;
+   WGPUBuffer texels = through.buffer;
    if (alias->norm16.mode) {
+      texels = alias->norm16.staging;
       WGPUTexelCopyBufferInfo narrow = through;
       narrow.buffer = alias->norm16.staging;
       narrow.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
@@ -50503,6 +50585,9 @@ gex_wgpu_image_alias_seed(struct gex_wgpu_context *ctx,
    } else {
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
    }
+   if (alias->colored)
+      wgpuCommandEncoderCopyBufferToBuffer(encoder, texels, 0, alias->copies, 0,
+                                           gex_wgpu_image_alias_bytes(alias));
    WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    into.texture = alias->texture;
    into.mipLevel = 0;
@@ -50626,7 +50711,7 @@ gex_wgpu_image_alias_format(enum pipe_format format, bool writable,
 static WGPUTexture
 gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                      const struct pipe_image_view *iv,
-                     struct gex_wgpu_image_aliases *writes)
+                     struct gex_wgpu_image_aliases *writes, bool colored)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    struct pipe_resource *resource = iv->resource;
@@ -50706,6 +50791,9 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
          return NULL;
    }
    alias->use_serial = ++screen->image_alias_serial;
+   alias->colored = colored;
+   if (colored && !gex_wgpu_image_alias_copies(screen, alias))
+      return NULL;
 
    /* Seeded whatever the access says, and *not* only when the image is read.
     * The copy back below writes the whole subresource, so a texel the shader
@@ -50722,6 +50810,30 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                     writes == &ctx->render_aliases))
       return NULL;
    return alias->texture;
+}
+
+/* A draw stored to the alias, and its pass coloured the texture. Both started
+ * from the same texels, so the ones that changed in the texture are colours: put
+ * them among the stored texels in `stores`, which go to the texture next. Where
+ * the two meet GL has no order without a barrier, and that ends the pass. */
+static bool
+gex_wgpu_image_alias_take_colors(struct gex_wgpu_screen *screen,
+                                 WGPUCommandEncoder encoder,
+                                 const struct gex_wgpu_image_alias *alias,
+                                 const WGPUTexelCopyTextureInfo *texture,
+                                 const WGPUTexelCopyBufferInfo *stores,
+                                 const WGPUExtent3D *extent)
+{
+   const uint64_t bytes = gex_wgpu_image_alias_bytes(alias);
+   WGPUTexelCopyBufferInfo after = *stores;
+   after.buffer = alias->copies;
+   after.layout.offset = bytes;
+   gex_wgpu_copy_texture_to_buffer(screen, encoder, texture, &after, extent);
+   return gex_wgpu_record_layer_merge(
+      screen, encoder, alias->copies, bytes, stores->buffer, 0,
+      (WGPUExtent3D){gex_wgpu_image_alias_row_bytes(alias) /
+                        GEX_WGPU_LAYER_MERGE_ROW_BYTES,
+                     alias->height, alias->layers});
 }
 
 static void
@@ -50755,6 +50867,12 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
       }
       through.buffer = alias->norm16.staging;
       through.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
+   }
+   if (alias->colored &&
+       !gex_wgpu_image_alias_take_colors(screen, encoder, alias, &into, &through,
+                                         &extent)) {
+      gex_wgpu_say_store_lost();
+      return;
    }
    wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
    gex->texture_written = true;
@@ -50798,10 +50916,12 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    memset(&ctx->emitted, 0, sizeof(ctx->emitted));
    /* After the pass is closed and while the encoder is still open, which is
     * the only window a texture copy can be recorded in. */
+   gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
+   /* A texture that has both has its colours by now: see
+    * gex_wgpu_image_alias_take_colors. */
    struct gex_wgpu_image_aliases *writes = &ctx->render_aliases;
    gex_wgpu_flush_image_aliases(ctx, ctx->pending_encoder, writes);
    gex_wgpu_clear_render_aliases(writes);
-   gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
 }
 
 /* ARB_buffer_storage: hand the device whatever has been written into a
@@ -59858,14 +59978,16 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
           * its own; see gex_wgpu_image_alias. */
          WGPUTexture image_texture =
             gex_wgpu_texture_id(gex_resource(iv->resource));
+         const bool writable =
+            ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly;
+         const bool colored = writable && gex_wgpu_image_also_colored(ctx, iv);
          if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
              gex_wgpu_texture_format(
                 gex_wgpu_stored_format(iv->resource->format)) ||
-             (ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly &&
-              gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
+             colored ||
+             (writable && gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
             image_texture = gex_wgpu_image_alias(
-               ctx, iv, ctx->fs->image_access[i] == WGPUStorageTextureAccess_ReadOnly
-                  ? NULL : &draw_aliases);
+               ctx, iv, writable ? &draw_aliases : NULL, colored);
             if (!image_texture) {
                static bool said;
                if (!said) {

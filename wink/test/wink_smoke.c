@@ -14651,6 +14651,87 @@ rgb10_a2ui_clear(enum rgb10_target kind, const GLuint value[4])
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "rgb10_a2ui clear, %s: context failed", name);
 }
 
+/* Mesa draws a clear with a scissor or a colour mask, one instance for each
+ * layer. */
+static void
+layered_depth_clears(void)
+{
+   enum { SIDE = 4, LAYERS = 3, TEXELS = SIDE * SIDE * LAYERS };
+   static const GLfloat before = 0.75f, value = 0.25f;
+   GLfloat got[TEXELS] = {0};
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_DEPTH_COMPONENT32F, SIDE, SIDE, LAYERS);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, texture, 0);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "layered depth clear: incomplete");
+   p_glClearBufferfv(GL_DEPTH, 0, &before);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(1, 0, 2, 3);
+   p_glClearBufferfv(GL_DEPTH, 0, &value);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_DEPTH_COMPONENT, GL_FLOAT, got);
+   for (int i = 0; i < TEXELS; ++i) {
+      const int x = i % SIDE, y = i / SIDE % SIDE;
+      const GLfloat want = x >= 1 && x < 3 && y < 3 ? value : before;
+      CHECK(got[i] == want, "layered depth clear: layer %d, %d, %d has %g, not %g", i / (SIDE * SIDE), x, y, got[i], want);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR, "layered depth clear: GL error");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+}
+
+static void
+layered_clears(void)
+{
+   enum { SIDE = 4, LAYERS = 3, TEXELS = SIDE * SIDE * LAYERS };
+   static const GLuint before[4] = {5, 6, 7, 1}, value[4] = {40, 50, 60, 3};
+   static const char *const ways[] = {"a scissor", "a colour mask", "both"};
+   if (!offers_gl(43))
+      return;
+   void (*color_mask)(GLboolean, GLboolean, GLboolean, GLboolean) =
+      (void (*)(GLboolean, GLboolean, GLboolean, GLboolean))wink_get_proc_address("glColorMask");
+   GLuint texture, fbo;
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8UI, SIDE, SIDE, LAYERS);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0);
+   for (int way = 0; way < 3; ++way) {
+      const bool scissored = way != 1, masked = way != 0;
+      GLubyte got[TEXELS][4] = {{0}};
+      p_glClearBufferuiv(GL_COLOR, 0, before);
+      if (scissored)
+         p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(1, 0, 2, 3);
+      color_mask(GL_TRUE, !masked, GL_TRUE, GL_TRUE);
+      p_glClearBufferuiv(GL_COLOR, 0, value);
+      color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+      p_glDisable(GL_SCISSOR_TEST);
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, got);
+      for (int i = 0; i < TEXELS; ++i) {
+         const int x = i % SIDE, y = i / SIDE % SIDE;
+         const bool cleared = !scissored || (x >= 1 && x < 3 && y < 3);
+         for (int c = 0; c < 4; ++c) {
+            const GLuint want = cleared && !(masked && c == 1) ? value[c] : before[c];
+            CHECK(got[i][c] == want, "layered clear with %s: layer %d, %d, %d has %u in channel %d, not %u", ways[way],
+                  i / (SIDE * SIDE), x, y, got[i][c], c, want);
+         }
+      }
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR, "layered clears: GL error");
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   layered_depth_clears();
+}
+
 static void
 rgb10_a2ui_clears(void)
 {
@@ -18199,6 +18280,27 @@ scratch_target_fetched(void)
    p_glDeleteProgram(program);
 }
 
+/* WebGPU promises only whether a pass let any sample through, and on Metal a
+ * browser says no more than that. */
+static bool
+count_agrees(GLuint counted, GLuint want, bool exact)
+{
+   return exact ? counted == want : !counted == !want;
+}
+
+static GLuint
+count_triangles(GLsizei vertices)
+{
+   GLuint query, samples = 0;
+   p_glGenQueries(1, &query);
+   p_glBeginQuery(GL_SAMPLES_PASSED, query);
+   p_glDrawArrays(GL_TRIANGLES, 0, vertices);
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+   p_glDeleteQueries(1, &query);
+   return samples;
+}
+
 /* One level of one layer, fetched through a view in another format. Each
  * triangle of a draw sees what the one before it left, the next draw goes on
  * from there, and so does one after an upload. */
@@ -18244,10 +18346,13 @@ scratch_target_fetched_in_turn(void)
             cases[c].name);
       p_glViewport(0, 0, SIDE, SIDE);
       p_glUseProgram(program);
+      const bool exact = count_triangles(3) != 1;
       for (int draw = 0; draw < DRAWS; ++draw) {
          if (draw != 1)
             p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 1, 0, 0, 0, SIDE, SIDE, LAYERS, cases[c].format, cases[c].type, words);
-         p_glDrawArrays(GL_TRIANGLES, 0, 6);
+         const GLuint samples = count_triangles(6);
+         CHECK(count_agrees(samples, 2 * TARGET, exact), "%s, fetched: draw %d counted %u samples, not %u", cases[c].name,
+               draw, samples, 2 * TARGET);
          for (GLuint i = 0; i < TARGET; ++i)
             words[TARGET + i] += 2 * cases[c].one;
          p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 1, cases[c].format, cases[c].type, got);
@@ -18726,14 +18831,6 @@ count_draws(GLuint query, const int *sides, unsigned count)
    GLuint samples = 0;
    p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
    return samples;
-}
-
-/* WebGPU promises only whether a pass let any sample through, and on Metal a
- * browser says no more than that. */
-static bool
-count_agrees(GLuint counted, GLuint want, bool exact)
-{
-   return exact ? counted == want : !counted == !want;
 }
 
 /* A query counts every draw between its begin and its end. */
@@ -22944,14 +23041,18 @@ packed_units_in_a_draw(const struct half_context *context, const char *format)
 }
 
 /* A draw whose colour output and image writes go to different texels of one
- * layer. The driver has the image writes in a buffer. It keeps a 16-bit image
- * that is only written in a texture, so that one is read as well, which adds
- * nothing to what it stores. It can't draw to that texture in another format. */
-static const struct store_beside_target {
+ * layer. */
+struct store_beside_target {
    const char *name;
    GLenum parent, target, image;
    const char *declaration, *store, *output, *extension;
-} stores_beside_targets[] = {
+   bool volume;
+};
+
+/* The driver has these image writes in a buffer. It keeps a 16-bit image that
+ * is only written in a texture, so that one is read as well, which adds nothing
+ * to what it stores. It can't draw to that texture in another format. */
+static const struct store_beside_target packed_beside_targets[] = {
 #define STORE_WORDS "layout(r32ui, binding = 0) uniform uimage2DArray image;\n"
 #define STORE_NORM16 "layout(rg16, binding = 0) uniform image2DArray image;\n"
 #define SWAP_WORD "imageAtomicExchange(image, p, v);"
@@ -22964,9 +23065,28 @@ static const struct store_beside_target {
    {"a store beside a 16-bit target", GL_RG16, GL_RG16, GL_RG16, STORE_NORM16, STORE_PAIR, OUTPUT_PAIR},
 };
 
+/* These are only written, so the driver has them in a texture. WebGPU takes none
+ * that is also the target of the pass. */
+static const struct store_beside_target written_beside_targets[] = {
+#define WRITE_WORDS "layout(r32ui, binding = 0) writeonly uniform uimage2DArray image;\n"
+#define WRITE_VOLUME "layout(r32ui, binding = 0) writeonly uniform uimage3D image;\n"
+#define WRITE_NORM16 "layout(rg16, binding = 0) writeonly uniform image2DArray image;\n"
+#define SAMPLED "layout(binding = 0) uniform sampler2DArray own;\n"
+#define WRITE_WORD "imageStore(image, p, uvec4(v));"
+#define WRITE_PAIR "imageStore(image, p, vec4(unpackUnorm2x16(v), 0.0, 1.0));"
+#define WRITE_SAMPLED "imageStore(image, p, uvec4(v + uint(texelFetch(own, p, 0).z)));"
+   {"a written image", GL_R32UI, GL_R32UI, GL_R32UI, WRITE_WORDS, WRITE_WORD, OUTPUT_WORD},
+   {"a written volume", GL_R32UI, GL_R32UI, GL_R32UI, WRITE_VOLUME, WRITE_WORD, OUTPUT_WORD, .volume = true},
+   {"a written 16-bit image", GL_RG16, GL_RG16, GL_RG16, WRITE_NORM16, WRITE_PAIR, OUTPUT_PAIR},
+   {"a written view", GL_R32UI, GL_R32UI, GL_RG16, WRITE_NORM16, WRITE_PAIR, OUTPUT_WORD},
+   {"a written image beside a view's target", GL_R32UI, GL_RG16, GL_R32UI, WRITE_WORDS, WRITE_WORD, OUTPUT_PAIR},
+   {"a written view beside a view's target", GL_R32UI, GL_RG16, GL_RG16, WRITE_NORM16, WRITE_PAIR, OUTPUT_PAIR},
+   {"a written and sampled image", GL_R32UI, GL_RG16, GL_R32UI, WRITE_WORDS SAMPLED, WRITE_SAMPLED, OUTPUT_PAIR},
+};
+
 struct beside_target {
    GLuint texture, view, program;
-   GLenum layout, type, image;
+   GLenum shape, layout, type, image;
    uint32_t want[PACKED_TEXELS];
 };
 
@@ -22983,17 +23103,19 @@ beside_target_create(struct beside_target *scene, const struct store_beside_targ
    scene->layout = pairs ? GL_RG : GL_RED_INTEGER;
    scene->type = pairs ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
    scene->image = kind->image;
+   scene->shape = kind->volume ? GL_TEXTURE_3D : GL_TEXTURE_2D_ARRAY;
    for (int i = 0; i < PACKED_TEXELS; ++i)
       scene->want[i] = 0x01000100u + i;
    p_glGenTextures(1, &scene->texture);
-   p_glBindTexture(GL_TEXTURE_2D_ARRAY, scene->texture);
-   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, kind->parent, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS);
-   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
+   p_glBindTexture(scene->shape, scene->texture);
+   p_glTexStorage3D(scene->shape, 1, kind->parent, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS);
+   p_glTexParameteri(scene->shape, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(scene->shape, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexSubImage3D(scene->shape, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
                      scene->layout, scene->type, scene->want);
    p_glGenTextures(1, &scene->view);
-   p_glTextureView(scene->view, GL_TEXTURE_2D_ARRAY, scene->texture, kind->target, 0, 1, 0, PACKED_LAYERS);
+   p_glTextureView(scene->view, scene->shape, scene->texture, kind->target, 0, 1, 0,
+                    kind->volume ? 1 : PACKED_LAYERS);
 }
 
 static void
@@ -23017,6 +23139,7 @@ beside_target_bind(struct beside_target *scene, const struct half_context *conte
    p_glEnable(GL_SCISSOR_TEST);
    p_glScissor(x, row, count, 1);
    p_glBindImageTexture(0, scene->texture, 0, GL_TRUE, 0, GL_READ_WRITE, scene->image);
+   p_glBindTexture(scene->shape, scene->view);
    half_use_program(scene->program, packed_store_at(0, !row, store_layer), value);
    for (int i = x; i < x + count; ++i) {
       scene->want[color_layer * PACKED_WIDTH * PACKED_HEIGHT + row * PACKED_WIDTH + i] = value + i;
@@ -23037,8 +23160,8 @@ static void
 beside_target_read(const struct beside_target *scene, uint32_t got[PACKED_TEXELS])
 {
    p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-   p_glBindTexture(GL_TEXTURE_2D_ARRAY, scene->texture);
-   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, scene->layout, scene->type, got);
+   p_glBindTexture(scene->shape, scene->texture);
+   p_glGetTexImage(scene->shape, 0, scene->layout, scene->type, got);
 }
 
 static void
@@ -23051,10 +23174,10 @@ beside_target_holds(const struct beside_target *scene, const char *name, const c
 }
 
 static void
-packed_stores_beside_targets(const struct half_context *context)
+stores_beside_targets(const struct half_context *context, const struct store_beside_target *kinds, unsigned count)
 {
-   for (unsigned i = 0; i < sizeof(stores_beside_targets) / sizeof(stores_beside_targets[0]); ++i) {
-      const struct store_beside_target *kind = &stores_beside_targets[i];
+   for (unsigned i = 0; i < count; ++i) {
+      const struct store_beside_target *kind = &kinds[i];
       struct beside_target scene;
       beside_target_create(&scene, kind);
       beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x02000200u);
@@ -23065,6 +23188,11 @@ packed_stores_beside_targets(const struct half_context *context)
       beside_target_draw(&scene, context, 1, 2, 0, 1, 1, 0x04000400u);
       beside_target_draw(&scene, context, 3, 1, 1, 2, 0, 0x05000500u);
       beside_target_holds(&scene, kind->name, "after more draws");
+      /* The second draw colours what the first one stored. */
+      beside_target_draw(&scene, context, 0, 3, 0, 1, 1, 0x06000600u);
+      p_glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT);
+      beside_target_draw(&scene, context, 0, 2, 1, 1, 0, 0x07000700u);
+      beside_target_holds(&scene, kind->name, "after a draw over a store");
       beside_target_destroy(&scene);
    }
 }
@@ -23073,13 +23201,12 @@ packed_stores_beside_targets(const struct half_context *context)
  * the second one needs what the first one left there. It covers all texels but
  * the first. */
 static void
-packed_store_beside_fetch(const struct half_context *context)
+store_beside_fetch(const struct half_context *context, const char *name, const char *declaration, const char *store)
 {
    enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
    const uint32_t value = 0x02000200u;
-   const char *name = "a store beside a fetch";
    const struct store_beside_target kind = {
-      name, GL_R32UI, GL_R32UI, GL_R32UI, STORE_WORDS, SWAP_WORD,
+      name, GL_R32UI, GL_R32UI, GL_R32UI, declaration, store,
       "layout(location = 0) inout uvec4 color;\nvoid put(uint v) { color = uvec4(2u * color.r + v); }\n",
       "#extension GL_EXT_shader_framebuffer_fetch : require\n"};
    struct beside_target scene;
@@ -23098,13 +23225,42 @@ packed_store_beside_fetch(const struct half_context *context)
 }
 
 #ifdef __wasi__
+/* The driver copies the target's layer before and after the draw. A colour mask
+ * that lets nothing through saves both, and with them two conversions. */
+static void
+packed_store_beside_masked_target(const struct half_context *context)
+{
+   enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
+   const struct store_beside_target *kind = &packed_beside_targets[2];
+   void (*color_mask)(GLboolean, GLboolean, GLboolean, GLboolean) =
+      (void (*)(GLboolean, GLboolean, GLboolean, GLboolean))wink_get_proc_address("glColorMask");
+   struct beside_target scene;
+   beside_target_create(&scene, kind);
+   beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x02000200u);
+   unsigned asked[2];
+   for (int masked = 0; masked < 2; ++masked) {
+      uint32_t colors[PACKED_WIDTH];
+      memcpy(colors, scene.want + COLORED, sizeof(colors));
+      color_mask(!masked, !masked, !masked, !masked);
+      const unsigned before = asked_conversions;
+      beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x03000300u + (masked << 8));
+      asked[masked] = asked_conversions - before;
+      if (masked)
+         memcpy(scene.want + COLORED, colors, sizeof(colors));
+   }
+   color_mask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+   beside_target_holds(&scene, kind->name, "after a masked draw");
+   CHECK(asked[0] == asked[1] + 2, "%s: %u conversions, and %u with a colour mask", kind->name, asked[0], asked[1]);
+   beside_target_destroy(&scene);
+}
+
 /* Without memory for the copies of the target, its colour may be lost. The
  * image writes are not, nor is the draw after that. */
 static void
 packed_store_beside_target_refused(const struct half_context *context, unsigned nth)
 {
    enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
-   const struct store_beside_target *kind = &stores_beside_targets[2];
+   const struct store_beside_target *kind = &packed_beside_targets[2];
    struct beside_target scene;
    beside_target_create(&scene, kind);
    uint32_t before[PACKED_TEXELS], got[PACKED_TEXELS] = {0};
@@ -23136,9 +23292,14 @@ packed_units(void)
    packed_units_reader(&context, &programs);
    packed_units_in_a_draw(&context, "r32ui, ");
    packed_units_in_a_draw(&context, "");
-   packed_stores_beside_targets(&context);
-   packed_store_beside_fetch(&context);
+   stores_beside_targets(&context, packed_beside_targets,
+                         sizeof(packed_beside_targets) / sizeof(packed_beside_targets[0]));
+   stores_beside_targets(&context, written_beside_targets,
+                         sizeof(written_beside_targets) / sizeof(written_beside_targets[0]));
+   store_beside_fetch(&context, "a store beside a fetch", STORE_WORDS, SWAP_WORD);
+   store_beside_fetch(&context, "a written image beside a fetch", WRITE_WORDS, WRITE_WORD);
 #ifdef __wasi__
+   packed_store_beside_masked_target(&context);
    /* The first conversions fill the buffer. The next two are the copies. */
    packed_store_beside_target_refused(&context, PACKED_LAYERS);
    packed_store_beside_target_refused(&context, PACKED_LAYERS + 1);
@@ -23467,6 +23628,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, uniform_set_once);
    newest_core_context(label, surface, multisample_array_clears);
    newest_core_context(label, surface, rgb10_a2ui_clears);
+   newest_core_context(label, surface, layered_clears);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
