@@ -23588,6 +23588,223 @@ disabled_planes_recorded(void)
       p_glDeleteProgram(programs[stage]);
 }
 
+/* Two rows of vertices in a zigzag. All triangles of a strip of them are clockwise. */
+enum { NUMBERED_ROW = 6, NUMBERED_PLACES = 2 * NUMBERED_ROW + 1, NUMBERED_SIDE = 64 };
+enum numbered_order { FROM_FIRST, FROM_SEVENTH, INDEXED_BACKWARDS, RESTARTED_BACKWARDS, NUMBERED_ORDERS };
+enum numbered_reader { READS_ATTRIBUTE, READS_IDS, NUMBERED_READERS };
+enum numbered_distance { NO_DISTANCE, ALL_KEPT, SOME_DROPPED, NUMBERED_DISTANCES };
+enum numbered_style { FILLED, EDGED, CORNERED, NUMBERED_STYLES };
+
+struct numbered_draw {
+   GLenum mode;
+   const char *name;
+   unsigned verts, step;
+   enum numbered_order order;
+   enum numbered_reader reader;
+   enum numbered_distance distance;
+   enum numbered_style style;
+   unsigned instances;
+   bool counted, first;
+};
+
+static bool
+numbered_is_dropped(const struct numbered_draw *draw, const unsigned *place)
+{
+   bool dropped = draw->distance == SOME_DROPPED;
+   for (unsigned v = 0; v < draw->verts; ++v)
+      dropped = dropped && place[v] >= 2 && place[v] <= 4;
+   return dropped;
+}
+
+/* Marks where a primitive is drawn, with its number and the value of its provoking vertex. */
+static void
+numbered_mark(const struct numbered_draw *draw, const unsigned *place, unsigned number,
+              GLubyte wanted[NUMBERED_SIDE][NUMBERED_SIDE][2])
+{
+   const unsigned verts = draw->verts, provoking = place[draw->first ? 0 : verts - 1];
+   const bool backwards = draw->order >= INDEXED_BACKWARDS;
+   const GLubyte value = (GLubyte)((backwards ? NUMBERED_PLACES - 1 - provoking : provoking) + 1 +
+                                   (draw->reader == READS_IDS ? 32 * (draw->instances - 1) : 0));
+   unsigned x[3], y[3];
+   for (unsigned v = 0; v < verts; ++v) {
+      const unsigned column = place[v] % (NUMBERED_ROW + 1);
+      x[v] = 4 + 8 * column;
+      y[v] = 4 + 8 * (column & 1) + 24 * (place[v] / (NUMBERED_ROW + 1));
+   }
+   for (unsigned v = 0; v < (draw->style == FILLED ? 1 : verts); ++v) {
+      const unsigned next = draw->style == CORNERED ? v : (v + 1) % verts;
+      /* The middle of a triangle is above or below its second vertex. */
+      const unsigned column = draw->style == FILLED && verts == 3 ? x[1] : (x[v] + x[next]) / 2;
+      GLubyte *at = wanted[(y[v] + y[next]) / 2][column];
+      at[0] = (GLubyte)number;
+      at[1] = value;
+   }
+}
+
+static void
+numbered_expect(const struct numbered_draw *draw, GLubyte wanted[NUMBERED_SIDE][NUMBERED_SIDE][2])
+{
+   const unsigned first = draw->order == FROM_SEVENTH ? 1 : 0, rows = draw->order == RESTARTED_BACKWARDS ? 2 : 1;
+   unsigned number = 0;
+   for (unsigned i = 0; i < rows * NUMBERED_ROW; ++i) {
+      const unsigned at = i % NUMBERED_ROW, row = first + i / NUMBERED_ROW;
+      if (at % draw->step || at + draw->verts > NUMBERED_ROW)
+         continue;
+      unsigned place[3];
+      for (unsigned v = 0; v < draw->verts; ++v)
+         place[v] = row * (NUMBERED_ROW + 1) + at + v;
+      ++number;
+      if (!numbered_is_dropped(draw, place))
+         numbered_mark(draw, place, number, wanted);
+   }
+}
+
+static void
+numbered_issue(const struct numbered_draw *draw, GLuint query)
+{
+   if (draw->counted)
+      p_glBeginQuery(GL_PRIMITIVES_GENERATED, query);
+   if (draw->order >= INDEXED_BACKWARDS)
+      p_glDrawElementsInstanced(draw->mode, draw->order == RESTARTED_BACKWARDS ? NUMBERED_PLACES : NUMBERED_ROW,
+                                GL_UNSIGNED_SHORT, NULL, draw->instances);
+   else
+      p_glDrawArraysInstanced(draw->mode, draw->order == FROM_SEVENTH ? NUMBERED_ROW + 1 : 0, NUMBERED_ROW,
+                              draw->instances);
+   if (draw->counted)
+      p_glEndQuery(GL_PRIMITIVES_GENERATED);
+}
+
+static void
+numbered_check(const struct numbered_draw *draw, GLuint query)
+{
+   static const char *const orders[] = {"in order", "from the seventh vertex", "indexed", "restarted"};
+   static const char *const readers[] = {"an attribute", "gl_VertexID"};
+   static const char *const distances[] = {"no gl_CullDistance", "all kept", "some dropped"};
+   static const char *const styles[] = {"filled", "edges", "corners"};
+   static GLubyte wanted[NUMBERED_SIDE][NUMBERED_SIDE][2], drawn[NUMBERED_SIDE][NUMBERED_SIDE][4];
+   memset(wanted, 0, sizeof(wanted));
+   numbered_expect(draw, wanted);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   numbered_issue(draw, query);
+   p_glReadPixels(0, 0, NUMBERED_SIDE, NUMBERED_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, drawn);
+   unsigned missing = 0, numbers = 0, values = 0;
+   for (unsigned i = 0; i < NUMBERED_SIDE * NUMBERED_SIDE; ++i) {
+      const GLubyte *want = wanted[i / NUMBERED_SIDE][i % NUMBERED_SIDE], *got = drawn[i / NUMBERED_SIDE][i % NUMBERED_SIDE];
+      if (!want[1])
+         continue;
+      missing += !got[3];
+      /* gl_PrimitiveID counts the edges and corners of an unfilled polygon. */
+      numbers += got[3] && draw->style == FILLED && got[0] != want[0];
+      values += got[3] && got[1] != want[1];
+   }
+   CHECK(!missing && !numbers && !values,
+         "%s %s, %s, from %s of the %s vertex, %s, %u instances, %s: %u missing, %u wrong gl_PrimitiveID, %u wrong flat values",
+         draw->name, orders[draw->order], styles[draw->style], readers[draw->reader],
+         draw->first ? "first" : "last", distances[draw->distance], draw->instances, draw->counted ? "counted" : "not counted", missing, numbers, values);
+}
+
+/* Whether the last device has WGSL's primitive_index. */
+extern bool gex_wgpu_primitive_index_supported;
+
+/* Whether the README names a draw like this one as a limit. */
+static bool
+numbered_is_limited(const struct numbered_draw *draw)
+{
+   if (draw->style != FILLED)
+      return draw->reader == READS_IDS && draw->instances > 1;
+   return draw->reader == READS_IDS && (draw->distance == SOME_DROPPED || !gex_wgpu_primitive_index_supported);
+}
+
+/* gl_PrimitiveID and flat values of points, lines and triangles do not depend on
+ * the order of the vertices, restarts, instances, dropped primitives or what is
+ * recorded beside the picture. */
+static void
+primitives_numbered(void)
+{
+   enum { FORMS = 5, FIRST_AREA = 3, CUT = 0xffff, OUTLINED = 2, PROGRAMS = NUMBERED_READERS * NUMBERED_DISTANCES * OUTLINED };
+   static const struct { GLenum mode; const char *name; unsigned verts, step; } forms[FORMS] = {
+      {GL_POINTS, "points", 1, 1}, {GL_LINES, "lines", 2, 2}, {GL_LINE_STRIP, "a line strip", 2, 1},
+      {GL_TRIANGLES, "triangles", 3, 3}, {GL_TRIANGLE_STRIP, "a triangle strip", 3, 1}};
+   static const char *const vertices[NUMBERED_READERS] = {"number", "gl_VertexID"};
+   static const char *const values[NUMBERED_READERS] = {"number+1", "gl_VertexID+1+32*gl_InstanceID"};
+   static const char *const distances[NUMBERED_DISTANCES] = {
+      "", "gl_CullDistance[0]=1.0;", "gl_CullDistance[0]=place>=2&&place<=4 ? -1.0 : 1.0;"};
+   void (*const polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   GLuint vao, target, texture, query, buffers[2], programs[PROGRAMS];
+   for (unsigned i = 0; i < PROGRAMS; ++i) {
+      const unsigned reader = i % NUMBERED_READERS, distance = i / NUMBERED_READERS % NUMBERED_DISTANCES;
+      char vs[1024];
+      snprintf(vs, sizeof(vs), "#version 450 core\n%suniform bool backwards; flat out int value;\n"
+               "out gl_PerVertex { vec4 gl_Position;%s };\n"
+               "void main() { int vertex=%s, place=backwards ? %d-vertex : vertex, column=place%%7;\n"
+               " value=%s; %s\n gl_Position=vec4((vec2(4+8*column,4+8*(column&1)+24*(place/7))+0.5)/32.0-1.0,0,1); }",
+               reader == READS_ATTRIBUTE ? "layout(location=0) in int number; " : "",
+               distance ? " float gl_CullDistance[1];" : "", vertices[reader], NUMBERED_PLACES - 1, values[reader],
+               distances[distance]);
+      /* An outline that knows its number is drawn in another way. */
+      programs[i] = link_program(vs, i / NUMBERED_READERS / NUMBERED_DISTANCES
+         ? "#version 450 core\nflat in int value; out vec4 color; void main() { color=vec4(0,value,0,255)/255.0; }"
+         : "#version 450 core\nflat in int value; out vec4 color; void main() { color=vec4(gl_PrimitiveID+1,value,0,255)/255.0; }",
+         "numbered primitives");
+   }
+   GLint numbers[NUMBERED_PLACES];
+   GLushort indices[2][NUMBERED_PLACES];
+   for (int i = 0; i < NUMBERED_PLACES; ++i) {
+      numbers[i] = i;
+      indices[0][i] = indices[1][i] = (GLushort)(NUMBERED_PLACES - 1 - i);
+   }
+   indices[1][NUMBERED_ROW] = CUT;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenQueries(1, &query);
+   p_glGenBuffers(2, buffers);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(numbers), numbers, GL_STATIC_DRAW);
+   p_glVertexAttribIPointer(0, 1, GL_INT, 0, NULL);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+   culled_target(NUMBERED_SIDE, &target, &texture);
+   p_glPrimitiveRestartIndex(CUT);
+   p_glFrontFace(GL_CW);
+   for (unsigned i = 0; i < PROGRAMS * FORMS * NUMBERED_ORDERS * NUMBERED_STYLES * 8; ++i) {
+      const unsigned program = i % PROGRAMS, form = i / PROGRAMS % FORMS, rest = i / PROGRAMS / FORMS;
+      const bool outlined = program / NUMBERED_READERS / NUMBERED_DISTANCES;
+      const struct numbered_draw draw = {
+         forms[form].mode, forms[form].name, forms[form].verts, forms[form].step, rest % NUMBERED_ORDERS,
+         program % NUMBERED_READERS, program / NUMBERED_READERS % NUMBERED_DISTANCES,
+         rest / NUMBERED_ORDERS % NUMBERED_STYLES, 1 + rest / NUMBERED_ORDERS / NUMBERED_STYLES % 2,
+         rest / NUMBERED_ORDERS / NUMBERED_STYLES / 2 % 2, rest / NUMBERED_ORDERS / NUMBERED_STYLES / 4};
+      if (outlined != (draw.style != FILLED) || (outlined && (form < FIRST_AREA || draw.distance == SOME_DROPPED)) ||
+          numbered_is_limited(&draw))
+         continue;
+      p_glUseProgram(programs[program]);
+      p_glUniform1i(p_glGetUniformLocation(programs[program], "backwards"), draw.order >= INDEXED_BACKWARDS);
+      (draw.reader == READS_ATTRIBUTE ? p_glEnableVertexAttribArray : p_glDisableVertexAttribArray)(0);
+      const GLushort *list = indices[draw.order == RESTARTED_BACKWARDS];
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices[0]), list, GL_STREAM_DRAW);
+      (draw.order == RESTARTED_BACKWARDS ? p_glEnable : p_glDisable)(GL_PRIMITIVE_RESTART);
+      (draw.mode == GL_TRIANGLE_STRIP ? p_glEnable : p_glDisable)(GL_CULL_FACE);
+      p_glProvokingVertex(draw.first ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+      polygon_mode(GL_FRONT_AND_BACK, draw.style == EDGED ? GL_LINE : draw.style == CORNERED ? GL_POINT : GL_FILL);
+      numbered_check(&draw, query);
+   }
+   p_glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glDisable(GL_CULL_FACE);
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   p_glFrontFace(GL_CCW);
+   p_glUseProgram(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteQueries(1, &query);
+   p_glDeleteBuffers(2, buffers);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   for (unsigned i = 0; i < PROGRAMS; ++i)
+      p_glDeleteProgram(programs[i]);
+}
+
 /* Restarts split a draw of any length. Everything that it records arrives, and in
  * the order of the draw. */
 static void
@@ -29221,6 +29438,7 @@ exercise(const char *label, int api, wink_surface *surface)
          wide_atomic_lines_beside_feedback();
          shapes_like_their_lists();
          disabled_planes_recorded();
+         primitives_numbered();
          atomic_shapes_like_plain_ones();
          wide_lines_before_geometry();
          restarted_draws_know_their_base();

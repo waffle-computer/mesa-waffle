@@ -2184,12 +2184,14 @@ enum gex_wgpu_split_state {
 
 /* For wink_smoke: how many draws were split, how many came before the device
  * had answered, whether to leave its answer untaken, whether to refuse a split
- * that is ready, and whether the last device has the features for it. */
+ * that is ready, and whether the last device has the features for it. The last
+ * one is whether that device has WGSL's primitive_index at all. */
 uint64_t gex_wgpu_depth_splits;
 uint64_t gex_wgpu_depth_early_draws;
 bool gex_wgpu_depth_hold_answer;
 bool gex_wgpu_depth_refuse_ready;
 bool gex_wgpu_depth_split_supported;
+bool gex_wgpu_primitive_index_supported;
 
 /* What the device answered for one depth format. */
 struct gex_wgpu_split_check {
@@ -2261,6 +2263,7 @@ struct gex_wgpu_screen {
     * it has to (gex_wgpu_depth_split.h). `scope` is open while a draw makes
     * something it can do without. */
    bool split_supported;
+   bool primitive_index;   /* WGSL's builtin of that name */
    struct gex_wgpu_split_check split_checks[GEX_SPLIT_FORMATS];
    mtx_t split_lock;
    WGPUShaderModule split_key_modules[GEX_SPLIT_LOCATIONS + 1];
@@ -3263,9 +3266,13 @@ struct gex_wgpu_context {
    unsigned primitive_id_verts;
 #define GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE ~0u /* a quad for each primitive */
 #define GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT (~0u - 1u) /* see writes_primitive_id */
+#define GEX_WGPU_PRIMITIVE_ID_IS_INDEX (~0u - 1u) /* for a location: WGSL's builtin */
    /* Whether this draw is already the de-indexed rewrite, so the rewrite
     * cannot take itself. */
    bool primitive_id_rewritten;
+   /* The vertices of each primitive of the list that this draw's indices are
+    * places in, or 0. Those of a primitive are together and tell its number. */
+   unsigned primitive_id_listed;
    /* GEX_WGPU_NO_COPY_INBATCH=1 as the context was made: every copy and blit
     * submits the batch first. */
    bool no_copy_in_batch;
@@ -11810,7 +11817,7 @@ gex_wgpu_relocate_primitive_id_instr(nir_builder *b,
    return true;
 }
 
-static bool
+static nir_variable *
 gex_wgpu_relocate_primitive_id(nir_shader *nir, unsigned location)
 {
    nir_variable *input = NULL;
@@ -11831,12 +11838,10 @@ gex_wgpu_relocate_primitive_id(nir_shader *nir, unsigned location)
       input->data.driver_location = location;
       input->data.interpolation = INTERP_MODE_FLAT;
    }
-   const bool any =
-      nir_shader_intrinsics_pass(nir, gex_wgpu_relocate_primitive_id_instr,
-                                 nir_metadata_control_flow, input) ||
-      input->data.location == VARYING_SLOT_VAR0 + location;
+   nir_shader_intrinsics_pass(nir, gex_wgpu_relocate_primitive_id_instr,
+                              nir_metadata_control_flow, input);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
-   return any;
+   return input;
 }
 
 /* The primitive's number in a vertex shader, from what `verts` says. */
@@ -19502,6 +19507,45 @@ gex_wgpu_early_eval_stencil(nir_builder *b,
    return nir_bcsel(b, nir_load_front_face(b, 1), front, back);
 }
 
+/* WGSL's number of the primitive. The translator makes the builtin of an input
+ * with this name, and there can only be one. */
+static nir_variable *
+gex_wgpu_primitive_index_input(nir_shader *nir)
+{
+   static const char name[] = "wink_primitive_index";
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->name && !strcmp(var->name, name))
+         return var;
+   }
+   nir_variable *index = nir_variable_create(nir, nir_var_shader_in,
+                                             glsl_uint_type(), name);
+   index->data.location =
+      VARYING_SLOT_VAR0 +
+      gex_wgpu_last_free_location(gex_wgpu_input_locations(nir));
+   index->data.interpolation = INTERP_MODE_FLAT;
+   return index;
+}
+
+/* gl_PrimitiveID from WGSL's number, for a draw whose vertices do not tell it.
+ * Returns the location of that input. */
+static unsigned
+gex_wgpu_primitive_id_from_index(nir_shader *nir)
+{
+   nir_variable *index = gex_wgpu_primitive_index_input(nir);
+   nir_variable *id = gex_wgpu_relocate_primitive_id(nir, 0);
+   id->data.mode = nir_var_shader_temp;
+   nir_fixup_deref_modes(nir);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_store_var(&b, id, nir_load_var(&b, index), 0x1);
+   nir_progress(true, impl, nir_metadata_none);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_dce);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   return index->data.location;
+}
+
 /* The number of this fragment's triangle in a split draw, counted from 1. */
 static nir_def *
 gex_wgpu_split_number(nir_builder *b, unsigned split_before)
@@ -19515,13 +19559,7 @@ gex_wgpu_split_number(nir_builder *b, unsigned split_before)
       var->data.interpolation = INTERP_MODE_FLAT;
       before = nir_load_var(b, var);
    }
-   /* The translator makes the builtin of an input with this name. */
-   nir_variable *index = nir_variable_create(
-      b->shader, nir_var_shader_in, glsl_uint_type(), "wink_primitive_index");
-   index->data.location =
-      VARYING_SLOT_VAR0 +
-      gex_wgpu_last_free_location(gex_wgpu_input_locations(b->shader));
-   index->data.interpolation = INTERP_MODE_FLAT;
+   nir_variable *index = gex_wgpu_primitive_index_input(b->shader);
    return nir_iadd_imm(b, nir_iadd(b, before, nir_load_var(b, index)), 1);
 }
 
@@ -19872,8 +19910,15 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * de-indexed draw allows. `want_pid_verts` is zero in the first case and
     * the vertices per primitive in the second, and it is part of the vertex
     * variant's key rather than the fragment one's -- the fragment stage reads
-    * a flat integer from a location and does not care where it came from. */
-   const unsigned want_pid = gex_wgpu_primitive_id_location(ctx);
+    * a flat integer from a location and does not care where it came from.
+    *
+    * Where neither knows it, WebGPU may. */
+   const bool pid_is_index =
+      fs->reads_primitive_id && !ctx->primitive_id_verts &&
+      !ctx->gs_rasterizing && !ctx->point_expand.active &&
+      !ctx->line_rewritten && gex_screen(ctx->base.screen)->primitive_index;
+   const unsigned want_pid = pid_is_index
+      ? GEX_WGPU_PRIMITIVE_ID_IS_INDEX : gex_wgpu_primitive_id_location(ctx);
    const unsigned want_inv_w = gex_wgpu_inv_w_location(ctx);
    if (fs->reads_primitive_id && want_pid == ~0u) {
       /* Said, because this shader has no base module either: without a
@@ -19963,7 +20008,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
        * indexed or strip draw rather than reading whatever the location held.
        * The refusal this replaced avoided the wrong value by refusing to run
        * the program at all. */
-      if (want_pid != ~0u && !ctx->primitive_id_verts)
+      if (want_pid != ~0u && !pid_is_index && !ctx->primitive_id_verts)
          unproduced |= BITFIELD64_BIT(VARYING_SLOT_VAR0 + want_pid);
    }
 
@@ -20298,7 +20343,9 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * late, because the drop would have replaced the reads with a constant
     * while the input was still at VARYING_SLOT_PRIMITIVE_ID, so the id would
     * read 0 even on the draws that can supply it. */
-   if (want_pid != ~0u)
+   if (pid_is_index)
+      produced |= BITFIELD64_BIT(gex_wgpu_primitive_id_from_index(variant));
+   else if (want_pid != ~0u)
       gex_wgpu_relocate_primitive_id(variant, want_pid);
    if (unproduced)
       gex_wgpu_drop_unproduced_inputs(variant, produced, sprite_locations);
@@ -44737,6 +44784,24 @@ gex_wgpu_reads_vertex_id(const struct gex_wgpu_context *ctx)
                       SYSTEM_VALUE_VERTEX_ID);
 }
 
+/* Whether the application's vertex shader does, which a copy of the vertices
+ * would number by their places in it. */
+static bool
+gex_wgpu_draw_reads_vertex_id(const struct gex_wgpu_context *ctx)
+{
+   return ctx->vs && !ctx->vs->reads_passthrough_records &&
+          gex_wgpu_reads_vertex_id(ctx);
+}
+
+/* Whether a draw's vertices say which primitive they are of. */
+static bool
+gex_wgpu_vertices_number_primitives(const struct gex_wgpu_context *ctx,
+                                    const struct pipe_draw_info *info)
+{
+   const unsigned verts = gex_wgpu_primitive_id_verts(info->mode);
+   return verts && (!info->index_size || ctx->primitive_id_listed == verts);
+}
+
 /* Whether a draw's vertices can be numbered from zero and nothing tells. */
 static bool
 gex_wgpu_can_renumber_vertices(const struct gex_wgpu_context *ctx)
@@ -44848,6 +44913,18 @@ gex_wgpu_wide_lines(const struct gex_wgpu_context *ctx,
            rasterizer->line_stipple_pattern != 0xffffu);
 }
 
+/* Whether WebGPU's own number of a primitive is to be gl_PrimitiveID, because a
+ * copy of the vertices would change gl_VertexID. A wide point is two triangles
+ * and has none. */
+static bool
+gex_wgpu_numbers_by_index(const struct gex_wgpu_context *ctx,
+                          const struct pipe_draw_info *info)
+{
+   return gex_screen(ctx->base.screen)->primitive_index &&
+          gex_wgpu_draw_reads_vertex_id(ctx) &&
+          !(info->mode == MESA_PRIM_POINTS && gex_wgpu_wide_points(ctx));
+}
+
 /* Whether a list that starts later is to be numbered in a copy. Wide points
  * are numbered by their place in the draw, so the ones that gl_CullDistance
  * leaves over are to be found before there is a copy. */
@@ -44859,6 +44936,131 @@ gex_wgpu_can_number_later_start(const struct gex_wgpu_context *ctx,
                                   ctx->vs && ctx->vs->cull_distances &&
                                   gex_wgpu_wide_points(ctx);
    return !drops_wide_points && gex_wgpu_can_renumber_vertices(ctx);
+}
+
+/* Whether a draw that starts later needs indices for gl_PrimitiveID: with them
+ * it is copied, and numbered from its first vertex. */
+static bool
+gex_wgpu_numbers_later_start(const struct gex_wgpu_context *ctx,
+                             const struct pipe_draw_info *info,
+                             const struct pipe_draw_start_count_bias *draw)
+{
+   return draw->start && !info->index_size &&
+          ctx->fs && ctx->fs->reads_primitive_id &&
+          !gex_wgpu_numbers_by_index(ctx, info);
+}
+
+/* What the vertex stage of a draw tells gl_PrimitiveID from, as in
+ * gex_wgpu_context::primitive_id_verts. */
+static unsigned
+gex_wgpu_primitive_id_source(const struct gex_wgpu_context *ctx,
+                             const struct pipe_draw_info *info,
+                             const struct pipe_draw_start_count_bias *draw)
+{
+   if (gex_wgpu_draw_has_primitive_id(ctx))
+      return GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT;
+   if (!ctx->fs || !ctx->fs->reads_primitive_id ||
+       !gex_wgpu_vertices_number_primitives(ctx, info))
+      return 0;
+   if (ctx->line_rewritten)
+      return GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE;
+   /* The first vertex is not number 0 in a draw that starts later. */
+   if (draw->start && !info->index_size && !ctx->point_expand.active &&
+       gex_screen(ctx->base.screen)->primitive_index)
+      return 0;
+   return gex_wgpu_primitive_id_verts(info->mode);
+}
+
+/* What is between the restarts of a draw, for the caller to free(). */
+static bool
+gex_wgpu_restart_ranges(struct pipe_context *pipe,
+                        const struct pipe_draw_info *info,
+                        const struct pipe_draw_start_count_bias *draw,
+                        struct pipe_draw_start_count_bias **ranges,
+                        unsigned *num_ranges)
+{
+   struct pipe_transfer *transfer = NULL;
+   const size_t start = (size_t)draw->start * info->index_size;
+   const uint8_t *indices = info->has_user_indices
+      ? (const uint8_t *)info->index.user + start
+      : pipe_buffer_map_range(pipe, info->index.resource, start,
+                              (size_t)draw->count * info->index_size,
+                              PIPE_MAP_READ, &transfer);
+   if (!indices)
+      return false;
+   unsigned min_index, max_index, vertices;
+   const bool split = util_prim_restart_convert_to_direct(
+      indices, info, draw, ranges, num_ranges, &min_index, &max_index,
+      &vertices);
+   if (transfer)
+      pipe_buffer_unmap(pipe, transfer);
+   return split;
+}
+
+/* The primitives between a draw's restarts as one list, for the caller to
+ * FREE(), or NULL. Its indices have the draw's bias in them. */
+static uint32_t *
+gex_wgpu_restarted_list(struct pipe_context *pipe,
+                        const struct pipe_draw_info *info,
+                        const struct pipe_draw_start_count_bias *draw,
+                        enum mesa_prim list_mode, unsigned provoking,
+                        unsigned *list_count)
+{
+   struct pipe_draw_start_count_bias *ranges = NULL;
+   unsigned num_ranges = 0;
+   if (!gex_wgpu_restart_ranges(pipe, info, draw, &ranges, &num_ranges))
+      return NULL;
+   /* A strip makes no more primitives than it has vertices. */
+   const size_t most = (size_t)draw->count * mesa_vertices_per_prim(list_mode);
+   uint32_t *indices = gex_wgpu_read_indices(pipe, info, draw, draw->count);
+   uint32_t *list = indices ? MALLOC(most * sizeof(*list)) : NULL;
+   *list_count = 0;
+   for (unsigned r = 0; list && r < num_ranges; ++r) {
+      enum mesa_prim mode;
+      unsigned size, count;
+      u_translate_func translate;
+      u_index_translator(BITFIELD_BIT(list_mode), info->mode, sizeof(*list),
+                         ranges[r].count, provoking, provoking, PR_DISABLE,
+                         &mode, &size, &count, &translate);
+      translate(indices, ranges[r].start - draw->start, ranges[r].count, count,
+                0, list + *list_count);
+      *list_count += count;
+   }
+   FREE(indices);
+   free(ranges);
+   return list;
+}
+
+/* gl_PrimitiveID counts on after a restart, which draws of what is between the
+ * restarts would not know. As one list they do. */
+static bool
+gex_wgpu_number_across_restarts(struct gex_wgpu_context *ctx,
+                                const struct pipe_draw_info *info,
+                                unsigned drawid_offset,
+                                const struct pipe_draw_start_count_bias *draw)
+{
+   if (!draw->count)
+      return true;
+   struct pipe_draw_info listed = *info;
+   struct pipe_draw_start_count_bias listed_draw = {0};
+   listed.mode = u_reduced_prim(info->mode);
+   uint32_t *list = gex_wgpu_restarted_list(
+      &ctx->base, info, draw, listed.mode,
+      ctx->rasterizer->flatshade_first ? PV_FIRST : PV_LAST,
+      &listed_draw.count);
+   if (!list)
+      return false;
+   listed.primitive_restart = false;
+   listed.index_size = sizeof(*list);
+   listed.has_user_indices = true;
+   listed.index.user = list;
+   listed.index_bounds_valid = false;
+   listed.min_index = 0;
+   listed.max_index = ~0u;
+   if (listed_draw.count)
+      gex_wgpu_draw_vbo(&ctx->base, &listed, drawid_offset, NULL, &listed_draw, 1);
+   FREE(list);
+   return true;
 }
 
 /* De-index a draw so that its vertex order is its primitive order, which is
@@ -44938,6 +45140,8 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
    unsigned out_index_size = 0, out_nr = 0;
    u_translate_func translate = NULL;
    u_generate_func generate = NULL;
+   const unsigned provoking =
+      ctx->rasterizer->flatshade_first ? PV_FIRST : PV_LAST;
    const void *src = NULL;
    struct pipe_transfer *transfer = NULL;
    unsigned start = draw->start;
@@ -44946,12 +45150,11 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
       if (info->index_size != 1 && info->index_size != 2 &&
           info->index_size != 4)
          GEX_PID_DECLINE("index width");
-      /* PV_LAST to PV_LAST: this conversion is about the topology only. The
-       * provoking-vertex rewrite is a separate pass and re-ordering here
-       * would fight it -- and it does not need to be fought, because a
-       * rotation inside one primitive leaves k / verts_per_prim alone. */
+      /* The same convention on both sides: this conversion is about the
+       * topology only. The provoking-vertex rewrite is a separate pass, and
+       * its rotation inside one primitive leaves k / verts_per_prim alone. */
       if (u_index_translator(list_mask, info->mode, info->index_size, count,
-                             PV_LAST, PV_LAST, PR_DISABLE, &out_prim,
+                             provoking, provoking, PR_DISABLE, &out_prim,
                              &out_index_size, &out_nr,
                              &translate) == U_TRANSLATE_ERROR)
          GEX_PID_DECLINE("no translator for this topology");
@@ -44968,8 +45171,8 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
             GEX_PID_DECLINE("the index buffer could not be mapped");
          start = 0;
       }
-   } else if (u_index_generator(list_mask, info->mode, start, count, PV_LAST,
-                                PV_LAST, &out_prim, &out_index_size, &out_nr,
+   } else if (u_index_generator(list_mask, info->mode, start, count, provoking,
+                                provoking, &out_prim, &out_index_size, &out_nr,
                                 &generate) == U_TRANSLATE_ERROR) {
       GEX_PID_DECLINE("no generator for this topology");
    }
@@ -54616,7 +54819,9 @@ gex_wgpu_primitive_vertices(const struct gex_wgpu_primitives *from, unsigned p,
  * The same shape as gex_wgpu_cull_polygons, which decides facing the same way
  * and for the same reason. Returns false when it cannot do it, and then
  * nothing is culled -- which draws too much rather than too little, the safer
- * direction for a feature that only ever removes geometry.
+ * direction for a feature that only ever removes geometry. There are no
+ * indices for a draw that keeps all of its primitives, unless
+ * gex_wgpu_numbers_later_start needs them.
  */
 static bool
 gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
@@ -54774,22 +54979,22 @@ gex_wgpu_cull_distance_filter(struct pipe_context *pipe,
       if (!culled)
          kept_count += verts;
    }
-   /* A draw that keeps all of its primitives stays as it is. */
-   *out_mode = polygons ? walk.out_mode : u_reduced_prim(info->mode);
-   if (kept_count == prims * verts && !walk.single) {
-      memcpy(kept, source, (size_t)count * sizeof(*kept));
-      kept_count = count;
-      *out_mode = info->mode;
-   }
    pipe_buffer_unmap(pipe, transfer);
    FREE(source);
+   if (kept_count == prims * verts &&
+       !gex_wgpu_numbers_later_start(ctx, info, draw)) {
+      FREE(kept);
+      kept = NULL;
+   }
+   *out_mode = polygons ? walk.out_mode : u_reduced_prim(info->mode);
    *out_indices = kept;
    *out_count = kept_count;
    return true;
 }
 
 /* Draws what gl_CullDistance leaves of a draw; `*any` is false if that is
- * nothing. Returns false if the filter could not decide. */
+ * nothing. A draw that keeps all of its primitives stays as it is. Returns false
+ * if the filter could not decide. */
 static bool
 gex_wgpu_draw_distance_culled(struct pipe_context *pipe,
                               const struct pipe_draw_info *info,
@@ -54828,8 +55033,17 @@ gex_wgpu_draw_distance_culled(struct pipe_context *pipe,
     * again against the list it has just produced. */
    struct gex_wgpu_shader *saved_vs = ctx->vs;
    const uint8_t saved_cull = saved_vs->cull_distances;
+   const unsigned saved_listed = ctx->primitive_id_listed;
    saved_vs->cull_distances = 0;
-   gex_wgpu_draw_vbo(pipe, &culled, drawid_offset, NULL, &culled_draw, 1);
+   if (survivors) {
+      /* What is left of a list has the vertices, and so the number, it had. */
+      ctx->primitive_id_listed = info->index_size || draw->start
+         ? 0u : gex_wgpu_primitive_id_verts(info->mode);
+      gex_wgpu_draw_vbo(pipe, &culled, drawid_offset, NULL, &culled_draw, 1);
+   } else {
+      gex_wgpu_draw_vbo(pipe, info, drawid_offset, NULL, draw, 1);
+   }
+   ctx->primitive_id_listed = saved_listed;
    saved_vs->cull_distances = saved_cull;
    FREE(survivors);
    return true;
@@ -57194,7 +57408,7 @@ gex_wgpu_draw_indexed_indirect(struct gex_wgpu_context *ctx,
 struct gex_wgpu_pipe_memo_key {
    uint64_t vs, fs, rasterizer, blend, dsa, ve, default_attributes;
    uint64_t pipeline_epoch, cso_gen, pipe_serial;
-   uint32_t mode, index_size;
+   uint32_t mode, index_size, primitive_id_verts;
    uint32_t pe_active, pe_per_vertex_size, pe_corner, pe_coord;
    uint32_t stencil_face, line_edge_location, ms_tile_x, buffer_fetches;
    uint32_t vertex_flipped, fold_viewport, vb_slot_count, records;
@@ -57338,6 +57552,7 @@ gex_wgpu_pipe_memo_key_build(struct gex_wgpu_context *ctx,
    k->pipe_serial = ctx->pipe_serial;
    k->mode = info->mode;
    k->index_size = info->index_size;
+   k->primitive_id_verts = ctx->primitive_id_verts;
    k->pe_active = ctx->point_expand.active;
    if (ctx->point_expand.active) {
       k->pe_per_vertex_size = ctx->point_expand.per_vertex_size;
@@ -57892,6 +58107,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                  info->instance_count, (int)ctx->failed);
       }
    }
+   /* A stipple starts again with each strip, but also with each line of a list. */
+   if (!ctx->failed && info && draws && num_draws == 1 && !indirect &&
+       info->primitive_restart && info->index_size &&
+       ctx->fs && ctx->fs->reads_primitive_id &&
+       !ctx->gs && !ctx->tcs && !ctx->tes &&
+       (GEX_WGPU_PRIM_MODES & BITFIELD_BIT(info->mode)) &&
+       !(info->mode == MESA_PRIM_LINE_STRIP && ctx->rasterizer->line_stipple) &&
+       gex_wgpu_number_across_restarts(ctx, info, drawid_offset, &draws[0]))
+      GEX_DRAW_DROP();
    /* A geometry shader takes the lines as they are, and its own come through
     * here again. */
    const bool wide_lines =
@@ -57933,9 +58157,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        !ctx->primitive_id_rewritten && ctx->fs && ctx->fs->reads_primitive_id &&
        !ctx->gs && !ctx->tcs && !ctx->tes &&
        !ctx->gs_rasterizing &&
-       (info->index_size ||
-        (draws[0].start && gex_wgpu_can_number_later_start(ctx, info)) ||
-        !gex_wgpu_primitive_id_verts(info->mode)) &&
+       !gex_wgpu_numbers_by_index(ctx, info) &&
+       (!gex_wgpu_vertices_number_primitives(ctx, info) ||
+        (draws[0].start && gex_wgpu_can_number_later_start(ctx, info))) &&
        gex_wgpu_deindex_for_primitive_id(ctx, info, drawid_offset, &draws[0]))
       GEX_DRAW_DROP();
 
@@ -59012,6 +59236,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * below take its answers; everything else runs as before. The answers are
     * copied out here, so nothing that happens later in this draw can change
     * them. */
+   ctx->primitive_id_verts = gex_wgpu_primitive_id_source(ctx, info, &draws[0]);
    const int memo_mode = gex_wgpu_pipe_memo_mode();
    struct gex_wgpu_pipe_memo_key memo_key;
    bool memo_keyed = false;
@@ -59041,13 +59266,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    }
    const bool memo_skip = memo_have && memo_mode == 1;
    const bool memo_check = memo_have && memo_mode == 2;
-   ctx->primitive_id_verts =
-      (ctx->fs && ctx->fs->reads_primitive_id && !info->index_size)
-         ? gex_wgpu_primitive_id_verts(info->mode) : 0u;
-   if (ctx->line_rewritten && ctx->primitive_id_verts)
-      ctx->primitive_id_verts = GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE;
-   if (gex_wgpu_draw_has_primitive_id(ctx))
-      ctx->primitive_id_verts = GEX_WGPU_PRIMITIVE_ID_IS_OUTPUT;
    const WGPUPrimitiveTopology fs_topology = gex_wgpu_topology(info->mode);
    const bool fs_drawing_triangles =
       fs_topology == WGPUPrimitiveTopology_TriangleList ||
@@ -62719,32 +62937,6 @@ gex_wgpu_capture_ranges(struct gex_wgpu_context *ctx,
                                    num_ranges - first);
 }
 
-/* What is between the restarts of a draw, for the caller to free(). */
-static bool
-gex_wgpu_restart_ranges(struct pipe_context *pipe,
-                        const struct pipe_draw_info *info,
-                        const struct pipe_draw_start_count_bias *draw,
-                        struct pipe_draw_start_count_bias **ranges,
-                        unsigned *num_ranges)
-{
-   struct pipe_transfer *transfer = NULL;
-   const size_t start = (size_t)draw->start * info->index_size;
-   const uint8_t *indices = info->has_user_indices
-      ? (const uint8_t *)info->index.user + start
-      : pipe_buffer_map_range(pipe, info->index.resource, start,
-                              (size_t)draw->count * info->index_size,
-                              PIPE_MAP_READ, &transfer);
-   if (!indices)
-      return false;
-   unsigned min_index, max_index, vertices;
-   const bool split = util_prim_restart_convert_to_direct(
-      indices, info, draw, ranges, num_ranges, &min_index, &max_index,
-      &vertices);
-   if (transfer)
-      pipe_buffer_unmap(pipe, transfer);
-   return split;
-}
-
 /* Counts the primitives of a draw, captures them and runs what its vertex shader
  * stores. `ranges` are what is between the draw's restarts, or the draw itself.
  * PRIMITIVES_EMITTED and SO_STATISTICS are counted by the capture, which is the
@@ -64985,10 +65177,12 @@ gex_wgpu_screen_create(WGPUDevice device)
    screen->float32_blendable =
       wgpuDeviceHasFeature(device, WGPUFeatureName_Float32Blendable);
    const char *depth_split = getenv("GEX_WGPU_DEPTH_SPLIT");
-   screen->split_supported =
-      screen->float32_blendable && !(depth_split && *depth_split == '0') &&
+   screen->primitive_index =
       wgpuDeviceHasFeature(device, WGPUFeatureName_PrimitiveIndex);
+   screen->split_supported = screen->float32_blendable &&
+      !(depth_split && *depth_split == '0') && screen->primitive_index;
    gex_wgpu_depth_split_supported = screen->split_supported;
+   gex_wgpu_primitive_index_supported = screen->primitive_index;
    screen->dual_source_blending =
       wgpuDeviceHasFeature(device, WGPUFeatureName_DualSourceBlending);
 #if !WINK_BROWSER

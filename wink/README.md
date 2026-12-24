@@ -476,6 +476,23 @@ doubles.
 * **`gl_PrimitiveID` counts what is drawn.** That is the triangles of quads and
   polygons, and the edges or corners of polygons drawn with `GL_LINE` or
   `GL_POINT`.
+* **`gl_PrimitiveID` skips what `gl_CullDistance` dropped** if the points are
+  wide or the vertex shader reads `gl_VertexID`. The number of a primitive that
+  is left counts only the ones before it that are left too.
+* **Wide points with `gl_VertexID`.** In an indexed draw their vertex shader gets
+  the place in the draw instead of the index. If the draw starts after the first
+  vertex, `gl_PrimitiveID` starts with the number of that vertex.
+* **Without WebGPU's `primitive-index` feature** a fragment shader can't read
+  `gl_PrimitiveID` beside a vertex shader that reads `gl_VertexID` in strips,
+  indexed draws and draws that start after the first vertex, or beside one that
+  reads `gl_InstanceID` in draws with several instances. The number, the vertex
+  shader's own values or both are wrong.
+* **Flat values of edges and corners** come from each vertex instead of the
+  polygon's provoking vertex if the draw has several instances and its vertex
+  shader reads `gl_InstanceID`. The same goes for corners if clip planes are
+  used without a geometry shader.
+* **Separate programs.** A tessellation or geometry shader in a program of its
+  own can't read `gl_ClipDistance` or `gl_CullDistance` of its input vertices.
 * **Edges of polygons always face front** for `gl_FrontFacing`.
 * **`gl_CullDistance` misses some draws.** It does not drop wide lines, or
   polygons of draws with several instances. It drops a `GL_POLYGON` drawn as
