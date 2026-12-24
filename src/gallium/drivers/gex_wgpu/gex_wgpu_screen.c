@@ -43907,9 +43907,9 @@ gex_wgpu_turns_to_provoking(const struct gex_wgpu_context *ctx, enum mesa_prim m
        (reduced == MESA_PRIM_TRIANGLES &&
         ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL))
       return false;
-   /* A geometry shader's triangles are split first where their faces differ,
-    * and each half comes back with a mode of its own. */
-   if (ctx->gs_rasterizing && reduced == MESA_PRIM_TRIANGLES &&
+   /* Triangles are split first where their faces differ, and each half comes
+    * back with a mode of its own. */
+   if (reduced == MESA_PRIM_TRIANGLES &&
        ctx->rasterizer->fill_front != ctx->rasterizer->fill_back)
       return false;
    return gex_wgpu_shader_has_flat_varying(ctx->fs) ||
@@ -44663,6 +44663,29 @@ gex_wgpu_instances_come_apart(const struct gex_wgpu_context *ctx)
           !BITSET_TEST(read, SYSTEM_VALUE_INSTANCE_INDEX);
 }
 
+/* Which of a layout's varyings have the value of one vertex. */
+static uint32_t
+gex_wgpu_flat_varyings(const struct gex_wgpu_context *ctx,
+                       const struct gex_wgpu_varying_layout *varyings)
+{
+   uint32_t flat = 0;
+   for (unsigned i = 1; i < varyings->count; ++i)
+      if (varyings->location[i] == VARYING_SLOT_PRIMITIVE_ID ||
+          ctx->fs->varying_interp[varyings->location[i]] == INTERP_MODE_FLAT)
+         flat |= BITFIELD_BIT(i);
+   return flat;
+}
+
+static bool
+gex_wgpu_reads_flat_varyings(struct gex_wgpu_context *ctx)
+{
+   if (!ctx->fs)
+      return false;
+   struct gex_wgpu_varying_layout varyings;
+   gex_wgpu_line_varyings(ctx, &varyings);
+   return gex_wgpu_flat_varyings(ctx, &varyings) != 0;
+}
+
 /* Draws one instance at a time. False if there is only one, or if they cannot
  * be draws of their own. */
 static bool
@@ -44755,16 +44778,16 @@ gex_wgpu_points_set_size(const struct gex_wgpu_context *ctx)
 }
 
 /* Why a polygon's edges or corners cannot be drawn from a capture, or NULL. The
- * capture has no clip and cull distances. Corners only come from it where a
- * geometry shader put out the polygon: a vertex shader's may have instances and
- * strips, for which each corner keeps its own flat values. */
+ * capture has no clip and cull distances. Only edges and a geometry shader's
+ * polygons are clipped before. */
 static const char *
 gex_wgpu_unfilled_replay_refusal(const struct gex_wgpu_context *ctx,
                                  enum mesa_prim mode, bool clipped)
 {
    if (!ctx->gs_rasterizing)
-      return mode == MESA_PRIM_POINTS
-         ? "corners of a vertex shader's polygons" : NULL;
+      return mode == MESA_PRIM_POINTS && ctx->vs->original_nir &&
+             ctx->vs->original_nir->info.clip_distance_array_size
+         ? "corners that a plane may clip" : NULL;
    if (ctx->vs->cull_distances)
       return "culled by distance";
    if (ctx->fs->reads_clip_dist)
@@ -54532,6 +54555,18 @@ gex_wgpu_polygon_corners(enum mesa_prim mode,
    corner[turned + 1] = at[turned];
 }
 
+/* The vertex whose flat values polygon `p` has. GL_POLYGON takes vertex one,
+ * not its last, whatever glProvokingVertex says. */
+static uint32_t
+gex_wgpu_polygon_provoking(const struct gex_wgpu_polygon_walk *walk,
+                           const uint32_t *source, unsigned p, bool first)
+{
+   if (walk->single)
+      return source[0];
+   const uint32_t *at = source + p * walk->step;
+   return first ? at[walk->fan ? 1 : 0] : at[walk->verts - 1];
+}
+
 /* The primitives of a draw that gl_CullDistance may drop. */
 struct gex_wgpu_primitives {
    enum mesa_prim mode;
@@ -55173,6 +55208,9 @@ gex_wgpu_cull_polygons(struct pipe_context *pipe,
       return false;
    }
    unsigned kept_count = 0;
+   const struct gex_wgpu_primitives all = {
+      info->mode, source, count, ctx->rasterizer->flatshade_first,
+   };
 
    for (unsigned p = 0; p < polygons; ++p) {
       uint32_t corner[4];
@@ -55238,17 +55276,10 @@ gex_wgpu_cull_polygons(struct pipe_context *pipe,
        * topology -- a quad strip's winding order ends on v2 where GL's
        * ordering ends on v3, and a strip triangle's winding compensation
        * swaps the very corner in question. Taken from `source` for that
-       * reason, where one expression serves all six topologies. */
-      /* GL_POLYGON is the exception in GL's flatshading table: a single
-       * polygon takes its value from vertex *one*, its first, where every
-       * other topology takes its primitive's last. Applying the last-vertex
-       * rule to it painted poly-flat-unfilled-clip cyan where both references
-       * draw red. It is not affected by glProvokingVertex either -- the table
-       * names vertex 1 outright. */
-      const uint32_t provoking = walk.single
-         ? source[0]
-         : source[p * walk.step +
-                  (ctx->rasterizer->flatshade_first ? 0 : walk.verts - 1)];
+       * reason. */
+      const uint32_t provoking =
+         gex_wgpu_polygon_provoking(&walk, source, p,
+                                    ctx->rasterizer->flatshade_first);
 
       /* A polygon a clip plane cuts is drawn from its *clipped* ring, so the
        * edge and the corners the plane introduced get drawn -- which is what
@@ -55274,6 +55305,11 @@ gex_wgpu_cull_polygons(struct pipe_context *pipe,
             }
          }
          continue;
+      }
+      uint32_t listed[4];
+      if (!walk.single) {
+         gex_wgpu_primitive_vertices(&all, p, listed);
+         ring = listed;
       }
       for (unsigned k = 0; k < ring_count; ++k)
          kept[kept_count++] = ring[k];
@@ -55384,11 +55420,7 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
 
    struct gex_wgpu_varying_layout varyings;
    gex_wgpu_line_varyings(ctx, &varyings);
-   uint32_t flat_mask = 0;
-   for (unsigned i = 1; i < varyings.count; ++i)
-      if (varyings.location[i] == VARYING_SLOT_PRIMITIVE_ID ||
-          ctx->fs->varying_interp[varyings.location[i]] == INTERP_MODE_FLAT)
-         flat_mask |= 1u << i;
+   const uint32_t flat_mask = gex_wgpu_flat_varyings(ctx, &varyings);
    if (mode == MESA_PRIM_POINTS && gex_wgpu_points_set_size(ctx)) {
       if (varyings.count == GEX_WGPU_MAX_VARYINGS)
          GEX_FLAT_DECLINE("no slot for the point size");
@@ -55936,21 +55968,65 @@ gex_wgpu_drop_unused_triangles(void *indices, unsigned index_size,
    return kept;
 }
 
-/* How many consecutive indices a polygon has in an unfilled list, or 0 if they
- * do not say which polygon a vertex is for: points of a strip or a fan are its
- * vertices, once each. */
-static unsigned
-gex_wgpu_unfilled_polygon_indices(enum mesa_prim polygons, enum mesa_prim mode,
-                                  unsigned count)
+/* The indices of a list, with room behind them for the provoking vertex of each. */
+static uint32_t *
+gex_wgpu_outline_vertices(const struct pipe_draw_info *list, unsigned count,
+                          unsigned room)
 {
-   struct gex_wgpu_polygon_walk walk;
-   if (!gex_wgpu_polygon_walk(polygons, &walk))
-      return 0;
-   if (walk.single)
-      return count;
-   if (mode == MESA_PRIM_LINES)
-      return 2 * walk.verts;
-   return walk.step == walk.verts ? walk.verts : 0;
+   uint32_t *vertices = MALLOC(2 * (size_t)room * sizeof(*vertices));
+   for (unsigned i = 0; vertices && i < count; ++i)
+      vertices[i] = list->index_size == 2
+         ? ((const uint16_t *)list->index.user)[i]
+         : ((const uint32_t *)list->index.user)[i];
+   return vertices;
+}
+
+/* The edges of polygons as the unfilled translator lists them, and the vertex
+ * that each takes its flat values from. For the caller to FREE(), or NULL. */
+static uint32_t *
+gex_wgpu_flat_edges(const struct pipe_draw_info *list, enum mesa_prim polygons,
+                    const struct gex_wgpu_polygon_walk *walk, unsigned count,
+                    bool first)
+{
+   const unsigned size = walk->single ? count : 2 * walk->verts;
+   uint32_t *vertices =
+      count % size ? NULL : gex_wgpu_outline_vertices(list, count, count);
+   if (!vertices)
+      return NULL;
+   /* The last vertex begins the last edge, and the first vertex the first one,
+    * but for these two. See gex_wgpu_polygon_provoking for GL_POLYGON. */
+   const bool second = !walk->single &&
+                       (walk->fan || polygons == MESA_PRIM_QUAD_STRIP);
+   const unsigned begin = second ? 1 : 0;
+   const unsigned at = first || walk->single ? begin : size - 2;
+   for (unsigned i = 0; i < count; ++i)
+      vertices[count + i] = vertices[i - i % size + at];
+   return vertices;
+}
+
+/* The same for the corners. The translator lists each vertex once, and here
+ * each polygon has its own. */
+static uint32_t *
+gex_wgpu_flat_corners(const struct pipe_draw_info *list, enum mesa_prim polygons,
+                      const struct gex_wgpu_polygon_walk *walk, unsigned *count,
+                      bool first)
+{
+   const unsigned verts = walk->single ? *count : walk->verts;
+   const unsigned made = gex_wgpu_polygon_count(walk, *count) * verts;
+   uint32_t *source = gex_wgpu_outline_vertices(list, *count, *count);
+   uint32_t *vertices = source && made
+      ? MALLOC(2 * (size_t)made * sizeof(*vertices)) : NULL;
+   for (unsigned i = 0; vertices && i < made; ++i) {
+      const unsigned p = i / verts;
+      uint32_t corner[4];
+      if (!walk->single)
+         gex_wgpu_polygon_corners(polygons, walk, source, p, corner);
+      vertices[i] = walk->single ? source[i] : corner[i % verts];
+      vertices[made + i] = gex_wgpu_polygon_provoking(walk, source, p, first);
+   }
+   FREE(source);
+   *count = made;
+   return vertices;
 }
 
 /* Draws the edges or corners in `list` with the flat values of their polygons.
@@ -55963,30 +56039,21 @@ gex_wgpu_draw_unfilled_flat(struct pipe_context *pipe,
                             const struct pipe_draw_info *list, unsigned count)
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
-   const unsigned size =
-      gex_wgpu_unfilled_polygon_indices(info->mode, list->mode, count);
-   if (!size || count % size || ctx->flat_unfilled_rewritten || !ctx->fs ||
-       gex_wgpu_unfilled_replay_refusal(ctx, list->mode, false))
+   struct gex_wgpu_polygon_walk walk;
+   if (ctx->flat_unfilled_rewritten || !gex_wgpu_reads_flat_varyings(ctx) ||
+       gex_wgpu_unfilled_replay_refusal(ctx, list->mode, false) ||
+       !gex_wgpu_polygon_walk(info->mode, &walk))
       return false;
-   uint32_t *vertices = MALLOC(2 * (size_t)count * sizeof(*vertices));
+   const bool first = ctx->rasterizer->flatshade_first;
+   uint32_t *vertices = list->mode == MESA_PRIM_LINES
+      ? gex_wgpu_flat_edges(list, info->mode, &walk, count, first)
+      : gex_wgpu_flat_corners(list, info->mode, &walk, &count, first);
    if (!vertices)
       return false;
-   uint32_t *provoking = vertices + count;
-   for (unsigned i = 0; i < count; ++i)
-      vertices[i] = list->index_size == 2
-         ? ((const uint16_t *)list->index.user)[i]
-         : ((const uint32_t *)list->index.user)[i];
-   /* The last vertex begins the last edge. GL_POLYGON takes vertex one, not
-    * its last; see the note in gex_wgpu_cull_polygons. */
-   const unsigned last = size - (list->mode == MESA_PRIM_LINES ? 2 : 1);
-   const unsigned at =
-      info->mode == MESA_PRIM_POLYGON || ctx->rasterizer->flatshade_first
-         ? 0 : last;
-   for (unsigned i = 0; i < count; ++i)
-      provoking[i] = vertices[i - i % size + at];
    const bool drawn =
       gex_wgpu_flat_unfilled_draw(pipe, info, drawid_offset, draw, vertices,
-                                  NULL, NULL, provoking, count, list->mode);
+                                  NULL, NULL, vertices + count, count,
+                                  list->mode);
    FREE(vertices);
    return drawn;
 }
@@ -57775,6 +57842,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       const bool filtered = !no_facing && (want_edges || want_clip ||
           ctx->rasterizer->cull_face == PIPE_FACE_FRONT ||
           ctx->rasterizer->cull_face == PIPE_FACE_BACK);
+      /* A capture has the flat values of one instance. */
+      if (gex_wgpu_reads_flat_varyings(ctx) && !ctx->gs_rasterizing &&
+          gex_wgpu_draw_instances_apart(ctx, info, drawid_offset, &draws[0]))
+         GEX_DRAW_DROP();
       const uint64_t before = gex_wgpu_draws_recorded;
       bool drawn = filtered &&
          gex_wgpu_draw_filtered_polygons(pipe, info, drawid_offset, &draws[0],
