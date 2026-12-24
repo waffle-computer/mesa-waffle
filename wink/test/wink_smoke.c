@@ -20516,12 +20516,12 @@ shapes_know_their_draw(void)
    p_glDeleteProgram(program);
 }
 
-/* The edges and corners of two shapes are the same ones in one restarted draw, a
- * multi draw and an indirect one as in two draws, and each draw has its number. */
+/* Two shapes, filled or not, look the same in one restarted draw, a multi draw and
+ * an indirect one as in two draws, and each draw has its number. */
 static void
-outlines_drawn_together(void)
+shapes_drawn_together(void)
 {
-   enum { SIDE = 64, HALF = SIDE / 2, SINGLE = SHAPE_FORMS, INDIRECT, FORMS, COMMAND = 4 };
+   enum { SIDE = 64, HALF = SIDE / 2, SINGLE = SHAPE_FORMS, INDIRECT, FORMS, COMMAND = 4, FACES = 3 };
    static const char *const forms[FORMS] = {"restarted", "a multi draw", "a restarted multi draw", "two draws", "an indirect draw"};
    static const char *const varying = "captured";
    void (*const polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
@@ -20546,14 +20546,14 @@ outlines_drawn_together(void)
    p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
    p_glLinkProgram(program);
    p_glUseProgram(program);
-   for (unsigned i = 0; i < SHAPES * 2; ++i) {
-      const struct shape *shape = &shapes[i / 2];
+   for (unsigned i = 0; i < SHAPES * FACES; ++i) {
+      const struct shape *shape = &shapes[i / FACES];
       const GLuint count = (GLuint)shape->count, commands[2 * COMMAND] = {count, 1, 0, 0, count, 1, count, 0};
-      const char *const face = i % 2 ? "corners" : "edges";
+      const char *const face = shape_faces[i % FACES].name;
       static GLubyte wanted[SIDE * SIDE][4], drawn[SIDE * SIDE][4];
       p_glUniform1i(0, shape->count);
       p_glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(commands), commands, GL_STREAM_DRAW);
-      polygon_mode(GL_FRONT_AND_BACK, i % 2 ? GL_POINT : GL_LINE);
+      polygon_mode(GL_FRONT_AND_BACK, shape_faces[i % FACES].front);
       p_glClear(GL_COLOR_BUFFER_BIT);
       p_glDrawArrays(shape->mode, 0, shape->count);
       p_glDrawArrays(shape->mode, shape->count, shape->count);
@@ -20582,8 +20582,8 @@ outlines_drawn_together(void)
             different += !wanted[at][0] != !drawn[at][0];
             strange += drawn[at][0] && drawn[at][0] != number;
          }
-         CHECK(lit && !different && !strange, "the %s of two shapes, %s, %s%s: %u of %u pixels differ, %u have another number",
-               face, shape->name, forms[form], captured ? ", captured" : "", different, lit, strange);
+         CHECK(lit && !different && !strange, "two shapes, %s, %s, %s%s: %u of %u pixels differ, %u have another number",
+               shape->name, face, forms[form], captured ? ", captured" : "", different, lit, strange);
       }
    }
    polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
@@ -25867,7 +25867,7 @@ exercise(const char *label, int api, wink_surface *surface)
          stores_beside_feedback();
          shared_vertices_recorded();
          shapes_know_their_draw();
-         outlines_drawn_together();
+         shapes_drawn_together();
          leftover_vertices_draw_nothing();
          geometry_outlines_drawn_together();
          shape_edges();

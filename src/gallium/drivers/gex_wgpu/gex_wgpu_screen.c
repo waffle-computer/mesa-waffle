@@ -3662,8 +3662,6 @@ struct gex_wgpu_context {
    struct gex_wgpu_gs *gs;
    /* Rewrites the topologies WebGPU does not have into the ones it does. */
    struct primconvert_context *primconvert;
-   /* Makes the lists of gex_wgpu_draw_picture. */
-   struct primconvert_context *listconvert;
    /* GEX_WGPU_QUAD_IB: the cached quads-as-triangles index buffers, [0] for the
     * last-vertex convention and [1] for the first, and how many quads each covers. */
    /* By triangulation: GL's last-vertex convention, the first-vertex one,
@@ -20550,8 +20548,6 @@ gex_wgpu_bind_rasterizer_state(struct pipe_context *pipe, void *state)
       const struct gex_wgpu_rasterizer *rasterizer = state;
       util_primconvert_save_flatshade_first(
          ctx->primconvert, rasterizer && rasterizer->flatshade_first);
-      util_primconvert_save_flatshade_first(
-         ctx->listconvert, rasterizer && rasterizer->flatshade_first);
    }
 }
 
@@ -61937,7 +61933,7 @@ gex_wgpu_draw_picture(struct pipe_context *pipe,
    const uint32_t taken = info->primitive_restart
       ? GEX_WGPU_PRIM_MODES : GEX_WGPU_ACCEPTED_PRIM_MODES;
    if (GEX_WGPU_RECORDED_PRIM_MODES & ~taken & BITFIELD_BIT(info->mode))
-      util_primconvert_draw_vbo(ctx->listconvert, info, drawid_offset, indirect,
+      util_primconvert_draw_vbo(ctx->primconvert, info, drawid_offset, indirect,
                                 draws, num_draws);
    else
       gex_wgpu_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
@@ -62155,8 +62151,6 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
       util_blitter_destroy(ctx->blitter);
    if (ctx->primconvert)
       util_primconvert_destroy(ctx->primconvert);
-   if (ctx->listconvert)
-      util_primconvert_destroy(ctx->listconvert);
    pipe_resource_reference(&ctx->quad_ib[0], NULL);
    pipe_resource_reference(&ctx->quad_ib[1], NULL);
    pipe_resource_reference(&ctx->quad_ib[2], NULL);
@@ -62425,12 +62419,7 @@ gex_wgpu_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    u_upload_disable_persistent(ctx->base.stream_uploader);
 
    ctx->primconvert = util_primconvert_create(&ctx->base, GEX_WGPU_PRIM_MODES);
-   struct primconvert_config lists = {
-      .primtypes_mask = GEX_WGPU_ACCEPTED_PRIM_MODES,
-      .restart_primtypes_mask = GEX_WGPU_PRIM_MODES,
-   };
-   ctx->listconvert = util_primconvert_create_config(&ctx->base, &lists);
-   if (!ctx->primconvert || !ctx->listconvert) {
+   if (!ctx->primconvert) {
       ctx->base.destroy(&ctx->base);
       return NULL;
    }
