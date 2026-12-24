@@ -75,6 +75,9 @@ u_init_pipe_screen_caps(struct pipe_screen *pscreen, int accel)
     * not vary by format it is also correct. Only a driver with real per-format
     * limits sets this. */
    caps->exact_sample_counts = false;
+   /* Only a driver that draws and records with two versions of a shader can
+    * take the disabled planes out of the one that draws. */
+   caps->recorded_clip_disable = false;
 
    /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT default value. */
    caps->constant_buffer_offset_alignment = 1;

@@ -1198,6 +1198,11 @@ struct pipe_caps {
     * whether the driver accepts it or not, which makes glGetInternalformativ
     * advertise a sample count that glTexStorage2DMultisample then refuses. */
    bool exact_sample_counts;
+
+   /* Without clip_planes, a shader whose clip distances transform feedback
+    * records comes with pipe_shader_state::recorded_clip_disable instead of
+    * without the distances of disabled planes. */
+   bool recorded_clip_disable;
    enum pipe_endian endianness;
    enum pipe_point_size_lower_mode point_size_fixed;
 

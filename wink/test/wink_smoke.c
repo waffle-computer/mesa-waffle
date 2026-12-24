@@ -23495,6 +23495,99 @@ restarted_draws_numbered(void)
       p_glDeleteProgram(programs[i]);
 }
 
+/* A disabled plane clips nothing while transform feedback records gl_ClipDistance,
+ * and what the shader wrote for it is recorded. */
+static void
+disabled_planes_recorded(void)
+{
+   enum { SIDE = 32, PLANES = 2, FLOATS = 3 * PLANES };
+#define BESIDE_PLANES "out gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[2]; };\n"
+#define SET_DISTANCES "gl_ClipDistance[0]=-gl_Position.x; gl_ClipDistance[1]=-gl_Position.y;"
+#define PLAIN_INPUTS "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
+#define COVERING "gl_Position=vec4(vec2(gl_VertexID&1,gl_VertexID>>1)*4.0-1.0,0,1);"
+   static const char *const white = "#version 450 core\nout vec4 color; void main() { color=vec4(1); }";
+   static const char *const plain = "#version 450 core\nout gl_PerVertex { vec4 gl_Position; };\nvoid main() { " COVERING " }";
+   static const char *const varying = "gl_ClipDistance";
+   static const char *const stages[] = {"a vertex shader", "an evaluation shader", "a geometry shader"};
+   const GLuint programs[] = {
+      link_program("#version 450 core\n" BESIDE_PLANES "void main() { " COVERING SET_DISTANCES " }", white, stages[0]),
+      link_tess_program(plain,
+         "#version 450 core\nlayout(vertices=3) out;\n" PLAIN_INPUTS "out gl_PerVertex { vec4 gl_Position; } gl_out[];\n"
+         "void main() { gl_TessLevelOuter=float[4](1.0,1.0,1.0,1.0); gl_TessLevelInner=float[2](1.0,1.0);\n"
+         " gl_out[gl_InvocationID].gl_Position=gl_in[gl_InvocationID].gl_Position; }",
+         "#version 450 core\nlayout(triangles) in;\n" PLAIN_INPUTS BESIDE_PLANES
+         "void main() { gl_Position=gl_in[0].gl_Position*gl_TessCoord.x+gl_in[1].gl_Position*gl_TessCoord.y+gl_in[2].gl_Position*gl_TessCoord.z;\n"
+         " " SET_DISTANCES " }", white, stages[1]),
+      link_gs_program(plain,
+         "#version 450 core\nlayout(triangles) in; layout(triangle_strip,max_vertices=3) out;\n" PLAIN_INPUTS BESIDE_PLANES
+         "void main() { for (int i=0;i<3;i++) { gl_Position=gl_in[i].gl_Position; " SET_DISTANCES " EmitVertex(); } }",
+         white, stages[2])};
+#undef BESIDE_PLANES
+#undef SET_DISTANCES
+#undef PLAIN_INPUTS
+#undef COVERING
+   enum { STAGES = sizeof(programs) / sizeof(programs[0]) };
+   GLuint vao, buffer, target, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, FLOATS * sizeof(GLfloat), NULL, GL_DYNAMIC_COPY);
+   culled_target(SIDE, &target, &texture);
+   for (unsigned stage = 0; stage < STAGES; ++stage) {
+      p_glTransformFeedbackVaryings(programs[stage], 1, &varying, GL_INTERLEAVED_ATTRIBS);
+      p_glLinkProgram(programs[stage]);
+   }
+   for (unsigned i = 0; i < STAGES << (PLANES + 1); ++i) {
+      const unsigned recorded = i & 1, planes = i >> 1 & ((1 << PLANES) - 1), stage = i >> (PLANES + 1);
+      unsigned wanted = SIDE * SIDE, lit = 0;
+      for (unsigned plane = 0; plane < PLANES; ++plane) {
+         (planes >> plane & 1 ? p_glEnable : p_glDisable)(GL_CLIP_DISTANCE0 + plane);
+         wanted >>= planes >> plane & 1;
+      }
+      p_glUseProgram(programs[stage]);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      if (recorded)
+         p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArrays(stage == 1 ? GL_PATCHES : GL_TRIANGLES, 0, 3);
+      if (recorded)
+         p_glEndTransformFeedback();
+      static GLubyte drawn[SIDE * SIDE][4];
+      p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, drawn);
+      for (unsigned p = 0; p < SIDE * SIDE; ++p)
+         lit += drawn[p][0] != 0;
+      CHECK(lit == wanted, "%s writes gl_ClipDistance, planes %u on, %s: %u of %u pixels", stages[stage], planes,
+            recorded ? "recorded" : "not recorded", lit, wanted);
+      if (!recorded)
+         continue;
+      /* The corners are at -1 or 3, two of the three at -1 along each axis. */
+      GLfloat got[FLOATS] = {0};
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      for (unsigned plane = 0; plane < PLANES; ++plane) {
+         unsigned inside = 0, outside = 0;
+         for (unsigned v = 0; v < 3; ++v) {
+            inside += got[v * PLANES + plane] == 1;
+            outside += got[v * PLANES + plane] == -3;
+         }
+         CHECK(inside == 2 && outside == 1, "%s writes gl_ClipDistance, planes %u on: distances %g %g %g recorded for plane %u",
+               stages[stage], planes, got[plane], got[PLANES + plane], got[2 * PLANES + plane], plane);
+      }
+   }
+   for (unsigned plane = 0; plane < PLANES; ++plane)
+      p_glDisable(GL_CLIP_DISTANCE0 + plane);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glUseProgram(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteBuffers(1, &buffer);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   for (unsigned stage = 0; stage < STAGES; ++stage)
+      p_glDeleteProgram(programs[stage]);
+}
+
 /* Restarts split a draw of any length. Everything that it records arrives, and in
  * the order of the draw. */
 static void
@@ -29127,6 +29220,7 @@ exercise(const char *label, int api, wink_surface *surface)
          long_restarted_draw_recorded();
          wide_atomic_lines_beside_feedback();
          shapes_like_their_lists();
+         disabled_planes_recorded();
          atomic_shapes_like_plain_ones();
          wide_lines_before_geometry();
          restarted_draws_know_their_base();

@@ -789,6 +789,18 @@ get_stream_output_info_from_nir(nir_shader *nir,
          xfb_compare_dst_offset);
 }
 
+bool
+st_captures_clip_distances(const struct gl_program *prog)
+{
+   const struct gl_transform_feedback_info *info = prog->sh.LinkedTransformFeedback;
+   for (unsigned i = 0; info && i < info->NumOutputs; i++) {
+      const unsigned slot = info->Outputs[i].OutputRegister;
+      if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1)
+         return true;
+   }
+   return false;
+}
+
 static struct st_common_variant *
 st_create_common_variant(struct st_context *st,
                          struct gl_program *prog,
@@ -835,7 +847,10 @@ st_create_common_variant(struct st_context *st,
       finalize = true;
    }
 
-   if (key->lower_ucp) {
+   if (key->lower_ucp && st->screen->caps.recorded_clip_disable &&
+       st_captures_clip_distances(prog)) {
+      state.recorded_clip_disable = key->lower_ucp;
+   } else if (key->lower_ucp) {
       assert(!options->unify_interfaces);
       lower_ucp(st, state.ir.nir, key->lower_ucp, params);
       finalize = true;

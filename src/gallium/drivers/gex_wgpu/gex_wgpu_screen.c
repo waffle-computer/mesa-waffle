@@ -4093,7 +4093,7 @@ struct gex_wgpu_shader {
    /* Vertex stage: where this shader's clip-distance carriers were emitted,
     * and how many distances they hold. Chosen from *this shader's own*
     * outputs at creation time, which is what lets them be written before
-    * gex_wgpu_neutralise_cull_distances replaces the cull components with
+    * gex_wgpu_set_distances replaces the cull components with
     * 1.0 -- a carrier emitted later, in a variant cloned from the
     * neutralised shader, copies those 1.0s and the fragment stage reads them
     * instead of the real distances. Zero count means there was no room under
@@ -4747,6 +4747,7 @@ struct gex_wgpu_gs {
    int viewport_slot;
    int layer_slot;
    uint32_t passthrough_skip;
+   uint8_t recorded_clip_disable;   /* as in pipe_shader_state */
    unsigned max_output_prims;
    unsigned indices_per_prim;
    /* layout(invocations = N): every input primitive is run N times, with
@@ -11622,7 +11623,7 @@ gex_wgpu_lower_clip_distance_read(nir_builder *b, nir_intrinsic_instr *intr,
  * The real clip-distance outputs stay exactly as they were -- the rasteriser
  * still clips by them -- so this only ever adds. It runs at the end of the
  * shader, which is where the final value of each distance is, and where
- * gex_wgpu_neutralise_cull_distances already writes to the same variables.
+ * gex_wgpu_set_distances already writes to the same variables.
  */
 static nir_def *
 gex_wgpu_clip_distance_source(nir_builder *b, nir_variable *const source[2],
@@ -16764,15 +16765,12 @@ gex_wgpu_strip_storage_writes(nir_shader *nir, uint32_t direct_images,
    return true;
 }
 
+/* Makes a vertex shader end with a value of its own in the clip and cull
+ * distances that `which` names. */
 static bool
-gex_wgpu_neutralise_cull_distances(nir_shader *nir)
+gex_wgpu_set_distances(nir_shader *nir, uint8_t which, float value)
 {
-   const unsigned clip = nir->info.clip_distance_array_size;
-   const unsigned cull = nir->info.cull_distance_array_size;
-   if (!cull)
-      return false;
-
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_function_impl *impl = which ? nir_shader_get_entrypoint(nir) : NULL;
    if (!impl)
       return false;
    nir_builder b = nir_builder_at(nir_after_impl(impl));
@@ -16790,12 +16788,11 @@ gex_wgpu_neutralise_cull_distances(nir_shader *nir)
          var->data.location == VARYING_SLOT_CLIP_DIST1 ? 4u : 0u;
       const unsigned length = glsl_get_length(type);
       for (unsigned i = 0; i < length; ++i) {
-         const unsigned at = base + i;
-         if (at < clip || at >= clip + cull)
+         if (!(which & BITFIELD_BIT(base + i)))
             continue;
          nir_deref_instr *element = nir_build_deref_array_imm(
             &b, nir_build_deref_var(&b, var), i);
-         nir_store_deref(&b, element, nir_imm_float(&b, 1.0f), 0x1);
+         nir_store_deref(&b, element, nir_imm_float(&b, value), 0x1);
          wrote = true;
       }
    }
@@ -17177,6 +17174,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          return NULL;
       }
    }
+   if (expected_stage == MESA_SHADER_VERTEX)
+      gex_wgpu_set_distances(nir, state->recorded_clip_disable, 0.0f);
    shader->writes_storage = vs_writes_storage;
    /* A clone that keeps the atomics, for the replay path -- taken here
     * because the strip below is what would rewrite their results away, and
@@ -17231,7 +17230,9 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
       }
    }
    if (shader->cull_distances)
-      gex_wgpu_neutralise_cull_distances(nir);
+      gex_wgpu_set_distances(
+         nir, BITFIELD_RANGE(nir->info.clip_distance_array_size,
+                             nir->info.cull_distance_array_size), 1.0f);
 
    /* ARB_shader_draw_parameters, *after* the UBO lowering.
     *
@@ -41192,6 +41193,7 @@ gex_wgpu_create_tes_state(struct pipe_context *pipe,
       nir->info.clip_distance_array_size;
    passthrough_state.ir.nir->info.cull_distance_array_size =
       nir->info.cull_distance_array_size;
+   passthrough_state.recorded_clip_disable = state->recorded_clip_disable;
    passthrough_state.report_compile_error = true;
    tes->passthrough = gex_wgpu_create_shader_state(pipe, &passthrough_state,
                                                    MESA_SHADER_VERTEX);
@@ -41320,6 +41322,7 @@ gex_wgpu_gs_passthrough_create(struct pipe_context *pipe, const struct gex_wgpu_
       gs->nir->info.clip_distance_array_size;
    state.ir.nir->info.cull_distance_array_size =
       gs->nir->info.cull_distance_array_size;
+   state.recorded_clip_disable = gs->recorded_clip_disable;
    state.report_compile_error = true;
    struct gex_wgpu_shader *shader =
       gex_wgpu_create_shader_state(pipe, &state, MESA_SHADER_VERTEX);
@@ -41474,6 +41477,7 @@ gex_wgpu_create_gs_state(struct pipe_context *pipe,
     * buffer size below multiplies by this. */
    gs->streams = MAX2(1u, util_last_bit(nir->info.gs.active_stream_mask));
    gs->output_prim = nir->info.gs.output_primitive;
+   gs->recorded_clip_disable = state->recorded_clip_disable;
    if (nir->xfb_info) {
       const size_t bytes = nir_xfb_info_size(nir->xfb_info->output_count);
       gs->xfb = malloc(bytes);
@@ -63733,7 +63737,7 @@ gex_wgpu_init_caps(struct gex_wgpu_screen *screen)
     * Mesa's linker merges the cull values into the clip array, and the
     * emitter hands that whole array to WebGPU's clip_distances, so the first
     * half is keeping them out of the clipper:
-    * gex_wgpu_neutralise_cull_distances overwrites the cull components with
+    * gex_wgpu_set_distances overwrites the cull components with
     * +1 at the end of the rasterising shader, which never clips anything.
     * The second half is gex_wgpu_cull_distance_filter, which reads the real
     * values back from a capture and drops the primitives GL says to drop.
@@ -63923,6 +63927,7 @@ gex_wgpu_init_caps(struct gex_wgpu_screen *screen)
     * consts->MaxClipPlanes at 8 and has st reserve the plane equations in
     * the default uniform block. */
    caps->clip_planes = 0;
+   caps->recorded_clip_disable = true;
    /* WebGPU cube sampling is seamless and cannot be turned off, which is what
     * every Vulkan-backed driver reports too. The per-texture form stays
     * unadvertised precisely because it cannot be turned off. */
