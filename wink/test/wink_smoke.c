@@ -2862,6 +2862,45 @@ wink_test_refuse_conversion(void)
    return refused;
 }
 
+/* Whether the driver gets no memory for the next upload that it converts. */
+static bool refused_upload;
+
+bool wink_test_refuse_upload(void);
+bool
+wink_test_refuse_upload(void)
+{
+   const bool refused = refused_upload;
+   refused_upload = false;
+   return refused;
+}
+
+/* GL reports an upload that the driver has no memory for. The texels stay as
+ * they were, and the next upload arrives. */
+static void
+norm16_upload_without_memory(void)
+{
+   static const GLushort old[4] = {0x1234, 0x5678, 0x9abc, 0xdef0}, new[4] = {0x0fed, 0xcba9, 0x8765, 0x4321};
+   GLuint texture;
+   GLushort got[4];
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG16, 2, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RG, GL_UNSIGNED_SHORT, old);
+   CHECK(p_glGetError() == GL_NO_ERROR, "upload without memory: the first one failed");
+   refused_upload = true;
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RG, GL_UNSIGNED_SHORT, new);
+   const GLenum error = p_glGetError();
+   CHECK(!refused_upload && error == GL_OUT_OF_MEMORY, "upload without memory: error %#x, refused %d", error, !refused_upload);
+   refused_upload = false;
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_UNSIGNED_SHORT, got);
+   CHECK(!memcmp(got, old, sizeof(old)), "upload without memory: left %04x,%04x,%04x,%04x", got[0], got[1], got[2], got[3]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RG, GL_UNSIGNED_SHORT, new);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_UNSIGNED_SHORT, got);
+   CHECK(!memcmp(got, new, sizeof(new)), "upload without memory: the next one gave %04x,%04x,%04x,%04x", got[0], got[1], got[2], got[3]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "upload without memory: context failed");
+   p_glDeleteTextures(1, &texture);
+}
+
 /* Whether the driver cannot read the samples that its passes counted. */
 static bool refused_counts;
 
@@ -26025,6 +26064,9 @@ exercise(const char *label, int api, wink_surface *surface)
       snorm_attachments();
       viewport_past_an_edge();
       integer_target_beside_float();
+#ifdef __wasi__
+      norm16_upload_without_memory();
+#endif
       norm16_filtering();
       first_texture_readback();
       vertex_depth();

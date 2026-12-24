@@ -25530,6 +25530,18 @@ gex_wgpu_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
    FREE(fill);
 }
 
+/* Whether the next upload that is converted gets no memory. Only wink_smoke
+ * defines it, as it does wink_test_refuse_conversion. */
+extern bool wink_test_refuse_upload(void) __attribute__((weak));
+
+static void *
+gex_wgpu_upload_memory(uint64_t bytes)
+{
+   if (bytes > SIZE_MAX || (wink_test_refuse_upload && wink_test_refuse_upload()))
+      return NULL;
+   return MALLOC((size_t)bytes);
+}
+
 static void
 gex_wgpu_texture_subdata(struct pipe_context *pipe,
                          struct pipe_resource *resource, unsigned level,
@@ -25746,14 +25758,9 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
          (unsigned)box->width * util_format_get_blocksize(backing);
       const uint64_t dst_layer = (uint64_t)dst_stride * box->height;
       const uint64_t dst_size = dst_layer * (unsigned)box->depth;
-      converted = dst_size <= SIZE_MAX ? MALLOC((size_t)dst_size) : NULL;
+      converted = gex_wgpu_upload_memory(dst_size);
       if (!converted) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_wrn("no memory to convert %s upload\n",
-                    util_format_short_name(resource->format));
-         }
+         _mesa_error_no_memory("a texture upload");
          return;
       }
       util_format_translate_3d(backing, converted, dst_stride, dst_layer,
