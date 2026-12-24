@@ -473,6 +473,23 @@ doubles.
   across the faces of a cube map and has no switch for it, so these ignore
   `GL_TEXTURE_CUBE_MAP_SEAMLESS` and `GL_CLAMP_TO_BORDER`. Integer cube maps are
   read as 2D arrays and follow both.
+* **`gl_PrimitiveID` counts what is drawn.** That is the triangles of quads and
+  polygons, and the edges or corners of polygons drawn with `GL_LINE` or
+  `GL_POINT`.
+* **Edges of polygons always face front** for `gl_FrontFacing`.
+* **`gl_CullDistance` misses some draws.** It does not drop wide lines, or
+  polygons of draws with several instances. It drops a `GL_POLYGON` drawn as
+  edges or corners as a whole or not at all.
+* **Per-instance attributes** (`glVertexAttribDivisor`) keep the edges and
+  corners of polygons from being culled, and make wide lines one pixel wide.
+  Wide lines of other draws with instances can be one pixel wide too.
+* **Atomics in a vertex shader.** A draw whose vertex shader uses the result of
+  an atomic has no picture when it has instances, or while transform feedback
+  records it, except for wide lines. What it stores, counts and captures is
+  right.
+* **Stores before a geometry shader.** A vertex shader that stores runs once for
+  each corner of the segments or triangles of a line loop or fan, not once for
+  each vertex.
 
 ## Symbol checks
 

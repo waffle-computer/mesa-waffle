@@ -148,7 +148,7 @@ def tristrip(f: 'T.TextIO', intype, outtype):
 def trifan(f: 'T.TextIO', intype, outtype):
     preamble(f, intype, outtype, prim='trifan')
     f.write('  for (i = start, j = 0; j < out_nr; j+=6, i++) {\n')
-    do_tri(f, intype, outtype, 'out+j',  '0', 'i+1', 'i+2' );
+    do_tri(f, intype, outtype, 'out+j',  'start', 'i+1', 'i+2' );
     f.write('   }\n')
     postamble(f)
 
@@ -157,7 +157,7 @@ def trifan(f: 'T.TextIO', intype, outtype):
 def polygon(f: 'T.TextIO', intype, outtype):
     preamble(f, intype, outtype, prim='polygon')
     f.write('  for (i = start, j = 0; j < out_nr; j+=2, i++) {\n')
-    line(f, intype, outtype, 'out+j', 'i', '(i+1)%(out_nr/2)\n' )
+    line(f, intype, outtype, 'out+j', 'i', 'start+(j/2+1)%(out_nr/2)' )
     f.write('   }\n')
     postamble(f)
 
