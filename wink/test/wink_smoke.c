@@ -23634,14 +23634,11 @@ early_counter_clear(void)
    p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(zero), &zero, GL_DYNAMIC_DRAW);
 }
 
-/* The fragments that a draw may lose. Of four, a split knows only the first and
- * the last for certain. Without a split, a device that needs it loses any. */
-enum early_loss { EARLY_LOSES_NONE, EARLY_LOSES_MIDDLE, EARLY_LOSES_ANY };
-
-/* Checks what a draw of the first `copies` copies left. */
+/* Checks what a draw of the first `copies` copies left. Of four fragments, a
+ * split knows only the first and the last for certain. */
 static void
 early_counter_check(const struct early_counter *c, const char *name, uint8_t (*want)[4],
-                    unsigned copies, enum early_loss loss)
+                    unsigned copies, bool split)
 {
    static uint8_t bytes[EARLY_COPIES][EARLY_PIXELS], counts[EARLY_PIXELS][EARLY_COPIES];
    GLuint sum = 0, passing = 0;
@@ -23649,7 +23646,7 @@ early_counter_check(const struct early_counter *c, const char *name, uint8_t (*w
    p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, bytes);
    p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, counts);
    p_glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(sum), &sum);
-   const bool loses_middle = loss == EARLY_LOSES_MIDDLE && copies > EARLY_COPIES_EXACT;
+   const bool loses_middle = split && copies > EARLY_COPIES_EXACT;
    unsigned lost = 0, wrong = 0;
    for (unsigned i = 0; i < EARLY_COPIES * EARLY_PIXELS; ++i) {
       const unsigned copy = i / EARLY_PIXELS, pixel = i % EARLY_PIXELS;
@@ -23658,7 +23655,7 @@ early_counter_check(const struct early_counter *c, const char *name, uint8_t (*w
       passing += byte != 0;
       if (bytes[copy][pixel] == byte && counts[pixel][copy] == (byte != 0))
          continue;
-      if ((loss == EARLY_LOSES_ANY || (loses_middle && middle)) && !bytes[copy][pixel] && !counts[pixel][copy])
+      if (loses_middle && middle && !bytes[copy][pixel] && !counts[pixel][copy])
          ++lost;
       else
          ++wrong;
@@ -23696,8 +23693,7 @@ early_depth_atomics(const char *label, uint8_t (*want)[4], bool split)
       p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES * copies);
       CHECK(gex_wgpu_depth_splits - before == split, "%s: early depth, %s: it is%s split",
             label, names[copies - 1], split ? " not" : "");
-      early_counter_check(&counter, names[copies - 1], want, copies,
-                          split ? EARLY_LOSES_MIDDLE : EARLY_LOSES_NONE);
+      early_counter_check(&counter, names[copies - 1], want, copies, split);
    }
    const uint64_t before = gex_wgpu_depth_splits;
    p_glUseProgram(order);
@@ -23800,8 +23796,7 @@ early_depth_own_depth(const char *label, GLuint plain, const char *store_fs, GLu
  * the one before ended. With all the triangles in each, the instances lie on
  * each other. With a quarter in each, they are the one copy's triangles, side
  * by side. The shader takes the instance from gl_InstanceID or from an
- * attribute with a divisor, which starts at the base instance. The GPU counts
- * an indirect draw's instances, so that isn't split. */
+ * attribute with a divisor, which starts at the base instance. */
 static void
 early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
 {
@@ -23827,11 +23822,11 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
       {"instance attribute, divisor 2", QUARTER, 4, 2},
       {"instance attribute, divisor 2, base instance", EARLY_TRIANGLES, 3, 2, BASE_INSTANCE},
       {"indirect instances", QUARTER, 4, .indirect = true},
+      {"indirect instances, attribute, base instance", EARLY_TRIANGLES, 3, 1, BASE_INSTANCE, .indirect = true},
    };
    /* The first ones stand before the base instance. */
    static const GLuint groups[2][BASE_INSTANCE + EARLY_COPIES] = {
       {0, 1, 2, 3}, {99, 99, 99, 0, 1, 2, 3}};
-   const enum early_loss unsplit_loss = early_needs_split(split) ? EARLY_LOSES_ANY : EARLY_LOSES_NONE;
    const GLuint count = link_program(vs, EARLY_COUNT_FS, "early depth instances");
    const GLint triangles = p_glGetUniformLocation(count, "triangles");
    const GLint divisor = p_glGetUniformLocation(count, "divisor");
@@ -23845,7 +23840,6 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
    early_counter_start(&counter, label);
    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
       const uint64_t before = gex_wgpu_depth_splits;
-      const bool splits = split && !cases[i].indirect;
       const GLuint command[4] = {3 * cases[i].triangles, cases[i].instances, 0, cases[i].base};
       early_counter_clear();
       p_glUseProgram(count);
@@ -23858,10 +23852,9 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
          p_glDrawArraysIndirect(GL_TRIANGLES, NULL);
       else
          p_glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, command[0], command[1], command[3]);
-      CHECK(gex_wgpu_depth_splits - before == splits, "%s: early depth, %s: it is%s split",
-            label, cases[i].name, splits ? " not" : "");
-      early_counter_check(&counter, cases[i].name, want, cases[i].triangles * cases[i].instances / EARLY_TRIANGLES,
-                          splits ? EARLY_LOSES_MIDDLE : unsplit_loss);
+      CHECK(gex_wgpu_depth_splits - before == split, "%s: early depth, %s: it is%s split",
+            label, cases[i].name, split ? " not" : "");
+      early_counter_check(&counter, cases[i].name, want, cases[i].triangles * cases[i].instances / EARLY_TRIANGLES, split);
    }
    early_counter_end(&counter);
    p_glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -23875,19 +23868,30 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
  * driver makes a list of a strip whose shader has a flat input. That list is
  * still the whole command, so the draw has to be split like any other.
  *
- * The storing draws have an index buffer of their own, so that the first one
- * makes its list and the second one finds it in the cache. */
+ * The first two storing draws have an index buffer of their own, so that one
+ * makes its list and the other finds it in the cache. The third takes its
+ * arguments from a buffer and has no indices. */
 static void
-early_depth_strip(const char *label, GLuint plain, GLuint store, const GLuint *textures, bool split)
+early_depth_strip(const char *label, GLuint plain, GLuint store, const char *store_fs,
+                  const GLuint *textures, bool split)
 {
+   static const char *vs = EARLY_VERTICES("",
+      "gl_VertexID / 6 * 3 + int[6](0, 0, 1, 2, 2, 2)[gl_VertexID % 6]",
+      "uint(vertex / 3) + 1u");
    enum { CORNERS = 6, INDICES = CORNERS * EARLY_TRIANGLES };
    static const uint8_t corners[CORNERS] = {0, 0, 1, 2, 2, 2};
-   static const char *const names[] = {"new list", "cached list"};
+   enum strip { NEW_LIST, CACHED_LIST, INDIRECT, STRIPS };
+   static const char *const names[STRIPS] = {"new list", "cached list", "indirect"};
+   static const GLuint arguments[4] = {INDICES, 1, 0, 0};
    static uint8_t want[EARLY_PIXELS][4], got[EARLY_PIXELS][4];
    static GLuint stored[EARLY_PIXELS];
    static const GLuint none[EARLY_PIXELS];
    GLushort indices[INDICES];
-   GLuint buffers[2];
+   GLuint buffers[2], indirect;
+   const GLuint strip_store = link_program(vs, store_fs, "early depth strip store");
+   p_glGenBuffers(1, &indirect);
+   p_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, indirect);
+   p_glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(arguments), arguments, GL_STATIC_DRAW);
    for (unsigned i = 0; i < INDICES; ++i)
       indices[i] = (GLushort)(i / CORNERS * 3 + corners[i % CORNERS]);
    p_glGenBuffers(2, buffers);
@@ -23913,13 +23917,16 @@ early_depth_strip(const char *label, GLuint plain, GLuint store, const GLuint *t
    p_glReadPixels(0, 0, EARLY_SIZE, EARLY_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, want);
 
    p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
-   p_glUseProgram(store);
-   for (int draw = 0; draw < 2; ++draw) {
+   for (enum strip draw = NEW_LIST; draw < STRIPS; ++draw) {
       const uint64_t before = gex_wgpu_depth_splits;
       p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EARLY_SIZE, EARLY_SIZE,
                         GL_RED_INTEGER, GL_UNSIGNED_INT, none);
       p_glClear(GL_COLOR_BUFFER_BIT);
-      p_glDrawElements(GL_TRIANGLE_STRIP, INDICES, GL_UNSIGNED_SHORT, NULL);
+      p_glUseProgram(draw == INDIRECT ? strip_store : store);
+      if (draw == INDIRECT)
+         p_glDrawArraysIndirect(GL_TRIANGLE_STRIP, NULL);
+      else
+         p_glDrawElements(GL_TRIANGLE_STRIP, INDICES, GL_UNSIGNED_SHORT, NULL);
       CHECK(gex_wgpu_depth_splits - before == split, "%s: early depth, strip, %s: it is%s split",
             label, names[draw], split ? " not" : "");
       p_glReadPixels(0, 0, EARLY_SIZE, EARLY_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, got);
@@ -23937,6 +23944,9 @@ early_depth_strip(const char *label, GLuint plain, GLuint store, const GLuint *t
    }
    p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
    p_glDeleteBuffers(2, buffers);
+   p_glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);
+   p_glDeleteBuffers(1, &indirect);
+   p_glDeleteProgram(strip_store);
 }
 
 /* A fragment shader that stores, with the depth tested before it, draws over
@@ -24052,7 +24062,7 @@ early_depth_stores(const char *label, wink_surface *surface)
    early_depth_own_target(label, store_fs, textures[0], want, splits == 1);
    early_depth_atomics(label, want, splits == 1);
    early_depth_instances(label, want, splits == 1);
-   early_depth_strip(label, plain, store, textures, splits == 1);
+   early_depth_strip(label, plain, store, store_fs, textures, splits == 1);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
 
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);

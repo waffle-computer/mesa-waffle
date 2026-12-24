@@ -57027,6 +57027,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * lose the outer one. */
       const unsigned saved_resolve_at = ctx->indirect_resolve_at;
       ctx->indirect_resolve_at = ctx->draw_depth;
+      ctx->command.single = indirect->draw_count == 1;
       util_draw_indirect(pipe, info, drawid_offset, indirect);
       ctx->indirect_resolve_at = saved_resolve_at;
       GEX_DRAW_DROP();
