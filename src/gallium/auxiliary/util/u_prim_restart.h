@@ -38,6 +38,7 @@ extern "C" {
 
 struct pipe_context;
 struct pipe_draw_info;
+struct pipe_draw_start_count_bias;
 union pipe_index_binding;
 struct pipe_resource;
 
@@ -46,10 +47,11 @@ util_translate_prim_restart_data(unsigned index_size,
                                  void *src_map, void *dst_map,
                                  unsigned count, unsigned restart_index);
 
-struct pipe_draw_start_count_bias *
+bool
 util_prim_restart_convert_to_direct(const void *index_map,
                                     const struct pipe_draw_info *info,
                                     const struct pipe_draw_start_count_bias *draw,
+                                    struct pipe_draw_start_count_bias **direct_draws,
                                     unsigned *num_draws,
                                     unsigned *min_index,
                                     unsigned *max_index,

@@ -15135,7 +15135,24 @@ gex_wgpu_capture_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * with gl_NextBuffer wrote one of them twice and the other not at all --
     * and because a single-varying capture has nothing to collide with, it
     * looked correct everywhere else. */
-   const unsigned frac = var->data.location_frac;
+   unsigned frac = var->data.location_frac;
+   /* The slot of the element written, not the variable's first. A varying
+    * array or matrix spans a slot per element, and nir_xfb_info names each
+    * captured one by its own: v[1] of an array at 32 is location 33. Matching
+    * the variable's location captured element zero wherever it was stored
+    * and every other element nowhere, which is transform_feedback's
+    * array_element and array cases -- 324 of them -- and its matrices.
+    *
+    * gl_ClipDistance is compact: four elements share a slot. */
+   int slot_offset = gex_wgpu_deref_slot_offset(deref);
+   if (slot_offset < 0)
+      return false;
+   if (var->data.compact) {
+      frac += (unsigned)slot_offset;
+      slot_offset = (int)(frac / 4);
+      frac %= 4;
+   }
+   const unsigned location = var->data.location + (unsigned)slot_offset;
    /* The components this store writes, not the ones its value has. The
     * linker packs varyings into shared slots, and a store to one of them
     * writes its own components and names the rest with a write mask; taking
@@ -15146,17 +15163,6 @@ gex_wgpu_capture_store(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    const unsigned write_mask = nir_intrinsic_write_mask(intr);
    const unsigned var_mask =
       (unsigned)(BITFIELD_MASK(value->num_components) & write_mask) << frac;
-
-   /* The slot of the element written, not the variable's first. A varying
-    * array or matrix spans a slot per element, and nir_xfb_info names each
-    * captured one by its own: v[1] of an array at 32 is location 33. Matching
-    * the variable's location captured element zero wherever it was stored
-    * and every other element nowhere, which is transform_feedback's
-    * array_element and array cases -- 324 of them -- and its matrices. */
-   const int slot_offset = gex_wgpu_deref_slot_offset(deref);
-   if (slot_offset < 0)
-      return false;
-   const unsigned location = var->data.location + (unsigned)slot_offset;
 
    const nir_xfb_info *xfb = b->shader->xfb_info;
    bool captured = false;
@@ -53530,12 +53536,13 @@ gex_wgpu_clip_polygon(const struct gex_wgpu_context *ctx,
       clipped[k].t = 0.0f;
    }
    for (unsigned c = 0; ok && c < components; ++c) {
-      if (!count && ctx->gs_rasterizing)
+      if (!count)
          break;   /* another plane left nothing */
       ok = gex_wgpu_clip_ring(clipped, &count, captured, low, stride_floats,
                               clip_offset, c, &cut);
    }
-   if (!ok || (!cut && !ctx->gs_rasterizing) ||
+   const bool whole = count && !cut;
+   if (!ok || (whole && !ctx->gs_rasterizing) ||
        !gex_wgpu_clip_edges_reserve(edges, edges->count + 2 * count))
       return false;
    const bool lines = ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE;

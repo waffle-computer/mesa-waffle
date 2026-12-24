@@ -173,8 +173,12 @@ primconvert_init_draw(struct primconvert_context *pc,
          /* step 1: rewrite draw to not use primitive primitive restart;
           *         this pre-filters degenerate primitives
           */
-         direct_draws = util_prim_restart_convert_to_direct(restart_src, info, &draw, &num_direct_draws,
-                                                            &new_info->min_index, &new_info->max_index, &total_index_count);
+         if (!util_prim_restart_convert_to_direct(restart_src, info, &draw, &direct_draws, &num_direct_draws,
+                                                  &new_info->min_index, &new_info->max_index, &total_index_count)) {
+            if (src_transfer)
+               pipe_buffer_unmap(pc->pipe, src_transfer);
+            return false;
+         }
          new_info->primitive_restart = false;
          /* step 2: get a translator function which does nothing but handle any index size conversions
           * which may or may not occur (8bit -> 16bit)

@@ -146,7 +146,8 @@ note(const char *fmt, ...)
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
    X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLint)) \
-   X(void, PrimitiveRestartIndex, (GLuint))                                  \
+   X(void, MultiDrawElements, (GLenum, const GLsizei *, GLenum, const void *const *, GLsizei)) \
+   X(void, PrimitiveRestartIndex, (GLuint))                                      \
    X(void, BindVertexBuffer, (GLuint, GLuint, GLintptr, GLsizei))                \
    X(void, VertexAttribFormat, (GLuint, GLint, GLenum, GLboolean, GLuint))       \
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
@@ -11055,6 +11056,86 @@ large_buffers(void)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "large buffers: context failed");
 }
 
+/* The picture is blue without the draw under test and green with it, and the
+ * plain draw after it is always green. */
+static void
+restart_check(const char *name, bool draws)
+{
+   uint8_t px[4];
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   read_center(px, W, H);
+   CHECK(draws ? near(px, 0, 255, 0) : near(px, 0, 0, 255), "restart with %s: read %u,%u,%u",
+         name, px[0], px[1], px[2]);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   read_center(px, W, H);
+   const GLenum error = p_glGetError();
+   CHECK(near(px, 0, 255, 0) && error == GL_NO_ERROR,
+         "the draw after a restart with %s: read %u,%u,%u, GL error 0x%x", name, px[0], px[1],
+         px[2], error);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+}
+
+/* With primitive restart, a draw can have indices and no primitive: they are
+ * all restarts, or too few stand between them. One of several draws can also
+ * have no indices at all. Those draw nothing, and what follows still draws. */
+static void
+restart_without_primitives(void)
+{
+   enum { CUT = 0xffff };
+   static const struct {
+      const char *name;
+      GLenum mode;
+      GLsizei start, count;
+      GLushort indices[9];
+      bool draws;
+   } cases[] = {
+      {"nothing else", GL_TRIANGLES, 0, 3, {CUT, CUT, CUT}, false},
+      {"nothing else in a strip", GL_TRIANGLE_STRIP, 0, 3, {CUT, CUT, CUT}, false},
+      {"too few indices", GL_TRIANGLES, 0, 5, {0, 1, CUT, 2, CUT}, false},
+      {"a triangle at the end", GL_TRIANGLES, 3, 6, {0, 1, 2, CUT, 0, CUT, 0, 1, 2}, true},
+   };
+   GLuint prog = link_program(
+      "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0,1,0,1); }\n",
+      "restart without primitives");
+   GLuint vao, elements;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &elements);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
+   p_glUseProgram(prog);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glPrimitiveRestartIndex(CUT);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(cases[i].indices), cases[i].indices,
+                     GL_STATIC_DRAW);
+      p_glDrawElements(cases[i].mode, cases[i].count, GL_UNSIGNED_SHORT,
+                       (const void *)(cases[i].start * sizeof(GLushort)));
+      restart_check(cases[i].name, cases[i].draws);
+   }
+
+   static const GLushort triangle[3] = {0, 1, 2};
+   static const GLsizei counts[2] = {0, 3};
+   static const void *const offsets[2] = {NULL, NULL};
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(triangle), triangle, GL_STATIC_DRAW);
+   p_glMultiDrawElements(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, offsets, 2);
+   restart_check("an empty draw before a triangle", true);
+
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &elements);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+}
+
 /* Repeated triangles in a single draw must read earlier primitives' writes.
  * Three increments distinguish coherent fetch from a once-per-draw snapshot. */
 static void
@@ -20009,6 +20090,120 @@ unfilled_stores(void)
    p_glDeleteProgram(program);
 }
 
+/* A disabled plane cuts nothing away and an enabled one does, whichever stage of
+ * a pipeline is the last one. */
+static void
+last_stage_of_pipeline(void)
+{
+   enum { SIDE = 64, VERTEX = 0, EVALUATION, GEOMETRY, FRAGMENT, STAGES };
+#define PER_VERTEX "gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; }"
+   static const struct { GLenum type; GLbitfield bit; const char *source; } stages[STAGES] = {
+      {GL_VERTEX_SHADER, GL_VERTEX_SHADER_BIT,
+       "#version 430 core\nout " PER_VERTEX ";\nvoid main() { gl_ClipDistance[0]=-1.0;"
+       " gl_Position=vec4(vec2(8.5+16.0*float(gl_VertexID==1),4.5+16.0*float(gl_VertexID==2))/32.0-1.0,0,1); }"},
+      {GL_TESS_EVALUATION_SHADER, GL_TESS_EVALUATION_SHADER_BIT,
+       "#version 430 core\nlayout(triangles) in; in " PER_VERTEX " gl_in[];\n"
+       "out " PER_VERTEX ";\nvoid main() { gl_ClipDistance[0]=-1.0;"
+       " gl_Position=gl_TessCoord.x*gl_in[0].gl_Position+gl_TessCoord.y*gl_in[1].gl_Position+gl_TessCoord.z*gl_in[2].gl_Position; }"},
+      {GL_GEOMETRY_SHADER, GL_GEOMETRY_SHADER_BIT,
+       "#version 430 core\nlayout(triangles) in; layout(triangle_strip, max_vertices=3) out; in " PER_VERTEX " gl_in[];\n"
+       "out " PER_VERTEX ";\nvoid main() { for (int i=0; i<3; ++i) {"
+       " gl_ClipDistance[0]=-1.0; gl_Position=gl_in[i].gl_Position; EmitVertex(); } }"},
+      {GL_FRAGMENT_SHADER, GL_FRAGMENT_SHADER_BIT, "#version 430 core\nout vec4 color; void main() { color=vec4(1); }"}};
+#undef PER_VERTEX
+   static const struct { bool evaluation, geometry; const char *name; } steps[] = {
+      {false, false, "a vertex shader"},
+      {false, true, "a geometry shader joins"},
+      {false, false, "the geometry shader leaves"},
+      {true, false, "an evaluation shader joins"},
+      {true, true, "a geometry shader joins the evaluation shader"},
+      {true, false, "the geometry shader leaves the evaluation shader"},
+      {false, false, "the evaluation shader leaves"}};
+   void (*const patch_parameter)(GLenum, GLint) = (void (*)(GLenum, GLint))wink_get_proc_address("glPatchParameteri");
+   GLuint vao, target, texture, pipeline, programs[STAGES];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(SIDE, &target, &texture);
+   p_glGenProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < STAGES; ++i) {
+      GLint linked = 0;
+      programs[i] = p_glCreateShaderProgramv(stages[i].type, 1, &stages[i].source);
+      p_glGetProgramiv(programs[i], GL_LINK_STATUS, &linked);
+      CHECK(linked, "last stage of a pipeline: stage %u does not link", i);
+   }
+   p_glUseProgramStages(pipeline, GL_VERTEX_SHADER_BIT, programs[VERTEX]);
+   p_glUseProgramStages(pipeline, GL_FRAGMENT_SHADER_BIT, programs[FRAGMENT]);
+   p_glUseProgram(0);
+   p_glBindProgramPipeline(pipeline);
+   patch_parameter(GL_PATCH_VERTICES, 3);
+   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]) * 2; ++i) {
+      const unsigned step = i / 2;
+      const bool enabled = i % 2;
+      GLubyte pixel[4] = {0};
+      p_glUseProgramStages(pipeline, GL_TESS_EVALUATION_SHADER_BIT, steps[step].evaluation ? programs[EVALUATION] : 0);
+      p_glUseProgramStages(pipeline, GL_GEOMETRY_SHADER_BIT, steps[step].geometry ? programs[GEOMETRY] : 0);
+      if (enabled)
+         p_glEnable(GL_CLIP_DISTANCE0);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(steps[step].evaluation ? GL_PATCHES : GL_TRIANGLES, 0, 3);
+      p_glDisable(GL_CLIP_DISTANCE0);
+      p_glReadPixels(12, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+      CHECK(!pixel[0] == enabled, "last stage of a pipeline, %s, plane %s: %s", steps[step].name,
+            enabled ? "enabled" : "disabled", pixel[0] ? "drawn" : "cut away");
+   }
+   p_glBindProgramPipeline(0);
+   p_glDeleteProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < STAGES; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* gl_CullDistance follows no plane. It has its place behind gl_ClipDistance,
+ * where another plane would have its distance. */
+static void
+cull_distance_beside_planes(void)
+{
+   enum { SIDE = 16 };
+   static const GLenum planes[] = {GL_NONE, GL_CLIP_DISTANCE1};
+   const GLuint program = link_program(
+      "#version 450\nout float gl_ClipDistance[1]; out float gl_CullDistance[1];\n"
+      "void main() { int i=gl_VertexID%4; gl_Position=vec4(vec2(i%2,i/2)*4.0-1.0,0,1); gl_ClipDistance[0]=-1.0;"
+      " gl_CullDistance[0]=gl_VertexID<4 ? 1.0 : -1.0; }",
+      "#version 450\nout vec4 color; void main() { color=vec4(1); }", "cull distance beside planes");
+   GLuint vao, target, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < 4; ++i) {
+      const GLenum plane = planes[i / 2];
+      const bool dropped = i % 2;
+      GLubyte px[4] = {0};
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      if (plane)
+         p_glEnable(plane);
+      p_glDrawArrays(GL_TRIANGLES, dropped ? 4 : 0, 3);
+      if (plane)
+         p_glDisable(plane);
+      p_glReadPixels(SIDE / 4, SIDE / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(!px[0] == dropped, "cull distance beside planes, %s enabled: a triangle %s", plane ? "another" : "none",
+            dropped ? "was not dropped" : "is missing");
+   }
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
 /* A vertex shader's stores happen for wide lines of instances as well. */
 static void
 wide_line_stores(void)
@@ -20230,16 +20425,14 @@ flat_case_drops(const struct flat_case *c)
  * something records or gl_CullDistance drops have checks of their own.
  *
  * Without a geometry shader, corners and the edges of only one face do not
- * take the value of the provoking vertex, and edges outside a plane are
- * drawn. */
+ * take the value of the provoking vertex. */
 static bool
 flat_case_applies(const struct flat_case *c, enum flat_source source)
 {
    switch (source) {
    case FLAT_PIPELINE: return c->record != FLAT_CAPTURED;
    case FLAT_VERTEX:
-      if (c->front == GL_POINT || (c->front == GL_LINE && c->back == GL_FILL) ||
-          (c->distance && !strcmp(c->distance, FLAT_OUTSIDE)))
+      if (c->front == GL_POINT || (c->front == GL_LINE && c->back == GL_FILL))
          return false;
       return c->vertices == FLAT_TRIANGLE && !c->unread && !c->record && !flat_case_drops(c);
    default:            return true;
@@ -20537,6 +20730,75 @@ flat_values(struct state_scene *s, enum flat_source source)
          flat_value_draw(s, &flat_cases[i / 2], source, i % 2);
 }
 
+/* gl_ClipDistance clips only by the planes that are enabled. What transform
+ * feedback records of it does not depend on them. */
+static void
+disabled_planes(struct state_scene *s)
+{
+   static const GLfloat corners[3][2] = {{8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f}};
+   static const struct { GLenum mode; int x, y; const char *name; } modes[] = {
+      {GL_FILL, 12, 8, "filled"}, {GL_LINE, 16, 4, "edges"}, {GL_POINT, 8, 4, "corners"}};
+   static const struct { GLenum plane; const char *name; } planes[] = {
+      {GL_CLIP_DISTANCE0, "its plane"}, {GL_CLIP_DISTANCE1, "another plane"}, {GL_NONE, "no plane"}};
+   static const char *const fragment = "#version 150\nout vec4 color; void main() { color=vec4(1.0/255.0); }";
+   static const char *const varying = "gl_ClipDistance";
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   const GLuint programs[2] = {
+      link_program(
+         "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+         "layout(location=0) in vec2 pos; out float gl_ClipDistance[2];\n"
+         "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); gl_ClipDistance[0]=-1.0; gl_ClipDistance[1]=1.0; }",
+         fragment, "disabled planes"),
+      link_gs_program(
+         state_vertex,
+         "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices=3) out; out float gl_ClipDistance[2];\n"
+         "void main() { for (int i=0; i<3; ++i) { gl_Position=gl_in[i].gl_Position; gl_ClipDistance[0]=-1.0;"
+         " gl_ClipDistance[1]=1.0; EmitVertex(); } }",
+         fragment, "disabled planes, geometry shader")};
+   state_positions(s, corners, 3);
+   for (unsigned i = 0; i < 18; ++i) {
+      const unsigned mode = i / 2 % 3, plane = i / 6;
+      char what[100];
+      snprintf(what, sizeof(what), "%s, %s enabled, %s shader", modes[mode].name, planes[plane].name,
+               i % 2 ? "geometry" : "vertex");
+      state_clear(s, plane ? STATE_ANY : 0);
+      if (plane)
+         state_expect(s, modes[mode].x, modes[mode].y, 1, 1, 1);
+      p_glUseProgram(programs[i % 2]);
+      polygon_mode(GL_FRONT_AND_BACK, modes[mode].mode);
+      if (planes[plane].plane)
+         p_glEnable(planes[plane].plane);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      if (planes[plane].plane)
+         p_glDisable(planes[plane].plane);
+      state_compare(s, what);
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   for (unsigned i = 0; i < 2; ++i) {
+      static const GLfloat want[6] = {-1, 1, -1, 1, -1, 1};
+      GLfloat got[6] = {0};
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      p_glTransformFeedbackVaryings(programs[i], 1, &varying, GL_INTERLEAVED_ATTRIBS);
+      p_glLinkProgram(programs[i]);
+      p_glUseProgram(programs[i]);
+      p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glEndTransformFeedback();
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      CHECK(!memcmp(got, want, sizeof(got)), "draw state, captured distances of disabled planes, %s shader: %g %g %g %g %g %g",
+            i ? "geometry" : "vertex", got[0], got[1], got[2], got[3], got[4], got[5]);
+   }
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glUseProgram(s->numbered);
+   p_glDeleteProgram(programs[0]);
+   p_glDeleteProgram(programs[1]);
+}
+
 static void
 draw_state(void)
 {
@@ -20594,6 +20856,7 @@ draw_state(void)
       flat_values(&s, source);
    for (unsigned i = 0; i < sizeof(clip_cases) / sizeof(clip_cases[0]) * 2; ++i)
       clip_case_draw(&s, &clip_cases[i / 2], i % 2);
+   disabled_planes(&s);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -23679,6 +23942,8 @@ exercise(const char *label, int api, wink_surface *surface)
          wide_line_stores();
          unfilled_stores();
          culled_draws();
+         cull_distance_beside_planes();
+         last_stage_of_pipeline();
          divided_base_instances();
 #ifdef __wasi__
          lost_sample_counts();
@@ -23770,6 +24035,7 @@ exercise(const char *label, int api, wink_surface *surface)
 #ifndef __wasi__
       unlimited_frames(surface);
 #endif
+      restart_without_primitives();
    }
 
    p_glBindVertexArray(0);
