@@ -489,8 +489,9 @@ doubles.
   shader's own values or both are wrong.
 * **Flat values of edges and corners** come from each vertex instead of the
   polygon's provoking vertex if the draw has several instances and its vertex
-  shader reads `gl_InstanceID`. The same goes for corners if clip planes are
-  used without a geometry shader.
+  shader reads `gl_InstanceID`, or if the fragment shader reads
+  `gl_ClipDistance` or `gl_CullDistance`. The same goes for corners if clip
+  planes are used without a geometry shader.
 * **Separate programs.** A tessellation or geometry shader in a program of its
   own can't read `gl_ClipDistance` or `gl_CullDistance` of its input vertices.
 * **Edges of polygons always face front** for `gl_FrontFacing`.

@@ -44851,14 +44851,14 @@ static const char *
 gex_wgpu_unfilled_replay_refusal(const struct gex_wgpu_context *ctx,
                                  enum mesa_prim mode, bool clipped)
 {
+   if (ctx->fs->reads_clip_dist)
+      return "the fragment shader reads the distances";
    if (!ctx->gs_rasterizing)
       return mode == MESA_PRIM_POINTS && ctx->vs->original_nir &&
              ctx->vs->original_nir->info.clip_distance_array_size
          ? "corners that a plane may clip" : NULL;
    if (ctx->vs->cull_distances)
       return "culled by distance";
-   if (ctx->fs->reads_clip_dist)
-      return "the fragment shader reads the distances";
    if (!clipped && ctx->vs->original_nir &&
        ctx->vs->original_nir->info.clip_distance_array_size)
       return "clipped";
@@ -58054,9 +58054,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       const bool want_clip = !no_clip &&
          ctx->vs && ctx->fs && ctx->vs->original_nir &&
          ctx->vs->original_nir->info.clip_distance_array_size > 0 &&
-         (ctx->gs_rasterizing
-             ? !gex_wgpu_unfilled_replay_refusal(ctx, MESA_PRIM_POINTS, true)
-             : ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE);
+         (ctx->gs_rasterizing ||
+          ctx->rasterizer->fill_mode == PIPE_POLYGON_MODE_LINE) &&
+         !gex_wgpu_unfilled_replay_refusal(ctx, MESA_PRIM_LINES, true);
       const bool filtered = !no_facing && (want_edges || want_clip ||
           ctx->rasterizer->cull_face == PIPE_FACE_FRONT ||
           ctx->rasterizer->cull_face == PIPE_FACE_BACK);

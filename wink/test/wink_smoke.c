@@ -23807,6 +23807,59 @@ primitives_numbered(void)
       p_glDeleteProgram(programs[i]);
 }
 
+/* Edges and corners are there if the fragment shader reads the distances of
+ * their polygon, with the values at their own place. */
+static void
+distances_read_in_outlines(void)
+{
+   enum { SIDE = 64, CORNERS = 3, DISTANCES = 2, KINDS = 2, STEP = 20 };
+   static const char *const distances[DISTANCES] = {"gl_CullDistance", "gl_ClipDistance"};
+   static const char *const kinds[KINDS] = {"smooth", "flat"};
+   static const int corners[CORNERS][2] = {{8, 8}, {56, 8}, {32, 56}};
+   void (*const polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   static GLubyte pixels[SIDE][SIDE][4];
+   GLuint vao, target, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(SIDE, &target, &texture);
+   p_glEnable(GL_CLIP_DISTANCE0);
+   for (unsigned i = 0; i < DISTANCES * KINDS * 2; ++i) {
+      const unsigned distance = i / KINDS / 2, kind = i / 2 % KINDS;
+      const bool edges = i % 2;
+      char vertex[600], fragment[400];
+      snprintf(vertex, sizeof(vertex), "#version 450 core\nout gl_PerVertex { vec4 gl_Position; float %s[1]; };\n%s out float own;\n"
+               "const ivec2 at[3]=ivec2[3](ivec2(8,8),ivec2(56,8),ivec2(32,56));\n"
+               "void main() { own=float(gl_VertexID+1); %s[0]=own; gl_Position=vec4((vec2(at[gl_VertexID])+0.5)/32.0-1.0,0,1); }",
+               distances[distance], kinds[kind], distances[distance]);
+      snprintf(fragment, sizeof(fragment), "#version 450 core\nin float %s[1]; %s in float own; out vec4 color;\n"
+               "void main() { color=vec4(own>0.0,%s[0]*%d.0/255.0,0,1); }", distances[distance], kinds[kind], distances[distance], STEP);
+      const GLuint program = link_program(vertex, fragment, distances[distance]);
+      p_glUseProgram(program);
+      polygon_mode(GL_FRONT_AND_BACK, edges ? GL_LINE : GL_POINT);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(GL_TRIANGLES, 0, CORNERS);
+      p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+      unsigned lit = 0, wrong = 0;
+      for (unsigned p = 0; p < SIDE * SIDE; ++p)
+         lit += pixels[p / SIDE][p % SIDE][0] == 255;
+      /* The end of an edge may belong to no line. */
+      for (int c = 0; c < CORNERS; ++c)
+         wrong += !edges && abs(pixels[corners[c][1]][corners[c][0]][1] - STEP * (c + 1)) > 1;
+      CHECK((edges ? lit > SIDE : lit == CORNERS) && !wrong, "%s of a triangle that read %s beside a %s value: %u pixels, %u wrong",
+            edges ? "edges" : "corners", distances[distance], kinds[kind], lit, wrong);
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+   p_glDisable(GL_CLIP_DISTANCE0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* Restarts split a draw of any length. Everything that it records arrives, and in
  * the order of the draw. */
 static void
@@ -29441,6 +29494,7 @@ exercise(const char *label, int api, wink_surface *surface)
          shapes_like_their_lists();
          disabled_planes_recorded();
          primitives_numbered();
+         distances_read_in_outlines();
          atomic_shapes_like_plain_ones();
          wide_lines_before_geometry();
          restarted_draws_know_their_base();
