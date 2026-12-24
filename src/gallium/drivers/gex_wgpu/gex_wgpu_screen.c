@@ -33376,8 +33376,7 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    /* Written by this batch: a CPU upload or read of it has to wait for the
     * submit, and views copied from it have to refresh. */
    gex_wgpu_batch_touch(ctx, resource);
-   gex->texture_written = true;
-   gex->write_serial++;
+   gex_wgpu_batch_texture_write(ctx, resource);
    return true;
 }
 
@@ -36008,8 +36007,7 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
     * destination, waits for the submit. */
    gex_wgpu_batch_touch(ctx, src);
    gex_wgpu_batch_touch(ctx, dst);
-   gdst->texture_written = true;
-   gdst->write_serial++;
+   gex_wgpu_batch_texture_write(ctx, dst);
    if (gex_wgpu_flip_draws++ == 0)
       log_dbg("flipping blits are drawn (%ux%u %s; "
               "GEX_WGPU_NO_FLIP_DRAW=1 copies them by row)\n",

@@ -7727,6 +7727,115 @@ view_follows_other_context(wink_context *original, wink_surface *surface, enum o
    wink_context_destroy(other);
 }
 
+/* The same for a whole level, which GL writes without a draw of the program's:
+ * a blit that turns the rows around, and mipmaps. */
+enum other_level_write { OTHER_FLIPPED_BLIT, OTHER_MIPMAPS, OTHER_LEVEL_WRITES };
+
+/* Records the write to level 1 of `texture`, of 4 by 4 texels, in the current
+ * context. Red tells the turns apart, green the rows. */
+static GLuint
+other_context_writes_level(enum other_level_write how, GLuint texture, uint8_t red)
+{
+   uint8_t rows[4][4][4];
+   for (unsigned i = 0; i < 16; ++i)
+      memcpy(rows[i / 4][i % 4], (uint8_t[4]){red, how == OTHER_MIPMAPS ? 90 : 10 + 100 * (i / 4), 0, 255}, 4);
+   GLuint source = 0, fbo[2];
+   if (how == OTHER_MIPMAPS) {
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+      p_glFinish();
+      p_glGenerateMipmap(GL_TEXTURE_2D);
+      return source;
+   }
+   p_glGenTextures(1, &source);
+   p_glBindTexture(GL_TEXTURE_2D, source);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2);
+   p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+   p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+   p_glFinish();
+   p_glGenFramebuffers(2, fbo);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+   p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[1]);
+   p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 1);
+   p_glBlitFramebuffer(0, 2, 2, 0, 0, 0, 2, 2, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbo);
+   return source;
+}
+
+static void
+view_follows_other_level(wink_context *original, wink_surface *surface, enum other_level_write how)
+{
+   static const char *const labels[OTHER_LEVEL_WRITES] = {
+      "view follows another context's flipped blit", "view follows another context's mipmaps"};
+   static const char *const vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *const show = "#version 150 core\n"
+      "uniform usampler2D tex; uniform ivec3 at; out vec4 color;\n"
+      "void main() { color = vec4(texelFetch(tex, at.xy, at.z)) / 255.0; }\n";
+   const char *label = labels[how];
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
+   if (!other)
+      return;
+   const uint8_t base[4] = {5, 6, 7, 255};
+   uint8_t levels[2][16][4], px[4];
+   for (unsigned i = 0; i < 32; ++i)
+      memcpy(levels[i / 16][i % 16], base, 4);
+   GLuint vao, textures[2];
+   const GLuint shown = link_program(vs, show, label);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 4, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, levels[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, levels[1]);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8UI, 0, 2, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glUseProgram(shown);
+   const GLint at = p_glGetUniformLocation(shown, "at");
+   p_glViewport(0, 0, W, H);
+   p_glFinish();
+   for (int turn = 0; turn < 4; ++turn) {
+      const uint8_t red = turn & 1 ? 100 : 200;
+      wink_make_current(other, surface, surface);
+      const GLuint source = other_context_writes_level(how, textures[0], red);
+      /* Level 1 is not read before its writer has finished. */
+      wink_make_current(original, surface, surface);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glUniform3i(at, 3, 1, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_center(px, W, H);
+      CHECK(how == OTHER_MIPMAPS ? near(px, red, 90, 0) : near(px, base[0], base[1], base[2]),
+            "%s: turn %d, level 0 reads %u,%u,%u", label, turn, px[0], px[1], px[2]);
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
+      p_glDeleteTextures(1, &source);
+      wink_make_current(original, surface, surface);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      for (int row = 0; row < 2; ++row) {
+         p_glUniform3i(at, 1, row, 1);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         read_center(px, W, H);
+         CHECK(near(px, red, how == OTHER_MIPMAPS ? 90 : row ? 10 : 110, 0), "%s: turn %d, row %d reads %u,%u,%u",
+               label, turn, row, px[0], px[1], px[2]);
+      }
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(shown);
+   wink_context_destroy(other);
+}
+
 /* One context's mapping, written while another context's calls can be the ones
  * that mapped, unmapped or draw from the buffer. */
 #define SHARED_MAP_WRITES 4
@@ -25993,6 +26102,8 @@ exercise(const char *label, int api, wink_surface *surface)
          multimip_reinterpret_views();
          for (enum other_write how = OTHER_DRAW; how < OTHER_WRITES; ++how)
             view_follows_other_context(ctx, surface, how);
+         for (enum other_level_write how = OTHER_FLIPPED_BLIT; how < OTHER_LEVEL_WRITES; ++how)
+            view_follows_other_level(ctx, surface, how);
          swizzled_compute();
          compute_sampler_state_lowering();
          packed_image_headers();
