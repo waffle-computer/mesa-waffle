@@ -27206,6 +27206,81 @@ gex_wgpu_stage_texture_view(struct gex_wgpu_screen *screen,
    return view->view;
 }
 
+/* WebGPU copies the stencil aspect only as a whole level. So the texels of a
+ * box go into a buffer among the level's own, and all of them come back. */
+static bool
+gex_wgpu_write_stencil_box(struct gex_wgpu_screen *screen,
+                           const WGPUTexelCopyTextureInfo *aspect,
+                           const WGPUExtent3D *whole,
+                           const struct pipe_box *box, const uint8_t *stencil)
+{
+   const WGPUExtent3D part = {box->width, box->height, 1};
+   WGPUTexelCopyBufferInfo level = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   level.layout.bytesPerRow = align(whole->width, 256);
+   level.layout.rowsPerImage = whole->height;
+   WGPUBufferDescriptor level_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   level_desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+   level_desc.size = (uint64_t)level.layout.bytesPerRow * whole->height;
+   WGPUTextureDescriptor patch_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   patch_desc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+   patch_desc.size = part;
+   patch_desc.format = WGPUTextureFormat_R8Uint;
+   WGPUTexelCopyTextureInfo patch = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   patch.texture = wgpuDeviceCreateTexture(screen->device, &patch_desc);
+   level.buffer = gex_wgpu_create_buffer(screen, &level_desc);
+   WGPUCommandBuffer commands = NULL;
+   if (patch.texture && level.buffer) {
+      WGPUTexelCopyBufferLayout rows = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+      rows.bytesPerRow = part.width;
+      rows.rowsPerImage = part.height;
+      gex_wgpu_queue_write_texture(screen, &patch, stencil,
+                                   (size_t)part.width * part.height, &rows,
+                                   &part);
+      WGPUTexelCopyBufferInfo among = level;
+      among.layout.offset =
+         (uint64_t)box->y * level.layout.bytesPerRow + box->x;
+      among.layout.rowsPerImage = part.height;
+      WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, aspect, &level, whole);
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, &patch, &among, &part);
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &level, aspect, whole);
+      commands = wgpuCommandEncoderFinish(encoder, NULL);
+      gex_wgpu_local_encoder_release(screen, encoder);
+   }
+   if (commands) {
+      gex_wgpu_queue_submit(screen, 1, &commands);
+      wgpuCommandBufferRelease(commands);
+   }
+   gex_wgpu_free_texture(patch.texture);
+   gex_wgpu_free_buffer(level.buffer);
+   return commands != NULL;
+}
+
+/* The stencil half of a depth upload: tight rows of one byte. */
+static bool
+gex_wgpu_write_stencil(struct gex_wgpu_screen *screen,
+                       struct pipe_resource *resource, unsigned level,
+                       const struct pipe_box *box, const uint8_t *stencil)
+{
+   const WGPUExtent3D whole = {u_minify(resource->width0, level),
+                               u_minify(resource->height0, level), 1};
+   WGPUTexelCopyTextureInfo aspect = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   aspect.texture = gex_wgpu_texture_id(gex_resource(resource));
+   aspect.mipLevel = level;
+   aspect.origin.z = box->z;
+   aspect.aspect = WGPUTextureAspect_StencilOnly;
+   if ((uint32_t)box->width != whole.width ||
+       (uint32_t)box->height != whole.height)
+      return gex_wgpu_write_stencil_box(screen, &aspect, &whole, box, stencil);
+   WGPUTexelCopyBufferLayout rows = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+   rows.bytesPerRow = whole.width;
+   rows.rowsPerImage = whole.height;
+   gex_wgpu_queue_write_texture(screen, &aspect, stencil,
+                                (size_t)whole.width * whole.height, &rows,
+                                &whole);
+   return true;
+}
+
 /* Write depth (and stencil, if the format has it) into a texture.
  *
  * The inverse of gex_wgpu_read_depth: unpack Gallium's layout into floats,
@@ -27372,32 +27447,6 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
       wgpuRenderPassEncoderEnd(pass);
       wgpuRenderPassEncoderRelease(pass);
 
-      if (has_stencil) {
-         WGPUTexelCopyTextureInfo sdst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         sdst.texture = gex_wgpu_texture_id(gex_resource(resource));
-         sdst.mipLevel = level;
-         sdst.origin.x = box->x;
-         sdst.origin.y = box->y;
-         /* And the array layer, which this did not set. The depth half of
-          * the same upload routes by layer -- target_view_desc.baseArrayLayer
-          * is box->z, a few lines up -- so a layered depth-stencil texture
-          * had its depth written to the right slice and every slice's
-          * stencil written to slice zero, silently. Four slices of
-          * GL_DEPTH32F_STENCIL8 uploaded with distinct stencil values ended
-          * up with three of them holding whatever slice zero got, so a
-          * stencil test against them rejected everything and the layer read
-          * back black: KHR-GL44.geometry_shader.layered_framebuffer
-          * .stencil_support. */
-         sdst.origin.z = box->z;
-         sdst.aspect = WGPUTextureAspect_StencilOnly;
-         WGPUTexelCopyBufferLayout slayout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-         slayout.bytesPerRow = w;
-         slayout.rowsPerImage = h;
-         WGPUExtent3D sextent = {w, h, 1};
-         gex_wgpu_queue_write_texture(screen, &sdst, stencil, (size_t)w * h,
-                                      &slayout, &sextent);
-      }
-
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
          gex_wgpu_queue_submit(screen, 1, &commands);
@@ -27407,6 +27456,9 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
       }
       gex_wgpu_local_encoder_release(screen, encoder);
    }
+
+   if (ok && has_stencil)
+      ok = gex_wgpu_write_stencil(screen, resource, level, box, stencil);
 
    if (getenv("GEX_WGPU_DEPTH_LOG"))
       log_dbg("write_depth %s level=%u box=%d,%d,%d "

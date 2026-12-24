@@ -6793,6 +6793,54 @@ depth_resolve_updates_destination(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* What GL_FLOAT_32_UNSIGNED_INT_24_8_REV is of a texel. */
+struct depth_stencil {
+   float depth;
+   uint32_t stencil;
+};
+
+static void
+depth_stencil_holds(const char *name, GLint level, const struct depth_stencil *want, int texels)
+{
+   struct depth_stencil got[256];
+   memset(got, 0, sizeof(got));
+   p_glGetTexImage(GL_TEXTURE_2D, level, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, got);
+   for (int i = 0; i < texels; ++i)
+      CHECK(fabsf(got[i].depth - want[i].depth) < 1e-6f && (got[i].stencil & 0xff) == want[i].stencil,
+            "%s: texel %d is %g/%u, not %g/%u", name, i, got[i].depth, got[i].stencil & 0xff, want[i].depth, want[i].stencil);
+}
+
+/* An upload of a part of a level, whose stencil WebGPU copies only as a whole. */
+static void
+partial_depth_stencil_upload(void)
+{
+   enum { WIDTH = 21, HEIGHT = 11, X = 3, Y = 5, PART_WIDTH = 7, PART_HEIGHT = 4 };
+   static const struct {
+      const char *name;
+      GLenum format;
+   } kinds[] = {{"a part of a d32fs8 level", GL_DEPTH32F_STENCIL8}, {"a part of a d24s8 level", GL_DEPTH24_STENCIL8}};
+   for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
+      struct depth_stencil want[WIDTH * HEIGHT], part[PART_WIDTH * PART_HEIGHT];
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexStorage2D(GL_TEXTURE_2D, 2, kinds[k].format, 2 * WIDTH, 2 * HEIGHT);
+      for (int i = 0; i < WIDTH * HEIGHT; ++i)
+         want[i] = (struct depth_stencil){0.75f, i % 256};
+      p_glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, WIDTH, HEIGHT, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, want);
+      for (int i = 0; i < PART_WIDTH * PART_HEIGHT; ++i) {
+         part[i] = (struct depth_stencil){0.25f, 200 - i};
+         want[(Y + i / PART_WIDTH) * WIDTH + X + i % PART_WIDTH] = part[i];
+      }
+      p_glTexSubImage2D(GL_TEXTURE_2D, 1, X, Y, PART_WIDTH, PART_HEIGHT, GL_DEPTH_STENCIL,
+                        GL_FLOAT_32_UNSIGNED_INT_24_8_REV, part);
+      depth_stencil_holds(kinds[k].name, 1, want, WIDTH * HEIGHT);
+      p_glDeleteTextures(1, &texture);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "partial depth and stencil: context failed");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+}
+
 static void
 check_compute_alpha(GLuint program, GLuint shown, int expected)
 {
@@ -24360,6 +24408,7 @@ exercise(const char *label, int api, wink_surface *surface)
       view_target_after_draw();
       view_follows_msaa_resolve();
       depth_resolve_updates_destination();
+      partial_depth_stencil_upload();
       if (offers_shader_images()) {
          unused_storage_block();
          wide_line_stores();
