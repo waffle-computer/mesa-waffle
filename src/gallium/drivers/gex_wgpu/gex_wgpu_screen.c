@@ -24049,12 +24049,9 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
     * texture would then be a different size from the one GL asked for, and
     * every coordinate reaching it would need adjusting; that is a real
     * feature, not a guard. */
-   /* WebGPU forbids copies to or from a multisampled texture: it is written by
-    * rendering and read by resolving, nothing else. */
    const unsigned samples = MAX2(1, templ->nr_samples);
    WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
-   desc.usage = samples > 1
-      ? 0u : (WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst);
+   desc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
    if (templ->bind & PIPE_BIND_SAMPLER_VIEW)
       desc.usage |= WGPUTextureUsage_TextureBinding;
    /* A shader image is a storage texture, and the usage has to be asked for
@@ -25398,11 +25395,11 @@ gex_wgpu_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
       util_clear_texture_sw(pipe, res, level, box, data);
       return;
    }
-   /* A multisampled texture takes no copy at all in WebGPU, so it is cleared
-    * the way the default does it: by rendering. wined3d clears its 1x1
+   /* A multisampled texture takes no data from memory in WebGPU, so it is
+    * cleared the way the default does it: by rendering. wined3d clears its 1x1
     * multisample dummy textures with glClearTexImage at device creation, and
-    * the upload below was a WriteTexture into a texture created without
-    * CopyDst -- a validation error, twice per D3D device. */
+    * the upload below was a WriteTexture into one -- a validation error, twice
+    * per D3D device. */
    if (res->nr_samples > 1) {
       u_default_clear_texture(pipe, res, level, box, data);
       return;
@@ -34091,7 +34088,31 @@ gex_wgpu_fetch_snapshot(struct gex_wgpu_context *ctx, unsigned rt)
    return ctx->fetch_views[rt];
 }
 
-/* Snapshot what a view covers, so that a draw which also colours a part of it
+/* For wink_smoke: how often a draw copied what it samples because it is also one
+ * of its targets. */
+uint64_t gex_wgpu_feedback_copies;
+
+/* Copies all of a multisampled texture, with the layers of an array side by side.
+ * WebGPU has no copy of a part of one. */
+static bool
+gex_wgpu_copy_all_samples(struct gex_wgpu_context *ctx, struct pipe_resource *copy,
+                          struct pipe_resource *source)
+{
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   if (!encoder)
+      return false;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gex_wgpu_texture_id(gex_resource(source));
+   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   to.texture = gex_wgpu_texture_id(gex_resource(copy));
+   const WGPUExtent3D size = {wgpuTextureGetWidth(from.texture),
+                              wgpuTextureGetHeight(from.texture), 1};
+   wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &size);
+   return true;
+}
+
+/* Snapshot what a view covers, so that a draw which also writes a part of it
  * can sample the copy.
  *
  * WebGPU forbids one texture being a render attachment and a sampled binding
@@ -34133,7 +34154,9 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
    const unsigned layers = volume ? 1 : last_layer - first_layer + 1;
    if (!view->snapshot) {
       struct pipe_resource shape = *source;
-      shape.bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET;
+      shape.bind = PIPE_BIND_SAMPLER_VIEW |
+                   (util_format_is_depth_or_stencil(source->format) ? PIPE_BIND_DEPTH_STENCIL
+                                                                    : PIPE_BIND_RENDER_TARGET);
       shape.target = tiled ? source->target : view->base.target;
       shape.width0 = u_minify(source->width0, first_level);
       shape.height0 = u_minify(source->height0, first_level);
@@ -34155,6 +34178,9 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
       if (!view->snapshot)
          return NULL;
    }
+   ++gex_wgpu_feedback_copies;
+   if (MAX2(source->nr_samples, 1) > 1)
+      return gex_wgpu_copy_all_samples(ctx, view->snapshot->texture, source) ? view->snapshot : NULL;
    for (unsigned level = 0; level < levels; ++level) {
       const unsigned from = first_level + level;
       const struct pipe_box box = {
@@ -34163,10 +34189,6 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
          .height = u_minify(source->height0, from),
          .depth = volume ? u_minify(source->depth0, from) : layers,
       };
-      if (MAX2(source->nr_samples, 1) > 1) {
-         gex_wgpu_copy_samples(ctx, view->snapshot->texture, source, from, &box, source->format);
-         continue;
-      }
       if (!gex_wgpu_copy_texture_region(pipe, view->snapshot->texture, level, 0, 0, 0,
                                         source, from, &box, false))
          return NULL;
@@ -54949,6 +54971,19 @@ gex_wgpu_draw_filtered_polygons(struct pipe_context *pipe,
 }
 
 
+/* Whether a view covers this level and layer of an attachment. A 3D texture's
+ * "layer" is a depth slice of the one volume the view covers, and the layers of a
+ * multisampled array are side by side in one, so any of them overlaps it. */
+static bool
+gex_wgpu_view_covers(const struct pipe_sampler_view *view, unsigned level, unsigned layer)
+{
+   if (level < view->u.tex.first_level || level > view->u.tex.last_level)
+      return false;
+   return view->texture->target == PIPE_TEXTURE_3D ||
+          gex_resource(view->texture)->ms_tile_layers ||
+          (layer >= view->u.tex.first_layer && layer <= view->u.tex.last_layer);
+}
+
 /* The colour target whose level and layer the view covers, or -1.
  *
  * The same *texture* is not yet a feedback loop. WebGPU's usage scope is per
@@ -54970,42 +55005,45 @@ gex_wgpu_sampled_target(const struct gex_wgpu_context *ctx,
    if (view->target == PIPE_BUFFER)
       return -1;
    for (unsigned c = 0; c < ctx->color_count; ++c) {
-      if (!ctx->colors[c] || view->texture != ctx->colors[c])
-         continue;
-      const unsigned level = ctx->color_levels[c];
-      const unsigned layer = ctx->color_layers[c];
-      const bool level_overlaps = level >= view->u.tex.first_level &&
-                                  level <= view->u.tex.last_level;
-      /* A 3D texture's attachment "layer" is a depth slice of the one volume
-       * the view covers, so any of them overlaps it. */
-      const bool layer_overlaps =
-         view->texture->target == PIPE_TEXTURE_3D ||
-         (layer >= view->u.tex.first_layer && layer <= view->u.tex.last_layer);
-      if (level_overlaps && layer_overlaps)
+      if (ctx->colors[c] && view->texture == ctx->colors[c] &&
+          gex_wgpu_view_covers(view, ctx->color_levels[c], ctx->color_layers[c]))
          return c;
    }
    return -1;
 }
 
+/* Whether the view covers the depth target, and the part that it samples is one
+ * of `written`, which has PIPE_MASK_Z and PIPE_MASK_S. What the draw doesn't write
+ * is a read-only attachment, and can be sampled beside that. */
+static bool
+gex_wgpu_samples_written_depth(const struct gex_wgpu_context *ctx,
+                               const struct pipe_sampler_view *view, unsigned written)
+{
+   const unsigned part = gex_wgpu_is_stencil_only_format(view->format) ? PIPE_MASK_S : PIPE_MASK_Z;
+   return (written & part) && view->target != PIPE_BUFFER && view->texture == ctx->depth &&
+          gex_wgpu_view_covers(view, ctx->depth_level, ctx->depth_layer);
+}
+
 /* Points `snapshot` at a copy to sample in place of a view that covers one of this
- * draw's targets. False if there has to be one and it can't be made. */
+ * draw's targets. `depth_written` is as above. False if there has to be a copy and it
+ * can't be made. */
 static bool
 gex_wgpu_view_beside_targets(struct gex_wgpu_context *ctx, struct pipe_sampler_view *sampled,
-                             struct pipe_sampler_view **snapshot)
+                             unsigned depth_written, struct pipe_sampler_view **snapshot)
 {
    struct gex_wgpu_sampler_view *view = (struct gex_wgpu_sampler_view *)sampled;
    if (!view || gex_wgpu_view_has_copy(view))
       return true;
-   const int target = gex_wgpu_sampled_target(ctx, sampled);
-   if (target < 0)
+   if (gex_wgpu_sampled_target(ctx, sampled) < 0 &&
+       !gex_wgpu_samples_written_depth(ctx, sampled, depth_written))
       return true;
    *snapshot = gex_wgpu_feedback_snapshot(ctx, view);
    static bool said;
    if (!said) {
       said = true;
-      log_dbg("a draw samples colour attachment %u at level %u -- a GL "
-              "feedback loop; sampling a snapshot of it%s\n", (unsigned)target,
-              ctx->color_levels[target], *snapshot ? "" : " FAILED");
+      log_dbg("a draw samples its own %s target -- a GL feedback loop; "
+              "sampling a snapshot of it%s\n",
+              util_format_short_name(sampled->texture->format), *snapshot ? "" : " FAILED");
    }
    return *snapshot != NULL;
 }
@@ -58735,11 +58773,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * context: a snapshot can take draws of its own. */
    struct pipe_sampler_view *vertex_snapshots[GEX_WGPU_MAX_SAMPLERS] = {0};
    struct pipe_sampler_view *snapshots[GEX_WGPU_MAX_SAMPLERS] = {0};
+   const unsigned depth_written = (pipeline_writes_depth ? PIPE_MASK_Z : 0) |
+                                  (pipeline_writes_stencil ? PIPE_MASK_S : 0);
    for (unsigned i = 0; i < ctx->vs->texture_count; ++i) {
       const unsigned slot = ctx->vs->texture_slots[i];
       GEX_BINDING_BAD(!gex_wgpu_view_beside_targets(ctx, ctx->vertex_sampler_views[slot],
-                                                    &vertex_snapshots[slot]),
-                      "samples a colour attachment in the vertex shader");
+                                                    depth_written, &vertex_snapshots[slot]),
+                      "samples its own target in the vertex shader");
    }
    for (unsigned i = 0; i < ctx->fs->texture_count; ++i) {
       const unsigned slot = ctx->fs->texture_slots[i];
@@ -58762,8 +58802,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * left to reconcile. See gex_wgpu_unusable_texture_slots. */
       if (omitted_texture_slots & (1u << slot))
          continue;
-      /* A texture cannot be sampled while it is also a colour attachment of
-       * this pass: WebGPU calls that "writable usage and another usage in the
+      /* A texture cannot be sampled while it is also an attachment that this
+       * pass writes: WebGPU calls that "writable usage and another usage in the
        * same synchronization scope" and rejects the whole command buffer, and
        * one rejected buffer takes every draw batched with it. GL calls the
        * same thing a feedback loop and leaves the result undefined, so nothing
@@ -58774,8 +58814,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * A view with a copy of its own is no such binding. The copy is in the
        * view's format, and has the texels from before this draw. */
       GEX_BINDING_BAD(!gex_wgpu_view_beside_targets(ctx, ctx->sampler_views[slot],
-                                                    &snapshots[slot]),
-                      "samples a colour attachment");
+                                                    depth_written, &snapshots[slot]),
+                      "samples its own target");
       if (ctx->sampler_views[slot] && ctx->sampler_views[slot]->texture &&
           ctx->sampler_views[slot]->texture->target != PIPE_BUFFER &&
           !gex_resource(ctx->sampler_views[slot]->texture)->texture_written) {
