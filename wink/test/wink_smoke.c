@@ -22615,8 +22615,8 @@ early_depth_scratch_picture(GLuint prog, uint8_t (*want)[4])
  * before the draw, and so does the draw that comes in place of a refused split.
  * Each draw has another clear colour, so that an old copy shows.
  *
- * Only the first draw is split. On a device that needs the split, the others
- * may lose pixels. */
+ * Only the first draw is split. The others may lose pixels on a device that
+ * splits without being told to. The first pass shows whether this one does. */
 static void
 early_depth_own_target(const char *label, const char *store_fs, GLuint target,
                        uint8_t (*want)[4], bool split)
@@ -22625,6 +22625,8 @@ early_depth_own_target(const char *label, const char *store_fs, GLuint target,
       "uint(gl_VertexID / 3) + uint(texelFetch(own, ivec2(gl_VertexID % 128, gl_VertexID / 2), 0).b * 255.0 + 0.5)");
    static const char *const names[] = {"first", "refused", "after the refusal"};
    static uint8_t got[EARLY_PIXELS][4];
+   static bool needs_split;
+   needs_split |= split && !getenv("GEX_WGPU_DEPTH_SPLIT");
    const GLuint prog = link_program(own_vs, store_fs, "early depth own target");
    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
    p_glBindTexture(GL_TEXTURE_2D, target);
@@ -22643,8 +22645,7 @@ early_depth_own_target(const char *label, const char *store_fs, GLuint target,
          wrong += !blank && (!want[i][0] || memcmp(got[i], drawn, sizeof(drawn)));
       }
       const bool splits = split && !draw;
-      const bool may_lose = split && draw && !getenv("GEX_WGPU_DEPTH_SPLIT");
-      CHECK(!wrong && (may_lose || !lost), "%s: early depth, own target, %s: %u texels wrong, %u lost",
+      CHECK(!wrong && (!lost || (needs_split && !splits)), "%s: early depth, own target, %s: %u texels wrong, %u lost",
             label, names[draw], wrong, lost);
       CHECK(gex_wgpu_depth_splits - before == splits, "%s: early depth, own target, %s: it is%s split",
             label, names[draw], splits ? " not" : "");
