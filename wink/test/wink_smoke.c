@@ -1278,6 +1278,23 @@ slow_draw_read(void)
    p_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
 }
 
+/* What a draw and the read after it take, or the read alone. A busy host makes
+ * some of them slower and none of them faster, so the shortest of a few counts. */
+static double
+slow_draw_cost(bool draw)
+{
+   enum { TRIES = 4 };
+   double shortest = INFINITY;
+   for (unsigned i = 0; i < TRIES; ++i) {
+      const double start = now_ms();
+      if (draw)
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      slow_draw_read();
+      shortest = fmin(shortest, now_ms() - start);
+   }
+   return shortest;
+}
+
 /* Finds what makes a draw cost some `ms` milliseconds, whatever the GPU. */
 static struct slow_draw
 slow_draw_begin(double ms, const char *label)
@@ -1308,14 +1325,10 @@ slow_draw_begin(double ms, const char *label)
    p_glBindFramebuffer(GL_FRAMEBUFFER, d.fbo);
    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, d.texture, 0);
    p_glViewport(0, 0, SIZE, SIZE);
+   const double read = slow_draw_cost(false);
    for (d.turns = 16;; d.turns *= 2) {
       p_glUniform1i(p_glGetUniformLocation(d.prog, "turns"), d.turns);
-      p_glDrawArrays(GL_TRIANGLES, 0, 3);
-      slow_draw_read();
-      const double start = now_ms();
-      p_glDrawArrays(GL_TRIANGLES, 0, 3);
-      slow_draw_read();
-      if (now_ms() - start > ms || d.turns >= 1 << 14)
+      if (slow_draw_cost(true) - read > ms || d.turns >= 1 << 14)
          return d;
    }
 }
