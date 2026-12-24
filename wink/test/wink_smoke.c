@@ -2465,6 +2465,79 @@ viewport_past_an_edge(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* A shader with a float for the second colour target alone, and a depth clear
+ * that is drawn because of its scissor. The shader of that one has a float for
+ * all targets. Neither may be refused for the integers in one of them. */
+static void
+integer_target_beside_float(void)
+{
+   enum { SIDE = 4, TEXELS = SIDE * SIDE };
+   static const char *const fs = "#version 150 core\n"
+      "#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location = 1) out vec4 color;\nvoid main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+   static const char *const vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const GLenum formats[][2] = {{GL_R32UI, GL_RGBA8}, {GL_R32I, GL_RGBA8}, {GL_RGBA8, GL_R32UI}};
+   static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+   static const GLuint words[4] = {7, 7, 7, 7};
+   static const GLfloat colors[4] = {0, 1, 0, 1};
+   const GLuint program = link_program(vs, fs, "integer target beside float");
+   GLuint vao, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(program);
+   for (unsigned c = 0; c < sizeof(formats) / sizeof(formats[0]); ++c) {
+      GLuint textures[3];
+      p_glGenTextures(3, textures);
+      for (int i = 0; i < 3; ++i) {
+         p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, i < 2 ? formats[c][i] : GL_DEPTH_COMPONENT32F, SIDE, SIDE);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, i < 2 ? both[i] : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[i], 0);
+      }
+      p_glDrawBuffers(2, both);
+      const int ints = formats[c][1] == GL_R32UI;
+      p_glClearBufferuiv(GL_COLOR, ints, words);
+      p_glClearBufferfv(GL_COLOR, !ints, colors);
+      p_glClearDepth(0.75);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(0, 0, SIDE / 2, SIDE);
+      p_glClearDepth(0.25);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glDisable(GL_SCISSOR_TEST);
+      if (!ints)
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      GLuint got[TEXELS] = {0};
+      GLfloat depth[TEXELS] = {0};
+      uint8_t color[TEXELS][4] = {{0}};
+      p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth);
+      p_glBindTexture(GL_TEXTURE_2D, textures[!ints]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, color);
+      p_glBindTexture(GL_TEXTURE_2D, textures[ints]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      for (int i = 0; i < TEXELS; ++i) {
+         CHECK(depth[i] == (i % SIDE < SIDE / 2 ? 0.25f : 0.75f), "integer target %u: depth %d is %g", c, i, depth[i]);
+         CHECK(ints ? near(color[i], 0, 255, 0) : near(color[i], 64, 128, 191), "integer target %u: color %d is %u,%u,%u",
+               c, i, color[i][0], color[i][1], color[i][2]);
+         CHECK(!ints || got[i] == words[0], "integer target %u: texel %d is %u", c, i, got[i]);
+      }
+      p_glDeleteTextures(3, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "integer target beside float: context failed");
+   p_glClearDepth(1.0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteProgram(program);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A draw that loads one texel of an image and stores the other: -32768 loads as
  * exactly -1, and is still -32768 in the integer texture behind the view. */
 static void
@@ -24182,6 +24255,7 @@ exercise(const char *label, int api, wink_surface *surface)
       vertex_input_types();
       snorm_attachments();
       viewport_past_an_edge();
+      integer_target_beside_float();
       norm16_filtering();
       first_texture_readback();
       vertex_depth();

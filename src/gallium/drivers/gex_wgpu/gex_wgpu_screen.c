@@ -3825,6 +3825,14 @@ struct gex_wgpu_wide_point {
    bool flip_coord_t;
 };
 
+/* What WebGPU tells the outputs of a fragment shader and the formats of the
+ * colour targets apart by. */
+enum gex_wgpu_color_kind {
+   GEX_WGPU_COLOR_FLOAT,
+   GEX_WGPU_COLOR_UINT,
+   GEX_WGPU_COLOR_SINT,
+};
+
 struct gex_wgpu_shader {
    enum mesa_shader_stage stage;
    /* The NIR's own name -- "GLSL3" for an application shader -- kept so the
@@ -4043,10 +4051,11 @@ struct gex_wgpu_shader {
     * feeds it from the corner attribute through a varying, which costs a
     * varying slot, so it is only added where something reads it. */
    bool reads_point_coord;
-   /* The base type this shader writes to colour output zero. WebGPU requires
-    * it to match the target's; a mismatch is a validation error, and a
-    * validation error poisons the device for every later command. */
-   nir_alu_type color_output_type;
+   /* The base type this shader writes to each colour target, as a
+    * gex_wgpu_color_kind of two bits. WebGPU requires it to match the
+    * target's; a mismatch is a validation error, and a validation error
+    * poisons the device for every later command. */
+   uint16_t color_output_kinds;
    /* Which colour targets the shader writes; see create_shader_state. */
    uint32_t color_output_mask;
    unsigned sampler_count;
@@ -4302,9 +4311,9 @@ struct gex_wgpu_shader_variant {
    uint8_t fetch_samples;
    /* Framebuffer height baked into this variant's gl_FragCoord correction,
     * or 0 when the draw is not flipped and none was applied. */
-   /* The colour output base type this variant declares, which has to match
-    * the bound target's. */
-   nir_alu_type color_output_type;
+   /* The base types this variant declares its colour outputs with, which have
+    * to match the bound targets'. */
+   uint16_t color_output_kinds;
    uint32_t sampler_mask;
    /* The GL_COORD_REPLACE mask this variant substituted, which is zero for
     * every draw that is not points -- so a points variant and a triangles
@@ -16163,6 +16172,32 @@ gex_wgpu_color_output_location(const nir_variable *var)
            var->data.location <= FRAG_RESULT_DATA7);
 }
 
+static enum gex_wgpu_color_kind
+gex_wgpu_glsl_color_kind(const struct glsl_type *type)
+{
+   switch (glsl_get_base_type(glsl_without_array(type))) {
+   case GLSL_TYPE_UINT: return GEX_WGPU_COLOR_UINT;
+   case GLSL_TYPE_INT: return GEX_WGPU_COLOR_SINT;
+   default: return GEX_WGPU_COLOR_FLOAT;
+   }
+}
+
+static unsigned
+gex_wgpu_color_kind_at(uint16_t kinds, unsigned target)
+{
+   return (kinds >> (2 * target)) & 3;
+}
+
+/* `kinds` with `kind` for `count` targets from `first` on. */
+static uint16_t
+gex_wgpu_color_kinds_set(uint16_t kinds, unsigned first, unsigned count,
+                         enum gex_wgpu_color_kind kind)
+{
+   for (unsigned i = first; i < MIN2(first + count, GEX_WGPU_MAX_COLOR_TARGETS); ++i)
+      kinds = (kinds & ~(3u << (2 * i))) | (kind << (2 * i));
+   return kinds;
+}
+
 static bool
 gex_wgpu_drop_color_outputs_instr(nir_builder *b, nir_intrinsic_instr *intr,
                                   void *data)
@@ -17796,15 +17831,16 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
     * storage write or atomic while preserving 2x2 quad derivatives. */
 
    if (expected_stage == MESA_SHADER_FRAGMENT) {
-      shader->color_output_type = nir_type_float;
       nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
-         if (var->data.location != FRAG_RESULT_DATA0 &&
-             var->data.location != FRAG_RESULT_COLOR)
+         if (!gex_wgpu_color_output_location(var))
             continue;
-         const struct glsl_type *type = glsl_without_array(var->type);
-         shader->color_output_type =
-            nir_get_nir_type_for_glsl_base_type(glsl_get_base_type(type));
-         break;
+         const bool all = var->data.location == FRAG_RESULT_COLOR;
+         shader->color_output_kinds = gex_wgpu_color_kinds_set(
+            shader->color_output_kinds,
+            all ? 0 : var->data.location - FRAG_RESULT_DATA0,
+            all ? GEX_WGPU_MAX_COLOR_TARGETS
+                : glsl_count_attribute_slots(var->type, false),
+            gex_wgpu_glsl_color_kind(var->type));
       }
       /* Which colour targets this shader actually writes.
        *
@@ -18169,7 +18205,33 @@ gex_wgpu_delete_shader_state(struct pipe_context *pipe, void *state)
    FREE(shader);
 }
 
-/* Declare the colour outputs with the base type the target expects.
+static enum gex_wgpu_color_kind
+gex_wgpu_format_color_kind(enum pipe_format format)
+{
+   if (util_format_is_pure_uint(format))
+      return GEX_WGPU_COLOR_UINT;
+   return util_format_is_pure_sint(format) ? GEX_WGPU_COLOR_SINT
+                                           : GEX_WGPU_COLOR_FLOAT;
+}
+
+/* What the bound targets need the colour outputs of `fs` to be. An output
+ * without a target stays what it is. */
+static uint16_t
+gex_wgpu_wanted_color_kinds(const struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_shader *fs)
+{
+   uint16_t kinds = fs->color_output_kinds;
+   for (unsigned i = 0; i < ctx->color_count; ++i) {
+      if (ctx->color_formats[i] == PIPE_FORMAT_NONE ||
+          !(fs->color_output_mask & BITFIELD_BIT(i)))
+         continue;
+      kinds = gex_wgpu_color_kinds_set(
+         kinds, i, 1, gex_wgpu_format_color_kind(ctx->color_formats[i]));
+   }
+   return kinds;
+}
+
+/* Declare the colour outputs with the base types the targets expect.
  *
  * TGSI carries no type on a shader output, so a shader built from it declares
  * float whatever it actually writes -- u_blitter's integer texel fetch is the
@@ -18180,19 +18242,25 @@ gex_wgpu_delete_shader_state(struct pipe_context *pipe, void *state)
  * This is a redeclaration, not a conversion: a NIR value is an untyped bit
  * pattern, so the same bits simply become correctly described. */
 static void
-gex_wgpu_retype_color_outputs(nir_shader *nir, nir_alu_type want)
+gex_wgpu_retype_color_outputs(nir_shader *nir, uint16_t kinds)
 {
-   const enum glsl_base_type base =
-      want == nir_type_uint ? GLSL_TYPE_UINT
-      : want == nir_type_int ? GLSL_TYPE_INT : GLSL_TYPE_FLOAT;
+   static const enum glsl_base_type bases[] = {
+      [GEX_WGPU_COLOR_FLOAT] = GLSL_TYPE_FLOAT,
+      [GEX_WGPU_COLOR_UINT] = GLSL_TYPE_UINT,
+      [GEX_WGPU_COLOR_SINT] = GLSL_TYPE_INT,
+   };
+   /* gl_FragColor becomes an output for each target, to have its type. */
+   nir_lower_fragcolor(nir, nir->info.fs.color_is_dual_source
+                               ? 1 : GEX_WGPU_MAX_COLOR_TARGETS);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
-      if (var->data.location != FRAG_RESULT_COLOR &&
-          var->data.location < FRAG_RESULT_DATA0)
+      if (!gex_wgpu_color_output_location(var))
          continue;
       const struct glsl_type *type = glsl_without_array(var->type);
       if (!glsl_type_is_vector_or_scalar(type))
          continue;
-      var->type = glsl_vector_type(base, glsl_get_vector_elements(type));
+      const unsigned target = var->data.location - FRAG_RESULT_DATA0;
+      var->type = glsl_vector_type(bases[gex_wgpu_color_kind_at(kinds, target)],
+                                   glsl_get_vector_elements(type));
    }
    nir_fixup_deref_types(nir);
 }
@@ -19509,14 +19577,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * attachments are ordinary leaves gl_FragCoord alone, which is every pass
     * that is not writing a multisampled array. */
    const uint32_t want_frag_tile_x = ctx->ms_tile_x;
-   /* What the bound colour target needs the fragment output to be. */
-   const nir_alu_type wanted_output =
-      ctx->color_count == 0 ? nir_alu_type_get_base_type(fs->color_output_type)
-      : util_format_is_pure_uint(ctx->color_formats[0]) ? nir_type_uint
-      : util_format_is_pure_sint(ctx->color_formats[0]) ? nir_type_int
-      : nir_type_float;
-   const bool retype_outputs =
-      wanted_output != nir_alu_type_get_base_type(fs->color_output_type);
+   const uint16_t wanted_kinds = gex_wgpu_wanted_color_kinds(ctx, fs);
+   const bool retype_outputs = wanted_kinds != fs->color_output_kinds;
    /* GL_COORD_REPLACE: the rasteriser feeds these texcoords from the point
     * sprite, so the vertex shader does not write them and the pipeline is
     * invalid without the substitution --
@@ -19901,7 +19963,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                    cached->sampler_mask == sampler_mask &&
                    memcmp(cached->buftex_words, want_buftex,
                           sizeof(cached->buftex_words)) == 0 &&
-                   cached->color_output_type == wanted_output &&
+                   cached->color_output_kinds == wanted_kinds &&
                    cached->coord_replace == coord_replace &&
                    cached->point_coord_location == point_coord_location &&
                    cached->point_smooth == want_point_smooth &&
@@ -19975,7 +20037,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       return NULL;
    }
    if (retype_outputs)
-      gex_wgpu_retype_color_outputs(variant, wanted_output);
+      gex_wgpu_retype_color_outputs(variant, wanted_kinds);
    /* point_coord_is_sysval, so the substitution becomes nir_load_point_coord
     * -- which gex_wgpu_lower_point_coord_instr then resolves to the centre of
     * the single pixel WebGPU draws a point as. */
@@ -20165,7 +20227,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    cached->fetch_samples = fetch_samples;
    memcpy(cached->buftex_words, want_buftex, sizeof(cached->buftex_words));
    cached->sampler_mask = sampler_mask;
-   cached->color_output_type = wanted_output;
+   cached->color_output_kinds = wanted_kinds;
    cached->coord_replace = coord_replace;
    cached->point_coord_location = point_coord_location;
    cached->point_smooth = want_point_smooth;
@@ -58690,30 +58752,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
       }
    }
-   /* WebGPU checks the fragment output's base type against every colour
-    * target's, and rejects the pipeline when they differ. Catching it here
-    * costs one draw; letting it reach the device costs every command after it,
-    * because a validation error poisons the device rather than failing the
-    * call. TGSI carries no type on an output, so a shader built from it -- a
-    * u_blitter integer fetch, for one -- arrives declaring float whatever it
-    * actually writes. */
-   const nir_alu_type wanted_output =
-      ctx->color_count == 0 ? nir_type_invalid
-      : util_format_is_pure_uint(ctx->color_formats[0]) ? nir_type_uint
-      : util_format_is_pure_sint(ctx->color_formats[0]) ? nir_type_int
-      : nir_type_float;
-   /* A fragment output whose type disagrees with the colour target is
-    * retyped, not refused. gex_wgpu_fragment_module builds a variant that
-    * redeclares the output -- a NIR value is an untyped bit pattern, so the
-    * same bits simply become correctly described -- and WebGPU then accepts
-    * the pipeline.
-    *
-    * This was a refusal for a long time, on a measurement that said
-    * permitting scored worse. That measurement was taken while the module was
-    * crashing partway through every run, so what it compared was two
-    * different amounts of dead context. With the crash fixed it is worth
-    * exactly what it costs to retype a variable. */
-
    bool missing_texture = false;
    /* Which binding disagreed, and how. This check folds a dozen conditions
     * into one refusal, and a line number does not say which of them fired. */
