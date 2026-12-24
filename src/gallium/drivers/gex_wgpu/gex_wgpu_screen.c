@@ -20561,6 +20561,14 @@ gex_wgpu_stencil_faces_differ(const struct gex_wgpu_context *ctx)
            ctx->stencil_ref.ref_value[0] != ctx->stencil_ref.ref_value[1]);
 }
 
+/* Whether the triangles being drawn stand for lines or points. GL culls
+ * polygons only. */
+static bool
+gex_wgpu_draws_expanded(const struct gex_wgpu_context *ctx)
+{
+   return ctx->point_expand.active || ctx->line_rewritten;
+}
+
 /* Whether the draw being recorded shows back faces only, so that WebGPU's
  * stencil masks and reference should be the back face's: its half of a
  * draw split by face, or all of a draw that culls the front. */
@@ -34618,7 +34626,7 @@ gex_wgpu_early_key_fill_stencil(struct gex_wgpu_context *ctx,
    const struct pipe_stencil_state *s1 =
       ctx->dsa->stencil[1].enabled ? &ctx->dsa->stencil[1] : s0;
    const bool can_cull =
-      drawing_triangles && !ctx->point_expand.active && ctx->rasterizer;
+      drawing_triangles && !gex_wgpu_draws_expanded(ctx) && ctx->rasterizer;
    const bool front_only =
       ctx->stencil_face == 1 ||
       (!ctx->stencil_face && can_cull &&
@@ -56726,12 +56734,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
 
    /* Polygon mode is for the polygons that are rasterized. With a geometry or
     * tessellation shader those are the ones it puts out, whose draw comes back
-    * through here without it (gex_wgpu_gs_draw_slice, gex_wgpu_tess_draw). */
+    * through here without it (gex_wgpu_gs_draw_slice, gex_wgpu_tess_draw). The
+    * triangles of a wide line are no polygons. */
    const bool downstream_primitives =
       ctx->tcs || ctx->tes || ctx->gs ||
       (info && info->mode == MESA_PRIM_PATCHES);
    const bool draws_polygons = info && !downstream_primitives &&
-      u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
+      !ctx->line_rewritten && u_reduced_prim(info->mode) == MESA_PRIM_TRIANGLES;
    const bool discard = ctx->rasterizer && ctx->rasterizer->discard;
    /* glCullFace(GL_FRONT_AND_BACK) culls every polygon, and WebGPU's cullMode
     * has no name for that. */
@@ -56943,7 +56952,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * polygon mode to a geometry shader's output primitives. */
    if (!no_unfilled && !ctx->failed && draws_polygons && draws &&
        num_draws == 1 && !indirect && ctx->rasterizer &&
-       !ctx->line_rewritten &&
        ctx->rasterizer->fill_mode != PIPE_POLYGON_MODE_FILL) {
       /* Culling has to be applied here rather than left to the rasterizer.
        * WebGPU's cullMode acts only on triangle topology and the rewrite
@@ -58667,12 +58675,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       ? WGPUCullMode_Front
       : ctx->rasterizer->cull_face == PIPE_FACE_BACK
       ? WGPUCullMode_Back : WGPUCullMode_None;
-   /* GL culls polygons; a point is not one, and glPolygonMode's rewrite into
-    * lines and points had to learn the same thing. Expanded points *are*
-    * triangles as far as WebGPU is concerned, so the cull state has to be
-    * turned off explicitly or a program that culls back faces -- which is
-    * most of them -- would lose half its particles to their winding. */
-   if (ctx->point_expand.active)
+   /* The winding of an expanded line or point depends on where its corners
+    * are, so culling would lose about half of them. */
+   if (gex_wgpu_draws_expanded(ctx))
       pipeline_desc.primitive.cullMode = WGPUCullMode_None;
    /* One face of a draw drawn a face at a time: the other culled. */
    if (ctx->stencil_face == 1)
