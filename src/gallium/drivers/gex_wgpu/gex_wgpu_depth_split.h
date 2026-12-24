@@ -15,11 +15,13 @@
  *
  *   red    MAX of the triangle's number, counted from 1
  *   green  MAX of 2^24 minus that number, so the lowest one
- *   alpha  how many fragments passed
+ *   alpha  how many fragments passed, and in the fraction the sum of their
+ *          numbers
  *
- * One or two passing fragments are known exactly. With three or more, a
- * fragment between the lowest and the highest falls back to the emulated test
- * (gex_wgpu_lower_early_fragment_tests).
+ * Up to three passing fragments are known exactly, the third one from the
+ * sum. With four or more, and with three where a number is too large for the
+ * sum, a fragment between the lowest and the highest falls back to the
+ * emulated test (gex_wgpu_lower_early_fragment_tests).
  *
  * Only where a check on the device finds the defect and finds that the split
  * repairs it. Any other device pays for the check and nothing else.
@@ -29,7 +31,6 @@
 static struct gex_wgpu_resource *gex_resource(struct pipe_resource *resource);
 static bool gex_wgpu_pipeline_writes_stencil(const struct gex_wgpu_context *ctx);
 static bool gex_wgpu_driver_owned_block(const nir_variable *var);
-static bool gex_wgpu_is_storage_side_effect(const nir_intrinsic_instr *intr);
 static bool gex_wgpu_has_storage_side_effects(nir_shader *nir);
 static WGPUPipelineLayout
 gex_wgpu_cached_pipeline_layout(struct gex_wgpu_screen *screen,
@@ -43,6 +44,10 @@ gex_wgpu_cached_pipeline(struct gex_wgpu_screen *screen,
 #define GEX_SPLIT_TOP (1u << 24)
 #define GEX_SPLIT_MAX_TRIANGLES (GEX_SPLIT_TOP - 1)
 #define GEX_SPLIT_KEY_FORMAT WGPUTextureFormat_RGBA32Float
+/* A number is added to the fraction in units of 2^-22, which a float32 below 4
+ * has exactly. Three numbers up to 2^20 stay below 1 there. */
+#define GEX_SPLIT_SUM_UNITS (1u << 22)
+#define GEX_SPLIT_SUM_TOP (1u << 20)
 
 /* ---- Objects a draw can do without ----
  *
@@ -274,19 +279,16 @@ gex_wgpu_effects_ssbo_slot(const nir_intrinsic_instr *intr)
 }
 
 static void
-gex_wgpu_effects_ssbo(struct gex_wgpu_fs_effects *e,
-                      const nir_intrinsic_instr *intr, bool reads, bool writes)
+gex_wgpu_effects_ssbo(const nir_intrinsic_instr *intr, uint32_t *slots)
 {
    const int slot = gex_wgpu_effects_ssbo_slot(intr);
-   if (slot < 0)
-      return;
-   e->ssbo_read |= reads ? BITFIELD_BIT(slot) : 0;
-   e->ssbo_write |= writes ? BITFIELD_BIT(slot) : 0;
+   if (slot >= 0)
+      *slots |= BITFIELD_BIT(slot);
 }
 
 static void
 gex_wgpu_effects_image(struct gex_wgpu_fs_effects *e,
-                       const nir_intrinsic_instr *intr, bool reads, bool writes)
+                       const nir_intrinsic_instr *intr, uint32_t *units)
 {
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
    const nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : NULL;
@@ -297,9 +299,41 @@ gex_wgpu_effects_image(struct gex_wgpu_fs_effects *e,
    /* An array of images takes one unit each. Which one is chosen at run time,
     * so all of them count. */
    const unsigned count = MAX2(1u, glsl_get_aoa_size(var->type));
-   const uint32_t mask = BITFIELD_RANGE(var->data.driver_location, count);
-   e->image_read |= reads ? mask : 0;
-   e->image_write |= writes ? mask : 0;
+   *units |= BITFIELD_RANGE(var->data.driver_location, count);
+}
+
+static bool
+gex_wgpu_atomic_commutes(nir_atomic_op op)
+{
+   switch (op) {
+   case nir_atomic_op_iadd:
+   case nir_atomic_op_imin:
+   case nir_atomic_op_umin:
+   case nir_atomic_op_imax:
+   case nir_atomic_op_umax:
+   case nir_atomic_op_iand:
+   case nir_atomic_op_ior:
+   case nir_atomic_op_ixor:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* An atomic of the application's. A split draw runs the fragments of a pixel in
+ * no particular order, and gives zero for the result of an atomic that it
+ * skips, which a derivative carries to the neighbours. So the result must be
+ * unused, and all atomics of the shader the same operation. */
+static void
+gex_wgpu_effects_atomic(struct gex_wgpu_fs_effects *e,
+                        const nir_intrinsic_instr *intr)
+{
+   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
+   const bool first = !e->ssbo_atomic && !e->image_atomic;
+   e->ordered_atomics |= !list_is_empty(&intr->def.uses) ||
+                         !gex_wgpu_atomic_commutes(op) ||
+                         (!first && op != e->atomic_op);
+   e->atomic_op = op;
 }
 
 static void
@@ -308,17 +342,30 @@ gex_wgpu_effects_intrinsic(struct gex_wgpu_fs_effects *e,
 {
    switch (intr->intrinsic) {
    case nir_intrinsic_load_deref:
-      gex_wgpu_effects_ssbo(e, intr, true, false);
+      gex_wgpu_effects_ssbo(intr, &e->ssbo_read);
       break;
    case nir_intrinsic_store_deref:
-      gex_wgpu_effects_ssbo(e, intr, false, true);
+      gex_wgpu_effects_ssbo(intr, &e->ssbo_write);
       break;
    case nir_intrinsic_image_deref_load:
    case nir_intrinsic_image_deref_sparse_load:
-      gex_wgpu_effects_image(e, intr, true, false);
+      gex_wgpu_effects_image(e, intr, &e->image_read);
       break;
    case nir_intrinsic_image_deref_store:
-      gex_wgpu_effects_image(e, intr, false, true);
+      gex_wgpu_effects_image(e, intr, &e->image_write);
+      break;
+   case nir_intrinsic_deref_atomic:
+      gex_wgpu_effects_atomic(e, intr);
+      e->unknown |= gex_wgpu_effects_ssbo_slot(intr) < 0;
+      gex_wgpu_effects_ssbo(intr, &e->ssbo_atomic);
+      break;
+   case nir_intrinsic_image_deref_atomic:
+      gex_wgpu_effects_atomic(e, intr);
+      gex_wgpu_effects_image(e, intr, &e->image_atomic);
+      break;
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_image_deref_atomic_swap:
+      e->ordered_atomics = true;
       break;
    case nir_intrinsic_load_ssbo:
    case nir_intrinsic_store_ssbo:
@@ -361,7 +408,10 @@ gex_wgpu_effects_instr(struct gex_wgpu_fs_effects *e, const nir_instr *instr)
       gex_wgpu_effects_intrinsic(e, nir_instr_as_intrinsic(instr));
 }
 
-/* Before images are lowered to buffers, while each access names its unit. */
+/* Before images are lowered to buffers, while each access names its unit. The
+ * lowering stores a texel smaller than a word with two atomics, which clear and
+ * set its own bits. Those are a store and count as one: nothing uses their
+ * results, and they leave the word's other texels alone. */
 static void
 gex_wgpu_effects_scan(nir_shader *nir, struct gex_wgpu_fs_effects *e)
 {
@@ -379,26 +429,11 @@ gex_wgpu_effects_scan(nir_shader *nir, struct gex_wgpu_fs_effects *e)
    }
 }
 
-/* The application's, and those that store a texel smaller than a word. */
-static bool
-gex_wgpu_is_storage_atomic(const nir_instr *instr)
-{
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
-   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   return gex_wgpu_is_storage_side_effect(intr) &&
-          nir_intrinsic_has_atomic_op(intr);
-}
-
 /* After images were lowered and gl_FragDepth of an early shader dropped. */
 static void
 gex_wgpu_effects_lowered(nir_shader *nir, struct gex_wgpu_fs_effects *e)
 {
    e->stores = gex_wgpu_has_storage_side_effects(nir);
-   nir_foreach_function_impl(impl, nir)
-      nir_foreach_block(block, impl)
-         nir_foreach_instr(instr, block)
-            e->atomics |= gex_wgpu_is_storage_atomic(instr);
    nir_foreach_shader_out_variable(var, nir)
       e->frag_depth |= var->data.location == FRAG_RESULT_DEPTH;
 }
@@ -410,8 +445,12 @@ static const char gex_wgpu_split_key_wgsl[] =
    "@fragment fn main(@builtin(primitive_index) i: u32)"
    " -> @location(0) vec4f {\n"
    "  let id = f32(i + 1u);\n"
-   "  return vec4f(id, 16777216.0 - id, 0.0, 1.0);\n"
+   "  let part = select(0.0, id * 0x1p-22, id <= 0x1p20);\n"
+   "  return vec4f(id, 0x1p24 - id, 0.0, 1.0 + part);\n"
    "}\n";
+static_assert(GEX_SPLIT_TOP == 1u << 24 && GEX_SPLIT_SUM_UNITS == 1u << 22 &&
+              GEX_SPLIT_SUM_TOP == 1u << 20,
+              "the key's WGSL spells these numbers out");
 
 static WGPUShaderModule
 gex_wgpu_split_module(struct gex_wgpu_screen *screen, const char *wgsl)
@@ -506,8 +545,11 @@ static const char gex_wgpu_split_check_wgsl[] =
    "  let k = textureLoad(seen, vec2i(at.xy), 0);\n"
    "  let low = 16777216.0 - k.y;\n"
    "  let today = at.z == textureLoad(depth, vec2i(at.xy), 0).x;\n"
-   "  let between = k.w >= 3.0 && id > low && id < k.x && today;\n"
-   "  if (!(id == k.x || id == low || between)) { discard; return vec4f(); }\n"
+   "  let count = floor(k.w);\n"
+   "  let third = (k.w - count) * 0x1p22 - k.x - low;\n"
+   "  let between = count > 3.0 && id > low && id < k.x && today;\n"
+   "  let middle = select(between, id == third, count == 3.0);\n"
+   "  if (!(id == k.x || id == low || middle)) { discard; return vec4f(); }\n"
    "  let slot = select(select(2u, 1u, id == low), 0u, id == k.x);\n"
    "  stored[(u32(at.y) * size + u32(at.x)) * 3u + slot] = i + 1u;\n"
    "  return key(high + id);\n"
@@ -966,6 +1008,8 @@ struct gex_wgpu_check_key {
    uint32_t highest;
    uint32_t lowest;
    uint32_t count;
+   /* The sum of the numbers, which only the key has. */
+   uint32_t sum;
 };
 
 static struct gex_wgpu_check_key
@@ -973,11 +1017,13 @@ gex_wgpu_check_key_at(const float *image, unsigned pixel, uint32_t added)
 {
    const float *k = image + pixel * 4;
    if (k[3] <= 0.0f)
-      return (struct gex_wgpu_check_key){0, 0, 0};
+      return (struct gex_wgpu_check_key){0};
+   const float count = floorf(k[3]);
    return (struct gex_wgpu_check_key){
       .highest = (uint32_t)k[0] - added,
       .lowest = GEX_SPLIT_TOP - (uint32_t)k[1] - added,
-      .count = (uint32_t)k[3],
+      .count = (uint32_t)count,
+      .sum = (uint32_t)((k[3] - count) * GEX_SPLIT_SUM_UNITS),
    };
 }
 
@@ -1010,9 +1056,11 @@ gex_wgpu_check_split_exact(const struct gex_wgpu_check_key *plain,
    if (split->highest != plain->highest || split->lowest != plain->lowest ||
        stored[0] != plain->highest || stored[1] != lowest)
       return false;
-   if (plain->count <= 2)
-      return split->count == plain->count && !stored[2];
-   return split->count >= 2 && split->count <= plain->count;
+   if (plain->count > 3)
+      return split->count >= 2 && split->count <= plain->count;
+   const uint32_t third =
+      plain->count == 3 ? plain->sum - plain->highest - plain->lowest : 0;
+   return split->count == plain->count && stored[2] == third;
 }
 
 struct gex_wgpu_check_totals {
@@ -1208,20 +1256,30 @@ gex_wgpu_view_texture(struct pipe_sampler_view *const *views, unsigned slot)
    return views[slot] ? views[slot]->texture : NULL;
 }
 
-/* Whether the fragment shader reads `resource` through any binding of this
- * draw. By resource, so two bindings of one buffer or image are one. */
+/* Whether one of these buffer slots or image units has `resource` in this draw.
+ * By resource, so two bindings of one buffer or image are one. */
+static bool
+gex_wgpu_fragment_binds(const struct gex_wgpu_context *ctx, uint32_t ssbos,
+                        uint32_t images, const struct pipe_resource *resource)
+{
+   u_foreach_bit(slot, ssbos)
+      if (ctx->shader_buffers[MESA_SHADER_FRAGMENT][slot].buffer == resource)
+         return true;
+   u_foreach_bit(slot, images)
+      if (ctx->shader_images[MESA_SHADER_FRAGMENT][slot].resource == resource)
+         return true;
+   return false;
+}
+
+/* Whether the fragment shader reads `resource` other than with an atomic. */
 static bool
 gex_wgpu_fragment_reads(const struct gex_wgpu_context *ctx,
                         const struct pipe_resource *resource)
 {
    const struct gex_wgpu_shader *fs = ctx->fs;
    const struct gex_wgpu_fs_effects *e = &fs->effects;
-   u_foreach_bit(slot, e->ssbo_read)
-      if (ctx->shader_buffers[MESA_SHADER_FRAGMENT][slot].buffer == resource)
-         return true;
-   u_foreach_bit(slot, e->image_read)
-      if (ctx->shader_images[MESA_SHADER_FRAGMENT][slot].resource == resource)
-         return true;
+   if (gex_wgpu_fragment_binds(ctx, e->ssbo_read, e->image_read, resource))
+      return true;
    for (unsigned i = 0; i < fs->texture_count; ++i)
       if (gex_wgpu_view_texture(ctx->sampler_views, fs->texture_slots[i]) == resource)
          return true;
@@ -1234,24 +1292,31 @@ gex_wgpu_fragment_reads(const struct gex_wgpu_context *ctx,
    return false;
 }
 
-/* A value stored and read back is another one where the store was skipped,
- * and a derivative carries that to the neighbours. */
+/* Whether what the shader stores in `resource` depends on the fragments' order,
+ * or reaches the shader again. A value read back is another one where the store
+ * was skipped, and a derivative carries that to the neighbours. */
+static bool
+gex_wgpu_store_matters(const struct gex_wgpu_context *ctx,
+                       const struct pipe_resource *resource)
+{
+   const struct gex_wgpu_fs_effects *e = &ctx->fs->effects;
+   if (!resource)
+      return false;
+   return gex_wgpu_fragment_reads(ctx, resource) ||
+          (gex_wgpu_fragment_binds(ctx, e->ssbo_atomic, e->image_atomic, resource) &&
+           gex_wgpu_fragment_binds(ctx, e->ssbo_write, e->image_write, resource));
+}
+
 static bool
 gex_wgpu_reads_own_stores(const struct gex_wgpu_context *ctx)
 {
    const struct gex_wgpu_fs_effects *e = &ctx->fs->effects;
-   u_foreach_bit(slot, e->ssbo_write) {
-      const struct pipe_resource *buffer =
-         ctx->shader_buffers[MESA_SHADER_FRAGMENT][slot].buffer;
-      if (buffer && gex_wgpu_fragment_reads(ctx, buffer))
+   u_foreach_bit(slot, e->ssbo_write | e->ssbo_atomic)
+      if (gex_wgpu_store_matters(ctx, ctx->shader_buffers[MESA_SHADER_FRAGMENT][slot].buffer))
          return true;
-   }
-   u_foreach_bit(slot, e->image_write) {
-      const struct pipe_resource *image =
-         ctx->shader_images[MESA_SHADER_FRAGMENT][slot].resource;
-      if (image && gex_wgpu_fragment_reads(ctx, image))
+   u_foreach_bit(slot, e->image_write | e->image_atomic)
+      if (gex_wgpu_store_matters(ctx, ctx->shader_images[MESA_SHADER_FRAGMENT][slot].resource))
          return true;
-   }
    return false;
 }
 
@@ -1285,7 +1350,7 @@ gex_wgpu_split_shader_ok(const struct gex_wgpu_context *ctx)
    const struct gex_wgpu_shader *fs = ctx->fs;
    const struct gex_wgpu_fs_effects *e = &fs->effects;
    const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   if (e->atomics || e->discards || e->frag_depth || e->sample_mask ||
+   if (e->ordered_atomics || e->discards || e->frag_depth || e->sample_mask ||
        e->stencil_export || e->sample_shading || e->helper || e->subgroup ||
        e->unknown || fs->fb_fetch)
       return false;
