@@ -2572,6 +2572,8 @@ struct gex_wgpu_screen {
    uint64_t encoders_closed;
    /* Monotonic use counter for per-resource image alias LRU eviction. */
    uint64_t image_alias_serial;
+   /* Counts the buffers ever made: see gex_wgpu_resource::buffer_id. */
+   uint64_t buffers_made;
 };
 
 /* What carries 16-bit normalized texels between the bytes GL keeps them in and
@@ -2700,6 +2702,9 @@ struct gex_wgpu_resource {
    uint32_t ms_tile_layers;
    uint32_t ms_tile_width;
    WGPUBuffer buffer;
+   /* The screen's own number for this buffer, which no later buffer gets, and
+    * 0 for a texture. A cache keyed on it needs no reference to the buffer. */
+   uint64_t buffer_id;
    /* The buffers `buffer` takes turns being when a write lands on a buffer
     * the pending batch reads (GEX_WGPU_RENAME, gex_wgpu_subdata_rename).
     * Made on the first such write; NULL for nearly every resource. */
@@ -3133,9 +3138,13 @@ struct gex_wgpu_context {
     * *draw*, not per buffer: a display list replays as many draws over one
     * index buffer, each with its own start and count, and glxgears alone
     * issues around eighteen a frame. Eight slots thrashed completely and
-    * recovered none of the cost. */
+    * recovered none of the cost.
+    *
+    * The index buffer is named by its buffer_id, 0 for a draw without one. A
+    * reference would keep a deleted buffer, and its shadow of up to 256 MiB,
+    * until sixty-four newer lists have come. */
    struct gex_wgpu_provoking_cache {
-      struct pipe_resource *source;
+      uint64_t source_id;
       uint64_t source_writes;
       unsigned start, count, index_size, mode, restart_index;
       bool primitive_restart;
@@ -22735,6 +22744,22 @@ gex_wgpu_test_buffer_written(struct pipe_resource *resource)
    return resource && gex_resource(resource)->shadow_behind;
 }
 
+/* Bytes of buffers' shadows, and the draws that found their rewritten index
+ * list in gex_wgpu_context::provoking_cache. */
+uint64_t gex_wgpu_test_shadow_bytes(void);
+uint64_t
+gex_wgpu_test_shadow_bytes(void)
+{
+   return gex_wgpu_shadow_live;
+}
+
+uint64_t gex_wgpu_test_index_list_hits(void);
+uint64_t
+gex_wgpu_test_index_list_hits(void)
+{
+   return gex_wgpu_provoking_hits;
+}
+
 const void *gex_wgpu_test_bound_sampler(struct pipe_context *, unsigned);
 const void *
 gex_wgpu_test_bound_sampler(struct pipe_context *pipe, unsigned slot)
@@ -23279,6 +23304,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       struct gex_wgpu_resource *resource = CALLOC_STRUCT(gex_wgpu_resource);
       if (!resource)
          return NULL;
+      resource->buffer_id = p_atomic_inc_return(&gex_screen(screen)->buffers_made);
       /* Sixteen for every buffer, not only the ones created as constant
        * buffers. A GL buffer object is retargetable -- the same reason the
        * usage union below asks for everything -- so a buffer made with
@@ -51395,11 +51421,12 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
     * application's own memory, each draw is rewritten. */
    struct pipe_resource *key_source =
       info->index_size && !info->has_user_indices ? info->index.resource : NULL;
+   const uint64_t key_id = key_source ? gex_resource(key_source)->buffer_id : 0;
    const uint64_t key_writes =
       key_source ? gex_resource(key_source)->bytes_written : 0;
    const bool reusable = !info->has_user_indices &&
       (!key_source || gex_wgpu_writes_counted(gex_resource(key_source)));
-   uint32_t key_hash = _mesa_hash_pointer(key_source);
+   uint32_t key_hash = _mesa_hash_data(&key_id, sizeof(key_id));
    const uint32_t key_scalars[6] = {
       draw->start, count, info->index_size, info->mode,
       info->restart_index, (uint32_t)draw->index_bias,
@@ -51412,7 +51439,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
       const struct gex_wgpu_provoking_cache *hit = &ctx->provoking_cache[i];
       if (hit->hash != key_hash)
          continue;
-      if (!hit->indices || hit->source != key_source ||
+      if (!hit->indices || hit->source_id != key_id ||
           hit->source_writes != key_writes || hit->start != draw->start ||
           hit->count != count || hit->index_size != info->index_size ||
           hit->mode != info->mode ||
@@ -51557,7 +51584,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    ctx->provoking_next =
       (ctx->provoking_next + 1) % ARRAY_SIZE(ctx->provoking_cache);
    FREE(slot->indices);
-   pipe_resource_reference(&slot->source, key_source);
+   slot->source_id = key_id;
    slot->source_writes = key_writes;
    slot->start = draw->start;
    slot->count = count;
@@ -59849,7 +59876,6 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->provoking_cache); ++i) {
       FREE(ctx->provoking_cache[i].indices);
       ctx->provoking_cache[i].indices = NULL;
-      pipe_resource_reference(&ctx->provoking_cache[i].source, NULL);
    }
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);

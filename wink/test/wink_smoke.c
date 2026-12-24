@@ -10635,6 +10635,21 @@ flat_varyings(void)
    p_glDeleteProgram(same);
 }
 
+/* Vertices 0 to 2 are a red triangle over everything, 3 to 5 a green one. Only
+ * the last vertex, GL's provoking one, has the color. */
+static const char *flat_corners_vs =
+   "#version 150\n"
+   "flat out vec3 tint;\n"
+   "void main() {\n"
+   "  int corner = gl_VertexID % 3;\n"
+   "  tint = corner < 2 ? vec3(1.0) : gl_VertexID < 3 ? vec3(1, 0, 0) : vec3(0, 1, 0);\n"
+   "  gl_Position = vec4(vec2(corner == 1 ? 3 : -1, corner == 2 ? 3 : -1), 0.0, 1.0);\n"
+   "}\n";
+static const char *flat_corners_fs =
+   "#version 150\n"
+   "flat in vec3 tint; out vec4 color;\n"
+   "void main() { color = vec4(tint, 1.0); }\n";
+
 /* The same draw twice, with other indices written in between by something the
  * CPU has no part in: a copy into a buffer too large to keep in its memory, a
  * shader, a store to a live mapping or, in a compatibility context, one to the
@@ -10665,18 +10680,6 @@ write_indices(enum index_writer writer, const GLuint buffers[2], GLuint *memory,
 static void
 rewritten_flat_indices(bool compatibility)
 {
-   static const char *vs =
-      "#version 150\n"
-      "flat out vec3 tint;\n"
-      "void main() {\n"
-      "  int corner = gl_VertexID % 3;\n"
-      "  tint = corner < 2 ? vec3(1.0) : gl_VertexID < 3 ? vec3(1, 0, 0) : vec3(0, 1, 0);\n"
-      "  gl_Position = vec4(vec2(corner == 1 ? 3 : -1, corner == 2 ? 3 : -1), 0.0, 1.0);\n"
-      "}\n";
-   static const char *fs =
-      "#version 150\n"
-      "flat in vec3 tint; out vec4 color;\n"
-      "void main() { color = vec4(tint, 1.0); }\n";
    static const char *cs =
       "#version 430 core\n"
       "layout(local_size_x = 1) in;\n"
@@ -10696,7 +10699,7 @@ rewritten_flat_indices(bool compatibility)
       {"in client memory", INDEX_CLIENT, 4096},
    };
    const GLbitfield map_flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-   const GLuint draw = link_program(vs, fs, "rewritten flat indices");
+   const GLuint draw = link_program(flat_corners_vs, flat_corners_fs, "rewritten flat indices");
    GLuint store = 0;
    if (offers_gl(43)) {
       GLuint shader = compile(GL_COMPUTE_SHADER, cs);
@@ -10759,6 +10762,95 @@ rewritten_flat_indices(bool compatibility)
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
 }
+
+#ifdef __wasi__
+extern uint64_t gex_wgpu_test_shadow_bytes(void);
+extern uint64_t gex_wgpu_test_index_list_hits(void);
+
+/* More than the 1 MiB that a context's own upload buffer takes. */
+#define DELETED_INDEX_BYTES (3 << 20)
+
+/* A buffer with one triangle's indices, from `first` on. */
+static GLuint
+triangle_indices(GLuint first)
+{
+   const GLuint indices[3] = {first, first + 1, first + 2};
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, buffer);
+   p_glBufferData(GL_COPY_WRITE_BUFFER, DELETED_INDEX_BYTES, NULL, GL_STATIC_DRAW);
+   p_glBufferSubData(GL_COPY_WRITE_BUFFER, 0, sizeof(indices), indices);
+   p_glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+   return buffer;
+}
+
+/* The driver keeps the index lists it rewrote for flat shading. One that is
+ * kept must serve a repeated draw, but neither hold the memory of its deleted
+ * index buffer nor serve the next buffer, which often gets the same address.
+ * `drawer` draws with buffers that `owner` makes and deletes. */
+static void
+deleted_flat_indices(wink_context *owner, wink_context *drawer, wink_surface *surface,
+                     const char *label)
+{
+   static const struct {
+      GLuint first;
+      int red, green;
+   } buffers[] = {{0, 255, 0}, {3, 0, 255}, {0, 255, 0}};
+   const uint64_t bytes = gex_wgpu_test_shadow_bytes();
+   GLuint vao;
+   wink_make_current(drawer, surface, surface);
+   const GLuint draw = link_program(flat_corners_vs, flat_corners_fs, label);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glUseProgram(draw);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 0, 1);
+   for (unsigned i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i) {
+      wink_make_current(owner, surface, surface);
+      const GLuint buffer = triangle_indices(buffers[i].first);
+      wink_make_current(drawer, surface, surface);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffer);
+      for (unsigned repeat = 0; repeat < 2; ++repeat) {
+         const uint64_t hits = gex_wgpu_test_index_list_hits();
+         uint8_t px[4];
+         p_glClear(GL_COLOR_BUFFER_BIT);
+         p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+         read_center(px, W, H);
+         CHECK(near(px, buffers[i].red, buffers[i].green, 0), "%s: buffer %u, draw %u is %u,%u,%u",
+               label, i, repeat, px[0], px[1], px[2]);
+         const unsigned found = (unsigned)(gex_wgpu_test_index_list_hits() - hits);
+         CHECK(found == repeat, "%s: buffer %u, draw %u found %u kept lists", label, i, repeat, found);
+      }
+      CHECK(gex_wgpu_test_shadow_bytes() >= bytes + DELETED_INDEX_BYTES,
+            "%s: buffer %u has no copy in memory", label, i);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+      p_glFinish();
+      wink_make_current(owner, surface, surface);
+      p_glDeleteBuffers(1, &buffer);
+      const uint64_t left = gex_wgpu_test_shadow_bytes();
+      CHECK(left < bytes + DELETED_INDEX_BYTES, "%s: buffer %u left %llu bytes in memory", label, i,
+            (unsigned long long)(left - bytes));
+   }
+   wink_make_current(drawer, surface, surface);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glUseProgram(0);
+   p_glDeleteProgram(draw);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   wink_make_current(owner, surface, surface);
+}
+
+static void
+deleted_index_buffers(wink_context *original, wink_surface *surface)
+{
+   deleted_flat_indices(original, original, surface, "deleted indices");
+   wink_context *other = shared_context(original, "deleted shared indices");
+   if (!other)
+      return;
+   deleted_flat_indices(original, other, surface, "deleted shared indices");
+   wink_context_destroy(other);
+}
+#endif
 
 /* A buffer no device takes is GL_OUT_OF_MEMORY, and larger than what GL says a
  * storage block can be. */
@@ -20079,6 +20171,9 @@ exercise(const char *label, int api, wink_surface *surface)
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
       rewritten_flat_indices(false);
+#ifdef __wasi__
+      deleted_index_buffers(ctx, surface);
+#endif
       gs_indices(ctx, surface);
       batched_copies();
       run_from_gl(43, shader_barriers, "shader barriers");
