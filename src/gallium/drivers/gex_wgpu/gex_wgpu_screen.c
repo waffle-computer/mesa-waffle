@@ -774,7 +774,8 @@ extern void gex_wgpu_jspi_signal(void);
 #define GEX_WGPU_PACKED_IMAGE_SLICE_BYTES 4
 #define GEX_WGPU_PACKED_IMAGE_TEXEL_BYTES 5
 /* Byte offset of texel zero within the binding. Zero for a texture image,
- * whose data binding starts at its own texels; a *buffer* image carries the
+ * whose data binding starts at its own texels, unless it shares the binding
+ * with an image that names earlier layers; a *buffer* image carries the
  * view's offset here instead of in the binding, because WebGPU wants a
  * storage binding offset 256-aligned and glBindImageTexture's is not. */
 #define GEX_WGPU_PACKED_IMAGE_BASE_BYTES 6
@@ -2069,10 +2070,11 @@ static_assert(GEX_WGPU_MAX_BUFFER_TEXTURES == GEX_WGPU_MAX_SAMPLERS,
 /* The widest bind group layout of all: a compute shader has one group for
  * everything it binds. An image is a storage texture or a packed buffer, never
  * both, and a packed one takes two bindings, a read-only header and the texel
- * data. */
+ * data. A sampler slot has a texture and a sampler, and maybe a buffer to fetch
+ * from. */
 #define GEX_WGPU_LAYOUT_MAX_ENTRIES \
    (GEX_WGPU_MAX_CONSTANT_BUFFERS + GEX_WGPU_MAX_SHADER_BUFFERS + \
-    3 * GEX_WGPU_MAX_SHADER_IMAGES + 2 * GEX_WGPU_MAX_SAMPLERS)
+    3 * GEX_WGPU_MAX_SHADER_IMAGES + 3 * GEX_WGPU_MAX_SAMPLERS)
 #define GEX_WGPU_BG_CACHE_SLOTS 1024
 #define GEX_WGPU_BG_CACHE_WAYS 4
 #define GEX_WGPU_IMAGE_VIEW_SETS 64
@@ -2290,6 +2292,9 @@ struct gex_wgpu_screen {
    /* gex_wgpu_norm16_convert's two pipelines and their layout, made once. */
    WGPUBindGroupLayout norm16_layout;
    WGPUComputePipeline norm16_pack, norm16_unpack;
+   /* gex_wgpu_finish_layer_merges */
+   WGPUBindGroupLayout layer_merge_layout;
+   WGPUComputePipeline layer_merge;
    bool float32_blendable;
    /* WebGPU bounds the total bytes per sample across colour attachments.
     *
@@ -2618,12 +2623,17 @@ struct gex_wgpu_screen {
    struct util_dynarray doomed;  /* struct gex_wgpu_doomed */
    uint64_t doom_serial;
    struct list_head open_encoders;
+   /* Whether any texture was ever bound as a packed image. Until then no draw
+    * looks at its textures for one. */
+   bool has_packed_levels;
    unsigned local_encoders;
    /* Encoders closed so far, pending or a function's own: how long another
     * has been open is counted in these (gex_wgpu_submit_idle). */
    uint64_t encoders_closed;
    /* Monotonic use counter for per-resource image alias LRU eviction. */
    uint64_t image_alias_serial;
+   /* Counts the buffers ever made: see gex_wgpu_resource::buffer_id. */
+   uint64_t buffers_made;
 };
 
 /* What carries 16-bit normalized texels between the bytes GL keeps them in and
@@ -2725,11 +2735,40 @@ struct gex_wgpu_image_alias {
    uint32_t pinned;
    uint64_t use_serial;
    struct gex_wgpu_norm16 norm16;
+   /* The draw that stores to the alias also colours its texture. `copies` has
+    * the texture's texels before that draw, then after it. */
+   bool colored;
+   WGPUBuffer copies;
+};
+
+/* Where the texels of a packed shader image are. Its shaders use a buffer, and
+ * everything else uses the texture (GEX_WGPU_PACKED_IMAGE_FIRST_BINDING). */
+enum gex_wgpu_half {
+   GEX_WGPU_HALF_NONE,
+   GEX_WGPU_HALF_TEXTURE,
+   GEX_WGPU_HALF_BUFFER,
+};
+
+/* One level of a texture that was bound as a packed image. */
+struct gex_wgpu_packed_level {
+   /* Every layer, in the rows that a texture copy needs. A buffer for each
+    * level, so that two levels bound together never share one. */
+   WGPUBuffer buffer;
+   uint32_t width, height, layers;
+   uint32_t row_bytes;
+   /* The half of each layer that is out of date, an enum gex_wgpu_half. One
+    * value for both halves, because one of them always has the texels. */
+   uint8_t *stale;
+   /* The last render pass whose draws bound the buffer, and how. WebGPU
+    * refuses a pass that has it both writable and read-only. */
+   uint64_t pass_serial;
+   bool pass_writes;
 };
 
 struct gex_wgpu_resource {
    struct pipe_resource base;
-   WGPUTexture texture;
+   /* Read by gex_wgpu_texture_id and gex_wgpu_use_texture_in_batch only. */
+   WGPUTexture raw_texture;
    /* A multisampled 2D *array*, held as one wide multisampled 2D texture with
     * the layers side by side. Zero when this is not one.
     *
@@ -2752,6 +2791,9 @@ struct gex_wgpu_resource {
    uint32_t ms_tile_layers;
    uint32_t ms_tile_width;
    WGPUBuffer buffer;
+   /* The screen's own number for this buffer, which no later buffer gets, and
+    * 0 for a texture. A cache keyed on it needs no reference to the buffer. */
+   uint64_t buffer_id;
    /* The buffers `buffer` takes turns being when a write lands on a buffer
     * the pending batch reads (GEX_WGPU_RENAME, gex_wgpu_subdata_rename).
     * Made on the first such write; NULL for nearly every resource. */
@@ -2884,15 +2926,9 @@ struct gex_wgpu_resource {
    WGPUTextureUsage texture_usage;
    /* The one used last comes first; NULL after the last. */
    struct gex_wgpu_rt_scratch *rt_scratches[GEX_WGPU_RT_SCRATCHES];
-   /* Per-mip buffers where a packed shader image's texels land before they
-    * are copied into this texture -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING.
-    * Allocated lazily to last_level + 1 so binding two mips of one texture
-    * gives each level its own WGPUBuffer: no overlapping writable range, no
-    * read-only vs read-write conflict on one buffer, and no doom of an
-    * earlier level's buffer when a larger level binds after it. */
-   WGPUBuffer *packed_image_buffers;
-   uint64_t *packed_image_bytes;
-   unsigned packed_image_levels;
+   /* last_level + 1 of them, or NULL for a texture that was never bound as a
+    * packed image. */
+   struct gex_wgpu_packed_level *packed_levels;
    /* A texture of the *image's* format standing in for this one, for an image
     * bound at another format in its GL format class -- see
     * gex_wgpu_image_alias. */
@@ -2907,6 +2943,86 @@ struct gex_wgpu_resource {
    unsigned image_alias_count;
    unsigned image_alias_cap;
 };
+
+/* Part of a texture: some levels, and some layers of each. The layers of a 3D
+ * texture are its slices. */
+struct gex_wgpu_texels {
+   unsigned level, levels;
+   unsigned first_layer, layers;
+};
+
+/* Layers that one draw writes as a packed image and also as a texture, through a
+ * colour target or a storage texture. Afterwards neither half has all the new
+ * texels. */
+struct gex_wgpu_layer_merge {
+   struct gex_wgpu_resource *gex;
+   struct gex_wgpu_texels texels;
+   WGPUBuffer copies; /* the texture's layers before the draw, then after it */
+};
+
+/* Those of one draw, at most one for each packed image. */
+struct gex_wgpu_layer_merges {
+   struct gex_wgpu_context *ctx;
+   unsigned count;
+   struct gex_wgpu_layer_merge layers[GEX_WGPU_MAX_SHADER_IMAGES];
+};
+
+/* What an image unit names of a texture. */
+static inline struct gex_wgpu_texels
+gex_wgpu_image_texels(const struct pipe_image_view *iv)
+{
+   return (struct gex_wgpu_texels){
+      iv->u.tex.level, 1, iv->u.tex.first_layer,
+      MAX2(iv->u.tex.last_layer - iv->u.tex.first_layer + 1, 1),
+   };
+}
+
+/* Whether the texture is out of date for any of these layers, and the buffer of
+ * their level can take its place in one binding. */
+static inline bool
+gex_wgpu_buffer_is_ahead(const struct gex_wgpu_screen *screen,
+                         const struct gex_wgpu_resource *gex,
+                         struct gex_wgpu_texels texels)
+{
+   if (!gex->packed_levels || !gex->packed_levels[texels.level].buffer)
+      return false;
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[texels.level];
+   const unsigned end = MIN2(texels.first_layer + texels.layers, packed->layers);
+   if (texels.first_layer >= end)
+      return false;
+   const uint64_t bytes =
+      (uint64_t)packed->row_bytes * packed->height * (end - texels.first_layer);
+   return bytes <= screen->max_storage_binding_size &&
+          memchr(&packed->stale[texels.first_layer], GEX_WGPU_HALF_TEXTURE,
+                 end - texels.first_layer);
+}
+
+/* The texture itself: to compare it, create it or free it, or for work whose
+ * use of it was named before. Also for a texture that no image unit can name:
+ * depth, the window's, and the copies this driver makes for itself. */
+static inline WGPUTexture
+gex_wgpu_texture_id(const struct gex_wgpu_resource *gex)
+{
+   return gex->raw_texture;
+}
+
+/* The texture for work that reads these texels, or writes some of them, once
+ * it has the newest ones. For a queue write or an encoder of its own: work that
+ * overtakes the batch, which this submits if it uses the texture. Such work may
+ * ask at any time before it reaches the queue. */
+struct gex_wgpu_context;
+static WGPUTexture
+gex_wgpu_use_texture(struct gex_wgpu_context *ctx,
+                     struct gex_wgpu_resource *gex,
+                     struct gex_wgpu_texels texels, bool writes);
+/* The same for work in the pending batch, which keeps its place there. It has to
+ * ask before it takes the encoder, because the texels may need a copy first, and
+ * that ends the pass. Nothing but this and gex_wgpu_texture_id reads
+ * raw_texture, so that no use of a texture can forget to say what it uses. */
+static WGPUTexture
+gex_wgpu_use_texture_in_batch(struct gex_wgpu_context *ctx,
+                              struct gex_wgpu_resource *gex,
+                              struct gex_wgpu_texels texels, bool writes);
 
 struct gex_wgpu_query;
 
@@ -2981,25 +3097,6 @@ struct gex_wgpu_image_aliases {
       unsigned layers;
    } copies[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned count;
-};
-
-struct gex_wgpu_packed_copy {
-   /* Whether the texture still has to be copied into the buffer before the
-    * dispatch, and the buffer into the texture after the pass. */
-   bool load;
-   bool store;
-   enum pipe_format norm16;
-   struct pipe_resource *resource;
-   WGPUBuffer buffer;
-   uint32_t level;
-   uint32_t first_layer;
-   uint32_t width;
-   uint32_t height;
-   uint32_t layers;
-   uint32_t row_bytes;
-   /* Where this view's slices start in the resource's packed buffer, which
-    * holds every layer of the level. */
-   uint64_t buffer_offset;
 };
 
 struct gex_wgpu_context {
@@ -3205,9 +3302,13 @@ struct gex_wgpu_context {
     * *draw*, not per buffer: a display list replays as many draws over one
     * index buffer, each with its own start and count, and glxgears alone
     * issues around eighteen a frame. Eight slots thrashed completely and
-    * recovered none of the cost. */
+    * recovered none of the cost.
+    *
+    * The index buffer is named by its buffer_id, 0 for a draw without one. A
+    * reference would keep a deleted buffer, and its shadow of up to 256 MiB,
+    * until sixty-four newer lists have come. */
    struct gex_wgpu_provoking_cache {
-      struct pipe_resource *source;
+      uint64_t source_id;
       uint64_t source_writes;
       unsigned start, count, index_size, mode, restart_index;
       bool primitive_restart;
@@ -3314,6 +3415,8 @@ struct gex_wgpu_context {
    struct pipe_framebuffer_state framebuffer;
    struct pipe_resource *fetch_copies[8];
    WGPUTextureView fetch_views[8];
+   /* Of a target that is seen through a view in another format. */
+   struct pipe_sampler_view *fetch_sources[8];
    struct pipe_resource *early_ds_copy;
    /* Render-pass attachment views, kept (gex_wgpu_attachment_view): a draw
     * that begins a pass used to create a view per attachment and release it
@@ -3351,10 +3454,11 @@ struct gex_wgpu_context {
     * See gex_wgpu_set_constant_buffer. */
    struct pipe_resource *constant_ring;
    unsigned constant_ring_offset;
-   /* What constant slots still named when the ring last began again, in
-    * order. Nothing new goes there until it begins again. */
+   /* What constant slots, and the one u_blitter keeps for later, still named
+    * when the ring last began again, in order. Nothing new goes there until it
+    * begins again. */
    struct gex_wgpu_ring_range
-      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS];
+      constant_held[MESA_SHADER_STAGES * GEX_WGPU_MAX_CONSTANT_BUFFERS + 1];
    unsigned constant_held_count;
    /* Where a buffer_subdata into a buffer the pending batch reads is staged
     * until the copy recorded in the batch moves it -- see
@@ -3401,18 +3505,8 @@ struct gex_wgpu_context {
     * old contents carried into its new one (gex_wgpu_subdata_rename).
     * Submitted with it, ahead of it. */
    WGPUCommandEncoder prologue_encoder;
-   /* Packed shader images whose buffers this pass has to copy into their
-    * textures when it ends -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. A
-    * texture copy cannot be recorded inside a render pass, so the copy is
-    * deferred to the one place every pass closes through. */
-   /* One pass can bind several levels and layer ranges per image unit. */
-   struct gex_wgpu_packed_copy packed_copies[64];
+   /* What converts a packed image's 16-bit normalized texels. */
    struct gex_wgpu_norm16 packed_norm16;
-   unsigned packed_copy_count;
-   /* Monotonic counter bumped every time gex_wgpu_flush_packed_images clears
-    * packed_copies[], so a rollback mark saved before a mid-draw flush knows
-    * to unwind to 0 instead of a stale pre-flush count. */
-   uint64_t packed_copy_flush_serial;
    /* Set when a dispatch was refused against a device limit rather than
     * failing; see gex_wgpu_dispatch_gave_up. */
    bool dispatch_declined;
@@ -3425,6 +3519,11 @@ struct gex_wgpu_context {
     * what pinned every application to about 20000 draws a second whatever
     * its resolution -- the cost was the pass, not the pixels. */
    WGPURenderPassEncoder pending_pass;
+   /* gex_wgpu_screen::pass_serial as it began. */
+   uint64_t pass_serial;
+   /* The slots that the current draw's fragment shader fetches from a packed
+    * image's buffer. Chosen once, before the draw records anything. */
+   uint32_t buffer_fetches;
    /* Set while a draw is being run a second time because the pass it meant to
     * reuse was closed underneath it; see the `!pass` branch of
     * gex_wgpu_draw_vbo_inner. Bounds the retry to one. */
@@ -3788,7 +3887,6 @@ struct gex_wgpu_shader {
    uint8_t packed_image_slots[GEX_WGPU_MAX_SHADER_IMAGES];
    uint32_t packed_image_bindings[GEX_WGPU_MAX_SHADER_IMAGES];
    enum pipe_format packed_image_formats[GEX_WGPU_MAX_SHADER_IMAGES];
-   bool packed_image_read[GEX_WGPU_MAX_SHADER_IMAGES];
    bool packed_image_write[GEX_WGPU_MAX_SHADER_IMAGES];
    /* Bytes the emitted module declares for that block, or 0 where the block
     * ends in a runtime-sized array and has no fixed size. Only the layout's
@@ -3840,6 +3938,8 @@ struct gex_wgpu_shader {
    /* Slots whose lookups have no module without the bound sampler state: the
     * integer ones, and see gex_wgpu_always_needs_sampler. */
    uint32_t integer_sampled_slots;
+   /* See gex_wgpu_fetched_slots. The fragment stage only. */
+   uint32_t fetched_slots;
    /* Slots with a textureQueryLod, whose result depends on the sampler state. */
    uint32_t lod_query_slots;
    /* Texture slots whose shader declaration is multisampled. */
@@ -4280,6 +4380,8 @@ struct gex_wgpu_shader_variant {
     * answers. Both are part of the key for the obvious reason. */
    uint32_t query_only_slots;
    uint32_t query_only_geom[GEX_WGPU_MAX_SAMPLERS][5];
+   /* Slots this variant fetches from a packed image's buffer. */
+   uint32_t buffer_fetches;
    /* Sampler slots whose derefs this variant points at another slot's
     * sampler, and which slot that is (gex_wgpu_fs_share_samplers). */
    uint32_t shared_samplers;
@@ -5533,19 +5635,25 @@ gex_wgpu_fetch_size(nir_builder *b, nir_tex_instr *tex)
    return nir_vec(b, size, tex->coord_components);
 }
 
+/* Where a fetch reads, with its offset added. */
+static nir_def *
+gex_wgpu_fetch_coord(nir_builder *b, nir_tex_instr *tex)
+{
+   nir_def *coord = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
+   const int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (offset < 0)
+      return coord;
+   nir_def *moved = tex->src[offset].src.ssa;
+   return nir_iadd(b, coord, nir_pad_vector_imm_int(b, moved, 0, tex->coord_components));
+}
+
 static bool
 gex_wgpu_test_fetch_bounds(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
    if (tex->op != nir_texop_txf && tex->op != nir_texop_txf_ms)
       return false;
    b->cursor = nir_before_instr(&tex->instr);
-   nir_def *coord = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_coord)].src.ssa;
-   const int offset = nir_tex_instr_src_index(tex, nir_tex_src_offset);
-   if (offset >= 0) {
-      nir_def *moved = tex->src[offset].src.ssa;
-      coord = nir_iadd(b, coord, nir_pad_vector_imm_int(b, moved, 0, tex->coord_components));
-   }
-
+   nir_def *coord = gex_wgpu_fetch_coord(b, tex);
    nir_def *valid = NULL;
    if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF)
       valid = gex_wgpu_fetch_source_in_bounds(b, valid, tex, nir_tex_src_lod,
@@ -6494,6 +6602,30 @@ gex_wgpu_packed_image_offset(nir_builder *b, nir_variable *block,
    return nir_iadd(b, at, base);
 }
 
+/* Whether a coordinate names a texel of the image. The buffer goes on past a
+ * row and past the last layer that is bound, so an address made from any other
+ * coordinate can be that of a texel somewhere else. */
+static nir_def *
+gex_wgpu_packed_image_inside(nir_builder *b, nir_variable *block,
+                             unsigned base_word, nir_def *coord,
+                             enum glsl_sampler_dim dim, bool is_array)
+{
+   unsigned sizes[3] = {GEX_WGPU_PACKED_IMAGE_WIDTH};
+   unsigned count = 1;
+   if (dim != GLSL_SAMPLER_DIM_BUF && dim != GLSL_SAMPLER_DIM_1D)
+      sizes[count++] = GEX_WGPU_PACKED_IMAGE_HEIGHT;
+   if (is_array || dim == GLSL_SAMPLER_DIM_3D || dim == GLSL_SAMPLER_DIM_CUBE)
+      sizes[count++] = GEX_WGPU_PACKED_IMAGE_LAYERS;
+   nir_def *inside = nir_imm_true(b);
+   /* Unsigned, so that a negative coordinate is too large. */
+   for (unsigned i = 0; i < count; ++i)
+      inside = nir_iand(
+         b, inside,
+         nir_ult(b, nir_channel(b, coord, i),
+                 gex_wgpu_packed_image_header(b, block, base_word + sizes[i])));
+   return inside;
+}
+
 /* A small float's bits, right-aligned in a 32-bit word, as an f32 -- in
  * 32-bit integer arithmetic and nothing else.
  *
@@ -6604,6 +6736,133 @@ gex_wgpu_unpack_image_texel(nir_builder *b, nir_def *packed,
    return nir_vec(b, component, 4);
 }
 
+/* One load, store or atomic of a texel inside the image, on the buffer. Returns
+ * what a load or an atomic gives. */
+static nir_def *
+gex_wgpu_packed_image_access(nir_builder *b,
+                             const struct gex_wgpu_packed_image_lowering *state,
+                             unsigned slot, nir_intrinsic_instr *intr)
+{
+   const enum pipe_format format = state->format[slot];
+   const unsigned bytes = util_format_get_blocksize(format);
+   const bool is_atomic =
+      intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+      intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+   nir_def *offset = gex_wgpu_packed_image_offset(
+      b, state->block[slot], state->base_word[slot], intr->src[1].ssa,
+      state->dim[slot], state->is_array[slot]);
+   nir_deref_instr *texels =
+      nir_build_deref_struct(b, nir_build_deref_var(b, state->data[slot]), 0);
+
+   if (is_atomic) {
+      /* One word per texel, which the classifier guaranteed, so the image
+       * atomic *is* a buffer atomic -- and the deref is built here per
+       * instruction for the reason gex_wgpu_split_atomic_derefs exists. */
+      nir_deref_instr *element =
+         nir_build_deref_array(b, texels, nir_ushr_imm(b, offset, 2));
+      const bool swap =
+         intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+      nir_intrinsic_instr *lowered = nir_intrinsic_instr_create(
+         b->shader,
+         swap ? nir_intrinsic_deref_atomic_swap : nir_intrinsic_deref_atomic);
+      lowered->src[0] = nir_src_for_ssa(&element->def);
+      /* (deref, coord, sample, value) and (deref, coord, sample, compare,
+       * value): the operands follow the sample index either way. */
+      lowered->src[1] = nir_src_for_ssa(intr->src[3].ssa);
+      if (swap)
+         lowered->src[2] = nir_src_for_ssa(intr->src[4].ssa);
+      lowered->num_components = 1;
+      nir_intrinsic_set_atomic_op(lowered, nir_intrinsic_atomic_op(intr));
+      nir_def_init(&lowered->instr, &lowered->def, 1, 32);
+      nir_builder_instr_insert(b, &lowered->instr);
+      return &lowered->def;
+   }
+
+   if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+      /* The mirror of the store: gather the format's words and let
+       * nir_format_unpack_rgba undo whatever the packer did. */
+      nir_def *word = nir_ushr_imm(b, offset, 2);
+      nir_def *raw[4];
+      const unsigned words = bytes >= 4 ? bytes / 4 : 1;
+      for (unsigned k = 0; k < words; ++k)
+         raw[k] = nir_load_deref(
+            b, nir_build_deref_array(b, texels, nir_iadd_imm(b, word, k)));
+      nir_def *packed = nir_vec(b, raw, words);
+      if (bytes < 4) {
+         /* Its field is somewhere inside the word it shares. */
+         const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
+         nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
+         packed = nir_iand_imm(b, nir_ushr(b, packed, shift), field);
+      }
+      nir_def *value = gex_wgpu_unpack_image_texel(b, packed, format);
+      if (intr->def.num_components < 4)
+         value = nir_trim_vector(b, value, intr->def.num_components);
+      /* GL's imageLoad on an integer image yields integers; the unpacker
+       * already returns the format's own base type. */
+      return value;
+   }
+   nir_def *value = intr->src[3].ssa;
+   /* GL hands imageStore a four-component value whatever the format carries;
+    * nir_format_pack_rgba drops what the format has no channel for and
+    * converts the rest -- unorm, snorm, half float, integer -- from the
+    * format's own description. That one helper is what makes every plain
+    * format servable rather than a list of them. */
+   if (value->num_components < 4) {
+      nir_def *padded[4];
+      for (unsigned i = 0; i < 4; ++i)
+         padded[i] = i < value->num_components ? nir_channel(b, value, i)
+            : (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) ==
+               nir_type_float ? nir_imm_float(b, i == 3 ? 1.0f : 0.0f)
+                              : nir_imm_int(b, i == 3 ? 1 : 0));
+      value = nir_vec(b, padded, 4);
+   }
+   nir_def *packed = nir_format_pack_rgba(b, format, value);
+   nir_deref_instr *words = texels;
+
+   if (bytes >= 4) {
+      nir_def *first = nir_ushr_imm(b, offset, 2);
+      for (unsigned k = 0; k < bytes / 4; ++k) {
+         nir_def *word = k < packed->num_components
+            ? nir_channel(b, packed, k) : nir_imm_int(b, 0);
+         nir_store_deref(
+            b, nir_build_deref_array(b, words, nir_iadd_imm(b, first, k)),
+            word, 0x1);
+      }
+   } else {
+      /* Sub-word: several texels share a 32-bit word, and two invocations may
+       * be writing different parts of the same one. A read-modify-write would
+       * lose one of them, so the bits go in with two atomics -- clear this
+       * texel's field, then set it -- which touch no other texel's bits and
+       * so need no ordering between them. */
+      const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
+      nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
+      nir_def *keep =
+         nir_inot(b, nir_ishl(b, nir_imm_int(b, (int)field), shift));
+      nir_def *bits = nir_ishl(
+         b, nir_iand_imm(b, nir_channel(b, packed, 0), field), shift);
+      static const nir_atomic_op ops[2] = {nir_atomic_op_iand,
+                                           nir_atomic_op_ior};
+      nir_def *operand[2] = {keep, bits};
+      for (unsigned k = 0; k < 2; ++k) {
+         /* A deref each rather than one shared between them: ntv emits a
+          * shared one as a single OpAccessChain feeding two atomics, and
+          * Tint's SPIR-V reader will not take the address of a pointer it has
+          * already retyped as atomic. */
+         nir_deref_instr *at =
+            nir_build_deref_array(b, words, nir_ushr_imm(b, offset, 2));
+         nir_intrinsic_instr *atomic =
+            nir_intrinsic_instr_create(b->shader, nir_intrinsic_deref_atomic);
+         atomic->src[0] = nir_src_for_ssa(&at->def);
+         atomic->src[1] = nir_src_for_ssa(operand[k]);
+         atomic->num_components = 1;
+         nir_intrinsic_set_atomic_op(atomic, ops[k]);
+         nir_def_init(&atomic->instr, &atomic->def, 1, 32);
+         nir_builder_instr_insert(b, &atomic->instr);
+      }
+   }
+   return NULL;
+}
+
 static bool
 gex_wgpu_lower_packed_image(nir_builder *b, nir_instr *instr, void *data)
 {
@@ -6634,7 +6893,6 @@ gex_wgpu_lower_packed_image(nir_builder *b, nir_instr *instr, void *data)
    const enum pipe_format format = state->format[slot];
    const enum glsl_sampler_dim dim = state->dim[slot];
    const bool is_array = state->is_array[slot];
-   const unsigned bytes = util_format_get_blocksize(format);
    b->cursor = nir_before_instr(instr);
 
    if (intr->intrinsic == nir_intrinsic_image_deref_size) {
@@ -6707,121 +6965,16 @@ gex_wgpu_lower_packed_image(nir_builder *b, nir_instr *instr, void *data)
       }
    }
 
-   nir_def *offset = gex_wgpu_packed_image_offset(
-      b, block, state->base_word[slot], intr->src[1].ssa, dim, is_array);
-   nir_deref_instr *texels =
-      nir_build_deref_struct(b, nir_build_deref_var(b, state->data[slot]), 0);
-
-   if (is_atomic) {
-      /* One word per texel, which the classifier guaranteed, so the image
-       * atomic *is* a buffer atomic -- and the deref is built here per
-       * instruction for the reason gex_wgpu_split_atomic_derefs exists. */
-      nir_deref_instr *element =
-         nir_build_deref_array(b, texels, nir_ushr_imm(b, offset, 2));
-      const bool swap =
-         intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
-      nir_intrinsic_instr *lowered = nir_intrinsic_instr_create(
-         b->shader,
-         swap ? nir_intrinsic_deref_atomic_swap : nir_intrinsic_deref_atomic);
-      lowered->src[0] = nir_src_for_ssa(&element->def);
-      /* (deref, coord, sample, value) and (deref, coord, sample, compare,
-       * value): the operands follow the sample index either way. */
-      lowered->src[1] = nir_src_for_ssa(intr->src[3].ssa);
-      if (swap)
-         lowered->src[2] = nir_src_for_ssa(intr->src[4].ssa);
-      lowered->num_components = 1;
-      nir_intrinsic_set_atomic_op(lowered, nir_intrinsic_atomic_op(intr));
-      nir_def_init(&lowered->instr, &lowered->def, 1, 32);
-      nir_builder_instr_insert(b, &lowered->instr);
-      nir_def_rewrite_uses(&intr->def, &lowered->def);
-      nir_instr_remove(instr);
-      return true;
-   }
-
-   if (intr->intrinsic == nir_intrinsic_image_deref_load) {
-      /* The mirror of the store: gather the format's words and let
-       * nir_format_unpack_rgba undo whatever the packer did. */
-      nir_def *word = nir_ushr_imm(b, offset, 2);
-      nir_def *raw[4];
-      const unsigned words = bytes >= 4 ? bytes / 4 : 1;
-      for (unsigned k = 0; k < words; ++k)
-         raw[k] = nir_load_deref(
-            b, nir_build_deref_array(b, texels, nir_iadd_imm(b, word, k)));
-      nir_def *packed = nir_vec(b, raw, words);
-      if (bytes < 4) {
-         /* Its field is somewhere inside the word it shares. */
-         const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
-         nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
-         packed = nir_iand_imm(b, nir_ushr(b, packed, shift), field);
-      }
-      nir_def *value = gex_wgpu_unpack_image_texel(b, packed, format);
-      if (intr->def.num_components < 4)
-         value = nir_trim_vector(b, value, intr->def.num_components);
-      /* GL's imageLoad on an integer image yields integers; the unpacker
-       * already returns the format's own base type. */
-      nir_def_rewrite_uses(&intr->def, value);
-      nir_instr_remove(instr);
-      return true;
-   }
-   nir_def *value = intr->src[3].ssa;
-   /* GL hands imageStore a four-component value whatever the format carries;
-    * nir_format_pack_rgba drops what the format has no channel for and
-    * converts the rest -- unorm, snorm, half float, integer -- from the
-    * format's own description. That one helper is what makes every plain
-    * format servable rather than a list of them. */
-   if (value->num_components < 4) {
-      nir_def *padded[4];
-      for (unsigned i = 0; i < 4; ++i)
-         padded[i] = i < value->num_components ? nir_channel(b, value, i)
-            : (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) ==
-               nir_type_float ? nir_imm_float(b, i == 3 ? 1.0f : 0.0f)
-                              : nir_imm_int(b, i == 3 ? 1 : 0));
-      value = nir_vec(b, padded, 4);
-   }
-   nir_def *packed = nir_format_pack_rgba(b, format, value);
-   nir_deref_instr *words = texels;
-
-   if (bytes >= 4) {
-      nir_def *first = nir_ushr_imm(b, offset, 2);
-      for (unsigned k = 0; k < bytes / 4; ++k) {
-         nir_def *word = k < packed->num_components
-            ? nir_channel(b, packed, k) : nir_imm_int(b, 0);
-         nir_store_deref(
-            b, nir_build_deref_array(b, words, nir_iadd_imm(b, first, k)),
-            word, 0x1);
-      }
-   } else {
-      /* Sub-word: several texels share a 32-bit word, and two invocations may
-       * be writing different parts of the same one. A read-modify-write would
-       * lose one of them, so the bits go in with two atomics -- clear this
-       * texel's field, then set it -- which touch no other texel's bits and
-       * so need no ordering between them. */
-      const uint32_t field = bytes == 1 ? 0xffu : 0xffffu;
-      nir_def *shift = nir_imul_imm(b, nir_iand_imm(b, offset, 3), 8);
-      nir_def *keep =
-         nir_inot(b, nir_ishl(b, nir_imm_int(b, (int)field), shift));
-      nir_def *bits = nir_ishl(
-         b, nir_iand_imm(b, nir_channel(b, packed, 0), field), shift);
-      static const nir_atomic_op ops[2] = {nir_atomic_op_iand,
-                                           nir_atomic_op_ior};
-      nir_def *operand[2] = {keep, bits};
-      for (unsigned k = 0; k < 2; ++k) {
-         /* A deref each rather than one shared between them: ntv emits a
-          * shared one as a single OpAccessChain feeding two atomics, and
-          * Tint's SPIR-V reader will not take the address of a pointer it has
-          * already retyped as atomic. */
-         nir_deref_instr *at =
-            nir_build_deref_array(b, words, nir_ushr_imm(b, offset, 2));
-         nir_intrinsic_instr *atomic =
-            nir_intrinsic_instr_create(b->shader, nir_intrinsic_deref_atomic);
-         atomic->src[0] = nir_src_for_ssa(&at->def);
-         atomic->src[1] = nir_src_for_ssa(operand[k]);
-         atomic->num_components = 1;
-         nir_intrinsic_set_atomic_op(atomic, ops[k]);
-         nir_def_init(&atomic->instr, &atomic->def, 1, 32);
-         nir_builder_instr_insert(b, &atomic->instr);
-      }
-   }
+   /* GL drops a store or an atomic outside the image, and gives zero for a load
+    * or an atomic there. */
+   nir_def *outside = nir_intrinsic_infos[intr->intrinsic].has_dest
+      ? nir_imm_zero(b, intr->def.num_components, intr->def.bit_size) : NULL;
+   nir_push_if(b, gex_wgpu_packed_image_inside(b, block, state->base_word[slot],
+                                               intr->src[1].ssa, dim, is_array));
+   nir_def *value = gex_wgpu_packed_image_access(b, state, slot, intr);
+   nir_pop_if(b, NULL);
+   if (outside)
+      nir_def_rewrite_uses(&intr->def, nir_if_phi(b, value, outside));
    nir_instr_remove(instr);
    return true;
 }
@@ -6903,7 +7056,7 @@ gex_wgpu_apply_packed_images(nir_shader *nir, unsigned count,
       }
    }
    nir_shader_instructions_pass(nir, gex_wgpu_lower_packed_image,
-                                nir_metadata_control_flow, &state);
+                                nir_metadata_none, &state);
    if (state.failed) {
       if (why) snprintf(why, why_len, "%s", state.why);
       return false;
@@ -6925,6 +7078,114 @@ gex_wgpu_apply_packed_images(nir_shader *nir, unsigned count,
 
    }
    nir_fixup_deref_modes(nir);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+   return true;
+}
+
+/* texelFetch from a packed image's buffer. The slot keeps its texture binding,
+ * which answers size queries and whose texels may be out of date. The buffer
+ * is bound as a texture buffer in the same slot would be. */
+struct gex_wgpu_buffer_fetches {
+   uint32_t slots;
+   nir_variable *words[GEX_WGPU_MAX_SAMPLERS];
+};
+
+static nir_variable *
+gex_wgpu_tex_variable(const nir_tex_instr *tex)
+{
+   const int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   return src < 0 ? NULL
+                  : nir_deref_instr_get_variable(nir_src_as_deref(tex->src[src].src));
+}
+
+static bool
+gex_wgpu_is_buffer_fetch(const nir_tex_instr *tex)
+{
+   return tex->op == nir_texop_txf && tex->sampler_dim == GLSL_SAMPLER_DIM_2D &&
+          nir_alu_type_get_base_type(tex->dest_type) == nir_type_uint;
+}
+
+/* The bit of the application's texture slot, or none for a texture of the
+ * driver's own, like the copy of a colour target. */
+static uint32_t
+gex_wgpu_slot_bit(const nir_variable *var)
+{
+   const unsigned slot = var->data.driver_location;
+   return slot < GEX_WGPU_MAX_SAMPLERS ? BITFIELD_BIT(slot) : 0;
+}
+
+/* The slots that this shader uses only as unsigned 2D textures, and only for
+ * texelFetch and size queries. */
+static uint32_t
+gex_wgpu_fetched_slots(nir_shader *nir)
+{
+   uint32_t fetched = 0, other = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            const nir_variable *var = gex_wgpu_tex_variable(tex);
+            if (!var || glsl_type_is_array(var->type))
+               return 0;
+            const uint32_t slot = gex_wgpu_slot_bit(var);
+            if (gex_wgpu_is_buffer_fetch(tex))
+               fetched |= slot;
+            else if (tex->op != nir_texop_txs && tex->op != nir_texop_query_levels)
+               other |= slot;
+         }
+      }
+   }
+   return fetched & ~other;
+}
+
+static bool
+gex_wgpu_lower_buffer_fetch(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   const struct gex_wgpu_buffer_fetches *fetches = data;
+   const nir_variable *var = gex_wgpu_tex_variable(tex);
+   if (tex->op != nir_texop_txf || !var ||
+       !(fetches->slots & gex_wgpu_slot_bit(var)))
+      return false;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *valid = nir_steal_tex_src(tex, GEX_WGPU_TEX_SRC_IN_BOUNDS);
+   nir_def *coord = gex_wgpu_fetch_coord(b, tex);
+   nir_def *size = gex_wgpu_fetch_query(b, tex, nir_texop_txs, nir_imm_int(b, 0));
+   nir_def *row = nir_channel(b, coord, 1);
+   if (tex->is_array)
+      row = nir_iadd(b, row, nir_imul(b, nir_channel(b, coord, 2), nir_channel(b, size, 1)));
+   /* A row is padded to 256 bytes. See gex_wgpu_packed_level_ensure. */
+   nir_def *stride = nir_iand_imm(b, nir_iadd_imm(b, nir_channel(b, size, 0), 63), ~63u);
+   nir_def *at = nir_iadd(b, nir_imul(b, row, stride), nir_channel(b, coord, 0));
+   nir_deref_instr *words = nir_build_deref_struct(
+      b, nir_build_deref_var(b, fetches->words[var->data.driver_location]), 0);
+   nir_def *word = nir_load_deref(b, nir_build_deref_array(b, words, at));
+   if (valid)
+      word = nir_bcsel(b, valid, word, nir_imm_int(b, 0));
+   nir_def *texel = nir_vec4(b, word, nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 1));
+   nir_def_rewrite_uses(&tex->def, nir_trim_vector(b, texel, tex->def.num_components));
+   nir_instr_remove(&tex->instr);
+   return true;
+}
+
+static bool
+gex_wgpu_apply_buffer_fetches(nir_shader *nir, uint32_t slots)
+{
+   struct gex_wgpu_buffer_fetches fetches = {.slots = slots};
+   u_foreach_bit(slot, slots) {
+      char name[32];
+      snprintf(name, sizeof(name), "gex_fetch%u", slot);
+      nir_variable *words = gex_wgpu_word_block(
+         nir, name, GEX_WGPU_BUFTEX_FIRST_BINDING + slot, 0, true);
+      if (!words)
+         return false;
+      words->data.descriptor_set = nir->info.stage == MESA_SHADER_COMPUTE ? 0 : 2;
+      fetches.words[slot] = words;
+   }
+   if (!slots)
+      return true;
+   nir_shader_tex_pass(nir, gex_wgpu_lower_buffer_fetch, nir_metadata_control_flow, &fetches);
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
    return true;
 }
@@ -8457,10 +8718,10 @@ static void gex_wgpu_submit_pending_named(struct gex_wgpu_context *ctx,
  * go of: a window that waits for a render held 24 GB of that render's.
  *
  * Called where the current context has closed its pending encoder, so that
- * context is never the idle one: after a batch and after a dispatch. No lock
- * keeps another thread out of the idle context, so only one this thread
- * recorded into is submitted. Where GL calls run on one driver thread
- * (wink_kick), that is every context.
+ * context is never the idle one: after a batch, after a dispatch and after a
+ * clear that had an encoder of its own. No lock keeps another thread out of
+ * the idle context, so only one this thread recorded into is submitted. Where
+ * GL calls run on one driver thread (wink_kick), that is every context.
  * Elsewhere a context is flushed as a thread lets go of it, and opens its next
  * encoder on the new one. With WINK_CONTEXT_RELEASE_NONE it is not: its open
  * batch still counts as the old thread's, so moving one with a batch open is
@@ -8676,43 +8937,43 @@ static uint64_t gex_wgpu_staged_by_size[4], gex_wgpu_staged_by_bind[4],
  * these are defined, beside the draw path they belong to. */
 /* Describe the packed images a stage is about to use, and hand back the block
  * to bind at gex_wgpu_packed_image_headers_offset(). Called once for a draw's
- * or dispatch's stage, before any of its images is bound. */
+ * or dispatch's stage, before any of its images is bound. `bound` is what the
+ * binding of each covers, or NULL where every image has one for itself. */
 static WGPUBuffer
 gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
                               mesa_shader_stage stage, unsigned count,
                               const uint8_t *slots,
-                              const enum pipe_format *formats);
-/* The same for a draw's own vertex and fragment stages, which then bind
- * ctx->packed_image_headers. */
-static void gex_wgpu_draw_packed_image_headers(struct gex_wgpu_context *ctx);
+                              const enum pipe_format *formats,
+                              const struct pipe_image_view *bound);
+static void gex_wgpu_prepare_draw_images(struct gex_wgpu_context *ctx);
 static uint64_t
 gex_wgpu_packed_image_headers_offset(mesa_shader_stage stage)
 {
    return (uint64_t)stage * GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
 }
 
-static WGPUBuffer gex_wgpu_dispatch_packed_image(
+static WGPUBuffer gex_wgpu_bind_packed_image(
    struct gex_wgpu_context *ctx, const struct pipe_image_view *iv,
    enum pipe_format format, bool write, uint64_t *size_out,
    uint64_t *offset_out);
-static bool gex_wgpu_load_packed_images(struct gex_wgpu_context *ctx,
-                                        WGPUCommandEncoder encoder);
-static void gex_wgpu_discard_packed_copies(struct gex_wgpu_context *ctx,
-                                           unsigned from);
-static void gex_wgpu_unwind_packed_copies(struct gex_wgpu_context *ctx,
-                                          unsigned saved_count,
-                                          uint64_t saved_serial);
+static bool gex_wgpu_sync_half(struct gex_wgpu_context *ctx,
+                               struct gex_wgpu_resource *gex,
+                               struct gex_wgpu_texels texels,
+                               enum gex_wgpu_half half);
+static void gex_wgpu_wrote_half(struct gex_wgpu_resource *gex,
+                                struct gex_wgpu_texels texels,
+                                enum gex_wgpu_half half);
 static WGPUBuffer gex_wgpu_packed_image_scratch(struct gex_wgpu_context *ctx);
 static bool gex_wgpu_image_is_bound(const struct pipe_image_view *iv);
+static bool gex_wgpu_image_has_halves(const struct pipe_image_view *iv);
 static uint32_t gex_wgpu_packed_buffer_image_span(
    const struct pipe_image_view *iv);
-static void gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
-                                         WGPUCommandEncoder encoder);
 static void gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
                                          struct gex_wgpu_image_alias *alias);
 static WGPUTexture gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                         const struct pipe_image_view *iv,
-                                        struct gex_wgpu_image_aliases *writes);
+                                        struct gex_wgpu_image_aliases *writes,
+                                        bool colored);
 static bool gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
                                         const struct pipe_resource *resource,
                                         bool compute);
@@ -8842,6 +9103,18 @@ gex_wgpu_create_buffer(struct gex_wgpu_screen *screen,
       return gex_wgpu_create_checked_buffer(screen, desc);
 #endif
    return wgpuDeviceCreateBuffer(screen->device, desc);
+}
+
+/* The same for a texture of about `bytes`. */
+static WGPUTexture
+gex_wgpu_create_sized_texture(struct gex_wgpu_screen *screen,
+                              const WGPUTextureDescriptor *desc, uint64_t bytes)
+{
+#ifdef __wasi__
+   if (bytes >= GEX_WGPU_CHECKED_BYTES || wink_waffle_oom_seen())
+      return gex_wgpu_create_checked_texture(screen, desc);
+#endif
+   return wgpuDeviceCreateTexture(screen->device, desc);
 }
 
 static bool
@@ -17030,11 +17303,6 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          shader->packed_image_bindings[at] =
             GEX_WGPU_PACKED_IMAGE_FIRST_BINDING;
          shader->packed_image_formats[at] = format;
-         /* An atomic reads as well as writes, so the buffer has to be seeded
-          * from the texture even where the access flags say write-only. */
-         shader->packed_image_read[at] =
-            !no_read || gex_wgpu_image_has_atomic(nir,
-                                                  var->data.driver_location);
          shader->packed_image_write[at] = !no_write ||
             gex_wgpu_image_has_atomic(nir, var->data.driver_location);
          ++shader->packed_image_count;
@@ -17652,6 +17920,8 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
          return NULL;
       }
    }
+   if (expected_stage == MESA_SHADER_FRAGMENT)
+      shader->fetched_slots = gex_wgpu_fetched_slots(nir);
    if (expected_stage == MESA_SHADER_FRAGMENT &&
        nir->info.fs.early_fragment_tests) {
       if (nir->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH))
@@ -19591,7 +19861,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       want_omit_slots != 0 ||
       want_demote_ms != 0 || want_frag_tile_x != 0 || want_query_only != 0 || want_offset_clamp ||
       want_early.active ||
-      fs->unformatted_images != 0 || want_shared != 0;
+      fs->unformatted_images != 0 || want_shared != 0 || ctx->buffer_fetches != 0;
    if (!needs_variant && !fs->buftex_count)
       {
          if (!fs->module)
@@ -19629,6 +19899,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                    cached->demoted_ms_slots == want_demote_ms &&
                    cached->frag_tile_x == want_frag_tile_x &&
                    cached->query_only_slots == want_query_only &&
+                   cached->buffer_fetches == ctx->buffer_fetches &&
                    cached->shared_samplers == want_shared &&
                    (!want_shared ||
                     memcmp(cached->sampler_share, want_share,
@@ -19831,6 +20102,11 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
          return NULL;
       }
    }
+   if (!gex_wgpu_apply_buffer_fetches(variant, ctx->buffer_fetches)) {
+      GEX_FS_DECLINE("no block for a packed buffer");
+      ralloc_free(variant);
+      return NULL;
+   }
    gex_wgpu_apply_sampler_sharing(variant, want_share, want_shared);
    if (want_early.active)
       gex_wgpu_lower_early_fragment_tests(variant, &want_early);
@@ -19887,6 +20163,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    cached->demoted_ms_slots = want_demote_ms;
    cached->frag_tile_x = want_frag_tile_x;
    cached->query_only_slots = want_query_only;
+   cached->buffer_fetches = ctx->buffer_fetches;
    cached->shared_samplers = want_shared;
    memcpy(cached->sampler_share, want_share, sizeof(want_share));
    memcpy(cached->query_only_geom, want_query_geom,
@@ -21793,25 +22070,32 @@ gex_wgpu_ring_create(struct gex_wgpu_context *ctx)
    return ctx->constant_ring != NULL;
 }
 
+static void
+gex_wgpu_ring_hold(struct gex_wgpu_context *ctx,
+                   const struct pipe_constant_buffer *slot)
+{
+   if (slot->buffer != ctx->constant_ring)
+      return;
+   unsigned at = ctx->constant_held_count++;
+   for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
+      ctx->constant_held[at] = ctx->constant_held[at - 1];
+   ctx->constant_held[at] = (struct gex_wgpu_ring_range){
+      slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
+}
+
 /* Notes what the constant slots name in the ring. An application sets a
  * uniform once and draws with it for as long as it likes, so a slot can be
- * older than everything else in there. */
+ * older than everything else in there. So can the slot that
+ * gex_wgpu_clear_by_drawing puts back when its draw is done. */
 static void
 gex_wgpu_ring_hold_bound(struct gex_wgpu_context *ctx)
 {
    ctx->constant_held_count = 0;
-   for (unsigned i = 0; i < ARRAY_SIZE(ctx->constant_held); ++i) {
-      const struct pipe_constant_buffer *slot =
-         &ctx->constant_buffers[i / GEX_WGPU_MAX_CONSTANT_BUFFERS]
-                               [i % GEX_WGPU_MAX_CONSTANT_BUFFERS];
-      if (slot->buffer != ctx->constant_ring)
-         continue;
-      unsigned at = ctx->constant_held_count++;
-      for (; at && ctx->constant_held[at - 1].begin > slot->buffer_offset; --at)
-         ctx->constant_held[at] = ctx->constant_held[at - 1];
-      ctx->constant_held[at] = (struct gex_wgpu_ring_range){
-         slot->buffer_offset, slot->buffer_offset + slot->buffer_size};
-   }
+   for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage)
+      for (unsigned i = 0; i < GEX_WGPU_MAX_CONSTANT_BUFFERS; ++i)
+         gex_wgpu_ring_hold(ctx, &ctx->constant_buffers[stage][i]);
+   if (ctx->blitter)
+      gex_wgpu_ring_hold(ctx, &ctx->blitter->saved_fs_constant_buffer);
 }
 
 /* The first place from `offset` on where `bytes` fit between what is held.
@@ -22890,7 +23174,7 @@ gex_wgpu_color_renderable(struct pipe_screen *screen, enum pipe_format format)
 WGPUTexture
 gex_wgpu_resource_texture(struct pipe_resource *resource)
 {
-   return resource ? gex_resource(resource)->texture : NULL;
+   return resource ? gex_wgpu_texture_id(gex_resource(resource)) : NULL;
 }
 
 #if defined(__wasi__) && !MESA_GLTHREAD_REMOTE
@@ -22913,13 +23197,18 @@ gex_wgpu_test_written_serial(struct pipe_resource *resource)
    return gex_resource(resource)->write_serial;
 }
 
-/* And what a dispatch that did not run may not leave: image copies that wait
- * for a pass, and a buffer that counts as written. */
-unsigned gex_wgpu_test_queued_image_copies(struct pipe_context *);
+/* And what a dispatch that did not run may not leave: a packed image or a buffer
+ * that counts as written. This is how many layers of a packed image's first level
+ * have newer texels in the buffer than in the texture. */
+unsigned gex_wgpu_test_layers_ahead(struct pipe_resource *);
 unsigned
-gex_wgpu_test_queued_image_copies(struct pipe_context *pipe)
+gex_wgpu_test_layers_ahead(struct pipe_resource *resource)
 {
-   return ((struct gex_wgpu_context *)pipe)->packed_copy_count;
+   const struct gex_wgpu_resource *gex = gex_resource(resource);
+   unsigned ahead = 0;
+   for (unsigned i = 0; resource && gex->packed_levels && i < gex->packed_levels[0].layers; ++i)
+      ahead += gex->packed_levels[0].stale[i] == GEX_WGPU_HALF_TEXTURE;
+   return ahead;
 }
 
 bool gex_wgpu_test_buffer_written(struct pipe_resource *);
@@ -22927,6 +23216,22 @@ bool
 gex_wgpu_test_buffer_written(struct pipe_resource *resource)
 {
    return resource && gex_resource(resource)->shadow_behind;
+}
+
+/* Bytes of buffers' shadows, and the draws that found their rewritten index
+ * list in gex_wgpu_context::provoking_cache. */
+uint64_t gex_wgpu_test_shadow_bytes(void);
+uint64_t
+gex_wgpu_test_shadow_bytes(void)
+{
+   return gex_wgpu_shadow_live;
+}
+
+uint64_t gex_wgpu_test_index_list_hits(void);
+uint64_t
+gex_wgpu_test_index_list_hits(void)
+{
+   return gex_wgpu_provoking_hits;
 }
 
 const void *gex_wgpu_test_bound_sampler(struct pipe_context *, unsigned);
@@ -23473,6 +23778,7 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
       struct gex_wgpu_resource *resource = CALLOC_STRUCT(gex_wgpu_resource);
       if (!resource)
          return NULL;
+      resource->buffer_id = p_atomic_inc_return(&gex_screen(screen)->buffers_made);
       /* Sixteen for every buffer, not only the ones created as constant
        * buffers. A GL buffer object is retargetable -- the same reason the
        * usage union below asks for everything -- so a buffer made with
@@ -23848,8 +24154,8 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
    desc.format = gex_wgpu_texture_format(templ->format);
    desc.mipLevelCount = templ->last_level + 1;
    desc.sampleCount = samples;
-   resource->texture = wgpuDeviceCreateTexture(gex_screen(screen)->device, &desc);
-   if (!resource->texture) {
+   resource->raw_texture = wgpuDeviceCreateTexture(gex_screen(screen)->device, &desc);
+   if (!resource->raw_texture) {
       FREE(resource);
       return NULL;
    }
@@ -23881,7 +24187,7 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
     * note in gex_wgpu_cached_bind_group measures a comparable bump destroying
     * the hit rate outright, and browser STK lost about a point of frame
     * freshness to this one. */
-   gex_wgpu_doom_texture(gscreen, gex->texture);
+   gex_wgpu_doom_texture(gscreen, gex_wgpu_texture_id(gex));
    gex_wgpu_rt_scratches_drop(gscreen, gex);
    gex_wgpu_versions_free(gscreen, gex);
    if (gex->gpu_written) {
@@ -23901,10 +24207,11 @@ gex_wgpu_resource_destroy(struct pipe_screen *screen,
    if (gex->feedback_copy_view)
       wgpuTextureViewRelease(gex->feedback_copy_view);
    pipe_resource_reference(&gex->feedback_copy, NULL);
-   for (unsigned i = 0; i < gex->packed_image_levels; ++i)
-      gex_wgpu_doom_buffer(gscreen, gex->packed_image_buffers[i]);
-   FREE(gex->packed_image_buffers);
-   FREE(gex->packed_image_bytes);
+   for (unsigned i = 0; gex->packed_levels && i <= gex->base.last_level; ++i) {
+      gex_wgpu_doom_buffer(gscreen, gex->packed_levels[i].buffer);
+      FREE(gex->packed_levels[i].stale);
+   }
+   FREE(gex->packed_levels);
    for (unsigned i = 0; i < gex->image_alias_count; ++i)
       gex_wgpu_image_alias_release(gscreen, &gex->image_aliases[i]);
    FREE(gex->image_aliases);
@@ -25137,7 +25444,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
         resource->target != PIPE_TEXTURE_3D &&
         resource->target != PIPE_TEXTURE_CUBE &&
         resource->target != PIPE_TEXTURE_CUBE_ARRAY) ||
-       !gex_resource(resource)->texture || level > resource->last_level ||
+       !gex_wgpu_texture_id(gex_resource(resource)) || level > resource->last_level ||
        !box || !data || (!bytes_per_pixel && !compressed) ||
        (usage & PIPE_MAP_READ) || box->x < 0 || box->y < 0 || box->z < 0 ||
        box->width <= 0 || box->height <= 0 || box->depth <= 0 ||
@@ -25184,7 +25491,7 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
                  box ? box->depth : -1, resource ? resource->target : 0,
                  resource ? resource->format : 0, bytes_per_pixel,
                  (int)compressed,
-                 resource && gex_resource(resource)->texture ? 1 : 0,
+                 resource && gex_wgpu_texture_id(gex_resource(resource)) ? 1 : 0,
                  stride, (unsigned long long)row_bytes, data,
                  resource ? resource->width0 : 0,
                  resource ? resource->height0 : 0,
@@ -25244,7 +25551,9 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
    }
 
    WGPUTexelCopyTextureInfo destination = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   destination.texture = gex_resource(resource)->texture;
+   destination.texture = gex_wgpu_use_texture(
+      ctx, gex_resource(resource),
+      (struct gex_wgpu_texels){level, 1, layer_origin, layer_count}, true);
    destination.mipLevel = level;
    destination.origin.x = box->x;
    destination.origin.y = one_d_array ? 0 : box->y;
@@ -25706,7 +26015,7 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
     * the view's format; the guard above bounded this to one level of one
     * layer of a 2D texture, so the scratch is a plain 2D texture and the view
     * over it starts at level zero. */
-   WGPUTexture view_source = gex_resource(texture)->texture;
+   WGPUTexture view_source = gex_wgpu_texture_id(gex_resource(texture));
    /* The sRGB pair is the same format class, so the test above does not catch
     * it -- resource_create declares the counterpart in viewFormats precisely
     * so the view can be made directly. WebGPU then refuses to *use* it:
@@ -25779,9 +26088,9 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
       scratch_desc.sampleCount = 1;
       scratch_desc.usage = WGPUTextureUsage_CopyDst |
                            WGPUTextureUsage_TextureBinding;
-      view->reinterpret =
-         wgpuDeviceCreateTexture(gex_screen(pipe->screen)->device,
-                                 &scratch_desc);
+      view->reinterpret = gex_wgpu_create_sized_texture(
+         gex_screen(pipe->screen), &scratch_desc,
+         (uint64_t)width * height * layers * texel);
       view->reinterpret_width = width;
       view->reinterpret_height = height;
       view->reinterpret_levels = levels;
@@ -26675,9 +26984,10 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
       return false;
    const int slot = gex_wgpu_depth_upload_slot(wgpu);
 
-   WGPUTextureView msaa = wgpuTextureCreateView(gex_resource(src)->texture, NULL);
+   WGPUTextureView msaa =
+      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(src)), NULL);
    WGPUTextureView single =
-      wgpuTextureCreateView(gex_resource(dst)->texture, NULL);
+      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(dst)), NULL);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    WGPUBindGroup bind = NULL;
@@ -26750,7 +27060,7 @@ gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
                  "ok=%d dst=%p tex=%p\n", util_format_short_name(src->format),
                  src->width0, src->height0,
                  MAX2(1u, (unsigned)src->nr_samples), (int)ok,
-                 (void *)dst, (void *)gex_resource(dst)->texture);
+                 (void *)dst, (void *)gex_wgpu_texture_id(gex_resource(dst)));
       }
    }
    return ok;
@@ -26903,7 +27213,8 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
    target_view_desc.baseArrayLayer = box->z;
    target_view_desc.arrayLayerCount = 1;
    WGPUTextureView target_view = ok
-      ? wgpuTextureCreateView(gex_resource(resource)->texture, &target_view_desc)
+      ? wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(resource)),
+                              &target_view_desc)
       : NULL;
 
    /* Where the staging texture sits in the level, for the shader above. */
@@ -26970,7 +27281,7 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
 
       if (has_stencil) {
          WGPUTexelCopyTextureInfo sdst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         sdst.texture = gex_resource(resource)->texture;
+         sdst.texture = gex_wgpu_texture_id(gex_resource(resource));
          sdst.mipLevel = level;
          sdst.origin.x = box->x;
          sdst.origin.y = box->y;
@@ -27171,7 +27482,8 @@ gex_wgpu_read_depth(struct gex_wgpu_context *ctx,
    src_view_desc.arrayLayerCount = 1;
    src_view_desc.aspect = WGPUTextureAspect_DepthOnly;
    WGPUTextureView src_view =
-      wgpuTextureCreateView(gex_resource(resource)->texture, &src_view_desc);
+      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(resource)),
+                            &src_view_desc);
    WGPUTextureView colour_view = wgpuTextureCreateView(colour, NULL);
 
    WGPUBindGroupEntry bind_entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -27247,7 +27559,7 @@ gex_wgpu_read_depth(struct gex_wgpu_context *ctx,
 
       if (has_stencil) {
          WGPUTexelCopyTextureInfo sfrom = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         sfrom.texture = gex_resource(resource)->texture;
+         sfrom.texture = gex_wgpu_texture_id(gex_resource(resource));
          sfrom.mipLevel = level;
          sfrom.aspect = WGPUTextureAspect_StencilOnly;
          WGPUTexelCopyBufferInfo sto = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
@@ -27653,7 +27965,9 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
    }
 
    WGPUTexelCopyTextureInfo source = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   source.texture = gex_resource(resource)->texture;
+   source.texture = gex_wgpu_use_texture(
+      ctx, gex_resource(resource),
+      (struct gex_wgpu_texels){level, 1, box->z, copy_slices}, false);
    source.mipLevel = level;
    source.origin.x = copy_x;
    source.origin.y = copy_y;
@@ -27718,7 +28032,7 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
          log_dbg("depth read %s res=%p tex=%p %dx%d bytes "
                  "%02x%02x %02x%02x %02x%02x %02x%02x\n",
                  util_format_short_name(resource->format), (void *)resource,
-                 (void *)gex_resource(resource)->texture,
+                 (void *)gex_wgpu_texture_id(gex_resource(resource)),
                  box->width, box->height,
                  first[0], first[1], first[2], first[3],
                  first[4], first[5], first[6], first[7]);
@@ -27814,8 +28128,8 @@ gex_wgpu_texture_map(struct pipe_context *pipe,
  * released with WINK_CONTEXT_RELEASE_NONE. Wink records all of them on the
  * same driver thread. */
 static bool
-gex_wgpu_writes_buffer(const struct gex_wgpu_context *ctx,
-                       const struct pipe_resource *resource)
+gex_wgpu_writes_buffer(struct gex_wgpu_context *ctx,
+                       struct pipe_resource *resource)
 {
    for (unsigned i = 0; i < ctx->batch_written_count; ++i)
       if (ctx->batch_written[i].resource == resource)
@@ -27823,24 +28137,27 @@ gex_wgpu_writes_buffer(const struct gex_wgpu_context *ctx,
    return false;
 }
 
+/* Another context of this thread whose open batch `uses` the resource. */
 static struct gex_wgpu_context *
-gex_wgpu_other_writer(struct gex_wgpu_context *ctx,
-                      const struct pipe_resource *resource)
+gex_wgpu_other_batch(struct gex_wgpu_context *ctx,
+                     struct pipe_resource *resource,
+                     bool (*uses)(struct gex_wgpu_context *ctx,
+                                  struct pipe_resource *resource))
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    const thrd_t self = thrd_current();
-   struct gex_wgpu_context *writer = NULL;
+   struct gex_wgpu_context *user = NULL;
    simple_mtx_lock(&screen->doom_lock);
    list_for_each_entry(struct gex_wgpu_context, other, &screen->open_encoders, open_link) {
       if (other == ctx || !thrd_equal(other->encoder_thread, self))
          continue;
-      if (!gex_wgpu_writes_buffer(other, resource))
+      if (!uses(other, resource))
          continue;
-      writer = other;
+      user = other;
       break;
    }
    simple_mtx_unlock(&screen->doom_lock);
-   return writer;
+   return user;
 }
 
 /* A submit closes its encoder and may also submit an idle context. Find the
@@ -27853,7 +28170,7 @@ gex_wgpu_submit_other_writers(struct gex_wgpu_context *ctx,
        gex_screen(ctx->base.screen)->live_contexts <= 1)
       return;
    struct gex_wgpu_context *writer;
-   while ((writer = gex_wgpu_other_writer(ctx, resource)))
+   while ((writer = gex_wgpu_other_batch(ctx, resource, gex_wgpu_writes_buffer)))
       gex_wgpu_submit_pending(writer);
 }
 
@@ -28630,6 +28947,21 @@ gex_wgpu_clear_component_is_exact(enum pipe_format format, unsigned component,
    return isfinite(value) && fabsf(value) >= smallest;
 }
 
+/* Whether WebGPU's clear of a `format` target would store less than `stored`,
+ * which gex_wgpu_storable_clear made: rgb10a2uint's colours above 255. */
+static bool
+gex_wgpu_clear_falls_short(enum pipe_format format,
+                           const union pipe_color_union *stored)
+{
+   if (!util_format_is_pure_uint(format))
+      return false;
+   for (unsigned c = 0; c < 4; ++c)
+      if (util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, c) &&
+          !gex_wgpu_clear_component_is_exact(format, c, stored))
+         return true;
+   return false;
+}
+
 /* Whether clearing `resource` as what it is leaves the bits that a clear of a
  * `format` surface of it to `color` leaves, and with what value. Such a clear
  * needs no scratch: no copies, and no memory that there may not be.
@@ -28691,13 +29023,59 @@ gex_wgpu_clear_encoder(struct gex_wgpu_context *ctx,
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    *batched = gex_wgpu_batched_clears();
-   if (!*batched)
+   if (!*batched) {
+      /* It may hold a copy that brings the resource up to date. */
+      gex_wgpu_submit_pending(ctx);
       return gex_wgpu_local_encoder(screen);
+   }
    GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_CLEAR);
    gex_wgpu_end_pass(ctx);
    gex_wgpu_pending_encoder(ctx);
    gex_wgpu_batch_touch(ctx, resource);
    return ctx->pending_encoder;
+}
+
+/* Clears all of a surface that WebGPU's own clear cannot, with u_blitter's
+ * rectangle through the ordinary draw path. The caller has already asked an
+ * active conditional render where it applies, so the draw must not. */
+static void
+gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
+                          struct pipe_surface *dst,
+                          const union pipe_color_union *color,
+                          unsigned width, unsigned height)
+{
+   if (!ctx->blitter) {
+      gex_decline(ctx);
+      return;
+   }
+   util_blitter_save_blend(ctx->blitter, ctx->blend);
+   util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
+   util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
+   util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
+   util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
+   util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
+   util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
+   util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
+   util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
+   util_blitter_save_vertex_elements(ctx->blitter, ctx->vertex_elements);
+   util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
+                                    ARRAY_SIZE(ctx->vertex_buffer_state));
+   util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
+   util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
+   util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
+   /* u_blitter asserts on this one rather than tolerating it --
+    * blitter_check_saved_vertex_states: Assertion
+    * `!ctx->has_stream_out || ctx->base.saved_num_so_targets != ~0u'
+    * -- and an assert inside Mesa takes the application with it. */
+   util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
+                                ctx->so_targets, MESA_PRIM_TRIANGLES);
+   util_blitter_save_fragment_constant_buffer_slot(
+      ctx->blitter, ctx->constant_buffers[MESA_SHADER_FRAGMENT]);
+   util_blitter_save_render_condition(ctx->blitter, ctx->render_cond_query,
+                                      ctx->render_cond_cond,
+                                      ctx->render_cond_mode);
+   util_blitter_clear_render_target(ctx->blitter, dst, color, 0, 0, width,
+                                    height);
 }
 
 static void
@@ -28753,33 +29131,7 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       if (getenv("GEX_WGPU_MSA_LOG"))
          log_dbg("gex-msa: tiled clear layer %u tile_x=%u\n",
                  dst->first_layer, ctx->ms_tile_x);
-      if (!ctx->blitter) {
-         gex_decline(ctx);
-         return;
-      }
-      util_blitter_save_blend(ctx->blitter, ctx->blend);
-      util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
-      util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
-      util_blitter_save_rasterizer(ctx->blitter, ctx->rasterizer);
-      util_blitter_save_fragment_shader(ctx->blitter, ctx->fs);
-      util_blitter_save_vertex_shader(ctx->blitter, ctx->vs);
-      util_blitter_save_geometry_shader(ctx->blitter, ctx->gs);
-      util_blitter_save_tessctrl_shader(ctx->blitter, ctx->tcs);
-      util_blitter_save_tesseval_shader(ctx->blitter, ctx->tes);
-      util_blitter_save_vertex_elements(ctx->blitter, ctx->vertex_elements);
-      util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
-                                       ARRAY_SIZE(ctx->vertex_buffer_state));
-      util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
-      util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
-      util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
-      /* u_blitter asserts on this one rather than tolerating it --
-       * blitter_check_saved_vertex_states: Assertion
-       * `!ctx->has_stream_out || ctx->base.saved_num_so_targets != ~0u'
-       * -- and an assert inside Mesa takes the application with it. */
-      util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
-                                   ctx->so_targets, MESA_PRIM_TRIANGLES);
-      util_blitter_clear_render_target(ctx->blitter, dst, color, dstx, dsty,
-                                       width, height);
+      gex_wgpu_clear_by_drawing(ctx, dst, color, width, height);
       return;
    }
 
@@ -28793,6 +29145,10 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
       gex_wgpu_color_needs_scratch(dst->format, resource) &&
       gex_wgpu_clear_reinterpreted(resource, dst->format, &stored, true, &value)
          ? resource->format : dst->format;
+   if (format == dst->format && gex_wgpu_clear_falls_short(format, &stored)) {
+      gex_wgpu_clear_by_drawing(ctx, dst, &stored, width, height);
+      return;
+   }
    const bool clear_three_d = resource->target == PIPE_TEXTURE_3D;
    WGPUTextureViewDescriptor clear_view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
    /* The *surface's* format, which the draw path has always named here and
@@ -28849,11 +29205,14 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
     * released here. A 3D slice or a scratch keeps a view of its own. */
    const bool view_borrowed = !clear_three_d && !clear_scratch &&
       !GEX_GETENV_ONCE("GEX_WGPU_NO_CLEAR_VIEW_CACHE");
+   WGPUTexture texture = gex_wgpu_use_texture_in_batch(
+      ctx, gex_resource(resource),
+      (struct gex_wgpu_texels){level, 1, dst->first_layer, 1}, true);
+   if (clear_scratch)
+      texture = targets.scratches[0].scratch->texture;
    WGPUTextureView view = view_borrowed
-      ? gex_wgpu_attachment_view(ctx, gex_resource(resource)->texture, &clear_view)
-      : wgpuTextureCreateView(clear_scratch ? targets.scratches[0].scratch->texture
-                                            : gex_resource(resource)->texture,
-                              &clear_view);
+      ? gex_wgpu_attachment_view(ctx, texture, &clear_view)
+      : wgpuTextureCreateView(texture, &clear_view);
    /* Into the batch unless the clear goes to a scratch, whose bytes are
     * copied back right after it. */
    bool batched = false;
@@ -28908,6 +29267,8 @@ gex_wgpu_clear_render_target(struct pipe_context *pipe,
    }
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
+   /* A scratch may have been let go of for this one. */
+   gex_wgpu_submit_idle(screen);
 }
 
 static void
@@ -28992,8 +29353,10 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
     * colour clear above. Borrowed: not released here. */
    const bool view_borrowed = !GEX_GETENV_ONCE("GEX_WGPU_NO_CLEAR_VIEW_CACHE");
    WGPUTextureView view = view_borrowed
-      ? gex_wgpu_attachment_view(ctx, gex_resource(resource)->texture, &clear_desc)
-      : wgpuTextureCreateView(gex_resource(resource)->texture, &clear_desc);
+      ? gex_wgpu_attachment_view(ctx, gex_wgpu_texture_id(gex_resource(resource)),
+                                 &clear_desc)
+      : wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(resource)),
+                              &clear_desc);
    bool batched = false;
    WGPUCommandEncoder encoder = view
       ? gex_wgpu_clear_encoder(ctx, resource, &batched) : NULL;
@@ -30008,13 +30371,20 @@ struct gex_wgpu_compute_state {
     * layout entry per image the way the graphics stages do. The table is
     * shared with the compute-emulated stages, which need the same one. */
    struct gex_wgpu_stage_images images;
-   /* The unformatted images this dispatch serves through a packed buffer,
-    * by position in `images`: their unit resolved to a format WebGPU has no
-    * storage texture for (r16f, r8, rg16f, ...). Set per dispatch by
-    * gex_wgpu_resolve_unformatted_images and implied by the resolved
-    * formats, which key the module variant -- so the variant, the layout and
-    * the bindings all read the same answer. */
+   /* The images this dispatch serves through a packed buffer although the
+    * shader alone doesn't ask for one, by position in `images`: the unit of an
+    * unformatted one resolved to a format WebGPU has no storage texture for
+    * (r16f, r8, rg16f, ...), another image unit puts the same texels in the
+    * buffer, or the buffer has the newest ones
+    * (gex_wgpu_choose_packed_uses). Set per dispatch and part of the module
+    * variant's key -- so the variant, the layout and the bindings all read the
+    * same answer. */
    uint16_t dyn_packed;
+   bool said_stores_lost;
+   /* See gex_wgpu_fetched_slots, and those of them that this dispatch fetches
+    * from a packed image's buffer. */
+   uint32_t fetched_slots;
+   uint32_t buffer_fetches;
    /* Sampled textures, which a compute shader may have like any other stage.
     * GL 4.3's compute shaders sample as freely as a fragment shader does, and
     * a renderer doing its post-processing in compute does little else. This
@@ -30082,6 +30452,7 @@ struct gex_wgpu_compute_variant {
    uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
    /* One packed image in slot zero leaves the same slots as none. */
    uint16_t dyn_packed;
+   uint32_t buffer_fetches;
    uint32_t sampler_present_mask;
    struct gex_wgpu_sampler_key sampler_keys[GEX_WGPU_MAX_SAMPLERS];
    uint8_t swizzles[GEX_WGPU_MAX_SAMPLERS][4];
@@ -30091,6 +30462,16 @@ struct gex_wgpu_compute_variant {
    struct gex_wgpu_dispatch_module *module;
    struct gex_wgpu_compute_variant *next;
 };
+
+/* A plain store to one of these can go to the buffer that the atomics on the
+ * same texture use. */
+static bool
+gex_wgpu_may_store_to_buffer(const struct gex_wgpu_stage_images *images,
+                             unsigned i)
+{
+   return images->access[i] == WGPUStorageTextureAccess_WriteOnly &&
+          images->formats[i] == PIPE_FORMAT_R32_UINT;
+}
 
 static void *
 gex_wgpu_create_compute_state(struct pipe_context *pipe,
@@ -30455,6 +30836,7 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
       }
    }
 
+   compute->fetched_slots = gex_wgpu_fetched_slots(nir);
    /* Before the module and before the NIR is retained for variants, so a
     * variant inherits the lowering and no path still declares an image
     * variable the layout has no entry for. */
@@ -30485,13 +30867,17 @@ gex_wgpu_create_compute_state(struct pipe_context *pipe,
    }
 
    /* Compiling the base module consumes nir. A later dispatch may
-    * need a swizzle or bind two writable images to the same view. */
+    * need a swizzle, bind two writable images to the same view or store
+    * through a buffer. */
    unsigned writable = 0;
-   for (unsigned i = 0; i < compute->images.count; ++i)
+   bool may_take_buffer = false;
+   for (unsigned i = 0; i < compute->images.count; ++i) {
       writable += compute->images.access[i] != WGPUStorageTextureAccess_ReadOnly;
+      may_take_buffer |= gex_wgpu_may_store_to_buffer(&compute->images, i);
+   }
    for (unsigned i = 0; i < compute->images.packed_count; ++i)
       writable += compute->images.packed_write[i];
-   if (compute->texture_count || writable > 1) {
+   if (compute->texture_count || writable > 1 || may_take_buffer) {
       compute->nir = nir_shader_clone(NULL, nir);
       if (!compute->nir) {
          ralloc_free(nir);
@@ -30548,7 +30934,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    const struct pipe_image_view *iv = &ctx->shader_images[stage][slot];
    *out_view = NULL;
    *owned = false;
-   if (!iv->resource || !gex_resource(iv->resource)->texture) {
+   if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
       /* GL says such a unit reads zero and discards its stores rather than
        * being an error, so the binding still has to exist -- and it has to be
        * the *kind* the shader declared. A read-only image is a sampled
@@ -30576,15 +30962,22 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
       }
       return true;
    }
+   if (!gex_wgpu_sync_half(ctx, gex_resource(iv->resource),
+                           gex_wgpu_image_texels(iv), GEX_WGPU_HALF_TEXTURE)) {
+      log_wrn("%s declined (the texture of image %u could not be brought up to "
+              "date)\n", stage_name, slot);
+      return false;
+   }
    /* An image bound at another format in its class needs a texture of its
     * own, exactly as in the draw path; see gex_wgpu_image_alias. */
-   WGPUTexture image_texture = gex_resource(iv->resource)->texture;
+   WGPUTexture image_texture = gex_wgpu_texture_id(gex_resource(iv->resource));
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
        gex_wgpu_texture_format(gex_wgpu_stored_format(iv->resource->format)) ||
        (images->access[i] != WGPUStorageTextureAccess_ReadOnly &&
         gex_wgpu_image_also_sampled(ctx, iv->resource, true))) {
       image_texture = gex_wgpu_image_alias(
-         ctx, iv, images->access[i] == WGPUStorageTextureAccess_ReadOnly ? NULL : writes);
+         ctx, iv, images->access[i] == WGPUStorageTextureAccess_ReadOnly ? NULL : writes,
+         false);
       if (!image_texture) {
          log_wrn("%s declined (no alias for image %u at %s "
                  "over %s)\n", stage_name, slot,
@@ -30611,7 +31004,7 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    }
    /* An alias holds one level and the bound layers, so a view of it starts at
     * zero whatever the image named. */
-   if (image_texture != gex_resource(iv->resource)->texture) {
+   if (image_texture != gex_wgpu_texture_id(gex_resource(iv->resource))) {
       view_desc.baseMipLevel = 0;
       if (view_desc.dimension != WGPUTextureViewDimension_3D)
          view_desc.baseArrayLayer = 0;
@@ -30670,7 +31063,7 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
        * format and binds r16f and r8 textures to them, so its ambient
        * occlusion was never written and every lit surface in Muck rendered
        * black from GL 4.3 up. */
-      if (!gex_wgpu_unit_is_storable(iv, format) && iv->resource && gex_resource(iv->resource)->texture &&
+      if (!gex_wgpu_unit_is_storable(iv, format) && iv->resource && gex_wgpu_texture_id(gex_resource(iv->resource)) &&
           compute->images.dimensions[i] != WGPUTextureViewDimension_Undefined &&
           gex_wgpu_image_is_packed(
              format, true, false,
@@ -30698,6 +31091,358 @@ gex_wgpu_resolve_unformatted_images(struct gex_wgpu_context *ctx,
    return true;
 }
 
+/* Whether another image of this shader names the same texture. One buffer can't
+ * be bound both writable and read-only, or writable twice over the same bytes,
+ * and stores through two units belong in one place. */
+static bool
+gex_wgpu_compute_image_shared(const struct gex_wgpu_context *ctx,
+                              const struct gex_wgpu_stage_images *images,
+                              unsigned slot)
+{
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_COMPUTE];
+   unsigned users = 0;
+   for (unsigned i = 0; i < images->count; ++i)
+      users += views[images->slots[i]].resource == views[slot].resource;
+   for (unsigned i = 0; i < images->packed_count; ++i)
+      users += views[images->packed_slots[i]].resource == views[slot].resource;
+   return users > 1;
+}
+
+static bool gex_wgpu_packed_views_share(const struct pipe_image_view *a,
+                                        enum pipe_format fmt_a,
+                                        const struct pipe_image_view *b,
+                                        enum pipe_format fmt_b);
+
+static bool gex_wgpu_packed_binding_fits(const struct gex_wgpu_screen *screen,
+                                         const struct pipe_image_view *iv,
+                                         enum pipe_format format);
+
+/* Whether two units name the same layer of a texture, whatever their formats. */
+static bool
+gex_wgpu_views_overlap(const struct pipe_image_view *a,
+                       const struct pipe_image_view *b)
+{
+   return a->resource == b->resource && a->u.tex.level == b->u.tex.level &&
+          a->u.tex.first_layer <= b->u.tex.last_layer &&
+          b->u.tex.first_layer <= a->u.tex.last_layer;
+}
+
+/* Makes `both` cover the layers of `other` too. False if it did already. */
+static bool
+gex_wgpu_cover_layers(struct pipe_image_view *both,
+                      const struct pipe_image_view *other)
+{
+   const unsigned first = both->u.tex.first_layer, last = both->u.tex.last_layer;
+   both->u.tex.first_layer = MIN2(first, other->u.tex.first_layer);
+   both->u.tex.last_layer = MAX2(last, other->u.tex.last_layer);
+   return both->u.tex.first_layer < first || both->u.tex.last_layer > last;
+}
+
+/* The format in which this dispatch stores through image i when it goes to a
+ * buffer. A 16-bit normalized image that is only written has the wider format of
+ * its texture by now, and the buffer has GL's texels. The unit still names those. */
+static enum pipe_format
+gex_wgpu_buffer_store_format(const struct gex_wgpu_context *ctx,
+                             const struct gex_wgpu_stage_images *images,
+                             unsigned i)
+{
+   const enum pipe_format unit =
+      ctx->shader_images[MESA_SHADER_COMPUTE][images->slots[i]].format;
+   const bool widened = gex_wgpu_norm_kind(unit) &&
+                        gex_wgpu_format_backing(unit) == images->formats[i];
+   return widened ? unit : images->formats[i];
+}
+
+/* One of the images that this dispatch may write through a buffer, or NULL if it
+ * does not: the packed ones come first, and then those of dyn_packed. */
+static const struct pipe_image_view *
+gex_wgpu_buffer_write(const struct gex_wgpu_context *ctx,
+                      const struct gex_wgpu_compute_state *compute,
+                      unsigned i, enum pipe_format *format)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_COMPUTE];
+   if (i < images->packed_count) {
+      *format = images->packed_formats[i];
+      return images->packed_write[i] ? &views[images->packed_slots[i]] : NULL;
+   }
+   i -= images->packed_count;
+   *format = gex_wgpu_buffer_store_format(ctx, images, i);
+   return compute->dyn_packed & BITFIELD_BIT(i) ? &views[images->slots[i]] : NULL;
+}
+
+/* Whether an image that this shader writes as a texture shares a layer with one
+ * that it writes through a buffer. Each of the two would lack what went to the
+ * other, so both go to the buffer, and through one binding. If the device can't
+ * bind that many layers at once, the stores stay in the texture. */
+static bool
+gex_wgpu_store_joins_packed_image(const struct gex_wgpu_context *ctx,
+                                  const struct gex_wgpu_compute_state *compute,
+                                  unsigned i)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   const struct pipe_image_view *views = ctx->shader_images[MESA_SHADER_COMPUTE];
+   const struct pipe_image_view *iv = &views[images->slots[i]];
+   if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
+       (compute->dyn_packed & BITFIELD_BIT(i)) || !gex_wgpu_image_has_halves(iv))
+      return false;
+   const enum pipe_format own = gex_wgpu_buffer_store_format(ctx, images, i);
+   struct pipe_image_view both = *iv;
+   bool joins = false;
+   unsigned j = 0;
+   while (j < images->packed_count + images->count) {
+      enum pipe_format format;
+      const struct pipe_image_view *other =
+         gex_wgpu_buffer_write(ctx, compute, j++, &format);
+      if (!other || !gex_wgpu_packed_views_share(&both, own, other, format))
+         continue;
+      joins = true;
+      /* With more layers it can reach one that was passed over. */
+      if (gex_wgpu_cover_layers(&both, other))
+         j = 0;
+   }
+   return joins && gex_wgpu_packed_binding_fits(gex_screen(ctx->base.screen),
+                                                &both, own);
+}
+
+/* A texture and the buffer of its layer are copied as a whole, so of the stores
+ * to both only those to the buffer stay. */
+static void
+gex_wgpu_say_stores_lost(unsigned slot)
+{
+   log_wrn("a compute shader's stores through image unit %u are lost where "
+           "atomics through another unit use the same layer\n", slot);
+}
+
+/* Whether this image is one of those: the dispatch writes it as a texture, beside
+ * one that it writes through a buffer. */
+static bool
+gex_wgpu_dispatch_loses_stores(const struct gex_wgpu_context *ctx,
+                               const struct gex_wgpu_compute_state *compute,
+                               unsigned i)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   const struct pipe_image_view *iv =
+      &ctx->shader_images[MESA_SHADER_COMPUTE][images->slots[i]];
+   if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
+       (compute->dyn_packed & BITFIELD_BIT(i)) || !gex_wgpu_image_has_halves(iv))
+      return false;
+   for (unsigned j = 0; j < images->packed_count + images->count; ++j) {
+      enum pipe_format format;
+      const struct pipe_image_view *other =
+         gex_wgpu_buffer_write(ctx, compute, j, &format);
+      if (other && gex_wgpu_views_overlap(iv, other))
+         return true;
+   }
+   return false;
+}
+
+/* Said once for each shader. */
+static void
+gex_wgpu_say_dispatch_loses_stores(const struct gex_wgpu_context *ctx,
+                                   struct gex_wgpu_compute_state *compute)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   if (!images->packed_count && !compute->dyn_packed)
+      return;
+   for (unsigned i = 0; !compute->said_stores_lost && i < images->count; ++i) {
+      if (!gex_wgpu_dispatch_loses_stores(ctx, compute, i))
+         continue;
+      compute->said_stores_lost = true;
+      gex_wgpu_say_stores_lost(images->slots[i]);
+   }
+}
+
+/* One that joins can be what the next one shares a layer with. */
+static void
+gex_wgpu_join_packed_images(const struct gex_wgpu_context *ctx,
+                            struct gex_wgpu_compute_state *compute)
+{
+   unsigned i = 0;
+   while (i < compute->images.count) {
+      const bool joins = gex_wgpu_store_joins_packed_image(ctx, compute, i);
+      compute->dyn_packed |= joins ? BITFIELD_BIT(i) : 0;
+      i = joins ? 0 : i + 1;
+   }
+   gex_wgpu_say_dispatch_loses_stores(ctx, compute);
+}
+
+/* Whether the newest texels of an image that this shader only stores to are in
+ * its packed buffer. A store to the texture would need them copied there, and
+ * the next atomic would need them copied back. With both halves up to date the
+ * texture is the one to take, because anything can read it. */
+static bool
+gex_wgpu_store_belongs_in_buffer(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_stage_images *images,
+                                 unsigned i)
+{
+   const struct pipe_image_view *iv =
+      &ctx->shader_images[MESA_SHADER_COMPUTE][images->slots[i]];
+   if (!gex_wgpu_may_store_to_buffer(images, i) || !gex_wgpu_image_has_halves(iv) ||
+       iv->format != PIPE_FORMAT_R32_UINT ||
+       iv->resource->format != PIPE_FORMAT_R32_UINT || iv->resource->last_level)
+      return false;
+   return gex_wgpu_buffer_is_ahead(gex_screen(ctx->base.screen),
+                                   gex_resource(iv->resource),
+                                   gex_wgpu_image_texels(iv)) &&
+          !gex_wgpu_compute_image_shared(ctx, images, images->slots[i]);
+}
+
+static struct gex_wgpu_texels
+gex_wgpu_view_texels(const struct pipe_sampler_view *view)
+{
+   return (struct gex_wgpu_texels){
+      view->u.tex.first_level, view->u.tex.last_level - view->u.tex.first_level + 1,
+      view->u.tex.first_layer, view->u.tex.last_layer - view->u.tex.first_layer + 1,
+   };
+}
+
+/* Whether a slot's fetches can read the packed buffer of the texture bound
+ * there, and that has the newest texels. */
+static bool
+gex_wgpu_fetch_belongs_in_buffer(const struct gex_wgpu_screen *screen,
+                                 const struct pipe_sampler_view *view)
+{
+   if (!view || !view->texture ||
+       (view->target != PIPE_TEXTURE_2D && view->target != PIPE_TEXTURE_2D_ARRAY))
+      return false;
+   return view->format == PIPE_FORMAT_R32_UINT &&
+          view->texture->format == PIPE_FORMAT_R32_UINT && !view->texture->last_level &&
+          gex_wgpu_buffer_is_ahead(screen, gex_resource(view->texture),
+                                   gex_wgpu_view_texels(view));
+}
+
+static bool
+gex_wgpu_images_name(const struct pipe_image_view *views, const uint8_t *slots,
+                     unsigned count, const struct pipe_resource *texture)
+{
+   for (unsigned i = 0; i < count; ++i)
+      if (views[slots[i]].resource == texture)
+         return true;
+   return false;
+}
+
+/* The first `room` of a dispatch's fetched slots that belong in a buffer. An
+ * image of the same shader may need that buffer to be writable. */
+static uint32_t
+gex_wgpu_compute_buffer_fetches(const struct gex_wgpu_context *ctx,
+                                const struct gex_wgpu_compute_state *compute,
+                                unsigned room)
+{
+   const struct pipe_image_view *images = ctx->shader_images[MESA_SHADER_COMPUTE];
+   uint32_t chosen = 0;
+   u_foreach_bit(slot, compute->fetched_slots) {
+      const struct pipe_sampler_view *view = ctx->compute_sampler_views[slot];
+      if (util_bitcount(chosen) < room &&
+          gex_wgpu_fetch_belongs_in_buffer(gex_screen(ctx->base.screen), view) &&
+          !gex_wgpu_images_name(images, compute->images.slots, compute->images.count,
+                                view->texture) &&
+          !gex_wgpu_images_name(images, compute->images.packed_slots,
+                                compute->images.packed_count, view->texture))
+         chosen |= BITFIELD_BIT(slot);
+   }
+   return chosen;
+}
+
+/* The buffer for one of the chosen slots, with the newest texels. */
+static bool
+gex_wgpu_bind_buffer_fetch(struct gex_wgpu_context *ctx,
+                           const struct pipe_sampler_view *view, unsigned slot,
+                           WGPUBindGroupEntry *entry)
+{
+   struct gex_wgpu_resource *gex = gex_resource(view->texture);
+   const struct gex_wgpu_texels texels = gex_wgpu_view_texels(view);
+   if (!gex_wgpu_sync_half(ctx, gex, texels, GEX_WGPU_HALF_BUFFER))
+      return false;
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[0];
+   const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
+   *entry = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+   entry->binding = GEX_WGPU_BUFTEX_FIRST_BINDING + slot;
+   entry->buffer = packed->buffer;
+   entry->offset = texels.first_layer * slice_bytes;
+   entry->size = MIN2(texels.layers, packed->layers - texels.first_layer) * slice_bytes;
+   return true;
+}
+
+static WGPUBindGroupLayoutEntry
+gex_wgpu_buffer_fetch_layout(unsigned slot, WGPUShaderStage stage)
+{
+   WGPUBindGroupLayoutEntry entry =
+      (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+   entry.binding = GEX_WGPU_BUFTEX_FIRST_BINDING + slot;
+   entry.visibility = stage;
+   entry.buffer.type = WGPUBufferBindingType_ReadOnlyStorage;
+   return entry;
+}
+
+/* How many more storage buffers the device lets one stage bind. */
+static int
+gex_wgpu_storage_room(const struct gex_wgpu_screen *screen, unsigned used)
+{
+   return screen->max_storage_buffers ? (int)screen->max_storage_buffers - (int)used
+                                      : GEX_WGPU_MAX_SAMPLERS;
+}
+
+/* The blocks that are bound as storage buffers, with the uniform ones that are
+ * more than the device takes as such. */
+static unsigned
+gex_wgpu_compute_storage_blocks(const struct gex_wgpu_compute_state *compute)
+{
+   unsigned blocks = 0;
+   for (unsigned i = 0; i < compute->binding_count; ++i)
+      blocks += compute->bindings[i].kind != GEX_WGPU_COMPUTE_UNIFORM;
+   return blocks;
+}
+
+static unsigned gex_wgpu_count_packed_bindings(const struct gex_wgpu_context *ctx,
+                                               const struct gex_wgpu_compute_state *compute);
+
+static unsigned
+gex_wgpu_compute_storage_buffers(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_compute_state *compute)
+{
+   return gex_wgpu_compute_storage_blocks(compute) + compute->buftex_count +
+          gex_wgpu_count_packed_bindings(ctx, compute);
+}
+
+/* Whether the device takes this dispatch's buffers, with dyn_packed as it is.
+ * A packed image is a storage buffer, or shares that of another one, and all of
+ * them share a uniform one. */
+static bool
+gex_wgpu_compute_buffers_fit(const struct gex_wgpu_context *ctx,
+                             const struct gex_wgpu_compute_state *compute)
+{
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const unsigned blocks = gex_wgpu_compute_storage_blocks(compute);
+   const unsigned uniform = compute->binding_count - blocks + 1;
+   return gex_wgpu_storage_room(screen, gex_wgpu_compute_storage_buffers(ctx, compute)) >= 0 &&
+          uniform <= screen->max_uniform_buffers;
+}
+
+/* What this dispatch stores to and fetches from the buffers of packed images,
+ * beyond the images that have no other place. */
+static void
+gex_wgpu_choose_packed_uses(const struct gex_wgpu_context *ctx,
+                            struct gex_wgpu_compute_state *compute)
+{
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   compute->buffer_fetches = 0;
+   /* A binding that is there already takes no room. */
+   gex_wgpu_join_packed_images(ctx, compute);
+   if (!screen->has_packed_levels)
+      return;
+   for (unsigned i = 0; i < compute->images.count; ++i) {
+      if (!gex_wgpu_store_belongs_in_buffer(ctx, &compute->images, i))
+         continue;
+      compute->dyn_packed |= (uint16_t)1u << i;
+      if (!gex_wgpu_compute_buffers_fit(ctx, compute))
+         compute->dyn_packed &= ~((uint16_t)1u << i);
+   }
+   const int room =
+      gex_wgpu_storage_room(screen, gex_wgpu_compute_storage_buffers(ctx, compute));
+   compute->buffer_fetches = gex_wgpu_compute_buffer_fetches(ctx, compute, MAX2(room, 0));
+}
+
 static bool
 gex_wgpu_stage_wants_texture_variant(
    unsigned count, const uint8_t *slots, uint32_t integer_sampled_slots,
@@ -30719,7 +31464,7 @@ gex_wgpu_compute_image_slots(const struct gex_wgpu_context *ctx,
       const struct pipe_image_view *a = &views[images->slots[i]];
       if (images->access[i] == WGPUStorageTextureAccess_ReadOnly ||
           (compute->dyn_packed & BITFIELD_BIT(i)) ||
-          !a->resource || !gex_resource(a->resource)->texture)
+          !a->resource || !gex_wgpu_texture_id(gex_resource(a->resource)))
          continue;
       for (unsigned j = 0; j < i; ++j) {
          const struct pipe_image_view *b = &views[images->slots[j]];
@@ -30764,8 +31509,10 @@ gex_wgpu_share_compute_images(nir_shader *nir, const struct gex_wgpu_stage_image
    nir_remove_dead_variables(nir, nir_var_image, NULL);
 }
 
+/* Whether two packed images can write the same texels. WebGPU allows no
+ * writable range of a buffer in two bindings. */
 static bool
-gex_wgpu_packed_views_match(const struct pipe_image_view *a,
+gex_wgpu_packed_views_share(const struct pipe_image_view *a,
                             enum pipe_format fmt_a,
                             const struct pipe_image_view *b,
                             enum pipe_format fmt_b)
@@ -30783,50 +31530,95 @@ gex_wgpu_packed_views_match(const struct pipe_image_view *a,
    if (util_format_get_blocksize(fmt_a) != util_format_get_blocksize(fmt_b))
       return false;
    return a->u.tex.level == b->u.tex.level &&
-          a->u.tex.first_layer == b->u.tex.first_layer &&
-          a->u.tex.last_layer == b->u.tex.last_layer;
+          a->u.tex.first_layer <= b->u.tex.last_layer &&
+          b->u.tex.first_layer <= a->u.tex.last_layer;
 }
 
-static int
-gex_wgpu_find_matching_packed_slot(const struct pipe_image_view *views,
-                                   unsigned index, const uint8_t *orig_slots,
-                                   const enum pipe_format *formats,
-                                   const bool *writes)
-{
-   const struct pipe_image_view *a = &views[orig_slots[index]];
-   for (unsigned j = 0; j < index; ++j) {
-      if (!writes[j])
-         continue;
-      const struct pipe_image_view *b = &views[orig_slots[j]];
-      if (gex_wgpu_packed_views_match(a, formats[index], b, formats[j]))
-         return (int)j;
-   }
-   return -1;
-}
+/* The packed images of one dispatch, and which of them share a binding. */
+struct gex_wgpu_packed_bindings {
+   unsigned count;
+   uint8_t slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   enum pipe_format formats[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   bool writes[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   /* The slot whose binding each uses, its own or that of an earlier one. */
+   uint8_t bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+   /* What that binding covers: every layer that one of its images names. */
+   struct pipe_image_view bound[2 * GEX_WGPU_MAX_SHADER_IMAGES];
+};
 
-/* Two writable packed compute image units bound to the exact same subresource
- * (for example an even-mip-count texture's odd mip tail binding the last level
- * twice) or both unbound share one storage buffer binding so WebGPU does not
- * reject the pair. */
 static void
-gex_wgpu_compute_packed_slots(const struct gex_wgpu_context *ctx,
-                              unsigned count, const uint8_t *orig_slots,
-                              const enum pipe_format *formats,
-                              const bool *writes, uint8_t *bind_slots)
+gex_wgpu_merge_packed_bindings(struct gex_wgpu_packed_bindings *packed,
+                               unsigned into, unsigned from)
 {
-   const struct pipe_image_view *views =
-      ctx->shader_images[MESA_SHADER_COMPUTE];
-   memset(bind_slots, 0, 2 * GEX_WGPU_MAX_SHADER_IMAGES);
-   for (unsigned i = 0; i < count; ++i)
-      bind_slots[i] = orig_slots[i];
-   for (unsigned i = 1; i < count; ++i) {
-      if (!writes[i])
+   struct pipe_image_view both = packed->bound[into];
+   if (gex_wgpu_image_has_halves(&both))
+      gex_wgpu_cover_layers(&both, &packed->bound[from]);
+   const uint8_t slot = packed->slots[into], gone = packed->slots[from];
+   for (unsigned i = 0; i < packed->count; ++i) {
+      if (packed->bind_slots[i] != slot && packed->bind_slots[i] != gone)
          continue;
-      const int match = gex_wgpu_find_matching_packed_slot(
-         views, i, orig_slots, formats, writes);
-      if (match >= 0)
-         bind_slots[i] = bind_slots[match];
+      packed->bind_slots[i] = slot;
+      packed->bound[i] = both;
    }
+}
+
+/* Writable packed images that have a layer in common share one storage buffer
+ * binding, and so do two units with nothing bound. The first of them keeps its
+ * slot, which is also where the header block is bound. */
+static void
+gex_wgpu_share_packed_bindings(const struct gex_wgpu_context *ctx,
+                               struct gex_wgpu_packed_bindings *packed)
+{
+   for (unsigned i = 0; i < packed->count; ++i) {
+      packed->bind_slots[i] = packed->slots[i];
+      packed->bound[i] = ctx->shader_images[MESA_SHADER_COMPUTE][packed->slots[i]];
+   }
+   for (unsigned i = 1; i < packed->count; ++i) {
+      unsigned first = i;
+      for (unsigned j = 0; packed->writes[i] && j < i; ++j) {
+         if (!packed->writes[j] || packed->bind_slots[j] != packed->slots[j] ||
+             !gex_wgpu_packed_views_share(&packed->bound[i], packed->formats[i],
+                                          &packed->bound[j], packed->formats[j]))
+            continue;
+         gex_wgpu_merge_packed_bindings(packed, MIN2(first, j), MAX2(first, j));
+         first = MIN2(first, j);
+      }
+   }
+}
+
+/* The shader's own packed images, then those of dyn_packed. */
+static void
+gex_wgpu_collect_packed_bindings(const struct gex_wgpu_context *ctx,
+                                 const struct gex_wgpu_compute_state *compute,
+                                 struct gex_wgpu_packed_bindings *packed)
+{
+   const struct gex_wgpu_stage_images *images = &compute->images;
+   packed->count = images->packed_count;
+   for (unsigned i = 0; i < images->packed_count; ++i) {
+      packed->slots[i] = images->packed_slots[i];
+      packed->formats[i] = images->packed_formats[i];
+      packed->writes[i] = images->packed_write[i];
+   }
+   u_foreach_bit(i, compute->dyn_packed) {
+      packed->slots[packed->count] = images->slots[i];
+      packed->formats[packed->count] = gex_wgpu_buffer_store_format(ctx, images, i);
+      packed->writes[packed->count++] = true;
+   }
+   gex_wgpu_share_packed_bindings(ctx, packed);
+}
+
+static unsigned
+gex_wgpu_count_packed_bindings(const struct gex_wgpu_context *ctx,
+                               const struct gex_wgpu_compute_state *compute)
+{
+   if (!compute->images.packed_count && !compute->dyn_packed)
+      return 0;
+   struct gex_wgpu_packed_bindings packed;
+   gex_wgpu_collect_packed_bindings(ctx, compute, &packed);
+   unsigned bindings = 0;
+   for (unsigned i = 0; i < packed.count; ++i)
+      bindings += packed.bind_slots[i] == packed.slots[i];
+   return bindings;
 }
 
 static bool
@@ -30890,7 +31682,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
       packed_count &&
       memcmp(packed_bind_slots, packed_orig_slots, packed_count) != 0;
    if (!shared && !packed_shared && !compute->buftex_count &&
-       !compute->images.unformatted &&
+       !compute->images.unformatted && !compute->dyn_packed &&
+       !compute->buffer_fetches &&
        !gex_wgpu_stage_wants_texture_variant(
           compute->texture_count, compute->texture_slots,
           compute->integer_sampled_slots, ctx->compute_samplers,
@@ -30902,16 +31695,21 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
    uint8_t want_buftex[GEX_WGPU_MAX_BUFFER_TEXTURES];
    gex_wgpu_buftex_words(compute->buftex_count, compute->buftex_slots,
                          ctx->compute_sampler_views, want_buftex);
+   enum pipe_format image_formats[GEX_WGPU_MAX_SHADER_IMAGES];
+   memcpy(image_formats, compute->images.formats, sizeof(image_formats));
+   u_foreach_bit(i, compute->dyn_packed)
+      image_formats[i] = gex_wgpu_buffer_store_format(ctx, &compute->images, i);
 
    for (struct gex_wgpu_compute_variant *cached = compute->variants; cached;
         cached = cached->next) {
       bool match = memcmp(cached->buftex_words, want_buftex,
                           sizeof(want_buftex)) == 0 &&
                    cached->dyn_packed == compute->dyn_packed &&
+                   cached->buffer_fetches == compute->buffer_fetches &&
                    memcmp(cached->image_slots, image_slots, sizeof(cached->image_slots)) == 0 &&
                    memcmp(cached->packed_bind_slots, packed_bind_slots,
                           sizeof(cached->packed_bind_slots)) == 0 &&
-                   memcmp(cached->image_formats, compute->images.formats,
+                   memcmp(cached->image_formats, image_formats,
                           sizeof(cached->image_formats)) == 0;
       for (unsigned i = 0; match && i < compute->texture_count; ++i) {
          const unsigned slot = compute->texture_slots[i];
@@ -30953,8 +31751,8 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
                                  compute->images.slots, compute->images.formats);
    if (shared)
       gex_wgpu_share_compute_images(clone, &compute->images, image_slots);
-   /* And the ones resolved to a format with no storage texture become
-    * packed images in this variant; see dyn_packed. */
+   /* And the ones that this dispatch stores through a buffer become packed
+    * images in this variant; see dyn_packed. */
    if (compute->dyn_packed) {
       uint8_t slots[GEX_WGPU_MAX_SHADER_IMAGES];
       uint32_t bindings[GEX_WGPU_MAX_SHADER_IMAGES];
@@ -30966,7 +31764,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
             continue;
          slots[n] = compute->images.slots[i];
          bindings[n] = GEX_WGPU_PACKED_IMAGE_FIRST_BINDING;
-         formats[n] = compute->images.formats[i];
+         formats[n] = image_formats[i];
          writes[n] = true;
          ++n;
       }
@@ -30978,7 +31776,7 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          if (!said) {
             said = true;
             log_wrn("dispatch declined (packing an "
-                    "unformatted image: %s)\n", why[0] ? why : "failed");
+                    "image: %s)\n", why[0] ? why : "failed");
          }
          ralloc_free(clone);
          return NULL;
@@ -31012,6 +31810,10 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
          ralloc_free(clone);
          return NULL;
       }
+   }
+   if (!gex_wgpu_apply_buffer_fetches(clone, compute->buffer_fetches)) {
+      ralloc_free(clone);
+      return NULL;
    }
    char *error = NULL;
    struct gex_wgpu_dispatch_module *module =
@@ -31053,11 +31855,11 @@ gex_wgpu_compute_module(struct gex_wgpu_context *ctx,
    }
    memcpy(cached->buftex_words, want_buftex, sizeof(cached->buftex_words));
    cached->dyn_packed = compute->dyn_packed;
+   cached->buffer_fetches = compute->buffer_fetches;
    memcpy(cached->image_slots, image_slots, sizeof(cached->image_slots));
    memcpy(cached->packed_bind_slots, packed_bind_slots,
           sizeof(cached->packed_bind_slots));
-   memcpy(cached->image_formats, compute->images.formats,
-          sizeof(cached->image_formats));
+   memcpy(cached->image_formats, image_formats, sizeof(cached->image_formats));
    cached->module = module;
    cached->next = compute->variants;
    compute->variants = cached;
@@ -31170,25 +31972,40 @@ gex_wgpu_persist_use_entries(struct gex_wgpu_screen *screen,
                               WGPUBufferBindingType_Storage);
 }
 
-/* Direct image stores reach the queue with their dispatch. A vertex
- * capture can be the whole draw when rasterization is disabled. */
+static void
+gex_wgpu_note_image_write(const struct pipe_image_view *iv,
+                          enum gex_wgpu_half half)
+{
+   if (!gex_wgpu_image_is_bound(iv) || iv->resource->target == PIPE_BUFFER)
+      return;
+   struct gex_wgpu_resource *gex = gex_resource(iv->resource);
+   gex->texture_written = true;
+   ++gex->write_serial;
+   gex_wgpu_wrote_half(gex, gex_wgpu_image_texels(iv), half);
+}
+
+/* Image stores reach the queue with their dispatch. A vertex capture can be
+ * the whole draw when rasterization is disabled. */
 static void
 gex_wgpu_stage_image_writes(struct gex_wgpu_context *ctx, mesa_shader_stage stage,
                             const struct gex_wgpu_stage_images *images)
 {
    if (!images)
       return;
+   const struct pipe_image_view *bound = ctx->shader_images[stage];
    for (unsigned i = 0; i < images->count; ++i) {
       if (images->access[i] == WGPUStorageTextureAccess_ReadOnly)
          continue;
-      if (stage == MESA_SHADER_COMPUTE && (ctx->compute->dyn_packed & ((uint16_t)1u << i)))
-         continue;
-      struct pipe_resource *image = ctx->shader_images[stage][images->slots[i]].resource;
-      if (!image || image->target == PIPE_BUFFER || !gex_resource(image)->texture)
-         continue;
-      gex_resource(image)->texture_written = true;
-      ++gex_resource(image)->write_serial;
+      const bool packed = stage == MESA_SHADER_COMPUTE &&
+                          (ctx->compute->dyn_packed & ((uint16_t)1u << i));
+      gex_wgpu_note_image_write(&bound[images->slots[i]],
+                                packed ? GEX_WGPU_HALF_BUFFER
+                                       : GEX_WGPU_HALF_TEXTURE);
    }
+   for (unsigned i = 0; i < images->packed_count; ++i)
+      if (images->packed_write[i])
+         gex_wgpu_note_image_write(&bound[images->packed_slots[i]],
+                                   GEX_WGPU_HALF_BUFFER);
 }
 
 static void
@@ -31233,6 +32050,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
     * and the module both do, and they have to agree. */
    if (!gex_wgpu_resolve_unformatted_images(ctx, compute))
       return;
+   gex_wgpu_choose_packed_uses(ctx, compute);
 
    /* glDispatchComputeIndirect: the workgroup counts live in a buffer.
     *
@@ -31290,9 +32108,6 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
    WGPUTextureView image_views[GEX_WGPU_MAX_SHADER_IMAGES] = {0};
    struct gex_wgpu_image_aliases aliases = {0};
    unsigned image_view_count = 0;
-   unsigned saved_packed_copies = ctx->packed_copy_count;
-   uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
-   bool packed_flushed = false;
    unsigned count = 0;
    for (unsigned i = 0; i < compute->binding_count; ++i) {
       const struct gex_wgpu_compute_binding *block = &compute->bindings[i];
@@ -31472,49 +32287,27 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       ++count;
    }
 
-   /* Packed images -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. The shader's
-    * own, then this dispatch's unformatted ones (dyn_packed), as one list:
-    * they share the header block, whose entry is emitted once. */
-   unsigned packed_total = compute->images.packed_count;
-   uint8_t packed_slot_of[2 * GEX_WGPU_MAX_SHADER_IMAGES] = {0};
-   uint8_t packed_bind_slots[2 * GEX_WGPU_MAX_SHADER_IMAGES] = {0};
-   enum pipe_format packed_format_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
-   bool packed_write_of[2 * GEX_WGPU_MAX_SHADER_IMAGES];
-   for (unsigned i = 0; i < compute->images.packed_count; ++i) {
-      packed_slot_of[i] = compute->images.packed_slots[i];
-      packed_format_of[i] = compute->images.packed_formats[i];
-      packed_write_of[i] = compute->images.packed_write[i];
-   }
-   for (unsigned i = 0; i < compute->images.count; ++i) {
-      if (!(compute->dyn_packed & ((uint16_t)1u << i)))
-         continue;
-      packed_slot_of[packed_total] = compute->images.slots[i];
-      packed_format_of[packed_total] = compute->images.formats[i];
-      packed_write_of[packed_total] = true;
-      ++packed_total;
-   }
-   gex_wgpu_compute_packed_slots(ctx, packed_total, packed_slot_of,
-                                 packed_format_of, packed_write_of,
-                                 packed_bind_slots);
+   /* Packed images -- see GEX_WGPU_PACKED_IMAGE_FIRST_BINDING. Two bindings
+    * each. */
+   /* As one list: they share the header block, whose entry is emitted once. */
+   struct gex_wgpu_packed_bindings packed;
+   gex_wgpu_collect_packed_bindings(ctx, compute, &packed);
    WGPUBuffer header = gex_wgpu_packed_image_headers(
-      ctx, MESA_SHADER_COMPUTE, packed_total, packed_slot_of,
-      packed_format_of);
-   saved_packed_copies = ctx->packed_copy_count;
-   saved_packed_serial = ctx->packed_copy_flush_serial;
-   for (unsigned i = 0; i < packed_total; ++i) {
-      if (packed_bind_slots[i] != packed_slot_of[i])
+      ctx, MESA_SHADER_COMPUTE, packed.count, packed.slots, packed.formats,
+      packed.bound);
+   for (unsigned i = 0; i < packed.count; ++i) {
+      if (packed.bind_slots[i] != packed.slots[i])
          continue;
-      const unsigned slot = packed_slot_of[i];
-      const struct pipe_image_view *iv =
-         &ctx->shader_images[MESA_SHADER_COMPUTE][slot];
+      const unsigned slot = packed.slots[i];
+      const struct pipe_image_view *iv = &packed.bound[i];
       WGPUBuffer buffer = NULL;
       uint64_t size = 0, data_offset = 0;
       if (!gex_wgpu_image_is_bound(iv)) {
          buffer = gex_wgpu_packed_image_scratch(ctx);
          size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
       } else {
-         buffer = gex_wgpu_dispatch_packed_image(
-            ctx, iv, packed_format_of[i], packed_write_of[i], &size,
+         buffer = gex_wgpu_bind_packed_image(
+            ctx, iv, packed.formats[i], packed.writes[i], &size,
             &data_offset);
       }
       if (!buffer || !header) {
@@ -31539,7 +32332,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          entries[count].visibility = WGPUShaderStage_Compute;
          entries[count].buffer.type =
             !half ? WGPUBufferBindingType_Uniform
-            : packed_write_of[i]
+            : packed.writes[i]
                ? WGPUBufferBindingType_Storage
                : WGPUBufferBindingType_ReadOnlyStorage;
          entries[count].buffer.hasDynamicOffset = false;
@@ -31553,6 +32346,20 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
             half ? size : GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
          ++count;
       }
+   }
+
+   u_foreach_bit(slot, compute->buffer_fetches) {
+      if (!gex_wgpu_bind_buffer_fetch(ctx, ctx->compute_sampler_views[slot], slot,
+                                      &bindings[count])) {
+         static bool said;
+         if (!said) {
+            said = true;
+            log_wrn("dispatch declined (the buffer of texture unit %u could not "
+                    "be brought up to date)\n", slot);
+         }
+         goto release_views;
+      }
+      entries[count++] = gex_wgpu_buffer_fetch_layout(slot, WGPUShaderStage_Compute);
    }
 
    /* Slots whose depth view this dispatch reads as float; see below. */
@@ -31572,7 +32379,7 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
        * latches: one compute shader declaring a sampler the application never
        * bound killed every later draw *and* dispatch in the program. */
       WGPUTextureView compute_view = NULL;
-      if (view)
+      if (view && !(compute->buffer_fetches & BITFIELD_BIT(slot)))
          gex_wgpu_sampler_view_refresh(pipe, view);
       /* A depth view read by a shader that declared a plain sampler, which
        * GL allows and WebGPU serves only as unfilterable-float with a
@@ -31784,8 +32591,8 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
       }
    }
    struct gex_wgpu_dispatch_module *compute_module = gex_wgpu_compute_module(
-      ctx, compute, image_slots, packed_total, packed_slot_of,
-      packed_bind_slots);
+      ctx, compute, image_slots, packed.count, packed.slots,
+      packed.bind_slots);
    if (!compute_module) {
       /* Declined, not latched: a sampler configuration this shader's
        * lowering cannot serve is this dispatch's problem. */
@@ -31812,14 +32619,14 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
    WGPUBindGroup group = count && pipeline
       ? wgpuDeviceCreateBindGroup(screen->device, &group_desc) : NULL;
 
+   /* The copies that the images and textures above needed. */
+   if (ctx->pending_encoder)
+      gex_wgpu_submit_pending(ctx);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    bool ok = pipeline && encoder && (!count || group);
-   /* Without its images the dispatch is dropped with all that was recorded
-    * for it. A partial submit would also mark what the shader never wrote. */
-   const bool loaded = ok && gex_wgpu_load_packed_images(ctx, encoder);
    WGPUComputePassEncoder pass = NULL;
-   if (loaded) {
+   if (ok) {
       /* Before the pass, on the same encoder, so the copy is ordered ahead of
        * the work that reads it without a separate submit. */
       for (unsigned i = 0; i < snapshot_count; ++i)
@@ -31837,10 +32644,6 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
          pass, info->grid[0], info->grid[1], info->grid[2]);
       wgpuComputePassEncoderEnd(pass);
       wgpuComputePassEncoderRelease(pass);
-      /* The pass is closed and the encoder still open, which is where a
-       * packed image's texels go back into its texture. */
-      gex_wgpu_flush_packed_images(ctx, encoder);
-      packed_flushed = true;
       gex_wgpu_flush_image_aliases(ctx, encoder, &aliases);
       commands = wgpuCommandEncoderFinish(encoder, NULL);
       ok = commands != NULL;
@@ -31862,9 +32665,6 @@ gex_wgpu_launch_grid(struct pipe_context *pipe,
    gex_wgpu_dispatch_setup_release(&setup);
 
 release_views:
-   if (!packed_flushed)
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
    /* The image views are built per dispatch, because glBindImageTexture
     * names a level and a layer that the next dispatch may change. */
    for (unsigned i = 0; i < image_view_count; ++i)
@@ -31895,10 +32695,11 @@ gex_wgpu_memory_barrier(struct pipe_context *pipe, unsigned flags)
       log_dbg("PERSIST barrier flags=0x%x persistent_count=%u\n",
               flags, gex_screen(pipe->screen)->persistent_count);
    /* Shaders reading what shaders wrote need another pass and no more: WebGPU
-    * orders the passes of an encoder, and what a pass stores to packed images
-    * and scratch textures is copied as it ends. Iris asks for this before most
-    * of its programs, and each submit compares the persistent mappings again:
-    * nine of the ten a frame, and most of 40 MiB compared. */
+    * orders the passes of an encoder. What a pass stores to scratch textures
+    * is copied as it ends, and what it stores to packed images before the
+    * texture's next use. Iris asks for this before most of its programs, and
+    * each submit compares the persistent mappings again: nine of the ten a
+    * frame, and most of 40 MiB compared. */
    const unsigned between_shaders =
       PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_SHADER_BUFFER |
       PIPE_BARRIER_FRAMEBUFFER;
@@ -32011,6 +32812,20 @@ gex_wgpu_decode_pipeline(struct gex_wgpu_screen *screen,
 
 uint64_t gex_wgpu_view_conversions;
 
+/* What a sampler view reads of its texture. */
+static struct gex_wgpu_texels
+gex_wgpu_sampled_texels(const struct pipe_sampler_view *view)
+{
+   const bool slices = view->target == PIPE_TEXTURE_3D;
+   return (struct gex_wgpu_texels){
+      .level = view->u.tex.first_level,
+      .levels = view->u.tex.last_level - view->u.tex.first_level + 1,
+      .first_layer = slices ? 0 : view->u.tex.first_layer,
+      .layers = slices ? view->texture->depth0
+                       : view->u.tex.last_layer - view->u.tex.first_layer + 1,
+   };
+}
+
 /* A decoded view's scratch brought up to date with its texture: every level
  * and layer of the view, if the texture was written since. False if it was
  * not. */
@@ -32020,7 +32835,10 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_resource *source = gex_resource(view->base.texture);
-   if (!source->texture || view->decoded_serial == source->write_serial)
+   WGPUTexture texture = gex_wgpu_texture_id(source);
+   if (!texture)
+      return true;
+   if (view->decoded_serial == source->write_serial)
       return true;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    WGPURenderPipeline pipeline = gex_wgpu_decode_pipeline(screen, view->decoded_which);
@@ -32047,7 +32865,7 @@ gex_wgpu_sampler_view_decode(struct pipe_context *pipe,
          from_desc.baseArrayLayer = view->base.u.tex.first_layer + layer;
          from_desc.arrayLayerCount = 1;
          from_desc.aspect = WGPUTextureAspect_All;
-         WGPUTextureView from = wgpuTextureCreateView(source->texture, &from_desc);
+         WGPUTextureView from = wgpuTextureCreateView(texture, &from_desc);
          WGPUTextureViewDescriptor into_desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
          into_desc.format = view->decoded_format;
          into_desc.dimension = WGPUTextureViewDimension_2D;
@@ -32116,7 +32934,7 @@ gex_wgpu_reinterpret_step(struct gex_wgpu_screen *screen,
 {
    const struct pipe_resource *texture = view->base.texture;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gex_resource((struct pipe_resource *)texture)->texture;
+   from.texture = gex_wgpu_texture_id(gex_resource((struct pipe_resource *)texture));
    from.mipLevel = view->base.u.tex.first_level + level;
    from.origin = at;
    if (texture->target != PIPE_TEXTURE_3D)
@@ -32196,7 +33014,9 @@ gex_wgpu_sampler_view_reinterpret(struct pipe_context *pipe,
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_resource *source = gex_resource(view->base.texture);
-   if (!source->texture || view->reinterpret_serial == source->write_serial)
+   if (!gex_wgpu_texture_id(source))
+      return true;
+   if (view->reinterpret_serial == source->write_serial)
       return true;
    /* The source's writes have to reach the queue before they are copied. */
    gex_wgpu_submit_pending(ctx);
@@ -32227,14 +33047,26 @@ gex_wgpu_view_has_copy(const struct gex_wgpu_sampler_view *view)
    return view->reinterpret || view->decoded;
 }
 
-/* Brings the copy that the view samples up to date, if it has one. Where WebGPU
- * refuses a part of it, the answer is false. Then the view keeps its last texels,
- * and the next draw tries again. */
+/* Every draw and dispatch comes through here with each view it samples. It
+ * brings the texture up to date, and then the copy that the view samples, if it
+ * has one. Where WebGPU refuses a part of it, the answer is false. Then the view
+ * keeps its last texels, and the next draw tries again. A copy this records for a
+ * packed image goes into the pending batch, which a dispatch submits before its
+ * own work. */
 static bool
 gex_wgpu_sampler_view_refresh(struct pipe_context *pipe,
                               struct gex_wgpu_sampler_view *view)
 {
-   if (!view || !view->base.texture || !gex_wgpu_view_has_copy(view))
+   if (!view || !view->base.texture ||
+       view->base.texture->target == PIPE_BUFFER)
+      return true;
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   struct gex_wgpu_resource *source = gex_resource(view->base.texture);
+   if (gex_screen(pipe->screen)->has_packed_levels &&
+       !gex_wgpu_sync_half(ctx, source, gex_wgpu_sampled_texels(&view->base),
+                           GEX_WGPU_HALF_TEXTURE))
+      return false;
+   if (!gex_wgpu_view_has_copy(view))
       return true;
    if (view->decoded ? gex_wgpu_sampler_view_decode(pipe, view)
                      : gex_wgpu_sampler_view_reinterpret(pipe, view))
@@ -32373,7 +33205,7 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
    struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
    struct gex_wgpu_resource *gex = gex_resource(resource);
-   if (ctx->failed || !gex->texture || gex->rt_scratches[0] ||
+   if (ctx->failed || !gex_wgpu_texture_id(gex) || gex->rt_scratches[0] ||
        GEX_GETENV_ONCE("GEX_WGPU_NO_MIPMAP"))
       return false;
    if (format != resource->format || MAX2(resource->nr_samples, 1) != 1 ||
@@ -32400,6 +33232,12 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    WGPURenderPipeline pipeline = gex_wgpu_mip_pipeline(screen, wgpu_format);
    if (!pipeline)
       return false;
+   struct gex_wgpu_texels texels = {base_level, 1, first_layer,
+                                    last_layer - first_layer + 1};
+   gex_wgpu_use_texture_in_batch(ctx, gex, texels, false);
+   texels.level = base_level + 1;
+   texels.levels = last_level - base_level;
+   WGPUTexture texture = gex_wgpu_use_texture_in_batch(ctx, gex, texels, true);
    gex_wgpu_end_pass(ctx);
    WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
    if (!encoder)
@@ -32414,9 +33252,9 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
          view_desc.arrayLayerCount = 1;
          view_desc.aspect = WGPUTextureAspect_All;
          view_desc.baseMipLevel = level;
-         WGPUTextureView from = wgpuTextureCreateView(gex->texture, &view_desc);
+         WGPUTextureView from = wgpuTextureCreateView(texture, &view_desc);
          view_desc.baseMipLevel = level + 1;
-         WGPUTextureView into = wgpuTextureCreateView(gex->texture, &view_desc);
+         WGPUTextureView into = wgpuTextureCreateView(texture, &view_desc);
          WGPUBindGroup group = NULL;
          if (from) {
             WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -32720,7 +33558,7 @@ gex_wgpu_rt_scratch_copy_rows(struct gex_wgpu_screen *screen,
 {
    const struct gex_wgpu_rt_scratch *from = target->scratch;
    WGPUTexelCopyTextureInfo real = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   real.texture = gex_resource(target->resource)->texture;
+   real.texture = gex_wgpu_texture_id(gex_resource(target->resource));
    real.mipLevel = from->level;
    real.origin = (WGPUOrigin3D){0, y, target->layer};
    real.aspect = WGPUTextureAspect_All;
@@ -32775,7 +33613,7 @@ gex_wgpu_rt_scratch_copy(struct gex_wgpu_screen *screen,
 {
    struct gex_wgpu_resource *gex = gex_resource(target->resource);
    const struct gex_wgpu_rt_scratch *scratch = target->scratch;
-   if (!encoder || !gex->texture)
+   if (!encoder || !gex_wgpu_texture_id(gex))
       return false;
    for (uint32_t y = 0; y < scratch->height; y += scratch->step_rows) {
       const WGPUExtent3D extent = {
@@ -32945,15 +33783,16 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       (util_format_linear(dst->format) == util_format_linear(src->format) &&
        gex_wgpu_texture_format(util_format_linear(dst->format)) ==
           gex_wgpu_texture_format(util_format_linear(src->format)));
-   if (!gex_dst->texture || !gex_src->texture || !same_bytes ||
+   if (!gex_wgpu_texture_id(gex_dst) || !gex_wgpu_texture_id(gex_src) ||
+       !same_bytes ||
        box->width <= 0 || (flip_y && box->depth != 1)) {
       log_wrn("copy region refused (%s) dst_target=%d src_target=%d "
               "dst_format=%d src_format=%d box=%d,%d,%d %dx%dx%d dst=%u,%u,%u "
               "levels=%u<-%u\n",
-              !gex_dst->texture
+              !gex_wgpu_texture_id(gex_dst)
                  ? (dst->target == PIPE_BUFFER ? "destination is a buffer"
                                        : "destination has no texture")
-                 : !gex_src->texture
+                 : !gex_wgpu_texture_id(gex_src)
                     ? (src->target == PIPE_BUFFER ? "source is a buffer"
                                           : "source has no texture")
                  : !same_bytes ? "format mismatch"
@@ -33046,13 +33885,13 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       const unsigned bw = util_format_get_blockwidth(src->format);
       const unsigned bh = util_format_get_blockheight(src->format);
       const uint32_t src_w = util_align_npot(
-         MAX2(1u, wgpuTextureGetWidth(gex_src->texture) >> src_level), bw);
+         MAX2(1u, wgpuTextureGetWidth(gex_wgpu_texture_id(gex_src)) >> src_level), bw);
       const uint32_t src_h = util_align_npot(
-         MAX2(1u, wgpuTextureGetHeight(gex_src->texture) >> src_level), bh);
+         MAX2(1u, wgpuTextureGetHeight(gex_wgpu_texture_id(gex_src)) >> src_level), bh);
       const uint32_t dst_w = util_align_npot(
-         MAX2(1u, wgpuTextureGetWidth(gex_dst->texture) >> dst_level), bw);
+         MAX2(1u, wgpuTextureGetWidth(gex_wgpu_texture_id(gex_dst)) >> dst_level), bw);
       const uint32_t dst_h = util_align_npot(
-         MAX2(1u, wgpuTextureGetHeight(gex_dst->texture) >> dst_level), bh);
+         MAX2(1u, wgpuTextureGetHeight(gex_wgpu_texture_id(gex_dst)) >> dst_level), bh);
       const uint32_t w = util_align_npot((uint32_t)box->width, bw);
       const uint32_t h = util_align_npot((uint32_t)box->height, bh);
       block_box = *box;
@@ -33063,6 +33902,9 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
       box = &block_box;
    }
 
+   const unsigned slices = (unsigned)box->depth;
+   const struct gex_wgpu_texels src_texels = {src_level, 1, box->z, slices};
+   const struct gex_wgpu_texels dst_texels = {dst_level, 1, dstz, slices};
    WGPUTexture scratch = NULL;
    static int copy_log = -1;
    if (copy_log < 0) {
@@ -33071,8 +33913,9 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
    }
    if (copy_log)
       log_dbg("copy_region src=%p dst=%p flip=%d\n",
-              (void *)gex_src->texture, (void *)gex_dst->texture, (int)flip_y);
-   if (gex_src->texture == gex_dst->texture) {
+              (void *)gex_wgpu_texture_id(gex_src),
+              (void *)gex_wgpu_texture_id(gex_dst), (int)flip_y);
+   if (gex_wgpu_texture_id(gex_src) == gex_wgpu_texture_id(gex_dst)) {
       WGPUTextureDescriptor scratch_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
       scratch_desc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
       scratch_desc.dimension = WGPUTextureDimension_2D;
@@ -33091,7 +33934,7 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
        * box->y - |height|, not box->y. */
       const uint32_t rows = (uint32_t)abs(box->height);
       WGPUTexelCopyTextureInfo aside = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-      aside.texture = gex_src->texture;
+      aside.texture = gex_wgpu_use_texture(ctx, gex_src, src_texels, false);
       aside.mipLevel = src_level;
       aside.origin = (WGPUOrigin3D){(uint32_t)box->x,
                                     flip_y ? (uint32_t)box->y - rows
@@ -33105,10 +33948,11 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
    }
 
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = scratch ? scratch : gex_src->texture;
+   from.texture = scratch ? scratch
+      : gex_wgpu_use_texture(ctx, gex_src, src_texels, false);
    from.mipLevel = scratch ? 0 : src_level;
    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   to.texture = gex_dst->texture;
+   to.texture = gex_wgpu_use_texture(ctx, gex_dst, dst_texels, true);
    to.mipLevel = dst_level;
    /* The scratch holds only the requested region, so it is read from its
     * own origin rather than the source's. */
@@ -33202,12 +34046,50 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
  */
 static void gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx, const struct pipe_blit_info *info);
 
+/* The same for a target in another format than its texture. No copy goes from
+ * one to the other, but a sampler view of that format has a copy of its own. */
+static WGPUTextureView
+gex_wgpu_fetch_converted(struct gex_wgpu_context *ctx, unsigned rt)
+{
+   struct pipe_resource *attachment = ctx->colors[rt];
+   struct pipe_sampler_view templ = {
+      .format = ctx->color_formats[rt],
+      .target = PIPE_TEXTURE_2D,
+      .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z,
+      .swizzle_a = PIPE_SWIZZLE_W,
+      .u.tex.first_level = ctx->color_levels[rt],
+      .u.tex.last_level = ctx->color_levels[rt],
+      .u.tex.first_layer = ctx->color_layers[rt],
+      .u.tex.last_layer = ctx->color_layers[rt],
+   };
+   struct pipe_sampler_view *source = ctx->fetch_sources[rt];
+   if (source && (source->texture != attachment || source->format != templ.format ||
+                  source->u.tex.first_level != templ.u.tex.first_level ||
+                  source->u.tex.first_layer != templ.u.tex.first_layer))
+      pipe_sampler_view_reference(&ctx->fetch_sources[rt], NULL);
+   if (!ctx->fetch_sources[rt])
+      ctx->fetch_sources[rt] =
+         ctx->base.create_sampler_view(&ctx->base, attachment, &templ);
+   struct gex_wgpu_sampler_view *view =
+      (struct gex_wgpu_sampler_view *)ctx->fetch_sources[rt];
+   if (!view || !gex_wgpu_view_has_copy(view) ||
+       !gex_wgpu_sampler_view_refresh(&ctx->base, view))
+      return NULL;
+   return view->view;
+}
+
 static WGPUTextureView
 gex_wgpu_fetch_snapshot(struct gex_wgpu_context *ctx, unsigned rt)
 {
    struct pipe_resource *attachment = ctx->colors[rt];
    if (!attachment)
       return NULL;
+   if (MAX2(attachment->nr_samples, 1) == 1 &&
+       util_format_linear(ctx->color_formats[rt]) !=
+          util_format_linear(attachment->format))
+      return gex_wgpu_fetch_converted(ctx, rt);
    const unsigned level = ctx->color_levels[rt];
    const unsigned width = u_minify(attachment->width0, level);
    const unsigned height = u_minify(attachment->height0, level);
@@ -33233,7 +34115,8 @@ gex_wgpu_fetch_snapshot(struct gex_wgpu_context *ctx, unsigned rt)
       if (!copy)
          return NULL;
       ctx->fetch_copies[rt] = copy;
-      ctx->fetch_views[rt] = wgpuTextureCreateView(gex_resource(copy)->texture, NULL);
+      ctx->fetch_views[rt] = wgpuTextureCreateView(
+         gex_wgpu_texture_id(gex_resource(copy)), NULL);
    }
    const struct pipe_box box = {.x = 0, .y = 0, .z = ctx->color_layers[rt],
                                 .width = width, .height = height, .depth = 1};
@@ -33316,7 +34199,8 @@ gex_wgpu_feedback_snapshot(struct gex_wgpu_context *ctx,
       return NULL;
 
    if (!source->feedback_copy_view) {
-      WGPUTexture texture = gex_resource(source->feedback_copy)->texture;
+      WGPUTexture texture =
+         gex_wgpu_texture_id(gex_resource(source->feedback_copy));
       if (!texture) return NULL;
       WGPUTextureViewDescriptor desc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
       desc.dimension = WGPUTextureViewDimension_2D;
@@ -33781,12 +34665,12 @@ gex_wgpu_early_ds_snapshot(struct gex_wgpu_context *ctx)
    if (!encoder)
       return NULL;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gex_resource(attachment)->texture;
+   from.texture = gex_wgpu_texture_id(gex_resource(attachment));
    from.mipLevel = level;
    from.origin = (WGPUOrigin3D){0, 0, ctx->depth_layer};
    from.aspect = WGPUTextureAspect_All;
    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   to.texture = gex_resource(copy)->texture;
+   to.texture = gex_wgpu_texture_id(gex_resource(copy));
    to.mipLevel = 0;
    to.origin = (WGPUOrigin3D){0, 0, 0};
    to.aspect = WGPUTextureAspect_All;
@@ -33827,7 +34711,7 @@ gex_wgpu_early_ds_views(struct gex_wgpu_context *ctx,
       *used_snapshot_out = true;
    }
 
-   WGPUTexture tex = gex_resource(src)->texture;
+   WGPUTexture tex = gex_wgpu_texture_id(gex_resource(src));
    if (!tex)
       return false;
    const WGPUTextureFormat tex_fmt = gex_wgpu_texture_format(src->format);
@@ -34146,7 +35030,7 @@ gex_wgpu_copy_buffer_in_batch(struct gex_wgpu_context *ctx,
  * copies its colour and depth targets between its passes, ~4 times a frame,
  * and gex_wgpu_copy_texture_region costs two submits, the batch's and its own.
  * Only what it would do with one copy command, no scratch and no refusal, and
- * between textures that have no scratch, alias or packed level. */
+ * between textures that have no scratch or alias. */
 static bool
 gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
                                struct pipe_resource *dst, unsigned dst_level,
@@ -34159,10 +35043,10 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
       return false;
    struct gex_wgpu_resource *gdst = gex_resource(dst);
    struct gex_wgpu_resource *gsrc = gex_resource(src);
-   if (!gdst->texture || !gsrc->texture || gdst->texture == gsrc->texture ||
+   if (!gex_wgpu_texture_id(gdst) || !gex_wgpu_texture_id(gsrc) ||
+       gex_wgpu_texture_id(gdst) == gex_wgpu_texture_id(gsrc) ||
        gdst->rt_scratches[0] || gsrc->rt_scratches[0] || gdst->image_alias_count ||
-       gsrc->image_alias_count || gdst->packed_image_levels ||
-       gsrc->packed_image_levels || gdst->ms_tile_layers ||
+       gsrc->image_alias_count || gdst->ms_tile_layers ||
        gsrc->ms_tile_layers || dst->nr_samples > 1 || src->nr_samples > 1 ||
        util_format_is_compressed(src->format) ||
        util_format_is_compressed(dst->format) ||
@@ -34185,17 +35069,19 @@ gex_wgpu_copy_texture_in_batch(struct gex_wgpu_context *ctx,
        (box->width != src_w || box->height != src_h || src_w != dst_w ||
         src_h != dst_h))
       return false;
+   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   from.texture = gex_wgpu_use_texture_in_batch(
+      ctx, gsrc, (struct gex_wgpu_texels){src_level, 1, box->z, box->depth}, false);
+   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   to.texture = gex_wgpu_use_texture_in_batch(
+      ctx, gdst, (struct gex_wgpu_texels){dst_level, 1, dstz, box->depth}, true);
    gex_wgpu_end_pass(ctx);
    WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
    if (!encoder)
       return false;
-   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gsrc->texture;
    from.mipLevel = src_level;
    from.origin = (WGPUOrigin3D){(uint32_t)box->x, (uint32_t)box->y,
                                 (uint32_t)box->z};
-   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   to.texture = gdst->texture;
    to.mipLevel = dst_level;
    to.origin = (WGPUOrigin3D){dstx, dsty, dstz};
    const WGPUExtent3D extent = {(uint32_t)box->width, (uint32_t)box->height,
@@ -34354,8 +35240,12 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
    vd.dimension = WGPUTextureViewDimension_2D;
    vd.mipLevelCount = 1;
    vd.arrayLayerCount = 1;
-   WGPUTextureView msaa = wgpuTextureCreateView(gex_resource(src)->texture, &vd);
-   WGPUTextureView single = wgpuTextureCreateView(gex_resource(dst)->texture, &vd);
+   struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
+   const struct gex_wgpu_texels texels = {0, 1, 0, 1};
+   WGPUTextureView msaa = wgpuTextureCreateView(
+      gex_wgpu_use_texture(ctx, gex_resource(src), texels, false), &vd);
+   WGPUTextureView single = wgpuTextureCreateView(
+      gex_wgpu_use_texture(ctx, gex_resource(dst), texels, true), &vd);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
    if (!msaa || !single || !encoder) {
@@ -34481,7 +35371,12 @@ gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
       }
       pipe_sampler_view_reference(&reachable, NULL);
    }
+   /* A draw that is being set up may need this blit first, and what its shader
+    * fetches from buffers is no concern of the blitter's. */
+   const uint32_t buffer_fetches = ctx->buffer_fetches;
+   ctx->buffer_fetches = 0;
    util_blitter_blit(ctx->blitter, info, NULL);
+   ctx->buffer_fetches = buffer_fetches;
 }
 
 /* A format-converting blit of the same region, done as a pixel transfer.
@@ -34848,7 +35743,8 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
        MAX2(src->nr_samples, 1) != 1 || MAX2(dst->nr_samples, 1) != 1)
       GEX_FLIP_DECLINE(TARGET);
    struct gex_wgpu_resource *gsrc = gex_resource(src), *gdst = gex_resource(dst);
-   if (!gsrc->texture || !gdst->texture || gsrc->texture == gdst->texture ||
+   if (!gex_wgpu_texture_id(gsrc) || !gex_wgpu_texture_id(gdst) ||
+       gex_wgpu_texture_id(gsrc) == gex_wgpu_texture_id(gdst) ||
        gsrc->rt_scratches[0] || gdst->rt_scratches[0] || gsrc->ms_tile_layers ||
        gdst->ms_tile_layers ||
        !(gsrc->texture_usage & WGPUTextureUsage_TextureBinding) ||
@@ -34869,9 +35765,16 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
    view_desc.arrayLayerCount = 1;
    view_desc.aspect = WGPUTextureAspect_All;
    view_desc.baseMipLevel = info->src.level;
-   WGPUTextureView from = wgpuTextureCreateView(gsrc->texture, &view_desc);
+   WGPUTextureView from = wgpuTextureCreateView(
+      gex_wgpu_use_texture_in_batch(
+         ctx, gsrc, (struct gex_wgpu_texels){info->src.level, 1, 0, 1}, false),
+      &view_desc);
    view_desc.baseMipLevel = info->dst.level;
-   WGPUTextureView into = gex_wgpu_attachment_view(ctx, gdst->texture, &view_desc);
+   WGPUTextureView into = gex_wgpu_attachment_view(
+      ctx,
+      gex_wgpu_use_texture_in_batch(
+         ctx, gdst, (struct gex_wgpu_texels){info->dst.level, 1, 0, 1}, true),
+      &view_desc);
    WGPUBindGroup group = NULL;
    if (from) {
       WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -34938,7 +35841,7 @@ static void
 gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
    if (gex_wgpu_presented_texture && info && info->dst.resource &&
-       gex_resource(info->dst.resource)->texture ==
+       gex_wgpu_texture_id(gex_resource(info->dst.resource)) ==
           gex_wgpu_presented_texture)
       gex_wgpu_presented_note("blit(%dx%d->%dx%d) ",
                               info->src.box.width, info->src.box.height,
@@ -35264,7 +36167,8 @@ gex_wgpu_clear(struct pipe_context *pipe, unsigned buffers,
          if (!resource || !(buffers & (PIPE_CLEAR_COLOR0 << i)))
             continue;
          if (gex_wgpu_presented_texture &&
-             gex_resource(resource)->texture == gex_wgpu_presented_texture)
+             gex_wgpu_texture_id(gex_resource(resource)) ==
+                gex_wgpu_presented_texture)
             gex_wgpu_presented_note("clear(%.2f,%.2f,%.2f,%.2f) ",
                                     color ? color->f[0] : 0.0f,
                                     color ? color->f[1] : 0.0f,
@@ -35374,6 +36278,10 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
+   /* A view that was fetched from keeps its texture alive. The driver's own
+    * blits come here too, and those may be part of the draw that fetches. */
+   for (unsigned rt = 0; ctx->draw_depth == 0 && rt < ARRAY_SIZE(ctx->fetch_sources); ++rt)
+      pipe_sampler_view_reference(&ctx->fetch_sources[rt], NULL);
    struct pipe_resource *colors[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
    enum pipe_format color_formats[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
    unsigned color_levels[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
@@ -40261,9 +41169,6 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    /* Submits its own command buffer, so anything already recorded has to
     * reach the queue first or it would run after this. */
    gex_wgpu_submit_pending(ctx);
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
-   bool packed_flushed = false;
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
 
    /* Instanced captures work. The shader side always modelled them --
@@ -40822,11 +41727,10 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    }
 
    /* And the packed ones, two bindings each over the buffer the shader packs
-    * into. gex_wgpu_flush_packed_images below copies them back into their
-    * textures once the pass has ended. */
+    * into. */
    WGPUBuffer header = gex_wgpu_packed_image_headers(
       ctx, MESA_SHADER_VERTEX, ctx->vs->capture_images.packed_count,
-      ctx->vs->capture_images.packed_slots, variant->packed_resolved);
+      ctx->vs->capture_images.packed_slots, variant->packed_resolved, NULL);
    for (unsigned i = 0; i < ctx->vs->capture_images.packed_count; ++i) {
       const unsigned slot = ctx->vs->capture_images.packed_slots[i];
       const struct pipe_image_view *iv =
@@ -40842,7 +41746,7 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
           * recorded, and the module bound here was lowered against what the
           * image unit carried. The two have to agree on the packing or the
           * shader writes one layout and the copy-back reads another. */
-         packed = gex_wgpu_dispatch_packed_image(
+         packed = gex_wgpu_bind_packed_image(
             ctx, iv, variant->packed_resolved[i], true, &packed_size,
             &data_offset);
       }
@@ -40949,10 +41853,12 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    WGPUBindGroup ubo_group = pipeline
       ? wgpuDeviceCreateBindGroup(screen->device, &ubo_group_desc) : NULL;
 
+   /* The copies that the images and textures above needed. */
+   if (ctx->pending_encoder)
+      gex_wgpu_submit_pending(ctx);
    WGPUCommandEncoder encoder =
       gex_wgpu_local_encoder(screen);
-   ok = pipeline && group && ubo_group && encoder &&
-        gex_wgpu_load_packed_images(ctx, encoder);
+   ok = pipeline && group && ubo_group && encoder;
    if (ok) {
       WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
       WGPUComputePassEncoder pass =
@@ -40968,10 +41874,6 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
       } else {
          ok = false;
       }
-      /* The copies this dispatch's packed images owe their textures, after
-       * the pass so a texture copy is legal to record. */
-      gex_wgpu_flush_packed_images(ctx, encoder);
-      packed_flushed = true;
       if (ok)
          gex_wgpu_flush_image_aliases(ctx, encoder, &aliases);
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
@@ -41024,11 +41926,6 @@ gex_wgpu_capture_dispatch(struct gex_wgpu_context *ctx,
    if (total_prims > writable_prims)
       gex_wgpu_query_overflow(ctx, 0);
 cleanup:
-   /* A refused capture never filled its buffers, and the next pass would copy
-    * them out. */
-   if (!packed_flushed)
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
    gex_wgpu_release_image_views(capture_image_views,
                                 &capture_image_view_count);
    gex_wgpu_free_buffer(params_buffer);
@@ -41352,8 +42249,7 @@ gex_wgpu_bind_stage_images(struct gex_wgpu_context *ctx,
 /* The packed images a stage declares -- those WebGPU has no storage texture
  * for, served through a storage buffer the shader packs itself.
  *
- * Two bindings each, as in launch_grid: the header, and the texel data over
- * the same buffer. */
+ * Two bindings each, as in launch_grid: the header, and the texel data. */
 static bool
 gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
                                   mesa_shader_stage stage,
@@ -41363,16 +42259,11 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
 {
    if (!images->packed_count)
       return true;
-   /* Flush any open render pass before queueing this dispatch's packed copies:
-    * otherwise gex_wgpu_dispatch's submit_pending would flush this stage's
-    * copies before the compute pass runs, or an early decline would mix them
-    * with an earlier pass's copies. */
-   gex_wgpu_submit_pending(ctx);
+   group->image_stage = stage;
+   group->images = images;
    WGPUBuffer header = gex_wgpu_packed_image_headers(
       ctx, stage, images->packed_count, images->packed_slots,
-      images->packed_formats);
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
+      images->packed_formats, NULL);
    for (unsigned i = 0; i < images->packed_count; ++i) {
       const unsigned slot = images->packed_slots[i];
       const struct pipe_image_view *iv = &ctx->shader_images[stage][slot];
@@ -41382,15 +42273,13 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
          buffer = gex_wgpu_packed_image_scratch(ctx);
          size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
       } else {
-         buffer = gex_wgpu_dispatch_packed_image(
+         buffer = gex_wgpu_bind_packed_image(
             ctx, iv, images->packed_formats[i], images->packed_write[i],
             &size, &data_offset);
       }
       if (!buffer || !header) {
          log_wrn("%s declined (no buffer for packed image "
                  "%u)\n", stage_name, slot);
-         gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                       saved_packed_serial);
          ctx->dispatch_declined = true;
          return false;
       }
@@ -41402,8 +42291,6 @@ gex_wgpu_bind_stage_packed_images(struct gex_wgpu_context *ctx,
          if (group->count >= GEX_WGPU_MAX_GROUP_BINDINGS) {
             log_wrn("%s declined (more bindings than one "
                     "group holds)\n", stage_name);
-            gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                          saved_packed_serial);
             return false;
          }
          const unsigned at = group->count;
@@ -41717,8 +42604,6 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
          log_wrn("dispatch declined (grid %ux%u exceeds "
                  "device limit %u)\n", grid_x, grid_y, max_dim);
       }
-      if (!ctx->pending_pass)
-         gex_wgpu_discard_packed_copies(ctx, 0);
       ctx->dispatch_declined = true;
       return false;
    }
@@ -41745,8 +42630,6 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
                log_dbg("\n");
             }
          }
-         if (!ctx->pending_pass)
-            gex_wgpu_discard_packed_copies(ctx, 0);
          ctx->dispatch_declined = true;
          return false;
       }
@@ -41785,10 +42668,6 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       gex_wgpu_local_encoder(screen);
 
    bool ok = pipeline && group0 && group1 && encoder;
-   if (ok && !gex_wgpu_load_packed_images(ctx, encoder)) {
-      ctx->dispatch_declined = true;
-      ok = false;
-   }
    WGPUComputePassEncoder pass = NULL;
    if (ok) {
       if (zero)
@@ -41806,11 +42685,6 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       wgpuComputePassEncoderDispatchWorkgroups(pass, grid_x, grid_y, 1);
       wgpuComputePassEncoderEnd(pass);
       wgpuComputePassEncoderRelease(pass);
-      /* The copies the pass owes its packed images' textures. Every
-       * compute-emulated stage reaches the queue through here, so this is the
-       * one place all of them can settle it -- and it must be after the pass
-       * ends, because a texture copy cannot be recorded inside one. */
-      gex_wgpu_flush_packed_images(ctx, encoder);
       if (g0)
          gex_wgpu_flush_image_aliases(ctx, encoder, &g0->aliases);
       commands = wgpuCommandEncoderFinish(encoder, NULL);
@@ -41824,8 +42698,6 @@ gex_wgpu_dispatch_grid(struct gex_wgpu_context *ctx, const char *what,
       wgpuCommandBufferRelease(commands);
    }
    /* Nothing of a dispatch that did not run is submitted or marked. */
-   if (!ok)
-      gex_wgpu_discard_packed_copies(ctx, 0);
    if (ok && g0 && g0->images)
       gex_wgpu_stage_image_writes(ctx, g0->image_stage, g0->images);
    if (encoder)
@@ -41856,8 +42728,6 @@ gex_wgpu_dispatch(struct gex_wgpu_context *ctx, const char *what,
          log_wrn("dispatch declined (%u workgroups exceed "
                  "device 2D grid limit %u^2)\n", workgroups, max_dim);
       }
-      if (!ctx->pending_pass)
-         gex_wgpu_discard_packed_copies(ctx, 0);
       ctx->dispatch_declined = true;
       return false;
    }
@@ -43583,8 +44453,6 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
    if (slot_table)
       gex_wgpu_bind_storage(&vs_group0, GEX_WGPU_CAPTURE_INDEX_BINDING,
                             slot_table);
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    bool ok = vs_params &&
              gex_wgpu_bind_varying_textures(ctx, variant, &vs_group0) &&
              gex_wgpu_bind_constants(ctx, &vs_group1, MESA_SHADER_VERTEX,
@@ -43602,8 +44470,6 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
    pipe_resource_reference(&vs_params, NULL);
    pipe_resource_reference(&slot_table, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
       GEX_LINE_DECLINE("the capture pass did not run");
    }
    if (GEX_GETENV_ONCE("GEX_WGPU_LINE_LOG")) {
@@ -45067,8 +45933,6 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    if (slot_table)
       gex_wgpu_bind_storage(&vs_group0, GEX_WGPU_CAPTURE_INDEX_BINDING,
                             slot_table);
-   const unsigned vs_saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t vs_saved_packed_serial = ctx->packed_copy_flush_serial;
    if (!gex_wgpu_bind_varying_textures(ctx, variant, &vs_group0)) {
       pipe_resource_reference(&vs_params, NULL);
       GEX_GS_SLICE_DECLINE("a texture the vertex capture pass reads is unbound");
@@ -45089,8 +45953,6 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    pipe_resource_reference(&vs_params, NULL);
    pipe_resource_reference(&slot_table, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, vs_saved_packed_copies,
-                                    vs_saved_packed_serial);
       gex_dispatch_gave_up(ctx);
       return false;
    }
@@ -45126,8 +45988,6 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    }
    WGPUTextureView gs_image_views[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned gs_image_view_count = 0;
-   const unsigned gs_saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t gs_saved_packed_serial = ctx->packed_copy_flush_serial;
    ok = gs_param_buffer &&
         gex_wgpu_bind_stage_textures(&ctx->base,
                                      gex_wgpu_compute_stage_index(
@@ -45150,8 +46010,6 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
    struct gex_wgpu_dispatch_module *gs_module =
       ok ? gex_wgpu_gs_module(ctx, gs) : NULL;
    if (ok && !gs_module) {
-      gex_wgpu_unwind_packed_copies(ctx, gs_saved_packed_copies,
-                                    gs_saved_packed_serial);
       for (unsigned i = 0; i < gs_image_view_count; ++i)
          wgpuTextureViewRelease(gs_image_views[i]);
       pipe_resource_reference(&gs_param_buffer, NULL);
@@ -45166,8 +46024,6 @@ gex_wgpu_gs_draw_slice(struct gex_wgpu_context *ctx, struct gex_wgpu_gs *gs,
       wgpuTextureViewRelease(gs_image_views[i]);
    pipe_resource_reference(&gs_param_buffer, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, gs_saved_packed_copies,
-                                    gs_saved_packed_serial);
       gex_dispatch_gave_up(ctx);
       return false;
    }
@@ -45739,8 +46595,6 @@ gex_wgpu_tcs_dispatch_slice(struct gex_wgpu_context *ctx,
                          ctx->tess_levels);
    WGPUTextureView tcs_image_views[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned tcs_image_view_count = 0;
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    bool ok = tcs_param_buffer &&
              gex_wgpu_bind_stage_textures(
                 &ctx->base,
@@ -45767,9 +46621,6 @@ gex_wgpu_tcs_dispatch_slice(struct gex_wgpu_context *ctx,
    for (unsigned i = 0; i < tcs_image_view_count; ++i)
       wgpuTextureViewRelease(tcs_image_views[i]);
    pipe_resource_reference(&tcs_param_buffer, NULL);
-   if (!ok)
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
    return ok;
 }
 
@@ -46038,8 +46889,6 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
     * costs every case after it. KHR-GL45.texture_view found it: a sampler
     * view the driver would not make left the slot empty, and the whole
     * family died on the first one. */
-   const unsigned vs_saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t vs_saved_packed_serial = ctx->packed_copy_flush_serial;
    if (!gex_wgpu_bind_varying_textures(ctx, vs_variant, &vs_group0)) {
       pipe_resource_reference(&vs_params, NULL);
       pipe_resource_reference(&slot_table, NULL);
@@ -46062,8 +46911,6 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
    pipe_resource_reference(&vs_params, NULL);
    pipe_resource_reference(&slot_table, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, vs_saved_packed_copies,
-                                    vs_saved_packed_serial);
       gex_dispatch_gave_up(ctx);
       return false;
    }
@@ -46246,8 +47093,6 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
                          ctx->tess_vertices);
    WGPUTextureView tes_image_views[GEX_WGPU_MAX_SHADER_IMAGES];
    unsigned tes_image_view_count = 0;
-   const unsigned tes_saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t tes_saved_packed_serial = ctx->packed_copy_flush_serial;
    ok = tes_param_buffer &&
         gex_wgpu_bind_stage_textures(&ctx->base,
                                      gex_wgpu_compute_stage_index(MESA_SHADER_TESS_EVAL),
@@ -46274,8 +47119,6 @@ gex_wgpu_tess_draw(struct gex_wgpu_context *ctx,
       wgpuTextureViewRelease(tes_image_views[i]);
    pipe_resource_reference(&tes_param_buffer, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, tes_saved_packed_copies,
-                                    tes_saved_packed_serial);
       gex_dispatch_gave_up(ctx);
       return false;
    }
@@ -48142,16 +48985,16 @@ gex_wgpu_packed_image_describe(const struct pipe_image_view *iv,
  * read changes; a run of draws over the same images writes nothing and stays
  * in one pass. A slot this shader does not use keeps the header it has, so
  * programs that use different slots can take turns in that pass too. A slot
- * with nothing bound gets a zeroed header, which sends every store to the
- * first word of the scratch buffer. */
+ * with nothing bound gets a zeroed header, which leaves it without a texel to
+ * load or store. */
 uint64_t gex_wgpu_packed_header_writes;
-uint64_t gex_wgpu_packed_image_loads;
 
 static WGPUBuffer
 gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
                               mesa_shader_stage stage, unsigned count,
                               const uint8_t *slots,
-                              const enum pipe_format *formats)
+                              const enum pipe_format *formats,
+                              const struct pipe_image_view *bound)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    if (!count)
@@ -48176,6 +49019,10 @@ gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
       if (!gex_wgpu_image_is_bound(iv))
          continue;
       gex_wgpu_packed_image_describe(iv, formats[i], slot_words);
+      if (bound && gex_wgpu_image_has_halves(iv))
+         slot_words[GEX_WGPU_PACKED_IMAGE_BASE_BYTES] =
+            (iv->u.tex.first_layer - bound[i].u.tex.first_layer) *
+            slot_words[GEX_WGPU_PACKED_IMAGE_SLICE_BYTES];
    }
    if (memcmp(held, words, sizeof(words)) == 0)
       return ctx->packed_image_headers;
@@ -48188,119 +49035,13 @@ gex_wgpu_packed_image_headers(struct gex_wgpu_context *ctx,
    return ctx->packed_image_headers;
 }
 
-static struct gex_wgpu_packed_copy *
-gex_wgpu_find_packed_copy(struct gex_wgpu_context *ctx, WGPUBuffer buffer,
-                          uint32_t first_layer, uint32_t layers)
-{
-   for (unsigned i = 0; i < ctx->packed_copy_count; ++i) {
-      struct gex_wgpu_packed_copy *queued = &ctx->packed_copies[i];
-      if (queued->buffer == buffer && queued->first_layer == first_layer &&
-          queued->layers == layers)
-         return queued;
-   }
-   return NULL;
-}
-
-/* A store changes only the texels it names, but the copy back after the pass
- * writes the whole range. So a written image is loaded too, whether or not
- * the shader reads it. If the open pass already owes the range a copy back,
- * its buffer is newer than the texture. A read also needs the submit that
- * comes with a load, to see what earlier draws of the pass stored. */
+/* The texels of a shader image can go through a buffer whose rows are padded to
+ * 256 bytes, or that holds them in a wider format. So a texture that the device
+ * takes can need a larger buffer, or a larger binding, than it allows. The
+ * driver asks for neither, so the device can't say that it ran out. */
 static bool
-gex_wgpu_draw_loads_packed_range(struct gex_wgpu_context *ctx, bool read,
-                                 bool write, WGPUBuffer buffer,
-                                 uint32_t first_layer, uint32_t layers)
-{
-   return read ||
-          (write && !gex_wgpu_find_packed_copy(ctx, buffer, first_layer, layers));
-}
-
-static bool
-gex_wgpu_draw_loads_packed_images(struct gex_wgpu_context *ctx,
-                                  const struct gex_wgpu_shader *shader)
-{
-   for (unsigned i = 0; i < shader->packed_image_count; ++i) {
-      const struct pipe_image_view *iv =
-         &ctx->shader_images[shader->stage][shader->packed_image_slots[i]];
-      if (!gex_wgpu_image_is_bound(iv) || iv->resource->target == PIPE_BUFFER)
-         continue;
-      const struct gex_wgpu_resource *gex = gex_resource(iv->resource);
-      const unsigned level = iv->u.tex.level;
-      WGPUBuffer buffer = level < gex->packed_image_levels
-         ? gex->packed_image_buffers[level] : NULL;
-      if (gex_wgpu_draw_loads_packed_range(
-             ctx, shader->packed_image_read[i], shader->packed_image_write[i],
-             buffer, iv->u.tex.first_layer,
-             gex_wgpu_packed_image_extent(iv, shader->packed_image_formats[i]).layers))
-         return true;
-   }
-   return false;
-}
-
-/* Loading an image submits what is pending, and that is done here for all of
- * them at once: a submit in the middle of binding would copy out the images
- * bound before it ahead of the draw that writes them. */
-static void
-gex_wgpu_draw_packed_image_headers(struct gex_wgpu_context *ctx)
-{
-   if (gex_wgpu_draw_loads_packed_images(ctx, ctx->vs) ||
-       (ctx->fs && gex_wgpu_draw_loads_packed_images(ctx, ctx->fs)))
-      gex_wgpu_submit_pending(ctx);
-   gex_wgpu_packed_image_headers(ctx, MESA_SHADER_VERTEX,
-                                 ctx->vs->packed_image_count,
-                                 ctx->vs->packed_image_slots,
-                                 ctx->vs->packed_image_formats);
-   if (ctx->fs)
-      gex_wgpu_packed_image_headers(ctx, MESA_SHADER_FRAGMENT,
-                                    ctx->fs->packed_image_count,
-                                    ctx->fs->packed_image_slots,
-                                    ctx->fs->packed_image_formats);
-}
-
-static bool
-gex_wgpu_packed_image_levels_ensure(struct gex_wgpu_resource *gex)
-{
-   if (gex->packed_image_buffers)
-      return true;
-   const unsigned levels = (unsigned)gex->base.last_level + 1u;
-   WGPUBuffer *buffers = CALLOC(levels, sizeof(*buffers));
-   uint64_t *bytes = CALLOC(levels, sizeof(*bytes));
-   if (!buffers || !bytes) {
-      FREE(buffers);
-      FREE(bytes);
-      return false;
-   }
-   gex->packed_image_buffers = buffers;
-   gex->packed_image_bytes = bytes;
-   gex->packed_image_levels = levels;
-   return true;
-}
-
-static void
-gex_wgpu_discard_packed_copies(struct gex_wgpu_context *ctx, unsigned from)
-{
-   for (unsigned i = from; i < ctx->packed_copy_count; ++i)
-      pipe_resource_reference(&ctx->packed_copies[i].resource, NULL);
-   if (from < ctx->packed_copy_count)
-      ctx->packed_copy_count = from;
-}
-
-static void
-gex_wgpu_unwind_packed_copies(struct gex_wgpu_context *ctx,
-                              unsigned saved_count, uint64_t saved_serial)
-{
-   const unsigned target =
-      ctx->packed_copy_flush_serial == saved_serial ? saved_count : 0u;
-   gex_wgpu_discard_packed_copies(ctx, target);
-}
-
-/* The rows of a packed image are padded to 256 bytes, so a narrow texture that
- * the device takes can need a larger buffer, or a larger binding, than it
- * allows. The driver asks for neither, so the device can't say that it ran
- * out. */
-static bool
-gex_wgpu_packed_size_fits(const struct gex_wgpu_screen *screen,
-                          uint64_t level_bytes, uint64_t bound_bytes)
+gex_wgpu_image_size_fits(const struct gex_wgpu_screen *screen,
+                         uint64_t level_bytes, uint64_t bound_bytes)
 {
    if (level_bytes <= screen->max_buffer_size &&
        bound_bytes <= screen->max_storage_binding_size)
@@ -48309,151 +49050,231 @@ gex_wgpu_packed_size_fits(const struct gex_wgpu_screen *screen,
    return false;
 }
 
-/* The buffer to bind for a packed image, and the copies it needs. A buffer
- * image is written directly and needs none, so its copy has no resource. */
-static WGPUBuffer
-gex_wgpu_prepare_packed_image(struct gex_wgpu_context *ctx,
-                               const struct pipe_image_view *iv,
-                               enum pipe_format format, bool write,
-                               struct gex_wgpu_packed_copy *copy,
-                               uint64_t *size_out, uint64_t *offset_out)
+/* Whether one binding can hold the layers that an image unit names. */
+static bool
+gex_wgpu_packed_binding_fits(const struct gex_wgpu_screen *screen,
+                             const struct pipe_image_view *iv,
+                             enum pipe_format format)
 {
-   *copy = (struct gex_wgpu_packed_copy){0};
-   if (offset_out)
-      *offset_out = 0;
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_packed_extent extent =
+      gex_wgpu_packed_image_extent(iv, format);
+   return extent.slice_bytes * extent.layers <= screen->max_storage_binding_size;
+}
+
+/* The level that an image unit names, with a buffer for its texels as a packed
+ * image. */
+static struct gex_wgpu_packed_level *
+gex_wgpu_packed_level_ensure(struct gex_wgpu_screen *screen,
+                             const struct pipe_image_view *iv)
+{
+   const struct pipe_resource *resource = iv->resource;
+   struct gex_wgpu_resource *gex = gex_resource(iv->resource);
+   const unsigned level = iv->u.tex.level;
+   if (level > resource->last_level)
+      return NULL;
+   if (!gex->packed_levels)
+      gex->packed_levels = CALLOC(resource->last_level + 1u,
+                                  sizeof(*gex->packed_levels));
+   if (!gex->packed_levels)
+      return NULL;
+   struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   const bool flat = resource->target == PIPE_TEXTURE_1D ||
+                     resource->target == PIPE_TEXTURE_1D_ARRAY;
+   packed->width = MAX2(u_minify(resource->width0, level), 1);
+   packed->height = flat ? 1 : MAX2(u_minify(resource->height0, level), 1);
+   packed->layers = resource->target == PIPE_TEXTURE_3D
+      ? MAX2(u_minify(resource->depth0, level), 1)
+      : MAX2(resource->array_size, 1);
+   packed->row_bytes =
+      align(packed->width * util_format_get_blocksize(resource->format), 256);
+   const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
+   const unsigned bound = MIN2(gex_wgpu_image_texels(iv).layers, packed->layers);
+   if (!gex_wgpu_image_size_fits(screen, slice_bytes * packed->layers,
+                                 slice_bytes * bound))
+      return NULL;
+   if (packed->buffer)
+      return packed;
+   if (!packed->stale)
+      packed->stale = MALLOC(packed->layers);
+   if (!packed->stale)
+      return NULL;
+   memset(packed->stale, GEX_WGPU_HALF_BUFFER, packed->layers);
+   WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   desc.size = slice_bytes * packed->layers;
+   desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc |
+                WGPUBufferUsage_CopyDst;
+   packed->buffer = gex_wgpu_create_buffer(screen, &desc);
+   if (!packed->buffer)
+      return NULL;
+   screen->has_packed_levels = true;
+   return packed;
+}
+
+/* The buffer behind a packed image, with the newest texels of the layers that
+ * the unit names. The caller notes a write once its work is recorded. */
+static WGPUBuffer
+gex_wgpu_bind_packed_image(struct gex_wgpu_context *ctx,
+                           const struct pipe_image_view *iv,
+                           enum pipe_format format, bool write,
+                           uint64_t *size_out, uint64_t *offset_out)
+{
    struct pipe_resource *resource = iv->resource;
    struct gex_wgpu_resource *gex = gex_resource(resource);
-
-   /* A buffer image needs no staging and no copies: the resource is already
+   /* A buffer image has no texture to keep up with: the resource is already
     * the buffer the shader packs into. */
    if (resource->target == PIPE_BUFFER) {
       if (!gex->buffer)
          return NULL;
-      if (size_out)
-         *size_out = (uint64_t)iv->u.buf.offset +
-                     gex_wgpu_packed_buffer_image_span(iv);
+      *size_out = (uint64_t)iv->u.buf.offset +
+                  gex_wgpu_packed_buffer_image_span(iv);
+      *offset_out = 0;
       if (write)
          gex_wgpu_set_gpu_written(gex);
       gex_wgpu_batch_touch(ctx, resource);
-      /* Nothing is registered for the pass to copy out; the writes are
-       * already where they belong. */
       return gex->buffer;
    }
-
-   const unsigned level = iv->u.tex.level;
-   if (level > resource->last_level ||
-       !gex_wgpu_packed_image_levels_ensure(gex))
+   /* GL binds a texture only at a format of the same size, and the buffer has
+    * one row stride for all of them. */
+   if (util_format_get_blocksize(format) !=
+       util_format_get_blocksize(resource->format))
       return NULL;
-   const struct gex_wgpu_packed_extent extent =
-      gex_wgpu_packed_image_extent(iv, format);
-   const uint32_t layers = extent.layers;
-   const uint64_t slice_bytes = extent.slice_bytes;
-   /* Every layer of this mip level, in a buffer dedicated to the level --
-    * two image units bound to different mips of one texture get distinct
-    * WGPUBuffers, so they neither collide on a writable pair nor trigger a
-    * read-only/read-write conflict on one buffer nor doom an earlier mip's
-    * buffer when a larger mip binds after it. Within a level, each layer
-    * occupies its own 256-aligned slice range. */
-   const uint32_t level_layers =
-      resource->target == PIPE_TEXTURE_3D
-         ? MAX2(u_minify(resource->depth0, level), 1)
-         : MAX2(resource->array_size, 1);
-   const uint64_t buffer_offset =
-      (uint64_t)MIN2(iv->u.tex.first_layer, level_layers - 1) * slice_bytes;
-   const uint64_t total = slice_bytes * MAX2(level_layers, layers);
-   if (!gex_wgpu_packed_size_fits(screen, total, slice_bytes * layers))
+   const struct gex_wgpu_texels texels = gex_wgpu_image_texels(iv);
+   const struct gex_wgpu_packed_level *packed = gex_wgpu_packed_level_ensure(
+      gex_screen(ctx->base.screen), iv);
+   if (!packed || !gex_wgpu_sync_half(ctx, gex, texels, GEX_WGPU_HALF_BUFFER))
       return NULL;
+   const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
+   const unsigned first = MIN2(texels.first_layer, packed->layers - 1);
+   *offset_out = first * slice_bytes;
+   *size_out = MIN2(texels.layers, packed->layers - first) * slice_bytes;
+   return packed->buffer;
+}
 
-   if (gex->packed_image_buffers[level] &&
-       gex->packed_image_bytes[level] < total) {
-      gex_wgpu_doom_buffer(screen, gex->packed_image_buffers[level]);
-      gex->packed_image_buffers[level] = NULL;
-      gex->packed_image_bytes[level] = 0;
-   }
-   if (!gex->packed_image_buffers[level]) {
-      WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-      desc.size = total;
-      desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc |
-                   WGPUBufferUsage_CopyDst;
-      gex->packed_image_buffers[level] =
-         gex_wgpu_create_buffer(screen, &desc);
-      if (!gex->packed_image_buffers[level])
-         return NULL;
-      gex->packed_image_bytes[level] = total;
-   }
-   WGPUBuffer buffer = gex->packed_image_buffers[level];
+static bool
+gex_wgpu_image_has_halves(const struct pipe_image_view *iv)
+{
+   return gex_wgpu_image_is_bound(iv) && iv->resource->target != PIPE_BUFFER;
+}
 
-   /* Packed slots address GL words. Convert only if the parent itself
-    * is stored widened. Aliased slots always agree on that format. */
-   const bool convert = gex_wgpu_norm16_mode(resource->format) &&
-      util_format_get_blocksize(format) == util_format_get_blocksize(resource->format);
-   *copy = (struct gex_wgpu_packed_copy){
-      .store = write,
-      .resource = resource,
-      .buffer = buffer,
-      .level = level,
-      .first_layer = iv->u.tex.first_layer,
-      .width = extent.width,
-      .height = extent.height,
-      .layers = layers,
-      .row_bytes = extent.row_bytes,
-      .buffer_offset = buffer_offset,
-      .norm16 = convert ? resource->format : PIPE_FORMAT_NONE,
-   };
-   if (size_out) *size_out = slice_bytes * layers;
-   if (offset_out) *offset_out = buffer_offset;
-   return buffer;
+/* The newest texels for what a draw attaches and what it binds as a storage
+ * texture. What it samples has them already (gex_wgpu_refresh_sampled). Where a
+ * copy is refused the draw goes on with the texels that are there. */
+static void
+gex_wgpu_prepare_draw_textures(struct gex_wgpu_context *ctx)
+{
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (ctx->colors[i])
+         gex_wgpu_sync_half(ctx, gex_resource(ctx->colors[i]),
+                            (struct gex_wgpu_texels){ctx->color_levels[i], 1,
+                                                     ctx->color_layers[i], 1},
+                            GEX_WGPU_HALF_TEXTURE);
+   const struct gex_wgpu_shader *stages[] = {ctx->vs, ctx->fs};
+   for (unsigned s = 0; s < ARRAY_SIZE(stages); ++s) {
+      const struct gex_wgpu_shader *shader = stages[s];
+      for (unsigned i = 0; shader && i < shader->image_count; ++i) {
+         const struct pipe_image_view *iv =
+            &ctx->shader_images[shader->stage][shader->image_slots[i]];
+         if (gex_wgpu_image_has_halves(iv))
+            gex_wgpu_sync_half(ctx, gex_resource(iv->resource),
+                               gex_wgpu_image_texels(iv), GEX_WGPU_HALF_TEXTURE);
+      }
+   }
+}
+
+/* The newest texels in a buffer that this draw binds, and a pass that can take
+ * it. */
+static void
+gex_wgpu_prepare_draw_buffer(struct gex_wgpu_context *ctx,
+                             struct gex_wgpu_resource *gex,
+                             struct gex_wgpu_texels texels, bool writes)
+{
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[texels.level];
+   if (!gex_wgpu_sync_half(ctx, gex, texels, GEX_WGPU_HALF_BUFFER) ||
+       !ctx->pending_pass || packed->pass_serial != ctx->pass_serial ||
+       packed->pass_writes == writes)
+      return;
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
+   gex_wgpu_end_pass(ctx);
+}
+
+/* The newest texels for the packed images a draw binds. Only its fragment
+ * shader has any, and it writes them all: an image that a shader just loads is
+ * a texture, and a vertex shader that rasterizes has had its stores taken out.
+ * Binding a buffer brings it up to date as well, but if that closes the pass
+ * that the draw meant to join, the whole draw is run again. A buffer that could
+ * not be made is reported where it is bound. */
+static void
+gex_wgpu_prepare_draw_packed(struct gex_wgpu_context *ctx)
+{
+   for (unsigned i = 0; ctx->fs && i < ctx->fs->packed_image_count; ++i) {
+      const struct pipe_image_view *iv =
+         &ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->packed_image_slots[i]];
+      if (gex_wgpu_image_has_halves(iv) &&
+          gex_wgpu_packed_level_ensure(gex_screen(ctx->base.screen), iv))
+         gex_wgpu_prepare_draw_buffer(ctx, gex_resource(iv->resource),
+                                      gex_wgpu_image_texels(iv), true);
+   }
+}
+
+/* Everything a draw needs from its images before it decides whether the open
+ * pass can take it: a copy or a new header closes that pass. */
+static void
+gex_wgpu_prepare_draw_images(struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_shader *stages[] = {ctx->vs, ctx->fs};
+   for (unsigned s = 0; s < ARRAY_SIZE(stages); ++s)
+      if (stages[s])
+         gex_wgpu_packed_image_headers(ctx, stages[s]->stage,
+                                       stages[s]->packed_image_count,
+                                       stages[s]->packed_image_slots,
+                                       stages[s]->packed_image_formats, NULL);
+   if (gex_screen(ctx->base.screen)->has_packed_levels)
+      gex_wgpu_prepare_draw_textures(ctx);
+   gex_wgpu_prepare_draw_packed(ctx);
+   u_foreach_bit(slot, ctx->buffer_fetches)
+      gex_wgpu_prepare_draw_buffer(ctx, gex_resource(ctx->sampler_views[slot]->texture),
+                                   gex_wgpu_view_texels(ctx->sampler_views[slot]), false);
 }
 
 static void
-gex_wgpu_queue_packed_copy(struct gex_wgpu_context *ctx,
-                           const struct gex_wgpu_packed_copy *copy)
+gex_wgpu_note_draw_buffer(struct gex_wgpu_context *ctx,
+                          struct gex_wgpu_packed_level *packed, bool writes)
 {
-   struct gex_wgpu_packed_copy *queued = gex_wgpu_find_packed_copy(
-      ctx, copy->buffer, copy->first_layer, copy->layers);
-   if (queued) {
-      queued->load |= copy->load;
-      queued->store |= copy->store;
-      return;
-   }
-   if (ctx->packed_copy_count >= ARRAY_SIZE(ctx->packed_copies)) {
-      static bool said;
-      if (!said) {
-         said = true;
-         log_wrn("more than %u packed shader images in one "
-                 "pass; the rest are not copied back\n",
-                 (unsigned)ARRAY_SIZE(ctx->packed_copies));
-      }
-      return;
-   }
-   /* The pass can outlive the binding. */
-   queued = &ctx->packed_copies[ctx->packed_copy_count++];
-   *queued = *copy;
-   queued->resource = NULL;
-   pipe_resource_reference(&queued->resource, copy->resource);
-   /* A draw's copy waits in the batch, so a clear or an upload of the texture
-    * has to wait for it too. A dispatch submits its own before it returns. */
-   if (!copy->load)
-      gex_wgpu_batch_touch(ctx, copy->resource);
+   packed->pass_serial = ctx->pass_serial;
+   packed->pass_writes = writes;
 }
 
-/* A dispatch has a pass of its own, so it always loads its images. The load
- * goes on its encoder, ahead of the pass. */
-static WGPUBuffer
-gex_wgpu_dispatch_packed_image(struct gex_wgpu_context *ctx,
-                               const struct pipe_image_view *iv,
-                               enum pipe_format format, bool write,
-                               uint64_t *size_out, uint64_t *offset_out)
+/* A draw is in the open pass: which halves it writes, and how it bound the
+ * buffers. */
+static void
+gex_wgpu_note_draw_writes(struct gex_wgpu_context *ctx)
 {
-   struct gex_wgpu_packed_copy copy;
-   WGPUBuffer buffer = gex_wgpu_prepare_packed_image(
-      ctx, iv, format, write, &copy, size_out, offset_out);
-   if (buffer && copy.resource) {
-      copy.load = true;
-      gex_wgpu_queue_packed_copy(ctx, &copy);
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (ctx->colors[i])
+         gex_wgpu_wrote_half(gex_resource(ctx->colors[i]),
+                             (struct gex_wgpu_texels){ctx->color_levels[i], 1,
+                                                      ctx->color_layers[i], 1},
+                             GEX_WGPU_HALF_TEXTURE);
+   for (unsigned i = 0; i < ctx->fs->image_count; ++i) {
+      const struct pipe_image_view *iv =
+         &ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->image_slots[i]];
+      if (ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly &&
+          gex_wgpu_image_has_halves(iv))
+         gex_wgpu_wrote_half(gex_resource(iv->resource),
+                             gex_wgpu_image_texels(iv), GEX_WGPU_HALF_TEXTURE);
    }
-   return buffer;
+   for (unsigned i = 0; i < ctx->fs->packed_image_count; ++i) {
+      const struct pipe_image_view *iv =
+         &ctx->shader_images[MESA_SHADER_FRAGMENT][ctx->fs->packed_image_slots[i]];
+      if (!gex_wgpu_image_has_halves(iv))
+         continue;
+      struct gex_wgpu_resource *gex = gex_resource(iv->resource);
+      gex_wgpu_note_draw_buffer(ctx, &gex->packed_levels[iv->u.tex.level], true);
+      gex_wgpu_wrote_half(gex, gex_wgpu_image_texels(iv), GEX_WGPU_HALF_BUFFER);
+   }
+   u_foreach_bit(slot, ctx->buffer_fetches)
+      gex_wgpu_note_draw_buffer(
+         ctx, gex_resource(ctx->sampler_views[slot]->texture)->packed_levels, false);
 }
 
 /* Whether a bound image unit has anything behind it. A buffer image's
@@ -48471,7 +49292,7 @@ gex_wgpu_image_is_bound(const struct pipe_image_view *iv)
       return false;
    return iv->resource->target == PIPE_BUFFER
       ? gex_resource(iv->resource)->buffer != NULL
-      : gex_resource(iv->resource)->texture != NULL;
+      : gex_wgpu_texture_id(gex_resource(iv->resource)) != NULL;
 }
 
 /* Somewhere for a packed image bound to an incomplete texture to write.
@@ -48494,73 +49315,6 @@ gex_wgpu_packed_image_scratch(struct gex_wgpu_context *ctx)
    screen->packed_image_scratch =
       wgpuDeviceCreateBuffer(screen->device, &desc);
    return screen->packed_image_scratch;
-}
-
-static bool
-gex_wgpu_transfer_packed_image(struct gex_wgpu_context *ctx,
-                               const struct gex_wgpu_packed_copy *copy,
-                               WGPUCommandEncoder encoder, bool copy_back);
-
-/* Copy the texture *into* a packed image's buffer, for a draw.
- *
- * It needs its own encoder and submit, because it happens while a bind group
- * is being built and the texture's own writes have to reach the queue first;
- * the queue then orders it before the draw. The bind group is built *before*
- * that draw's render pass is opened -- so the submit ends whatever pass came
- * before, which is what any state change does, rather than the one being
- * recorded. */
-static bool
-gex_wgpu_packed_image_seed(struct gex_wgpu_context *ctx,
-                           const struct gex_wgpu_packed_copy *copy)
-{
-   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   gex_wgpu_submit_pending(ctx);
-   WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
-   if (!encoder)
-      return false;
-   const bool ok = gex_wgpu_transfer_packed_image(ctx, copy, encoder, false);
-   WGPUCommandBuffer commands = ok ? wgpuCommandEncoderFinish(encoder, NULL) : NULL;
-   gex_wgpu_local_encoder_release(screen, encoder);
-   if (!commands)
-      return false;
-   gex_wgpu_queue_submit(screen, 1, &commands);
-   wgpuCommandBufferRelease(commands);
-   return true;
-}
-
-/* The buffer behind the i-th packed image of one of a draw's shaders. The
- * caller owns the copy description until it knows which pass will write the
- * last texel.
- *
- * An image unit bound to an incomplete texture discards its stores and reads
- * zero, and the draw still happens -- the same rule the storage texture path
- * serves with a stand-in view. A scratch buffer nothing is copied out of is
- * the equivalent here, and the zeroed header sends every store to the same
- * word. */
-static WGPUBuffer
-gex_wgpu_draw_packed_image(struct gex_wgpu_context *ctx,
-                           const struct gex_wgpu_shader *shader, unsigned i,
-                           struct gex_wgpu_packed_copy *copy,
-                           uint64_t *size_out, uint64_t *offset_out)
-{
-   const struct pipe_image_view *iv =
-      &ctx->shader_images[shader->stage][shader->packed_image_slots[i]];
-   const bool read = shader->packed_image_read[i];
-   const bool write = shader->packed_image_write[i];
-   if (!gex_wgpu_image_is_bound(iv)) {
-      *copy = (struct gex_wgpu_packed_copy){0};
-      *size_out = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
-      *offset_out = 0;
-      return gex_wgpu_packed_image_scratch(ctx);
-   }
-   WGPUBuffer buffer = gex_wgpu_prepare_packed_image(
-      ctx, iv, shader->packed_image_formats[i], write, copy, size_out,
-      offset_out);
-   if (!buffer || !copy->resource ||
-       !gex_wgpu_draw_loads_packed_range(ctx, read, write, buffer,
-                                         copy->first_layer, copy->layers))
-      return buffer;
-   return gex_wgpu_packed_image_seed(ctx, copy) ? buffer : NULL;
 }
 
 /* A copy of a buffer, for a read-only binding that overlaps a writable one.
@@ -48615,8 +49369,7 @@ gex_wgpu_alias_snapshot_ensure(struct gex_wgpu_context *ctx,
  * The draw path needs this rather than the two-step form: the bindings are
  * filled long before there is an encoder to record onto, and a buffer copy
  * cannot be recorded while a render pass is open. Submitting separately lets
- * the queue order it ahead of the draw's own command buffer, which is what
- * gex_wgpu_packed_image_seed does for the same reason. */
+ * the queue order it ahead of the draw's own command buffer. */
 static WGPUBuffer
 gex_wgpu_alias_snapshot_now(struct gex_wgpu_context *ctx,
                             struct pipe_resource *resource)
@@ -48722,7 +49475,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
       gex_wgpu_stage_image_format(ctx, shader, stage, i);
    *out_view = NULL;
    *owned = false;
-   if (!iv->resource || !gex_resource(iv->resource)->texture) {
+   if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
       /* GL says a unit bound to an incomplete texture reads zero rather than
          being an error, so the binding still has to exist. */
       *out_view = gex_wgpu_default_storage_view(
@@ -48731,12 +49484,12 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
          WGPUStorageTextureAccess_ReadOnly);
       return *out_view != NULL;
    }
-   WGPUTexture texture = gex_resource(iv->resource)->texture;
+   WGPUTexture texture = gex_wgpu_texture_id(gex_resource(iv->resource));
    /* An image bound at another format in its class needs a texture of that
       format to view; see the fragment group. */
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
        gex_wgpu_texture_format(gex_wgpu_stored_format(iv->resource->format))) {
-      texture = gex_wgpu_image_alias(ctx, iv, NULL);
+      texture = gex_wgpu_image_alias(ctx, iv, NULL, false);
       if (!texture)
          return false;
    }
@@ -48751,7 +49504,7 @@ gex_wgpu_readonly_image_view(struct gex_wgpu_context *ctx,
    }
    /* An alias holds one level and the bound layers, so a view of it starts at
       the beginning of what was copied. */
-   if (texture != gex_resource(iv->resource)->texture) {
+   if (texture != gex_wgpu_texture_id(gex_resource(iv->resource))) {
       desc.baseMipLevel = 0;
       desc.baseArrayLayer = 0;
    }
@@ -49020,6 +49773,21 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
    return false;
 }
 
+/* Whether this draw also has a layer of the image as a colour target. WebGPU
+ * takes no texture as both in one pass. */
+static bool
+gex_wgpu_image_also_colored(const struct gex_wgpu_context *ctx,
+                            const struct pipe_image_view *iv)
+{
+   const struct gex_wgpu_texels image = gex_wgpu_image_texels(iv);
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (ctx->colors[i] == iv->resource && ctx->color_levels[i] == image.level &&
+          ctx->color_layers[i] >= image.first_layer &&
+          ctx->color_layers[i] < image.first_layer + image.layers)
+         return true;
+   return false;
+}
+
 /* 16-bit normalized channels, between the two bytes each that GL keeps and the
  * float32 ones this driver stores the formats as in a browser
  * (gex_wgpu_format_backing). An RG16 image view or colour target over an R32F
@@ -49279,60 +50047,551 @@ gex_wgpu_norm16_convert(struct gex_wgpu_screen *screen,
 static bool
 gex_wgpu_prepare_packed_norm16(struct gex_wgpu_screen *screen,
                                struct gex_wgpu_norm16 *norm,
-                               const struct gex_wgpu_packed_copy *copy,
+                               enum pipe_format format, uint32_t width,
                                uint32_t rows, uint32_t wide_row_bytes)
 {
-   const enum gex_wgpu_norm16_mode mode = gex_wgpu_norm16_mode(copy->norm16);
    const unsigned pairs =
-      DIV_ROUND_UP(copy->width * util_format_get_blocksize(copy->norm16), 4);
-   if (norm->mode == mode && norm->width == pairs && norm->rows == rows)
+      DIV_ROUND_UP(width * util_format_get_blocksize(format), 4);
+   if (norm->mode == gex_wgpu_norm16_mode(format) && norm->width == pairs &&
+       norm->rows == rows)
       return true;
    gex_wgpu_norm16_release(screen, norm);
    norm->stage_wide = true;
-   return gex_wgpu_norm16_init(screen, norm, copy->norm16, copy->width,
-                                rows, wide_row_bytes);
+   return gex_wgpu_norm16_init(screen, norm, format, width, rows,
+                               wide_row_bytes);
+}
+
+/* For the smoke test: copies between the halves of packed images so far. */
+static uint64_t gex_wgpu_packed_copies;
+uint64_t wink_test_packed_copies(void);
+
+PUBLIC uint64_t
+wink_test_packed_copies(void)
+{
+   return gex_wgpu_packed_copies;
+}
+
+/* How many of a layer's rows are converted at once. The pass binds the buffer of
+ * the wider texels, which can take more bytes than the image that was let
+ * through. */
+static uint32_t
+gex_wgpu_norm16_step_rows(const struct gex_wgpu_screen *screen, uint32_t rows,
+                          uint32_t wide_row_bytes)
+{
+   const uint64_t bytes =
+      MIN2(screen->max_buffer_size, screen->max_storage_binding_size);
+   return MIN2(rows, bytes / wide_row_bytes);
+}
+
+/* gex_wgpu_copy_packed_layers for one layer of 16-bit normalized texels. The
+ * shaders pack GL's bytes and the texture is stored wider, so each step converts
+ * them on the way. */
+static bool
+gex_wgpu_convert_to_half(struct gex_wgpu_context *ctx,
+                         struct gex_wgpu_resource *gex, unsigned level,
+                         unsigned layer, enum gex_wgpu_half half,
+                         WGPUBuffer data, uint64_t offset,
+                         WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   const enum pipe_format format = gex->base.format;
+   const uint32_t wide_row = align(packed->width *
+      util_format_get_blocksize(gex_wgpu_stored_format(format)), 256);
+   const uint32_t step =
+      gex_wgpu_norm16_step_rows(screen, packed->height, wide_row);
+   struct gex_wgpu_norm16 *norm = &ctx->packed_norm16;
+   if (!step || !gex_wgpu_prepare_packed_norm16(screen, norm, format,
+                                                packed->width, step, wide_row))
+      return false;
+   WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   texture.texture = gex_wgpu_texture_id(gex);
+   texture.mipLevel = level;
+   texture.origin.z = layer;
+   texture.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyBufferInfo wide = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   wide.buffer = norm->staging;
+   wide.layout.bytesPerRow = wide_row;
+   wide.layout.rowsPerImage = step;
+   const WGPUExtent3D extent = {packed->width, step, 1};
+   const bool pack = half == GEX_WGPU_HALF_BUFFER;
+   for (uint32_t y = 0; y < packed->height; y += step) {
+      /* Every pass converts `step` rows, so the last one takes a few again. */
+      texture.origin.y = MIN2(y, packed->height - step);
+      if (pack)
+         gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &wide, &extent);
+      if (!gex_wgpu_norm16_convert_range(
+             screen, norm, data,
+             offset + (uint64_t)texture.origin.y * packed->row_bytes,
+             (uint64_t)step * packed->row_bytes, encoder, pack))
+         return false;
+      if (!pack)
+         wgpuCommandEncoderCopyBufferToTexture(encoder, &wide, &texture, &extent);
+   }
+   return true;
+}
+
+/* Record a copy of some layers between the texture and `data`, which is laid out
+ * like the level's buffer: into the buffer or, for the other half, out of it. */
+static bool
+gex_wgpu_copy_packed_layers(struct gex_wgpu_context *ctx,
+                            struct gex_wgpu_resource *gex, unsigned level,
+                            unsigned first_layer, unsigned layers,
+                            enum gex_wgpu_half half, WGPUBuffer data,
+                            uint64_t offset, WGPUCommandEncoder encoder)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   if (gex_wgpu_norm16_mode(gex->base.format) != GEX_WGPU_NORM16_NONE)
+      return gex_wgpu_convert_to_half(ctx, gex, level, first_layer, half, data,
+                                      offset, encoder);
+   WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   texture.texture = gex_wgpu_texture_id(gex);
+   texture.mipLevel = level;
+   texture.origin.z = first_layer;
+   texture.aspect = WGPUTextureAspect_All;
+   WGPUTexelCopyBufferInfo buffer = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   buffer.buffer = data;
+   buffer.layout.offset = offset;
+   buffer.layout.bytesPerRow = packed->row_bytes;
+   buffer.layout.rowsPerImage = packed->height;
+   const WGPUExtent3D extent = {packed->width, packed->height, layers};
+   if (half == GEX_WGPU_HALF_BUFFER)
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &buffer, &extent);
+   else
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
+   return true;
+}
+
+/* Record a copy of some layers into `half` from the other one. */
+static bool
+gex_wgpu_copy_to_half(struct gex_wgpu_context *ctx,
+                      struct gex_wgpu_resource *gex, unsigned level,
+                      unsigned first_layer, unsigned layers,
+                      enum gex_wgpu_half half, WGPUCommandEncoder encoder)
+{
+   const struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   const uint64_t slice_bytes = (uint64_t)packed->row_bytes * packed->height;
+   ++gex_wgpu_packed_copies;
+   return gex_wgpu_copy_packed_layers(ctx, gex, level, first_layer, layers, half,
+                                      packed->buffer, first_layer * slice_bytes,
+                                      encoder);
+}
+
+/* How many layers from `first` on are out of date in `half`. Texels that need
+ * converting go a layer at a time, so that one scratch serves any range. */
+static unsigned
+gex_wgpu_stale_run(const struct gex_wgpu_resource *gex,
+                   const struct gex_wgpu_packed_level *packed, unsigned first,
+                   unsigned end, enum gex_wgpu_half half)
+{
+   if (gex_wgpu_norm16_mode(gex->base.format) != GEX_WGPU_NORM16_NONE)
+      end = MIN2(end, first + 1);
+   unsigned layer = first;
+   while (layer < end && packed->stale[layer] == half)
+      ++layer;
+   return layer - first;
+}
+
+/* A texture keeps the texels it has if WebGPU refuses the pass that brings back
+ * the ones that a shader stored in a copy of it, and the copy is gone after
+ * that. */
+static void
+gex_wgpu_say_store_lost(void)
+{
+   static bool said;
+   if (p_atomic_xchg(&said, true))
+      return;
+   log_wrn("an image store is lost: its texels could not be copied back\n");
+}
+
+/* The half with the newest texels keeps them here, so nothing is lost unless
+ * the other one is written first. */
+static void
+gex_wgpu_say_half_refused(void)
+{
+   static bool said;
+   if (p_atomic_xchg(&said, true))
+      return;
+   log_wrn("the 16-bit normalized texels of an image could not be converted: "
+           "what needs them now gets the old ones or is left out, and the next "
+           "use tries again\n");
 }
 
 static bool
-gex_wgpu_transfer_packed_image(struct gex_wgpu_context *ctx,
-                               const struct gex_wgpu_packed_copy *copy,
-                               WGPUCommandEncoder encoder, bool copy_back)
+gex_wgpu_sync_level(struct gex_wgpu_context *ctx, struct gex_wgpu_resource *gex,
+                    unsigned level, struct gex_wgpu_texels texels,
+                    enum gex_wgpu_half half)
+{
+   struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+   if (!packed->buffer)
+      return true;
+   const unsigned end = MIN2(texels.first_layer + texels.layers, packed->layers);
+   unsigned layer = texels.first_layer;
+   while (layer < end) {
+      const unsigned run = gex_wgpu_stale_run(gex, packed, layer, end, half);
+      if (!run) {
+         ++layer;
+         continue;
+      }
+      /* No copy fits in a render pass, and closing one may write the texture. */
+      GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
+      gex_wgpu_end_pass(ctx);
+      WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+      if (!encoder)
+         return false;
+      if (!gex_wgpu_copy_to_half(ctx, gex, level, layer, run, half, encoder)) {
+         gex_wgpu_say_half_refused();
+         return false;
+      }
+      gex_wgpu_batch_touch(ctx, &gex->base);
+      memset(&packed->stale[layer], GEX_WGPU_HALF_NONE, run);
+      layer += run;
+   }
+   return true;
+}
+
+/* Bring these texels of `half` up to date, by copies in the pending batch.
+ * Another context's open batch goes first, even if nothing is out of date: it
+ * may hold the copy that made this half current, or draws that need the
+ * texels as they were. */
+static bool
+gex_wgpu_sync_half(struct gex_wgpu_context *ctx, struct gex_wgpu_resource *gex,
+                   struct gex_wgpu_texels texels, enum gex_wgpu_half half)
+{
+   if (!gex->packed_levels)
+      return true;
+   if (gex_screen(ctx->base.screen)->live_contexts > 1) {
+      struct gex_wgpu_context *user;
+      while ((user = gex_wgpu_other_batch(ctx, &gex->base,
+                                          gex_wgpu_batch_conflicts)))
+         gex_wgpu_submit_pending(user);
+   }
+   const unsigned end =
+      MIN2(texels.level + texels.levels, gex->base.last_level + 1u);
+   for (unsigned level = texels.level; level < end; ++level)
+      if (!gex_wgpu_sync_level(ctx, gex, level, texels, half))
+         return false;
+   return true;
+}
+
+/* `half` holds new texels that the other one does not have. It was brought up
+ * to date before the write, which may have left some texels alone. */
+static void
+gex_wgpu_wrote_half(struct gex_wgpu_resource *gex, struct gex_wgpu_texels texels,
+                    enum gex_wgpu_half half)
+{
+   if (!gex->packed_levels)
+      return;
+   const enum gex_wgpu_half other = half == GEX_WGPU_HALF_TEXTURE
+      ? GEX_WGPU_HALF_BUFFER : GEX_WGPU_HALF_TEXTURE;
+   const unsigned end =
+      MIN2(texels.level + texels.levels, gex->base.last_level + 1u);
+   for (unsigned level = texels.level; level < end; ++level) {
+      struct gex_wgpu_packed_level *packed = &gex->packed_levels[level];
+      if (!packed->buffer || texels.first_layer >= packed->layers)
+         continue;
+      memset(&packed->stale[texels.first_layer], other,
+             MIN2(texels.layers, packed->layers - texels.first_layer));
+   }
+}
+
+/* Two copies of a texture's layers, from before a draw and after it. What the
+ * draw changed goes into the buffer, and the other texels there stay. A byte at
+ * a time is enough: a texel that is written both ways is undefined in GL. */
+static const char gex_wgpu_layer_merge_wgsl[] =
+   "@group(0) @binding(0) var<storage, read> before: array<u32>;\n"
+   "@group(0) @binding(1) var<storage, read> after: array<u32>;\n"
+   "@group(0) @binding(2) var<storage, read_write> texels: array<u32>;\n"
+   "const BYTES = vec4u(0xffu, 0xff00u, 0xff0000u, 0xff000000u);\n"
+   "@compute @workgroup_size(64) fn merge(@builtin(global_invocation_id) at: vec3u, @builtin(num_workgroups) size: vec3u) {\n"
+   "  let word = (at.z * size.y + at.y) * size.x * 64u + at.x;\n"
+   "  let changed = vec4u(before[word] ^ after[word]) & BYTES;\n"
+   "  let taken = dot(select(vec4u(0u), BYTES, changed != vec4u(0u)), vec4u(1u));\n"
+   "  texels[word] = (after[word] & taken) | (texels[word] & ~taken);\n"
+   "}\n";
+
+/* The rows of a packed level are a multiple of 256 bytes, the 64 words of one
+ * workgroup. */
+#define GEX_WGPU_LAYER_MERGE_ROW_BYTES 256
+
+static bool
+gex_wgpu_layer_merge_pipeline(struct gex_wgpu_screen *screen)
+{
+   if (screen->layer_merge)
+      return true;
+   WGPUBindGroupLayoutEntry entries[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(entries); ++i) {
+      entries[i] = (WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+      entries[i].binding = i;
+      entries[i].visibility = WGPUShaderStage_Compute;
+      entries[i].buffer.type = i < 2 ? WGPUBufferBindingType_ReadOnlyStorage
+                                     : WGPUBufferBindingType_Storage;
+   }
+   WGPUBindGroupLayoutDescriptor layout_desc = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+   layout_desc.entryCount = ARRAY_SIZE(entries);
+   layout_desc.entries = entries;
+   if (!screen->layer_merge_layout)
+      screen->layer_merge_layout =
+         wgpuDeviceCreateBindGroupLayout(screen->device, &layout_desc);
+   WGPUPipelineLayoutDescriptor pl_desc = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+   pl_desc.bindGroupLayoutCount = 1;
+   pl_desc.bindGroupLayouts = &screen->layer_merge_layout;
+   WGPUPipelineLayout pl = wgpuDeviceCreatePipelineLayout(screen->device, &pl_desc);
+   WGPUShaderSourceWGSL wgsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+   wgsl.code = (WGPUStringView){gex_wgpu_layer_merge_wgsl, WGPU_STRLEN};
+   WGPUShaderModuleDescriptor module_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   module_desc.nextInChain = &wgsl.chain;
+   WGPUShaderModule module = wgpuDeviceCreateShaderModule(screen->device, &module_desc);
+   WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+   desc.layout = pl;
+   desc.compute.module = module;
+   desc.compute.entryPoint = (WGPUStringView){"merge", WGPU_STRLEN};
+   screen->layer_merge = wgpuDeviceCreateComputePipeline(screen->device, &desc);
+   wgpuShaderModuleRelease(module);
+   wgpuPipelineLayoutRelease(pl);
+   return screen->layer_merge != NULL;
+}
+
+static uint64_t
+gex_wgpu_layer_merge_bytes(const struct gex_wgpu_layer_merge *merge)
+{
+   const struct gex_wgpu_packed_level *packed =
+      &merge->gex->packed_levels[merge->texels.level];
+   return (uint64_t)packed->row_bytes * packed->height * merge->texels.layers;
+}
+
+/* Record a copy of the texture's layers. Layer by layer, so that one scratch
+ * serves any range that needs converting. */
+static bool
+gex_wgpu_layer_merge_copy(struct gex_wgpu_context *ctx,
+                          const struct gex_wgpu_layer_merge *merge,
+                          uint64_t offset, WGPUCommandEncoder encoder)
+{
+   const struct gex_wgpu_texels *texels = &merge->texels;
+   const uint64_t slice_bytes = gex_wgpu_layer_merge_bytes(merge) / texels->layers;
+   for (unsigned i = 0; i < texels->layers; ++i)
+      if (!gex_wgpu_copy_packed_layers(ctx, merge->gex, texels->level,
+                                       texels->first_layer + i, 1,
+                                       GEX_WGPU_HALF_BUFFER, merge->copies,
+                                       offset + i * slice_bytes, encoder))
+         return false;
+   return true;
+}
+
+/* Make `shared` cover what `written` and `packed` have in common. */
+static void
+gex_wgpu_add_shared_layers(struct gex_wgpu_texels *shared,
+                           struct gex_wgpu_texels packed,
+                           struct gex_wgpu_texels written)
+{
+   const unsigned first = MAX2(packed.first_layer, written.first_layer);
+   const unsigned end = MIN2(packed.first_layer + packed.layers,
+                             written.first_layer + written.layers);
+   if (packed.level != written.level || first >= end)
+      return;
+   if (!shared->layers) {
+      shared->first_layer = first;
+      shared->layers = end - first;
+      return;
+   }
+   const unsigned shared_end = MAX2(shared->first_layer + shared->layers, end);
+   shared->first_layer = MIN2(shared->first_layer, first);
+   shared->layers = shared_end - shared->first_layer;
+}
+
+/* Whether anything that this draw's shader puts out can reach a target. */
+static bool
+gex_wgpu_draw_colors(const struct gex_wgpu_context *ctx, unsigned target)
+{
+   const struct pipe_blend_state *blend = ctx->blend;
+   return (ctx->fs->color_output_mask & BITFIELD_BIT(target)) &&
+          (!blend ||
+           blend->rt[blend->independent_blend_enable ? target : 0].colormask);
+}
+
+/* The layers of a packed image that this draw also writes as a texture. */
+static struct gex_wgpu_texels
+gex_wgpu_draw_shared_layers(const struct gex_wgpu_context *ctx,
+                            const struct pipe_image_view *iv)
+{
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   const struct gex_wgpu_texels packed = gex_wgpu_image_texels(iv);
+   struct gex_wgpu_texels shared = {.level = packed.level, .levels = 1};
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (ctx->colors[i] == iv->resource && gex_wgpu_draw_colors(ctx, i))
+         gex_wgpu_add_shared_layers(
+            &shared, packed,
+            (struct gex_wgpu_texels){ctx->color_levels[i], 1,
+                                     ctx->color_layers[i], 1});
+   for (unsigned i = 0; i < fs->image_count; ++i) {
+      const struct pipe_image_view *other =
+         &ctx->shader_images[MESA_SHADER_FRAGMENT][fs->image_slots[i]];
+      if (fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly &&
+          other->resource == iv->resource)
+         gex_wgpu_add_shared_layers(&shared, packed, gex_wgpu_image_texels(other));
+   }
+   return shared;
+}
+
+static void
+gex_wgpu_release_layer_merges(struct gex_wgpu_layer_merges *merges)
+{
+   for (unsigned i = 0; i < merges->count; ++i)
+      gex_wgpu_doom_buffer(gex_screen(merges->ctx->base.screen),
+                           merges->layers[i].copies);
+   merges->count = 0;
+}
+
+static bool
+gex_wgpu_begin_layer_merge(struct gex_wgpu_layer_merges *merges,
+                           struct gex_wgpu_layer_merge merge)
+{
+   struct gex_wgpu_context *ctx = merges->ctx;
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   if (!gex_wgpu_layer_merge_pipeline(screen))
+      return false;
+   WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   desc.size = 2 * gex_wgpu_layer_merge_bytes(&merge);
+   desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+   merge.copies = gex_wgpu_create_buffer(screen, &desc);
+   if (!merge.copies)
+      return false;
+   merges->layers[merges->count++] = merge;
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   return encoder && gex_wgpu_layer_merge_copy(ctx, &merge, 0, encoder);
+}
+
+/* Before a draw, once both halves of its images are up to date: keep the texels
+ * of the layers that it is about to write as a texture and as a packed image. */
+static void
+gex_wgpu_begin_layer_merges(struct gex_wgpu_layer_merges *merges)
+{
+   const struct gex_wgpu_context *ctx = merges->ctx;
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   for (unsigned i = 0; fs && i < fs->packed_image_count; ++i) {
+      const struct pipe_image_view *iv =
+         &ctx->shader_images[MESA_SHADER_FRAGMENT][fs->packed_image_slots[i]];
+      if (!fs->packed_image_write[i] || !gex_wgpu_image_has_halves(iv))
+         continue;
+      struct gex_wgpu_resource *gex = gex_resource(iv->resource);
+      const struct gex_wgpu_texels shared = gex_wgpu_draw_shared_layers(ctx, iv);
+      if (!shared.layers || !gex->packed_levels ||
+          !gex->packed_levels[shared.level].buffer)
+         continue;
+      if (gex_wgpu_begin_layer_merge(
+             merges, (struct gex_wgpu_layer_merge){.gex = gex, .texels = shared}))
+         continue;
+      /* Out of memory. The draw goes on, and its stores win. */
+      gex_wgpu_release_layer_merges(merges);
+      gex_decline(ctx);
+      return;
+   }
+}
+
+/* Take the bytes that differ between the two halves of `copies`, `bytes` each,
+ * from the second one to `texels`. `groups` are the 256-byte pieces of a row,
+ * the rows and the layers. */
+static bool
+gex_wgpu_record_layer_merge(struct gex_wgpu_screen *screen,
+                            WGPUCommandEncoder encoder, WGPUBuffer copies,
+                            uint64_t bytes, WGPUBuffer texels, uint64_t offset,
+                            WGPUExtent3D groups)
+{
+   WGPUBindGroupEntry bindings[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(bindings); ++i) {
+      bindings[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+      bindings[i].binding = i;
+      bindings[i].buffer = copies;
+      bindings[i].offset = i * bytes;
+      bindings[i].size = bytes;
+   }
+   bindings[2].buffer = texels;
+   bindings[2].offset = offset;
+   WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   group_desc.layout = screen->layer_merge_layout;
+   group_desc.entryCount = ARRAY_SIZE(bindings);
+   group_desc.entries = bindings;
+   WGPUBindGroup group = wgpuDeviceCreateBindGroup(screen->device, &group_desc);
+   if (!group)
+      return false;
+   WGPUComputePassDescriptor pass_desc = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+   WGPUComputePassEncoder pass =
+      wgpuCommandEncoderBeginComputePass(encoder, &pass_desc);
+   if (pass) {
+      wgpuComputePassEncoderSetPipeline(pass, screen->layer_merge);
+      wgpuComputePassEncoderSetBindGroup(pass, 0, group, 0, NULL);
+      wgpuComputePassEncoderDispatchWorkgroups(
+         pass, groups.width, groups.height, groups.depthOrArrayLayers);
+      wgpuComputePassEncoderEnd(pass);
+      wgpuComputePassEncoderRelease(pass);
+   }
+   wgpuBindGroupRelease(group);
+   return pass != NULL;
+}
+
+static bool
+gex_wgpu_finish_layer_merge(struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_layer_merge *merge,
+                            WGPUCommandEncoder encoder)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
-   WGPUTexelCopyTextureInfo texture = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   texture.texture = gex_resource(copy->resource)->texture;
-   texture.mipLevel = copy->level;
-   texture.origin.z = copy->first_layer;
-   texture.aspect = WGPUTextureAspect_All;
-   WGPUTexelCopyBufferInfo buffer = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-   buffer.buffer = copy->buffer;
-   buffer.layout.offset = copy->buffer_offset;
-   buffer.layout.bytesPerRow = copy->row_bytes;
-   buffer.layout.rowsPerImage = copy->height;
-   const WGPUExtent3D extent = {copy->width, copy->height, copy->layers};
-   const uint32_t rows = copy->height * copy->layers;
-   const uint64_t size = (uint64_t)copy->row_bytes * rows;
-   struct gex_wgpu_norm16 *norm = &ctx->packed_norm16;
-   if (copy->norm16 != PIPE_FORMAT_NONE) {
-      const uint32_t wide_row = align(copy->width *
-         util_format_get_blocksize(gex_wgpu_stored_format(copy->norm16)), 256);
-      if (!gex_wgpu_prepare_packed_norm16(screen, norm, copy, rows, wide_row))
-         return false;
-      buffer.buffer = norm->staging;
-      buffer.layout.offset = 0;
-      buffer.layout.bytesPerRow = wide_row;
-   }
-   if (!copy_back) {
-      ++gex_wgpu_packed_image_loads;
-      gex_wgpu_copy_texture_to_buffer(screen, encoder, &texture, &buffer, &extent);
-      return !copy->norm16 || gex_wgpu_norm16_convert_range(
-         screen, norm, copy->buffer, copy->buffer_offset, size, encoder, true);
-   }
-   if (copy->norm16 && !gex_wgpu_norm16_convert_range(
-          screen, norm, copy->buffer, copy->buffer_offset, size, encoder, false))
+   const struct gex_wgpu_packed_level *packed =
+      &merge->gex->packed_levels[merge->texels.level];
+   const uint64_t bytes = gex_wgpu_layer_merge_bytes(merge);
+   if (!gex_wgpu_layer_merge_copy(ctx, merge, bytes, encoder))
       return false;
-   wgpuCommandEncoderCopyBufferToTexture(encoder, &buffer, &texture, &extent);
-   return true;
+   return gex_wgpu_record_layer_merge(
+      screen, encoder, merge->copies, bytes, packed->buffer,
+      merge->texels.first_layer * (bytes / merge->texels.layers),
+      (WGPUExtent3D){packed->row_bytes / GEX_WGPU_LAYER_MERGE_ROW_BYTES,
+                     packed->height, merge->texels.layers});
+}
+
+/* After the draw: bring what it wrote as a texture into the buffers. They were
+ * noted as written last (gex_wgpu_note_draw_writes), so the texture gets all of
+ * it with the next copy. */
+static void
+gex_wgpu_finish_layer_merges(struct gex_wgpu_layer_merges *merges)
+{
+   if (!merges->count)
+      return;
+   struct gex_wgpu_context *ctx = merges->ctx;
+   /* This also copies the targets' scratches and the stores' aliases back. */
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_ORDERED);
+   gex_wgpu_end_pass(ctx);
+   WGPUCommandEncoder encoder = gex_wgpu_pending_encoder(ctx);
+   for (unsigned i = 0; i < merges->count; ++i)
+      if (!encoder ||
+          !gex_wgpu_finish_layer_merge(ctx, &merges->layers[i], encoder))
+         gex_decline(ctx);
+   gex_wgpu_release_layer_merges(merges);
+}
+
+static WGPUTexture
+gex_wgpu_use_texture_in_batch(struct gex_wgpu_context *ctx,
+                              struct gex_wgpu_resource *gex,
+                              struct gex_wgpu_texels texels, bool writes)
+{
+   if (!gex->packed_levels)
+      return gex->raw_texture;
+   gex_wgpu_sync_half(ctx, gex, texels, GEX_WGPU_HALF_TEXTURE);
+   if (writes)
+      gex_wgpu_wrote_half(gex, texels, GEX_WGPU_HALF_TEXTURE);
+   return gex->raw_texture;
+}
+
+static WGPUTexture
+gex_wgpu_use_texture(struct gex_wgpu_context *ctx,
+                     struct gex_wgpu_resource *gex,
+                     struct gex_wgpu_texels texels, bool writes)
+{
+   WGPUTexture texture = gex_wgpu_use_texture_in_batch(ctx, gex, texels, writes);
+   if (gex->packed_levels && gex_wgpu_batch_conflicts(ctx, &gex->base))
+      gex_wgpu_submit_pending(ctx);
+   return texture;
 }
 
 /* A texture of the *image's* format standing in for one bound at another
@@ -49359,6 +50618,7 @@ gex_wgpu_image_alias_release(struct gex_wgpu_screen *screen,
 {
    gex_wgpu_doom_texture(screen, alias->texture);
    gex_wgpu_doom_buffer(screen, alias->staging);
+   gex_wgpu_doom_buffer(screen, alias->copies);
    gex_wgpu_norm16_release(screen, &alias->norm16);
    memset(alias, 0, sizeof(*alias));
 }
@@ -49456,7 +50716,7 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
    WGPUBufferDescriptor staging = WGPU_BUFFER_DESCRIPTOR_INIT;
    staging.size = (uint64_t)row_bytes * height * layers;
    staging.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst |
-                   (convert ? WGPUBufferUsage_Storage : 0);
+                   (convert || writable ? WGPUBufferUsage_Storage : 0);
    alias->staging = gex_wgpu_create_buffer(screen, &staging);
    if (!alias->staging) {
       gex_wgpu_free_texture(alias->texture);
@@ -49484,19 +50744,56 @@ gex_wgpu_image_alias_init(struct gex_wgpu_screen *screen,
    return true;
 }
 
+/* The rows and the layers of an alias as its texture has them, in a buffer. */
+static uint32_t
+gex_wgpu_image_alias_row_bytes(const struct gex_wgpu_image_alias *alias)
+{
+   return alias->norm16.mode ? alias->norm16.narrow_row_bytes : alias->row_bytes;
+}
+
+static uint64_t
+gex_wgpu_image_alias_bytes(const struct gex_wgpu_image_alias *alias)
+{
+   return (uint64_t)gex_wgpu_image_alias_row_bytes(alias) * alias->height *
+          alias->layers;
+}
+
+/* What gex_wgpu_image_alias_take_colors needs. */
+static bool
+gex_wgpu_image_alias_copies(struct gex_wgpu_screen *screen,
+                            struct gex_wgpu_image_alias *alias)
+{
+   if (!gex_wgpu_layer_merge_pipeline(screen))
+      return false;
+   if (alias->copies)
+      return true;
+   const uint64_t bytes = gex_wgpu_image_alias_bytes(alias);
+   if (!gex_wgpu_image_size_fits(screen, 2 * bytes, bytes))
+      return false;
+   WGPUBufferDescriptor desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   desc.size = 2 * bytes;
+   desc.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+   alias->copies = gex_wgpu_create_buffer(screen, &desc);
+   return alias->copies != NULL;
+}
+
 /* False if the alias does not have the texture's texels. */
 static bool
-gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
+gex_wgpu_image_alias_seed(struct gex_wgpu_context *ctx,
                           struct gex_wgpu_resource *gex,
                           const struct gex_wgpu_image_alias *alias)
 {
-   if (!gex->texture)
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   if (!gex_wgpu_texture_id(gex))
       return true;
    WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
    if (!encoder)
       return false;
    WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   from.texture = gex->texture;
+   from.texture = gex_wgpu_use_texture(
+      ctx, gex,
+      (struct gex_wgpu_texels){alias->level, 1, alias->first_layer, alias->layers},
+      false);
    from.mipLevel = alias->level;
    from.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
    from.aspect = WGPUTextureAspect_All;
@@ -49507,7 +50804,9 @@ gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
    through.layout.rowsPerImage = alias->height;
    const WGPUExtent3D extent = {alias->width, alias->height, alias->layers};
    bool converted = true;
+   WGPUBuffer texels = through.buffer;
    if (alias->norm16.mode) {
+      texels = alias->norm16.staging;
       WGPUTexelCopyBufferInfo narrow = through;
       narrow.buffer = alias->norm16.staging;
       narrow.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
@@ -49517,6 +50816,9 @@ gex_wgpu_image_alias_seed(struct gex_wgpu_screen *screen,
    } else {
       gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
    }
+   if (alias->colored)
+      wgpuCommandEncoderCopyBufferToBuffer(encoder, texels, 0, alias->copies, 0,
+                                           gex_wgpu_image_alias_bytes(alias));
    WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
    into.texture = alias->texture;
    into.mipLevel = 0;
@@ -49570,9 +50872,7 @@ gex_wgpu_record_image_alias(struct gex_wgpu_image_aliases *writes,
 
 static void
 gex_wgpu_commit_fragment_writes(struct gex_wgpu_context *ctx,
-                                 const struct gex_wgpu_image_aliases *writes,
-                                 const struct gex_wgpu_packed_copy *copies,
-                                 unsigned count)
+                                 const struct gex_wgpu_image_aliases *writes)
 {
    for (unsigned i = 0; i < writes->count; ++i) {
       gex_wgpu_record_image_alias(&ctx->render_aliases,
@@ -49582,10 +50882,6 @@ gex_wgpu_commit_fragment_writes(struct gex_wgpu_context *ctx,
                                   writes->copies[i].first_layer,
                                   writes->copies[i].layers, true);
    }
-   /* All ordered primitives share the buffers. Only the last pass owes
-    * a copy, even if earlier passes submitted for a snapshot. */
-   for (unsigned i = 0; i < count; ++i)
-      gex_wgpu_queue_packed_copy(ctx, &copies[i]);
 }
 
 static void
@@ -49646,7 +50942,7 @@ gex_wgpu_image_alias_format(enum pipe_format format, bool writable,
 static WGPUTexture
 gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                      const struct pipe_image_view *iv,
-                     struct gex_wgpu_image_aliases *writes)
+                     struct gex_wgpu_image_aliases *writes, bool colored)
 {
    struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
    struct pipe_resource *resource = iv->resource;
@@ -49711,6 +51007,11 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
       gex, iv->format, level, first_layer, layers, writable);
    if (!alias) {
+      /* A conversion binds the buffer whole, and a plain copy doesn't. */
+      const uint64_t buffer_bytes = (uint64_t)row_bytes * height * layers;
+      if (!gex_wgpu_image_size_fits(screen, buffer_bytes,
+                                    convert ? buffer_bytes : 0))
+         return NULL;
       alias = gex_wgpu_alloc_image_alias_slot(screen, gex);
       if (!alias)
          return NULL;
@@ -49721,13 +51022,16 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
          return NULL;
    }
    alias->use_serial = ++screen->image_alias_serial;
+   alias->colored = colored;
+   if (colored && !gex_wgpu_image_alias_copies(screen, alias))
+      return NULL;
 
    /* Seeded whatever the access says, and *not* only when the image is read.
     * The copy back below writes the whole subresource, so a texel the shader
     * never stores to would take the alias's contents rather than keeping its
     * own -- and GL is explicit that a store touches only the texel it names.
     * So without the seed there is no alias. */
-   if (!gex_wgpu_image_alias_seed(screen, gex, alias))
+   if (!gex_wgpu_image_alias_seed(ctx, gex, alias))
       return NULL;
 
    if (!writes)
@@ -49739,16 +51043,28 @@ gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
    return alias->texture;
 }
 
-/* A texture keeps the texels it has if WebGPU refuses to convert the ones that
- * a shader stored. */
-static void
-gex_wgpu_say_store_lost(void)
+/* A draw stored to the alias, and its pass coloured the texture. Both started
+ * from the same texels, so the ones that changed in the texture are colours: put
+ * them among the stored texels in `stores`, which go to the texture next. Where
+ * the two meet GL has no order without a barrier, and that ends the pass. */
+static bool
+gex_wgpu_image_alias_take_colors(struct gex_wgpu_screen *screen,
+                                 WGPUCommandEncoder encoder,
+                                 const struct gex_wgpu_image_alias *alias,
+                                 const WGPUTexelCopyTextureInfo *texture,
+                                 const WGPUTexelCopyBufferInfo *stores,
+                                 const WGPUExtent3D *extent)
 {
-   static bool said;
-   if (p_atomic_xchg(&said, true))
-      return;
-   log_wrn("an image store is lost: its 16-bit normalized texels "
-           "could not be converted\n");
+   const uint64_t bytes = gex_wgpu_image_alias_bytes(alias);
+   WGPUTexelCopyBufferInfo after = *stores;
+   after.buffer = alias->copies;
+   after.layout.offset = bytes;
+   gex_wgpu_copy_texture_to_buffer(screen, encoder, texture, &after, extent);
+   return gex_wgpu_record_layer_merge(
+      screen, encoder, alias->copies, bytes, stores->buffer, 0,
+      (WGPUExtent3D){gex_wgpu_image_alias_row_bytes(alias) /
+                        GEX_WGPU_LAYER_MERGE_ROW_BYTES,
+                     alias->height, alias->layers});
 }
 
 static void
@@ -49770,7 +51086,7 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
    through.layout.rowsPerImage = alias->height;
    gex_wgpu_copy_texture_to_buffer(screen, encoder, &from, &through, &extent);
    WGPUTexelCopyTextureInfo into = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-   into.texture = gex->texture;
+   into.texture = gex_wgpu_texture_id(gex);
    into.mipLevel = alias->level;
    into.origin = (WGPUOrigin3D){0, 0, alias->first_layer};
    into.aspect = WGPUTextureAspect_All;
@@ -49782,6 +51098,12 @@ gex_wgpu_flush_one_image_alias(struct gex_wgpu_screen *screen,
       }
       through.buffer = alias->norm16.staging;
       through.layout.bytesPerRow = alias->norm16.narrow_row_bytes;
+   }
+   if (alias->colored &&
+       !gex_wgpu_image_alias_take_colors(screen, encoder, alias, &into, &through,
+                                         &extent)) {
+      gex_wgpu_say_store_lost();
+      return;
    }
    wgpuCommandEncoderCopyBufferToTexture(encoder, &through, &into, &extent);
    gex->texture_written = true;
@@ -49802,76 +51124,11 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
       const struct gex_wgpu_image_alias *alias = gex_wgpu_find_image_alias(
          gex, writes->copies[i].format, writes->copies[i].level,
          writes->copies[i].first_layer, writes->copies[i].layers, true);
-      if (!alias || !alias->texture || !gex->texture || !alias->staging)
+      if (!alias || !alias->texture || !gex_wgpu_texture_id(gex) ||
+          !alias->staging)
          continue;
       gex_wgpu_flush_one_image_alias(screen, encoder, gex, alias);
    }
-}
-
-/* The texels a dispatch's packed images start from, ahead of its pass. If
- * one can't be loaded the pass must not run, and its copies must not either. */
-static bool
-gex_wgpu_load_packed_images(struct gex_wgpu_context *ctx,
-                            WGPUCommandEncoder encoder)
-{
-   for (unsigned i = 0; i < ctx->packed_copy_count; ++i) {
-      struct gex_wgpu_packed_copy *copy = &ctx->packed_copies[i];
-      if (!copy->load)
-         continue;
-      copy->load = false;
-      if (gex_wgpu_transfer_packed_image(ctx, copy, encoder, false))
-         continue;
-      static bool said;
-      if (!said) {
-         said = true;
-         log_wrn("dispatch declined (a packed image could "
-                 "not be loaded)\n");
-      }
-      return false;
-   }
-   return true;
-}
-
-/* The copies a closing pass or a finished dispatch owes its packed images'
- * textures. The encoder is the caller's: a draw records onto the one the
- * render pass was closed on, a dispatch onto its own. */
-static void
-gex_wgpu_flush_packed_images(struct gex_wgpu_context *ctx,
-                             WGPUCommandEncoder encoder)
-{
-   if (!ctx->packed_copy_count)
-      return;
-   if (!encoder) {
-      /* Nothing to record onto means nothing recorded the work either. */
-      for (unsigned i = 0; i < ctx->packed_copy_count; ++i)
-         pipe_resource_reference(&ctx->packed_copies[i].resource, NULL);
-      ctx->packed_copy_count = 0;
-      ++ctx->packed_copy_flush_serial;
-      return;
-   }
-   for (unsigned i = 0; i < ctx->packed_copy_count; ++i) {
-      struct gex_wgpu_resource *gex =
-         gex_resource(ctx->packed_copies[i].resource);
-      if (!gex->texture || !ctx->packed_copies[i].store)
-         continue;
-      if (!gex_wgpu_transfer_packed_image(ctx, &ctx->packed_copies[i], encoder, true)) {
-         gex_wgpu_say_store_lost();
-         continue;
-      }
-      /* A copy in the batch gets to the texture when that is submitted. */
-      if (encoder == ctx->pending_encoder) {
-         gex_wgpu_batch_texture_write(ctx, &gex->base);
-         continue;
-      }
-      /* So a sampler view reinterpreting this texture, or a read map, knows
-       * it holds something newer than it last saw. */
-      gex->texture_written = true;
-      ++gex->write_serial;
-   }
-   for (unsigned i = 0; i < ctx->packed_copy_count; ++i)
-      pipe_resource_reference(&ctx->packed_copies[i].resource, NULL);
-   ctx->packed_copy_count = 0;
-   ++ctx->packed_copy_flush_serial;
 }
 
 /* Closes the open render pass, leaving the encoder to carry on. Every path
@@ -49890,11 +51147,12 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    memset(&ctx->emitted, 0, sizeof(ctx->emitted));
    /* After the pass is closed and while the encoder is still open, which is
     * the only window a texture copy can be recorded in. */
-   gex_wgpu_flush_packed_images(ctx, ctx->pending_encoder);
+   gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
+   /* A texture that has both has its colours by now: see
+    * gex_wgpu_image_alias_take_colors. */
    struct gex_wgpu_image_aliases *writes = &ctx->render_aliases;
    gex_wgpu_flush_image_aliases(ctx, ctx->pending_encoder, writes);
    gex_wgpu_clear_render_aliases(writes);
-   gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
 }
 
 /* ARB_buffer_storage: hand the device whatever has been written into a
@@ -51602,11 +52860,12 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
     * application's own memory, each draw is rewritten. */
    struct pipe_resource *key_source =
       info->index_size && !info->has_user_indices ? info->index.resource : NULL;
+   const uint64_t key_id = key_source ? gex_resource(key_source)->buffer_id : 0;
    const uint64_t key_writes =
       key_source ? gex_resource(key_source)->bytes_written : 0;
    const bool reusable = !info->has_user_indices &&
       (!key_source || gex_wgpu_writes_counted(gex_resource(key_source)));
-   uint32_t key_hash = _mesa_hash_pointer(key_source);
+   uint32_t key_hash = _mesa_hash_data(&key_id, sizeof(key_id));
    const uint32_t key_scalars[6] = {
       draw->start, count, info->index_size, info->mode,
       info->restart_index, (uint32_t)draw->index_bias,
@@ -51619,7 +52878,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
       const struct gex_wgpu_provoking_cache *hit = &ctx->provoking_cache[i];
       if (hit->hash != key_hash)
          continue;
-      if (!hit->indices || hit->source != key_source ||
+      if (!hit->indices || hit->source_id != key_id ||
           hit->source_writes != key_writes || hit->start != draw->start ||
           hit->count != count || hit->index_size != info->index_size ||
           hit->mode != info->mode ||
@@ -51764,7 +53023,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    ctx->provoking_next =
       (ctx->provoking_next + 1) % ARRAY_SIZE(ctx->provoking_cache);
    FREE(slot->indices);
-   pipe_resource_reference(&slot->source, key_source);
+   slot->source_id = key_id;
    slot->source_writes = key_writes;
    slot->start = draw->start;
    slot->count = count;
@@ -51945,8 +53204,6 @@ gex_wgpu_capture_positions(struct gex_wgpu_context *ctx, unsigned first,
    gex_wgpu_bind_storage(&group0, GEX_WGPU_CAPTURE_PARAMS_BINDING,
                          param_buffer);
    gex_wgpu_bind_capture_records(ctx, &group0);
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    bool ok = param_buffer &&
              gex_wgpu_bind_varying_textures(ctx, variant, &group0) &&
              gex_wgpu_bind_constants(ctx, &group1, MESA_SHADER_VERTEX,
@@ -51963,9 +53220,6 @@ gex_wgpu_capture_positions(struct gex_wgpu_context *ctx, unsigned first,
    pipe_resource_reference(&param_buffer, NULL);
    if (ok)
       *out_record = record;
-   else
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
    return ok;
 }
 
@@ -52948,8 +54202,6 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    }
    struct pipe_resource *vs_params = ok
       ? gex_wgpu_capture_params_buffer(ctx, params) : NULL;
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    if (ok && vs_params) {
       gex_wgpu_bind_storage(&vs_group0, GEX_WGPU_VARYING_OUT_BINDING,
                             ctx->flat_vs_out);
@@ -52979,8 +54231,6 @@ gex_wgpu_flat_unfilled_draw(struct pipe_context *pipe,
    pipe_resource_reference(&vs_params, NULL);
    pipe_resource_reference(&slot_table, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
       pipe_resource_reference(&factor_buffer, NULL);
       GEX_FLAT_DECLINE("the capture pass did not run");
    }
@@ -53242,8 +54492,6 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
    }
    struct pipe_resource *vs_params = ok
       ? gex_wgpu_capture_params_buffer(ctx, params) : NULL;
-   const unsigned saved_packed_copies = ctx->packed_copy_count;
-   const uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    if (ok && vs_params) {
       gex_wgpu_bind_storage(&vs_group0, GEX_WGPU_VARYING_OUT_BINDING,
                             ctx->flat_vs_out);
@@ -53282,8 +54530,6 @@ gex_wgpu_atomic_replay_draw(struct pipe_context *pipe,
    pipe_resource_reference(&vs_params, NULL);
    pipe_resource_reference(&slot_table, NULL);
    if (!ok) {
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                    saved_packed_serial);
       GEX_REPLAY_DECLINE("the capture pass did not run");
    }
 
@@ -53677,18 +54923,54 @@ gex_wgpu_sampled_target(const struct gex_wgpu_context *ctx,
    return -1;
 }
 
+/* The fetched slots of a draw's fragment shader that belong in a buffer. Not
+ * for a texture that this shader also has as an image, or that is attached. */
+static uint32_t
+gex_wgpu_draw_buffer_fetches(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   if (!screen->has_packed_levels || !fs)
+      return 0;
+   const struct pipe_image_view *images = ctx->shader_images[MESA_SHADER_FRAGMENT];
+   const int room = gex_wgpu_storage_room(
+      screen, fs->ssbo_count + fs->buftex_count + fs->packed_image_count +
+              util_bitcount(fs->ubo_storage_mask));
+   uint32_t chosen = 0;
+   u_foreach_bit(slot, fs->fetched_slots) {
+      const struct pipe_sampler_view *view = ctx->sampler_views[slot];
+      if ((int)util_bitcount(chosen) >= room ||
+          !gex_wgpu_fetch_belongs_in_buffer(screen, view))
+         continue;
+      bool elsewhere =
+         gex_wgpu_images_name(images, fs->image_slots, fs->image_count, view->texture) ||
+         gex_wgpu_images_name(images, fs->packed_image_slots,
+                              fs->packed_image_count, view->texture);
+      for (unsigned i = 0; i < ctx->color_count; ++i)
+         elsewhere |= ctx->colors[i] == view->texture;
+      if (!elsewhere)
+         chosen |= BITFIELD_BIT(slot);
+   }
+   return chosen;
+}
+
 /* The views this shader samples. A texture often stays bound while it is drawn
- * to, and converting its views for those draws would be for nothing. False where
- * a view of a target has old texels: the draw would write them back into it. */
+ * to, and converting its views for those draws would be for nothing. Nor does
+ * one that is only fetched from a buffer need the newest texels. False where a
+ * view of a target has old texels: the draw would write them back into it. */
 static bool
 gex_wgpu_refresh_sampled(struct gex_wgpu_context *ctx,
                          const struct gex_wgpu_shader *shader,
-                         struct pipe_sampler_view *const *views)
+                         struct pipe_sampler_view *const *views,
+                         uint32_t buffer_fetches)
 {
    bool current = true;
    const unsigned count = shader ? shader->texture_count : 0;
    for (unsigned i = 0; i < count; ++i) {
-      struct pipe_sampler_view *view = views[shader->texture_slots[i]];
+      const uint8_t slot = shader->texture_slots[i];
+      if (buffer_fetches & BITFIELD_BIT(slot))
+         continue;
+      struct pipe_sampler_view *view = views[slot];
       if (!gex_wgpu_sampler_view_refresh(&ctx->base,
                                          (struct gex_wgpu_sampler_view *)view) &&
           gex_wgpu_sampled_target(ctx, view) >= 0)
@@ -53722,12 +55004,15 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
     * Dawn then faults inside ValidateCanEncodeOn at BeginRenderPass. Nothing
     * is recorded yet at the outermost entry, so it is safe here. The serial
     * check inside makes it free for a source nothing has written. */
-   if (ctx->draw_depth == 0 &&
-       (!gex_wgpu_refresh_sampled(ctx, ctx->fs, ctx->sampler_views) ||
-        !gex_wgpu_refresh_sampled(ctx, ctx->vs, ctx->vertex_sampler_views))) {
-      ++gex_wgpu_draws_declined;
-      gex_decline(ctx);
-      return;
+   if (ctx->draw_depth == 0) {
+      ctx->buffer_fetches = gex_wgpu_draw_buffer_fetches(ctx);
+      if (!gex_wgpu_refresh_sampled(ctx, ctx->fs, ctx->sampler_views,
+                                    ctx->buffer_fetches) ||
+          !gex_wgpu_refresh_sampled(ctx, ctx->vs, ctx->vertex_sampler_views, 0)) {
+         ++gex_wgpu_draws_declined;
+         gex_decline(ctx);
+         return;
+      }
    }
    if (ctx->draw_depth == 0) {
       gex_wgpu_split_prepare(ctx);
@@ -54450,7 +55735,7 @@ struct gex_wgpu_pipe_memo_key {
    uint64_t pipeline_epoch, cso_gen, pipe_serial;
    uint32_t mode, index_size;
    uint32_t pe_active, pe_per_vertex_size, pe_corner, pe_coord;
-   uint32_t stencil_face, line_edge_location, ms_tile_x;
+   uint32_t stencil_face, line_edge_location, ms_tile_x, buffer_fetches;
    uint32_t vertex_flipped, fold_viewport, vb_slot_count, records;
    float viewport_fold[6];
    uint8_t vb_buffer[GEX_WGPU_MAX_VERTEX_BUFFERS];
@@ -54601,6 +55886,7 @@ gex_wgpu_pipe_memo_key_build(struct gex_wgpu_context *ctx,
    k->stencil_face = ctx->stencil_face;
    k->line_edge_location = ctx->line_edge_location;
    k->ms_tile_x = ctx->ms_tile_x;
+   k->buffer_fetches = ctx->buffer_fetches;
    k->vertex_flipped = vertex_flipped;
    k->fold_viewport = fold_viewport;
    memcpy(k->viewport_fold, viewport_fold, sizeof(k->viewport_fold));
@@ -54729,8 +56015,7 @@ gex_wgpu_pipe_memo_mismatch_note(const struct gex_wgpu_context *ctx,
               (unsigned)info->index_size, (void *)ctx->vs, (void *)ctx->fs);
 }
 
-/* An ordered draw may have submitted the batch that bound these
- * images. Buffer images read the original buffer through the last pass. */
+/* An ordered draw may have submitted the batch that bound these images. */
 static void
 gex_wgpu_batch_packed_images(struct gex_wgpu_context *ctx,
                               const struct gex_wgpu_shader *shader)
@@ -54738,10 +56023,11 @@ gex_wgpu_batch_packed_images(struct gex_wgpu_context *ctx,
    for (unsigned i = 0; i < shader->packed_image_count; ++i) {
       const unsigned slot = shader->packed_image_slots[i];
       struct pipe_resource *image = ctx->shader_images[shader->stage][slot].resource;
-      if (image && image->target == PIPE_BUFFER)
-         gex_wgpu_batch_touch(ctx, image);
-      if (shader->stage == MESA_SHADER_FRAGMENT && shader->packed_image_write[i])
-         gex_wgpu_batch_writes(ctx, image, false);
+      gex_wgpu_batch_touch(ctx, image);
+      if (shader->stage != MESA_SHADER_FRAGMENT || !shader->packed_image_write[i])
+         continue;
+      gex_wgpu_batch_writes(ctx, image, false);
+      gex_wgpu_batch_texture_write(ctx, image);
    }
 }
 
@@ -54787,9 +56073,6 @@ gex_wgpu_next_ordered_encoder(struct gex_wgpu_context *ctx, uint8_t dst_mask,
       const bool handoff_ = gex_wgpu_draws_recorded != gex_draws_at_entry;    \
       gex_wgpu_split_drop(ctx, &split);                                       \
       gex_wgpu_release_early_views(&early_depth_view, &early_stencil_view);   \
-      if (!handoff_)                                                          \
-         gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,              \
-                                       saved_packed_serial);                  \
       gex_wgpu_note_draw_drop(__LINE__, handoff_);                            \
       return;                                                                 \
    } while (0)
@@ -54799,8 +56082,6 @@ gex_wgpu_next_ordered_encoder(struct gex_wgpu_context *ctx, uint8_t dst_mask,
 #define GEX_SPLIT_REFUSE()                                                    \
    do {                                                                       \
       gex_wgpu_release_early_views(&early_depth_view, &early_stencil_view);   \
-      gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,                 \
-                                    saved_packed_serial);                     \
       gex_wgpu_split_refuse(ctx, &split);                                     \
       gex_wgpu_draw_vbo_inner(pipe, info, drawid_offset, indirect, draws,     \
                               num_draws);                                     \
@@ -54824,8 +56105,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    struct gex_wgpu_split split;
    split.on = false;
    split.scope_count = 0;
-   unsigned saved_packed_copies = ctx->packed_copy_count;
-   uint64_t saved_packed_serial = ctx->packed_copy_flush_serial;
    /* The whole call, so that the pipeline and submit figures below can be
     * read as fractions of the driver's own cost rather than of wall clock,
     * which also contains the application and the frame readback. */
@@ -57171,7 +58450,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       ctx->fs->buftex_count +
       /* One shared header binding plus one data binding per image; see
        * GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES. */
-      (ctx->fs->packed_image_count ? 1 + ctx->fs->packed_image_count : 0);
+      (ctx->fs->packed_image_count ? 1 + ctx->fs->packed_image_count : 0) +
+      util_bitcount(ctx->buffer_fetches);
    const bool needs_vertex_constant = vertex_group_count != 0;
    const bool needs_fragment_constant = fragment_group_count != 0;
    /* Whether this draw's constant buffers can keep their dynamic offsets.
@@ -57296,7 +58576,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       dst_views[rt] = logicop ? gex_wgpu_feedback_snapshot(ctx, ctx->colors[rt], ctx->color_levels[rt])
                               : gex_wgpu_fetch_snapshot(ctx, rt);
       if (!dst_views[rt]) {
-         log_wrn("framebuffer fetch snapshot failed for RT%u\n", rt);
+         static bool said;
+         if (!said) {
+            said = true;
+            log_wrn("framebuffer fetch snapshot failed for RT%u\n", rt);
+         }
          GEX_DRAW_DROP();
       }
    }
@@ -58156,6 +59440,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          fragment_layout_entries[at].buffer.hasDynamicOffset = false;
       }
    }
+   unsigned fetch_at = fragment_group_count - util_bitcount(ctx->buffer_fetches);
+   u_foreach_bit(slot, ctx->buffer_fetches)
+      fragment_layout_entries[fetch_at++] =
+         gex_wgpu_buffer_fetch_layout(slot, WGPUShaderStage_Fragment);
    const unsigned group_count = needs_vertex_texture ? 4
       : needs_fragment_constant ? 3
       : needs_vertex_constant ? 2 : needs_texture ? 1 : 0;
@@ -58346,12 +59634,15 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
     * is not going to be begun. Creating them anyway cost two to three
     * microseconds of every draw. */
    const bool counting = gex_wgpu_counts_samples(ctx);
-   /* Before that is decided: these may submit, and with it close the pass. */
+   /* Before that is decided: these may close the pass. */
    if (counting && ctx->occlusion_used == GEX_WGPU_OCCLUSION_SLOTS)
       gex_wgpu_occlusion_collect(ctx);
-   gex_wgpu_draw_packed_image_headers(ctx);
-   saved_packed_copies = ctx->packed_copy_count;
-   saved_packed_serial = ctx->packed_copy_flush_serial;
+   gex_wgpu_prepare_draw_images(ctx);
+   struct gex_wgpu_layer_merges merges
+      __attribute__((cleanup(gex_wgpu_release_layer_merges)));
+   merges.ctx = ctx;
+   merges.count = 0;
+   gex_wgpu_begin_layer_merges(&merges);
    const bool reuse = !counting && ctx->pending_pass && !split.on &&
       memcmp(&ctx->pending_pass_key, &wanted_pass, sizeof(wanted_pass)) == 0;
    struct gex_wgpu_pass_targets targets
@@ -58412,7 +59703,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * itself would build an *invalid* view, and wgpuTextureCreateView hands
        * back a non-null one, so missing_view below cannot even see it: the
        * whole pass would be dropped with nothing said. */
-      WGPUTexture attach = gex_resource(ctx->colors[i])->texture;
+      WGPUTexture attach = gex_wgpu_texture_id(gex_resource(ctx->colors[i]));
       if (targets.scratches[i].scratch) {
          attach = targets.scratches[i].scratch->texture;
          /* The scratch is a plain 2D texture holding one slice, whatever
@@ -58456,7 +59747,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       view_desc.baseArrayLayer = ctx->depth_layer;
       view_desc.arrayLayerCount = 1;
       targets.depth_view = gex_wgpu_attachment_view(
-         ctx, gex_resource(ctx->depth)->texture, &view_desc);
+         ctx, gex_wgpu_texture_id(gex_resource(ctx->depth)), &view_desc);
       if (targets.depth_view)
          wgpuTextureViewAddRef(targets.depth_view);
    }
@@ -58480,8 +59771,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    unsigned image_view_count = 0;
    /* Borrow the image bindings until a pass actually records the draw. */
    struct gex_wgpu_image_aliases draw_aliases = {0};
-   struct gex_wgpu_packed_copy draw_copies[GEX_WGPU_MAX_SHADER_IMAGES];
-   unsigned draw_copy_count = 0;
    /* With the pipeline, unless the cache owns it. */
 #define GEX_DRAW_DROP_VIEWS()                                                 \
    do {                                                                       \
@@ -58722,12 +60011,20 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned base = ctx->vs->ubo_count + ctx->vs->ssbo_count +
                                ctx->vs->buftex_count;
          const unsigned slot = ctx->vs->packed_image_slots[i];
+         const struct pipe_image_view *iv =
+            &ctx->shader_images[MESA_SHADER_VERTEX][slot];
+         WGPUBuffer buffer = NULL;
          uint64_t size = 0, data_offset = 0;
-         struct gex_wgpu_packed_copy copy;
-         WGPUBuffer buffer = gex_wgpu_draw_packed_image(
-            ctx, ctx->vs, i, &copy, &size, &data_offset);
-         if (buffer && copy.store)
-            gex_wgpu_queue_packed_copy(ctx, &copy);
+         if (!gex_wgpu_image_is_bound(iv)) {
+            /* Nothing bound: a scratch, as the fragment stage does, so the
+               draw happens and the reads answer zero. */
+            buffer = gex_wgpu_packed_image_scratch(ctx);
+            size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
+         } else {
+            buffer = gex_wgpu_bind_packed_image(
+               ctx, iv, ctx->vs->packed_image_formats[i],
+               ctx->vs->packed_image_write[i], &size, &data_offset);
+         }
          if (!buffer || !header) {
             static bool said;
             if (!said) {
@@ -58940,7 +60237,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned slot = ctx->fs->image_slots[i];
          const struct pipe_image_view *iv =
             &ctx->shader_images[MESA_SHADER_FRAGMENT][slot];
-         if (!iv->resource || !gex_resource(iv->resource)->texture) {
+         if (!iv->resource || !gex_wgpu_texture_id(gex_resource(iv->resource))) {
             /* The stand-in, because GL says an image unit bound to an
              * incomplete texture reads zero and discards its stores -- the
              * draw is meant to happen. This used to fail the *context*, so
@@ -58976,15 +60273,18 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                        gex_wgpu_stored_format(iv->resource->format)));
          /* An image bound at another format in its class needs a texture of
           * its own; see gex_wgpu_image_alias. */
-         WGPUTexture image_texture = gex_resource(iv->resource)->texture;
+         WGPUTexture image_texture =
+            gex_wgpu_texture_id(gex_resource(iv->resource));
+         const bool writable =
+            ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly;
+         const bool colored = writable && gex_wgpu_image_also_colored(ctx, iv);
          if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
              gex_wgpu_texture_format(
                 gex_wgpu_stored_format(iv->resource->format)) ||
-             (ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly &&
-              gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
+             colored ||
+             (writable && gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
             image_texture = gex_wgpu_image_alias(
-               ctx, iv, ctx->fs->image_access[i] == WGPUStorageTextureAccess_ReadOnly
-                  ? NULL : &draw_aliases);
+               ctx, iv, writable ? &draw_aliases : NULL, colored);
             if (!image_texture) {
                static bool said;
                if (!said) {
@@ -59018,7 +60318,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          /* An alias holds one level and the bound layers, so a view of it
           * starts at zero whatever the image named. */
-         if (image_texture != gex_resource(iv->resource)->texture) {
+         if (image_texture != gex_wgpu_texture_id(gex_resource(iv->resource))) {
             desc.baseMipLevel = 0;
             if (desc.dimension != WGPUTextureViewDimension_3D)
                desc.baseArrayLayer = 0;
@@ -59093,12 +60393,23 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          const unsigned base = ctx->fs->ubo_count + ctx->fs->ssbo_count +
                                ctx->fs->image_count + ctx->fs->buftex_count;
          const unsigned slot = ctx->fs->packed_image_slots[i];
+         const struct pipe_image_view *iv =
+            &ctx->shader_images[MESA_SHADER_FRAGMENT][slot];
+         WGPUBuffer buffer = NULL;
          uint64_t size = 0, data_offset = 0;
-         struct gex_wgpu_packed_copy *copy = &draw_copies[draw_copy_count];
-         WGPUBuffer buffer = gex_wgpu_draw_packed_image(
-            ctx, ctx->fs, i, copy, &size, &data_offset);
-         if (buffer && copy->store)
-            ++draw_copy_count;
+         if (!gex_wgpu_image_is_bound(iv)) {
+            /* An image unit bound to an incomplete texture discards its
+             * stores and the draw still happens -- the same rule the storage
+             * texture path serves with a stand-in view. Scratch buffers
+             * nothing is copied out of are the equivalent here, and the
+             * zeroed header sends every store to the same word. */
+            buffer = gex_wgpu_packed_image_scratch(ctx);
+            size = GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
+         } else {
+            buffer = gex_wgpu_bind_packed_image(
+               ctx, iv, ctx->fs->packed_image_formats[i],
+               ctx->fs->packed_image_write[i], &size, &data_offset);
+         }
          if (!buffer || !header) {
             static bool said;
             if (!said) {
@@ -59126,6 +60437,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                half ? size : GEX_WGPU_PACKED_IMAGE_HEADERS_BYTES;
          }
       }
+      unsigned entry = fragment_group_count - util_bitcount(ctx->buffer_fetches);
+      u_foreach_bit(slot, ctx->buffer_fetches)
+         if (!gex_wgpu_bind_buffer_fetch(ctx, ctx->sampler_views[slot], slot,
+                                         &entries[entry++]))
+            GEX_DRAW_DROP_VIEWS();
       if (gex_wgpu_trace_buffer_aliasing("fragment", fragment_layout_entries,
                                         entries, fragment_group_count))
          GEX_DRAW_DROP_VIEWS();
@@ -59191,9 +60507,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* explicit_pipeline_layout, group_layouts[] and bind_groups[] all belong
     * to the screen's caches; releasing them here would free objects the next
     * draw expects to find. */
-   /* Building the bind groups may have submitted: seeding a packed image the
-    * shader reads has to, because the texture's own writes must reach the
-    * queue before they are copied. A submit releases the encoder captured
+   /* Building the bind groups may have submitted: filling an image's alias
+    * has to, because the texture's own writes must reach the queue before
+    * they are copied. A submit releases the encoder captured
     * above, so re-read it here rather than begin a render pass on a freed
     * one -- which is a segfault inside Dawn's own encoding context, with this
     * driver nowhere in the backtrace above BeginRenderPass. Nothing recorded
@@ -59337,6 +60653,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (ordered && !split.on)
          encoder = gex_wgpu_next_ordered_encoder(ctx, dst_mask, early_used_snapshot);
       if (!encoder) {
+         cut_short = ordered > 0 && !ctx->failed;
          pass = NULL;
          break;
       }
@@ -59405,7 +60722,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
                log_dbg("\n");
             }
          }
-         ++screen->pass_serial;
+         ctx->pass_serial = ++screen->pass_serial;
          memset(&ctx->emitted, 0, sizeof(ctx->emitted));
          if (!counting && !visibility && ctx->pending_pass)
             ctx->pending_pass_key = wanted_pass;
@@ -59647,10 +60964,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_count_draw_target(
                ctx->fb_width, ctx->fb_height,
                ctx->color_count && ctx->colors[0]
-                  ? gex_resource(ctx->colors[0])->texture : NULL,
+                  ? gex_wgpu_texture_id(gex_resource(ctx->colors[0])) : NULL,
                ctx->color_count ? ctx->color_formats[0] : PIPE_FORMAT_NONE);
             if (ctx->color_count && ctx->colors[0] &&
-                gex_resource(ctx->colors[0])->texture ==
+                gex_wgpu_texture_id(gex_resource(ctx->colors[0])) ==
                    gex_wgpu_presented_texture) {
                ++gex_wgpu_draws_to_presented;
                gex_wgpu_presented_note("draw ");
@@ -59683,7 +61000,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_count_draw_target(
                ctx->fb_width, ctx->fb_height,
                ctx->color_count && ctx->colors[0]
-                  ? gex_resource(ctx->colors[0])->texture : NULL,
+                  ? gex_wgpu_texture_id(gex_resource(ctx->colors[0])) : NULL,
                ctx->color_count ? ctx->color_formats[0] : PIPE_FORMAT_NONE);
             /* An expanded point draw is six vertices by one instance per
              * point, and firstInstance carries the draw's start -- which is
@@ -59726,9 +61043,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          GEX_SET_MARK(GEX_SET_DRAW);
          const int64_t t_end_start = gex_timing ? gex_wgpu_clock() : 0;
          gex_wgpu_depth_drawn(ctx, &pipeline_desc);
-         const unsigned copies = ordered + 1 == ordered_draws ? draw_copy_count : 0;
-         if (!visibility && (draw_aliases.count || copies))
-            gex_wgpu_commit_fragment_writes(ctx, &draw_aliases, draw_copies, copies);
+         if (!visibility && draw_aliases.count)
+            gex_wgpu_commit_fragment_writes(ctx, &draw_aliases);
          /* Left open for the next draw. Whatever stops recording -- a different
           * framebuffer, a clear, a map, the submit -- closes it. */
          if (counting) {
@@ -59751,11 +61067,16 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!pipeline_cached)
       wgpuRenderPipelineRelease(pipeline);
    /* bind_groups[] and, when cached, the pipeline belong to the screen. */
-   /* No memory to fill the scratch of a later primitive. GL leaves the draw's
-    * result undefined then, so the recorded ones stay and are accounted for
-    * below, and the rest is left out. */
+   /* No memory for the snapshot or the scratch of a later primitive. GL leaves
+    * the draw's result undefined then, so the recorded ones stay and are
+    * accounted for below, and the rest is left out. */
    if (cut_short)
       gex_decline(ctx);
+   /* Not for each primitive: a snapshot for the next one would copy the buffer
+    * over what the last one coloured. */
+   if (screen->has_packed_levels && (pass || ordered))
+      gex_wgpu_note_draw_writes(ctx);
+   gex_wgpu_finish_layer_merges(&merges);
    if (!pass && ordered && !cut_short) {
       /* Earlier primitives may already have executed. Replaying them
        * would duplicate shader writes, and skipping the rest is unsafe. */
@@ -59798,8 +61119,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * WebGPU genuinely will not begin still declines -- and `reuse` in the
        * message is what tells the two apart. */
       if (reuse && !ctx->pass_retry) {
-         gex_wgpu_unwind_packed_copies(ctx, saved_packed_copies,
-                                       saved_packed_serial);
          ctx->pass_retry = true;
          gex_wgpu_draw_vbo_inner(pipe, info, drawid_offset, indirect, draws,
                                  num_draws);
@@ -60117,6 +61436,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
       if (ctx->fetch_views[rt])
          wgpuTextureViewRelease(ctx->fetch_views[rt]);
       pipe_resource_reference(&ctx->fetch_copies[rt], NULL);
+      pipe_sampler_view_reference(&ctx->fetch_sources[rt], NULL);
    }
    pipe_resource_reference(&ctx->early_ds_copy, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i)
@@ -60138,7 +61458,6 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->provoking_cache); ++i) {
       FREE(ctx->provoking_cache[i].indices);
       ctx->provoking_cache[i].indices = NULL;
-      pipe_resource_reference(&ctx->provoking_cache[i].source, NULL);
    }
    if (ctx->blitter)
       util_blitter_destroy(ctx->blitter);

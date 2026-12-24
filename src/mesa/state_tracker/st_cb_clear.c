@@ -59,6 +59,7 @@
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "util/u_simple_shaders.h"
+#include "nir/nir_blit_helpers.h"
 
 #include "cso_cache/cso_context.h"
 
@@ -176,7 +177,7 @@ set_vertex_shader_layered(struct st_context *st)
          st->clear.vs_layered = make_nir_clear_vertex_shader(st, true);
       } else {
          st->clear.vs_layered = util_make_layered_clear_helper_vertex_shader(pipe);
-         st->clear.gs_layered = util_make_layered_clear_geometry_shader(pipe);
+         st->clear.gs_layered = nir_create_layered_clear_shader(pipe);
       }
    }
 
@@ -272,7 +273,9 @@ clear_with_quad(struct gl_context *ctx, unsigned clear_buffers)
       cso_set_depth_stencil_alpha(cso, &depth_stencil);
    }
 
-   st->util_velems.count = 1;
+   /* The vertex shader that goes with a geometry shader reads a colour too. */
+   st->util_velems.count =
+      num_layers > 1 && !st->screen->caps.vs_layer_viewport ? 2 : 1;
    cso_set_vertex_elements(cso, &st->util_velems);
 
    cso_set_stream_outputs(cso, 0, NULL, NULL, 0);
