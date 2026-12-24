@@ -44370,8 +44370,10 @@ gex_wgpu_deindex_for_primitive_id(struct gex_wgpu_context *ctx,
       return true;
    if (info->instance_count > 1)
       GEX_PID_DECLINE("instanced");
-   const unsigned count = draw->count;
-   if (!count)
+   /* Whole primitives: the translators write nothing less, and past the end of
+    * the list if they are asked to. */
+   unsigned count = draw->count;
+   if (!u_trim_pipe_prim(info->mode, &count) || !count)
       return true;
 
    /* Only the list topologies, which is the whole point: a strip has to be
