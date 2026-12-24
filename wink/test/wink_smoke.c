@@ -2414,6 +2414,131 @@ broadcast_color_targets(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* GL lets a viewport reach past any edge of the target and WebGPU does not.
+ * Each draw fills the lower left quarter of its viewport. */
+static void
+viewport_past_an_edge(void)
+{
+   static const char *const vs = "#version 150 core\n"
+      "void main() { gl_Position = vec4(-(gl_VertexID & 1), -(gl_VertexID >> 1), 0, 1); }\n";
+   static const char *const fs = "#version 150 core\nout vec4 color;\nvoid main() { color = vec4(0, 1, 0, 1); }\n";
+   static const int viewports[][4] = {
+      {0, 0, W, H + H / 2}, {0, -H / 4, W, H}, {0, H / 4, W, H}, {0, 0, W + W / 2, H},
+      {-W / 4, 0, W, H}, {W / 4, 0, W, H}, {-W / 4, H / 4, 2 * W, H},
+   };
+   static const GLfloat red[4] = {1, 0, 0, 1};
+   static uint8_t px[H][W][4];
+   const GLuint program = link_program(vs, fs, "viewport past an edge");
+   GLuint vao, fbo, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+   p_glUseProgram(program);
+   const unsigned count = sizeof(viewports) / sizeof(viewports[0]);
+   for (unsigned c = 0; c < 2 * count; ++c) {
+      const int *v = viewports[c % count];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, c < count ? fbo : 0);
+      p_glClearBufferfv(GL_COLOR, 0, red);
+      p_glViewport(v[0], v[1], v[2], v[3]);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      p_glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      int wrong = 0;
+      for (int i = 0; i < W * H; ++i) {
+         const int x = i % W, y = i / W;
+         const int inside = x >= v[0] && x < v[0] + v[2] / 2 && y >= v[1] && y < v[1] + v[3] / 2;
+         wrong += !near(px[y][x], inside ? 0 : 255, inside ? 255 : 0, 0);
+      }
+      CHECK(!wrong, "viewport %d,%d %dx%d of the %s: %d pixels are wrong", v[0], v[1], v[2], v[3],
+            c < count ? "texture" : "window", wrong);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "viewport past an edge: context failed");
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteProgram(program);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* A shader with a float for the second colour target alone, and a depth clear
+ * that is drawn because of its scissor. The shader of that one has a float for
+ * all targets. Neither may be refused for the integers in one of them. */
+static void
+integer_target_beside_float(void)
+{
+   enum { SIDE = 4, TEXELS = SIDE * SIDE };
+   static const char *const fs = "#version 150 core\n"
+      "#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location = 1) out vec4 color;\nvoid main() { color = vec4(0.25, 0.5, 0.75, 1.0); }\n";
+   static const char *const vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const GLenum formats[][2] = {{GL_R32UI, GL_RGBA8}, {GL_R32I, GL_RGBA8}, {GL_RGBA8, GL_R32UI}};
+   static const GLenum both[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+   static const GLuint words[4] = {7, 7, 7, 7};
+   static const GLfloat colors[4] = {0, 1, 0, 1};
+   const GLuint program = link_program(vs, fs, "integer target beside float");
+   GLuint vao, fbo;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(program);
+   for (unsigned c = 0; c < sizeof(formats) / sizeof(formats[0]); ++c) {
+      GLuint textures[3];
+      p_glGenTextures(3, textures);
+      for (int i = 0; i < 3; ++i) {
+         p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, i < 2 ? formats[c][i] : GL_DEPTH_COMPONENT32F, SIDE, SIDE);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, i < 2 ? both[i] : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[i], 0);
+      }
+      p_glDrawBuffers(2, both);
+      const int ints = formats[c][1] == GL_R32UI;
+      p_glClearBufferuiv(GL_COLOR, ints, words);
+      p_glClearBufferfv(GL_COLOR, !ints, colors);
+      p_glClearDepth(0.75);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(0, 0, SIDE / 2, SIDE);
+      p_glClearDepth(0.25);
+      p_glClear(GL_DEPTH_BUFFER_BIT);
+      p_glDisable(GL_SCISSOR_TEST);
+      if (!ints)
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      GLuint got[TEXELS] = {0};
+      GLfloat depth[TEXELS] = {0};
+      uint8_t color[TEXELS][4] = {{0}};
+      p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, GL_FLOAT, depth);
+      p_glBindTexture(GL_TEXTURE_2D, textures[!ints]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, color);
+      p_glBindTexture(GL_TEXTURE_2D, textures[ints]);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+      for (int i = 0; i < TEXELS; ++i) {
+         CHECK(depth[i] == (i % SIDE < SIDE / 2 ? 0.25f : 0.75f), "integer target %u: depth %d is %g", c, i, depth[i]);
+         CHECK(ints ? near(color[i], 0, 255, 0) : near(color[i], 64, 128, 191), "integer target %u: color %d is %u,%u,%u",
+               c, i, color[i][0], color[i][1], color[i][2]);
+         CHECK(!ints || got[i] == words[0], "integer target %u: texel %d is %u", c, i, got[i]);
+      }
+      p_glDeleteTextures(3, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "integer target beside float: context failed");
+   p_glClearDepth(1.0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteProgram(program);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A draw that loads one texel of an image and stores the other: -32768 loads as
  * exactly -1, and is still -32768 in the integer texture behind the view. */
 static void
@@ -5605,7 +5730,7 @@ eft_run_msaa_depth_resolve_check(GLuint ms_fbo, GLuint ss_fbo, GLuint ss_tex,
 }
 
 /* Verifies the D24 quantization probe (single-sample depth_resolve_layout) and
- * 4-sample D32F MSAA depth resolve (msaa_depth_layout) do not stomp each other
+ * 4-sample D32F MSAA depth resolve do not stomp each other
  * in either ordering across multiple resolves. */
 static void
 eft_test_msaa_resolve_ordering(GLuint vbo)
@@ -6667,6 +6792,195 @@ depth_resolve_updates_destination(void)
    p_glDeleteTextures(2, textures);
    p_glDeleteProgram(shown);
    p_glDeleteVertexArrays(1, &vao);
+}
+
+/* What GL_FLOAT_32_UNSIGNED_INT_24_8_REV is of a texel. */
+struct depth_stencil {
+   float depth;
+   uint32_t stencil;
+};
+
+static void
+depth_stencil_holds(const char *name, GLint level, const struct depth_stencil *want, int texels)
+{
+   struct depth_stencil got[256];
+   memset(got, 0, sizeof(got));
+   p_glGetTexImage(GL_TEXTURE_2D, level, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, got);
+   for (int i = 0; i < texels; ++i)
+      CHECK(fabsf(got[i].depth - want[i].depth) < 1e-6f && (got[i].stencil & 0xff) == want[i].stencil,
+            "%s: texel %d is %g/%u, not %g/%u", name, i, got[i].depth, got[i].stencil & 0xff, want[i].depth, want[i].stencil);
+}
+
+/* An upload of a part of a level, whose stencil WebGPU copies only as a whole. */
+static void
+partial_depth_stencil_upload(void)
+{
+   enum { WIDTH = 21, HEIGHT = 11, X = 3, Y = 5, PART_WIDTH = 7, PART_HEIGHT = 4 };
+   static const struct {
+      const char *name;
+      GLenum format;
+   } kinds[] = {{"a part of a d32fs8 level", GL_DEPTH32F_STENCIL8}, {"a part of a d24s8 level", GL_DEPTH24_STENCIL8}};
+   for (unsigned k = 0; k < sizeof(kinds) / sizeof(kinds[0]); ++k) {
+      struct depth_stencil want[WIDTH * HEIGHT], part[PART_WIDTH * PART_HEIGHT];
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexStorage2D(GL_TEXTURE_2D, 2, kinds[k].format, 2 * WIDTH, 2 * HEIGHT);
+      for (int i = 0; i < WIDTH * HEIGHT; ++i)
+         want[i] = (struct depth_stencil){0.75f, i % 256};
+      p_glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, WIDTH, HEIGHT, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, want);
+      for (int i = 0; i < PART_WIDTH * PART_HEIGHT; ++i) {
+         part[i] = (struct depth_stencil){0.25f, 200 - i};
+         want[(Y + i / PART_WIDTH) * WIDTH + X + i % PART_WIDTH] = part[i];
+      }
+      p_glTexSubImage2D(GL_TEXTURE_2D, 1, X, Y, PART_WIDTH, PART_HEIGHT, GL_DEPTH_STENCIL,
+                        GL_FLOAT_32_UNSIGNED_INT_24_8_REV, part);
+      depth_stencil_holds(kinds[k].name, 1, want, WIDTH * HEIGHT);
+      p_glDeleteTextures(1, &texture);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "partial depth and stencil: context failed");
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+/* Color resolves that leave part of the target alone: a rectangle, one that
+ * moves, one layer of two and a scissor. */
+static void
+partial_color_resolve(void)
+{
+   enum { SIDE = 16, HALF = SIDE / 2 };
+   static const struct { int from[2], to[2], size[2], layer, scissor; } cases[] = {
+      {{4, 2}, {4, 2}, {8, 6}, 0, SIDE},
+      {{0, 4}, {8, 0}, {8, 8}, 1, SIDE},
+      {{0, 0}, {0, 0}, {SIDE, SIDE}, 1, SIDE},
+      {{0, 0}, {0, 0}, {SIDE, SIDE}, 0, 11},
+   };
+   static const GLfloat colors[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+   static const GLfloat black[4] = {0};
+   GLuint textures[2], fbos[2];
+   p_glGenTextures(2, textures);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, textures[0]);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, SIDE, SIDE, GL_TRUE);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, textures[0], 0);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (int i = 0; i < 4; ++i) {
+      p_glScissor(i % 2 * HALF, i / 2 * HALF, HALF, HALF);
+      p_glClearBufferfv(GL_COLOR, 0, colors[i]);
+   }
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, SIDE, SIDE, 2);
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      const int *from = cases[c].from, *to = cases[c].to, *size = cases[c].size;
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      for (int layer = 0; layer < 2; ++layer) {
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, layer);
+         p_glClearBufferfv(GL_COLOR, 0, black);
+      }
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, cases[c].layer);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+      p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(0, 0, cases[c].scissor, cases[c].scissor);
+      p_glBlitFramebuffer(from[0], from[1], from[0] + size[0], from[1] + size[1],
+                          to[0], to[1], to[0] + size[0], to[1] + size[1], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glDisable(GL_SCISSOR_TEST);
+      static uint8_t px[2][SIDE][SIDE][4];
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      int wrong = 0;
+      for (int i = 0; i < 2 * SIDE * SIDE; ++i) {
+         const int layer = i / (SIDE * SIDE), y = i / SIDE % SIDE, x = i % SIDE;
+         const int in = layer == cases[c].layer && x >= to[0] && x < to[0] + size[0] && y >= to[1] &&
+                        y < to[1] + size[1] && x < cases[c].scissor && y < cases[c].scissor;
+         const int right = x - to[0] + from[0] >= HALF, upper = y - to[1] + from[1] >= HALF;
+         const GLfloat *want = in ? colors[2 * upper + right] : black;
+         wrong += !near(px[layer][y][x], 255 * want[0], 255 * want[1], 255 * want[2]);
+      }
+      CHECK(!wrong, "partial color resolve %u: %d texels are wrong", c, wrong);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "partial color resolve: context failed");
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(2, textures);
+}
+
+/* Blits from multisampled depth and stencil, of either or both, to another
+ * place and cut by a scissor. All else in the target stays. */
+static void
+depth_stencil_resolve(void)
+{
+   enum { SIDE = 16, X = 2, Y = 3, WIDTH = 11, HEIGHT = 9, RIGHT = 1, UP = 2 };
+   static const GLenum formats[] = {GL_DEPTH32F_STENCIL8, GL_DEPTH24_STENCIL8};
+   static const struct {
+      const char *name;
+      GLbitfield bits;
+      bool scissored;
+   } blits[] = {
+      {"a stencil resolve", GL_STENCIL_BUFFER_BIT, false},
+      {"a depth resolve", GL_DEPTH_BUFFER_BIT, false},
+      {"a depth and stencil resolve", GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, false},
+      {"a scissored resolve", GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, true},
+   };
+   enum { BLITS = sizeof(blits) / sizeof(blits[0]), CASES = BLITS * sizeof(formats) / sizeof(formats[0]) };
+   const GLenum none = GL_NONE;
+   for (unsigned n = 0; n < CASES; ++n) {
+      const unsigned b = n % BLITS;
+      GLuint textures[2], fbos[2];
+      p_glGenTextures(2, textures);
+      p_glGenFramebuffers(2, fbos);
+      p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, textures[0]);
+      p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, formats[n / BLITS], SIDE, SIDE, GL_TRUE);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, formats[n / BLITS], SIDE, SIDE);
+      for (int i = 0; i < 2; ++i) {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                  i ? GL_TEXTURE_2D : GL_TEXTURE_2D_MULTISAMPLE, textures[i], 0);
+         p_glDrawBuffers(1, &none);
+         p_glReadBuffer(GL_NONE);
+      }
+      p_glClearDepth(0.75);
+      p_glClearStencil(0x0f);
+      p_glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+      p_glEnable(GL_SCISSOR_TEST);
+      for (int quarter = 0; quarter < 4; ++quarter) {
+         p_glScissor(quarter % 2 * SIDE / 2, quarter / 2 * SIDE / 2, SIDE / 2, SIDE / 2);
+         p_glClearDepth(quarter * 0.125);
+         p_glClearStencil(0x5a + quarter);
+         p_glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      }
+      p_glDisable(GL_SCISSOR_TEST);
+      if (blits[b].scissored) {
+         p_glEnable(GL_SCISSOR_TEST);
+         p_glScissor(SIDE / 4, SIDE / 4, SIDE / 2, SIDE / 2);
+      }
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+      p_glBlitFramebuffer(X, Y, X + WIDTH, Y + HEIGHT, X + RIGHT, Y + UP, X + RIGHT + WIDTH, Y + UP + HEIGHT,
+                          blits[b].bits, GL_NEAREST);
+      p_glDisable(GL_SCISSOR_TEST);
+      struct depth_stencil want[SIDE * SIDE];
+      for (int i = 0; i < SIDE * SIDE; ++i) {
+         const int x = i % SIDE, y = i / SIDE, from_x = x - RIGHT, from_y = y - UP;
+         const int quarter = (from_x >= SIDE / 2) + 2 * (from_y >= SIDE / 2);
+         const bool blitted = from_x >= X && from_x < X + WIDTH && from_y >= Y && from_y < Y + HEIGHT &&
+            (!blits[b].scissored || (x >= SIDE / 4 && x < 3 * SIDE / 4 && y >= SIDE / 4 && y < 3 * SIDE / 4));
+         want[i] = (struct depth_stencil){0.75f, 0x0f};
+         if (blitted && (blits[b].bits & GL_DEPTH_BUFFER_BIT))
+            want[i].depth = quarter * 0.125f;
+         if (blitted && (blits[b].bits & GL_STENCIL_BUFFER_BIT))
+            want[i].stencil = 0x5a + quarter;
+      }
+      depth_stencil_holds(blits[b].name, 0, want, SIDE * SIDE);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glDeleteFramebuffers(2, fbos);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "depth and stencil resolve: context failed");
+   p_glClearDepth(1.0);
+   p_glClearStencil(0);
 }
 
 static void
@@ -21455,6 +21769,100 @@ half_neighbour(int index)
 static const char half_vs[] =
    "#version 430 core\nvoid main() { gl_Position = " HALF_TRIANGLE "; }\n";
 
+/* A texel read through one unit and stored to through another, by one draw or
+ * dispatch. Each invocation has texels of its own, so no barrier is needed. */
+static void
+image_read_beside_store(void)
+{
+   enum { SIDE = 4, TEXELS = SIDE * SIDE };
+#define BESIDE_SOURCE "layout(%s, binding = 0) readonly uniform uimage2D source;\n"
+#define BESIDE_SINK "layout(%s, binding = 1) writeonly uniform uimage2D sink;\n"
+#define BESIDE_FRAGMENT "out vec4 color;\nvoid main() { color = vec4(1.0); ivec2 at = ivec2(gl_FragCoord.xy);\n"
+   static const struct {
+      const char *name;
+      const char *vs, *fs, *cs;
+      GLenum mode;
+      GLsizei count;
+   } readers[] = {
+      {"a fragment", half_vs,
+       "#version 430 core\n" BESIDE_SINK BESIDE_SOURCE BESIDE_FRAGMENT
+       "imageStore(sink, at, uvec4(imageLoad(source, at).r + 7u)); }\n", NULL, GL_TRIANGLES, 3},
+      {"a vertex", "#version 430 core\n" BESIDE_SOURCE "flat out uint held;\n"
+       "void main() { ivec2 at = ivec2(gl_VertexID & 3, gl_VertexID >> 2); held = imageLoad(source, at).r;\n"
+       "gl_Position = vec4((vec2(at) + 0.5) / 2.0 - 1.0, 0, 1); }\n",
+       "#version 430 core\n" BESIDE_SINK "flat in uint held;\n" BESIDE_FRAGMENT
+       "imageStore(sink, at, uvec4(held + 7u)); }\n", NULL, GL_POINTS, TEXELS},
+      {"a dispatch", NULL, NULL, "#version 430 core\n" BESIDE_SINK BESIDE_SOURCE
+       "layout(local_size_x = 4, local_size_y = 4) in;\nvoid main() { ivec2 at = ivec2(gl_GlobalInvocationID.xy);\n"
+       "imageStore(sink, at, uvec4(imageLoad(source, at).r + 7u)); }\n", 0, 0},
+   };
+#undef BESIDE_FRAGMENT
+#undef BESIDE_SINK
+#undef BESIDE_SOURCE
+   static const struct {
+      GLenum format;
+      const char *name;
+   } kinds[] = {{GL_R32UI, "r32ui"}, {GL_RGBA8UI, "rgba8ui"}};
+   enum { READERS = sizeof(readers) / sizeof(readers[0]), CASES = READERS * sizeof(kinds) / sizeof(kinds[0]) };
+   GLuint vao, fbo, target;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIDE, SIDE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, SIDE, SIDE);
+   for (unsigned n = 0; n < CASES; ++n) {
+      const unsigned r = n % READERS;
+      const GLenum format = kinds[n / READERS].format;
+      const char *const name = kinds[n / READERS].name;
+      char first[1024], second[1024];
+      GLuint program;
+      if (readers[r].cs) {
+         snprintf(first, sizeof(first), readers[r].cs, name, name);
+         program = view_compute_program(first);
+      } else {
+         snprintf(first, sizeof(first), readers[r].vs, name);
+         snprintf(second, sizeof(second), readers[r].fs, name, name);
+         program = link_program(first, second, "image read beside store");
+      }
+      GLuint image, texels[TEXELS];
+      for (int i = 0; i < TEXELS; ++i)
+         texels[i] = 100 + i;
+      p_glGenTextures(1, &image);
+      p_glBindTexture(GL_TEXTURE_2D, image);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, format, SIDE, SIDE);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, GL_RED_INTEGER, GL_UNSIGNED_INT, texels);
+      p_glBindImageTexture(0, image, 0, GL_FALSE, 0, GL_READ_ONLY, format);
+      p_glBindImageTexture(1, image, 0, GL_FALSE, 0, GL_WRITE_ONLY, format);
+      p_glUseProgram(program);
+      for (int turn = 0; turn < 2; ++turn) {
+         if (readers[r].cs)
+            p_glDispatchCompute(1, 1, 1);
+         else
+            p_glDrawArrays(readers[r].mode, 0, readers[r].count);
+         p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+      }
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, texels);
+      for (int i = 0; i < TEXELS; ++i)
+         CHECK(texels[i] == 114u + i, "%s that reads %s beside its store: texel %d is %u", readers[r].name, name, i, texels[i]);
+      p_glDeleteTextures(1, &image);
+      p_glDeleteProgram(program);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "image read beside store: context failed");
+   for (int i = 0; i < 2; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 static GLuint
 half_geometry_program(void)
 {
@@ -24742,6 +25150,8 @@ exercise(const char *label, int api, wink_surface *surface)
       open_batches_share_buffer(ctx, surface);
       vertex_input_types();
       snorm_attachments();
+      viewport_past_an_edge();
+      integer_target_beside_float();
       norm16_filtering();
       first_texture_readback();
       vertex_depth();
@@ -24752,6 +25162,9 @@ exercise(const char *label, int api, wink_surface *surface)
       view_target_after_draw();
       view_follows_msaa_resolve();
       depth_resolve_updates_destination();
+      partial_depth_stencil_upload();
+      depth_stencil_resolve();
+      partial_color_resolve();
       if (offers_shader_images()) {
          unused_storage_block();
          wide_line_stores();
@@ -24769,6 +25182,7 @@ exercise(const char *label, int api, wink_surface *surface)
          stage_image_alias(GL_GEOMETRY_SHADER, "geometry alias");
          dropped_fragment_image_alias();
          fragment_image_access();
+         image_read_beside_store();
          repeated_image_draws();
          norm16_view_targets();
          view_target_barriers();

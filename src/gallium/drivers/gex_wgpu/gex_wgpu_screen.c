@@ -2239,14 +2239,6 @@ struct gex_wgpu_screen {
    WGPUShaderModule flip_module;
    WGPUBindGroupLayout flip_bgl;
    WGPUPipelineLayout flip_layout;
-   /* The multisampled-depth resolve, one pipeline per depth format. Distinct
-    * from `depth_resolve` above, which turns a packed depth texture into
-    * something readable: this one turns 4x samples into one. WebGPU resolves
-    * colour and only colour, so it does it the only way left -- a pass over
-    * the destination that reads sample zero of the source through
-    * `texture_depth_multisampled_2d` and writes `frag_depth`. */
-   WGPURenderPipeline msaa_depth[5];
-   WGPUBindGroupLayout msaa_depth_layout;
    uint32_t max_sampled_textures;
    /* Backing precision of Depth24Plus [0] and Depth24PlusStencil8 [1] on this
     * device, probed once on demand via raster draw for early_fragment_tests. */
@@ -3806,6 +3798,14 @@ struct gex_wgpu_wide_point {
    bool flip_coord_t;
 };
 
+/* What WebGPU tells the outputs of a fragment shader and the formats of the
+ * colour targets apart by. */
+enum gex_wgpu_color_kind {
+   GEX_WGPU_COLOR_FLOAT,
+   GEX_WGPU_COLOR_UINT,
+   GEX_WGPU_COLOR_SINT,
+};
+
 struct gex_wgpu_shader {
    enum mesa_shader_stage stage;
    /* The NIR's own name -- "GLSL3" for an application shader -- kept so the
@@ -4024,10 +4024,11 @@ struct gex_wgpu_shader {
     * feeds it from the corner attribute through a varying, which costs a
     * varying slot, so it is only added where something reads it. */
    bool reads_point_coord;
-   /* The base type this shader writes to colour output zero. WebGPU requires
-    * it to match the target's; a mismatch is a validation error, and a
-    * validation error poisons the device for every later command. */
-   nir_alu_type color_output_type;
+   /* The base type this shader writes to each colour target, as a
+    * gex_wgpu_color_kind of two bits. WebGPU requires it to match the
+    * target's; a mismatch is a validation error, and a validation error
+    * poisons the device for every later command. */
+   uint16_t color_output_kinds;
    /* Which colour targets the shader writes; see create_shader_state. */
    uint32_t color_output_mask;
    unsigned sampler_count;
@@ -4286,9 +4287,9 @@ struct gex_wgpu_shader_variant {
    uint8_t fetch_samples;
    /* Framebuffer height baked into this variant's gl_FragCoord correction,
     * or 0 when the draw is not flipped and none was applied. */
-   /* The colour output base type this variant declares, which has to match
-    * the bound target's. */
-   nir_alu_type color_output_type;
+   /* The base types this variant declares its colour outputs with, which have
+    * to match the bound targets'. */
+   uint16_t color_output_kinds;
    uint32_t sampler_mask;
    /* The GL_COORD_REPLACE mask this variant substituted, which is zero for
     * every draw that is not points -- so a points variant and a triangles
@@ -8963,6 +8964,12 @@ static WGPUTexture gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                         const struct pipe_image_view *iv,
                                         struct gex_wgpu_image_aliases *writes,
                                         bool colored);
+static bool gex_wgpu_image_also_read(const struct gex_wgpu_context *ctx,
+                                     mesa_shader_stage stage,
+                                     const uint8_t *slots,
+                                     const WGPUStorageTextureAccess *access,
+                                     unsigned count,
+                                     const struct pipe_image_view *iv);
 static bool gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
                                         const struct pipe_resource *resource,
                                         bool compute);
@@ -9784,8 +9791,9 @@ gex_wgpu_set_compile_error(struct pipe_shader_state *state, const char *message)
  * affine, so it can be done in clip space instead and the WebGPU viewport
  * left as the whole framebuffer: for window coordinate
  * w = (ndc + 1) * (size/2) + origin, matching a full-framebuffer viewport
- * means ndc' = ndc * (size/full) + (2*origin + size)/full - 1. Clip space
- * scales the translate by w.
+ * means ndc' = ndc * (size/full) + (2*origin + size)/full - 1, with the
+ * translate negated for y, whose window coordinate counts downwards. Clip
+ * space scales the translate by w.
  *
  * data points at four floats: x scale, y scale, x translate, y translate.
  */
@@ -16149,6 +16157,32 @@ gex_wgpu_color_output_location(const nir_variable *var)
            var->data.location <= FRAG_RESULT_DATA7);
 }
 
+static enum gex_wgpu_color_kind
+gex_wgpu_glsl_color_kind(const struct glsl_type *type)
+{
+   switch (glsl_get_base_type(glsl_without_array(type))) {
+   case GLSL_TYPE_UINT: return GEX_WGPU_COLOR_UINT;
+   case GLSL_TYPE_INT: return GEX_WGPU_COLOR_SINT;
+   default: return GEX_WGPU_COLOR_FLOAT;
+   }
+}
+
+static unsigned
+gex_wgpu_color_kind_at(uint16_t kinds, unsigned target)
+{
+   return (kinds >> (2 * target)) & 3;
+}
+
+/* `kinds` with `kind` for `count` targets from `first` on. */
+static uint16_t
+gex_wgpu_color_kinds_set(uint16_t kinds, unsigned first, unsigned count,
+                         enum gex_wgpu_color_kind kind)
+{
+   for (unsigned i = first; i < MIN2(first + count, GEX_WGPU_MAX_COLOR_TARGETS); ++i)
+      kinds = (kinds & ~(3u << (2 * i))) | (kind << (2 * i));
+   return kinds;
+}
+
 static bool
 gex_wgpu_drop_color_outputs_instr(nir_builder *b, nir_intrinsic_instr *intr,
                                   void *data)
@@ -17782,15 +17816,16 @@ gex_wgpu_create_shader_state(struct pipe_context *pipe,
     * storage write or atomic while preserving 2x2 quad derivatives. */
 
    if (expected_stage == MESA_SHADER_FRAGMENT) {
-      shader->color_output_type = nir_type_float;
       nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
-         if (var->data.location != FRAG_RESULT_DATA0 &&
-             var->data.location != FRAG_RESULT_COLOR)
+         if (!gex_wgpu_color_output_location(var))
             continue;
-         const struct glsl_type *type = glsl_without_array(var->type);
-         shader->color_output_type =
-            nir_get_nir_type_for_glsl_base_type(glsl_get_base_type(type));
-         break;
+         const bool all = var->data.location == FRAG_RESULT_COLOR;
+         shader->color_output_kinds = gex_wgpu_color_kinds_set(
+            shader->color_output_kinds,
+            all ? 0 : var->data.location - FRAG_RESULT_DATA0,
+            all ? GEX_WGPU_MAX_COLOR_TARGETS
+                : glsl_count_attribute_slots(var->type, false),
+            gex_wgpu_glsl_color_kind(var->type));
       }
       /* Which colour targets this shader actually writes.
        *
@@ -18155,7 +18190,33 @@ gex_wgpu_delete_shader_state(struct pipe_context *pipe, void *state)
    FREE(shader);
 }
 
-/* Declare the colour outputs with the base type the target expects.
+static enum gex_wgpu_color_kind
+gex_wgpu_format_color_kind(enum pipe_format format)
+{
+   if (util_format_is_pure_uint(format))
+      return GEX_WGPU_COLOR_UINT;
+   return util_format_is_pure_sint(format) ? GEX_WGPU_COLOR_SINT
+                                           : GEX_WGPU_COLOR_FLOAT;
+}
+
+/* What the bound targets need the colour outputs of `fs` to be. An output
+ * without a target stays what it is. */
+static uint16_t
+gex_wgpu_wanted_color_kinds(const struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_shader *fs)
+{
+   uint16_t kinds = fs->color_output_kinds;
+   for (unsigned i = 0; i < ctx->color_count; ++i) {
+      if (ctx->color_formats[i] == PIPE_FORMAT_NONE ||
+          !(fs->color_output_mask & BITFIELD_BIT(i)))
+         continue;
+      kinds = gex_wgpu_color_kinds_set(
+         kinds, i, 1, gex_wgpu_format_color_kind(ctx->color_formats[i]));
+   }
+   return kinds;
+}
+
+/* Declare the colour outputs with the base types the targets expect.
  *
  * TGSI carries no type on a shader output, so a shader built from it declares
  * float whatever it actually writes -- u_blitter's integer texel fetch is the
@@ -18166,19 +18227,25 @@ gex_wgpu_delete_shader_state(struct pipe_context *pipe, void *state)
  * This is a redeclaration, not a conversion: a NIR value is an untyped bit
  * pattern, so the same bits simply become correctly described. */
 static void
-gex_wgpu_retype_color_outputs(nir_shader *nir, nir_alu_type want)
+gex_wgpu_retype_color_outputs(nir_shader *nir, uint16_t kinds)
 {
-   const enum glsl_base_type base =
-      want == nir_type_uint ? GLSL_TYPE_UINT
-      : want == nir_type_int ? GLSL_TYPE_INT : GLSL_TYPE_FLOAT;
+   static const enum glsl_base_type bases[] = {
+      [GEX_WGPU_COLOR_FLOAT] = GLSL_TYPE_FLOAT,
+      [GEX_WGPU_COLOR_UINT] = GLSL_TYPE_UINT,
+      [GEX_WGPU_COLOR_SINT] = GLSL_TYPE_INT,
+   };
+   /* gl_FragColor becomes an output for each target, to have its type. */
+   nir_lower_fragcolor(nir, nir->info.fs.color_is_dual_source
+                               ? 1 : GEX_WGPU_MAX_COLOR_TARGETS);
    nir_foreach_variable_with_modes(var, nir, nir_var_shader_out) {
-      if (var->data.location != FRAG_RESULT_COLOR &&
-          var->data.location < FRAG_RESULT_DATA0)
+      if (!gex_wgpu_color_output_location(var))
          continue;
       const struct glsl_type *type = glsl_without_array(var->type);
       if (!glsl_type_is_vector_or_scalar(type))
          continue;
-      var->type = glsl_vector_type(base, glsl_get_vector_elements(type));
+      const unsigned target = var->data.location - FRAG_RESULT_DATA0;
+      var->type = glsl_vector_type(bases[gex_wgpu_color_kind_at(kinds, target)],
+                                   glsl_get_vector_elements(type));
    }
    nir_fixup_deref_types(nir);
 }
@@ -19511,14 +19578,8 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
     * attachments are ordinary leaves gl_FragCoord alone, which is every pass
     * that is not writing a multisampled array. */
    const uint32_t want_frag_tile_x = ctx->ms_tile_x;
-   /* What the bound colour target needs the fragment output to be. */
-   const nir_alu_type wanted_output =
-      ctx->color_count == 0 ? nir_alu_type_get_base_type(fs->color_output_type)
-      : util_format_is_pure_uint(ctx->color_formats[0]) ? nir_type_uint
-      : util_format_is_pure_sint(ctx->color_formats[0]) ? nir_type_int
-      : nir_type_float;
-   const bool retype_outputs =
-      wanted_output != nir_alu_type_get_base_type(fs->color_output_type);
+   const uint16_t wanted_kinds = gex_wgpu_wanted_color_kinds(ctx, fs);
+   const bool retype_outputs = wanted_kinds != fs->color_output_kinds;
    /* GL_COORD_REPLACE: the rasteriser feeds these texcoords from the point
     * sprite, so the vertex shader does not write them and the pipeline is
     * invalid without the substitution --
@@ -19904,7 +19965,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
                    cached->sampler_mask == sampler_mask &&
                    memcmp(cached->buftex_words, want_buftex,
                           sizeof(cached->buftex_words)) == 0 &&
-                   cached->color_output_type == wanted_output &&
+                   cached->color_output_kinds == wanted_kinds &&
                    cached->coord_replace == coord_replace &&
                    cached->point_coord_location == point_coord_location &&
                    cached->point_smooth == want_point_smooth &&
@@ -19978,7 +20039,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       return NULL;
    }
    if (retype_outputs)
-      gex_wgpu_retype_color_outputs(variant, wanted_output);
+      gex_wgpu_retype_color_outputs(variant, wanted_kinds);
    /* point_coord_is_sysval, so the substitution becomes nir_load_point_coord
     * -- which gex_wgpu_lower_point_coord_instr then resolves to the centre of
     * the single pixel WebGPU draws a point as. */
@@ -20168,7 +20229,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    cached->fetch_samples = fetch_samples;
    memcpy(cached->buftex_words, want_buftex, sizeof(cached->buftex_words));
    cached->sampler_mask = sampler_mask;
-   cached->color_output_type = wanted_output;
+   cached->color_output_kinds = wanted_kinds;
    cached->coord_replace = coord_replace;
    cached->point_coord_location = point_coord_location;
    cached->point_smooth = want_point_smooth;
@@ -26893,204 +26954,6 @@ gex_wgpu_depth_upload_pipeline(struct gex_wgpu_screen *screen,
    return screen->depth_upload[slot] != NULL;
 }
 
-/* The same shape as the upload pipeline above, with a multisampled depth
- * source instead of a single-sample colour one.
- *
- * GL's depth resolve is not an average -- averaging depth is meaningless --
- * and Mesa's own resolve takes a single sample, so this takes sample zero. */
-static bool
-gex_wgpu_msaa_depth_pipeline(struct gex_wgpu_screen *screen,
-                             WGPUTextureFormat format)
-{
-   const int slot = gex_wgpu_depth_upload_slot(format);
-   if (slot < 0) {
-      static bool said;
-      if (!said) {
-         said = true;
-         log_wrn("no depth resolve pipeline slot for WebGPU format "
-                 "%d\n", (int)format);
-      }
-      return false;
-   }
-   if (screen->msaa_depth[slot])
-      return true;
-
-   static const char wgsl[] =
-      "@group(0) @binding(0) var src: texture_depth_multisampled_2d;\n"
-      "@vertex fn vs(@builtin(vertex_index) i: u32)"
-      " -> @builtin(position) vec4<f32> {\n"
-      "  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0),"
-      " vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));\n"
-      "  return vec4<f32>(p[i], 0.0, 1.0);\n"
-      "}\n"
-      "@fragment fn fs(@builtin(position) pos: vec4<f32>)"
-      " -> @builtin(frag_depth) f32 {\n"
-      "  return textureLoad(src, vec2<i32>(i32(pos.x), i32(pos.y)), 0);\n"
-      "}\n";
-
-   WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
-   source.code = (WGPUStringView){wgsl, WGPU_STRLEN};
-   WGPUShaderModuleDescriptor module_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-   module_desc.nextInChain = &source.chain;
-   WGPUShaderModule module =
-      wgpuDeviceCreateShaderModule(screen->device, &module_desc);
-   if (!module)
-      return false;
-
-   if (!screen->msaa_depth_layout) {
-      WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-      entry.binding = 0;
-      entry.visibility = WGPUShaderStage_Fragment;
-      entry.texture.sampleType = WGPUTextureSampleType_Depth;
-      entry.texture.viewDimension = WGPUTextureViewDimension_2D;
-      entry.texture.multisampled = true;
-      WGPUBindGroupLayoutDescriptor layout_desc =
-         WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-      layout_desc.entryCount = 1;
-      layout_desc.entries = &entry;
-      layout_desc.label = (WGPUStringView){"msaa depth g0", WGPU_STRLEN};
-      screen->msaa_depth_layout =
-         wgpuDeviceCreateBindGroupLayout(screen->device, &layout_desc);
-   }
-
-   WGPUPipelineLayoutDescriptor pipeline_layout_desc =
-      WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-   pipeline_layout_desc.bindGroupLayoutCount = 1;
-   pipeline_layout_desc.bindGroupLayouts = &screen->msaa_depth_layout;
-   pipeline_layout_desc.label =
-      (WGPUStringView){"msaa depth layout", WGPU_STRLEN};
-   WGPUPipelineLayout resolve_layout =
-      wgpuDeviceCreatePipelineLayout(screen->device, &pipeline_layout_desc);
-
-   WGPUDepthStencilState depth_state = WGPU_DEPTH_STENCIL_STATE_INIT;
-   depth_state.format = format;
-   depth_state.depthWriteEnabled = WGPUOptionalBool_True;
-   depth_state.depthCompare = WGPUCompareFunction_Always;
-
-   WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-   desc.layout = resolve_layout;
-   desc.vertex.module = module;
-   desc.vertex.entryPoint = (WGPUStringView){"vs", WGPU_STRLEN};
-   desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-   /* The destination is single-sample; only the source is multisampled. */
-   desc.multisample.count = 1;
-   desc.multisample.mask = 0xffffffffu;
-   desc.depthStencil = &depth_state;
-   WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-   fragment.module = module;
-   fragment.entryPoint = (WGPUStringView){"fs", WGPU_STRLEN};
-   fragment.targetCount = 0;
-   desc.fragment = &fragment;
-   desc.label = (WGPUStringView){"msaa depth resolve", WGPU_STRLEN};
-   screen->msaa_depth[slot] =
-      wgpuDeviceCreateRenderPipeline(screen->device, &desc);
-   if (!screen->msaa_depth[slot])
-      log_err("multisampled depth resolve pipeline failed for "
-              "format %d (slot %d)\n", (int)format, slot);
-
-   if (resolve_layout)
-      wgpuPipelineLayoutRelease(resolve_layout);
-   wgpuShaderModuleRelease(module);
-   return screen->msaa_depth[slot] != NULL;
-}
-
-/* Resolve a multisampled depth texture into a single-sample one. */
-static bool
-gex_wgpu_resolve_depth(struct pipe_context *pipe, struct pipe_resource *dst,
-                       struct pipe_resource *src)
-{
-   GEX_DEVICE_GUARD(gex_screen(pipe->screen));
-   /* Submits its own command buffer, so anything already recorded has to
-    * reach the queue first or it would run after this. */
-   gex_wgpu_submit_pending((struct gex_wgpu_context *)pipe);
-   struct gex_wgpu_screen *screen = gex_screen(pipe->screen);
-   const WGPUTextureFormat wgpu = gex_wgpu_texture_format(dst->format);
-   if (!gex_wgpu_msaa_depth_pipeline(screen, wgpu))
-      return false;
-   const int slot = gex_wgpu_depth_upload_slot(wgpu);
-
-   WGPUTextureView msaa =
-      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(src)), NULL);
-   WGPUTextureView single =
-      wgpuTextureCreateView(gex_wgpu_texture_id(gex_resource(dst)), NULL);
-   WGPUCommandEncoder encoder =
-      gex_wgpu_local_encoder(screen);
-   WGPUBindGroup bind = NULL;
-   if (msaa) {
-      WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-      entry.binding = 0;
-      entry.textureView = msaa;
-      WGPUBindGroupDescriptor bind_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-      bind_desc.layout = screen->msaa_depth_layout;
-      bind_desc.entryCount = 1;
-      bind_desc.entries = &entry;
-      bind = wgpuDeviceCreateBindGroup(screen->device, &bind_desc);
-   }
-   bool ok = msaa && single && encoder && bind;
-   if (!ok)
-      log_wrn("depth resolve setup incomplete (msaa=%d single=%d "
-              "encoder=%d bind=%d)\n", (int)!!msaa, (int)!!single,
-              (int)!!encoder, (int)!!bind);
-   if (ok) {
-      WGPURenderPassDepthStencilAttachment attachment =
-         WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-      attachment.view = single;
-      attachment.depthLoadOp = WGPULoadOp_Load;
-      attachment.depthStoreOp = WGPUStoreOp_Store;
-      /* Finite, for the reason the upload path records: the default is NaN and
-       * the browser validates it whatever the load op says. */
-      attachment.depthClearValue = 1.0f;
-      if (util_format_has_stencil(util_format_description(dst->format))) {
-         attachment.stencilLoadOp = WGPULoadOp_Load;
-         attachment.stencilStoreOp = WGPUStoreOp_Store;
-      }
-      WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-      pass_desc.colorAttachmentCount = 0;
-      pass_desc.depthStencilAttachment = &attachment;
-      WGPURenderPassEncoder pass =
-         wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc);
-      ok = pass != NULL;
-      if (!pass)
-         log_wrn("depth resolve pass did not begin\n");
-      if (pass) {
-         wgpuRenderPassEncoderSetPipeline(pass, screen->msaa_depth[slot]);
-         wgpuRenderPassEncoderSetBindGroup(pass, 0, bind, 0, NULL);
-         wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-      wgpuRenderPassEncoderEnd(pass);
-         wgpuRenderPassEncoderRelease(pass);
-      }
-   }
-   if (ok) {
-      WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-      ok = commands != NULL;
-      if (!commands)
-         log_err("depth resolve command buffer failed\n");
-      if (commands) {
-         gex_wgpu_queue_submit(screen, 1, &commands);
-         wgpuCommandBufferRelease(commands);
-         gex_resource(dst)->texture_written = true;
-         gex_resource(dst)->write_serial++;
-         gex_wgpu_depth_unknown(dst);
-      }
-   }
-   if (bind) wgpuBindGroupRelease(bind);
-   if (encoder) gex_wgpu_local_encoder_release(screen, encoder);
-   if (single) wgpuTextureViewRelease(single);
-   if (msaa) wgpuTextureViewRelease(msaa);
-   {
-      static bool said;
-      if (!said) {
-         said = true;
-         log_dbg("depth resolve ran (%s %ux%u, %u samples -> 1) "
-                 "ok=%d dst=%p tex=%p\n", util_format_short_name(src->format),
-                 src->width0, src->height0,
-                 MAX2(1u, (unsigned)src->nr_samples), (int)ok,
-                 (void *)dst, (void *)gex_wgpu_texture_id(gex_resource(dst)));
-      }
-   }
-   return ok;
-}
-
 static bool
 gex_wgpu_is_integer_sample_type(WGPUTextureSampleType type)
 {
@@ -27136,6 +26999,81 @@ gex_wgpu_stage_texture_view(struct gex_wgpu_screen *screen,
         base->target == PIPE_TEXTURE_CUBE_ARRAY))
       return view->array_view;
    return view->view;
+}
+
+/* WebGPU copies the stencil aspect only as a whole level. So the texels of a
+ * box go into a buffer among the level's own, and all of them come back. */
+static bool
+gex_wgpu_write_stencil_box(struct gex_wgpu_screen *screen,
+                           const WGPUTexelCopyTextureInfo *aspect,
+                           const WGPUExtent3D *whole,
+                           const struct pipe_box *box, const uint8_t *stencil)
+{
+   const WGPUExtent3D part = {box->width, box->height, 1};
+   WGPUTexelCopyBufferInfo level = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+   level.layout.bytesPerRow = align(whole->width, 256);
+   level.layout.rowsPerImage = whole->height;
+   WGPUBufferDescriptor level_desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+   level_desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+   level_desc.size = (uint64_t)level.layout.bytesPerRow * whole->height;
+   WGPUTextureDescriptor patch_desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+   patch_desc.usage = WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+   patch_desc.size = part;
+   patch_desc.format = WGPUTextureFormat_R8Uint;
+   WGPUTexelCopyTextureInfo patch = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   patch.texture = wgpuDeviceCreateTexture(screen->device, &patch_desc);
+   level.buffer = gex_wgpu_create_buffer(screen, &level_desc);
+   WGPUCommandBuffer commands = NULL;
+   if (patch.texture && level.buffer) {
+      WGPUTexelCopyBufferLayout rows = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+      rows.bytesPerRow = part.width;
+      rows.rowsPerImage = part.height;
+      gex_wgpu_queue_write_texture(screen, &patch, stencil,
+                                   (size_t)part.width * part.height, &rows,
+                                   &part);
+      WGPUTexelCopyBufferInfo among = level;
+      among.layout.offset =
+         (uint64_t)box->y * level.layout.bytesPerRow + box->x;
+      among.layout.rowsPerImage = part.height;
+      WGPUCommandEncoder encoder = gex_wgpu_local_encoder(screen);
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, aspect, &level, whole);
+      gex_wgpu_copy_texture_to_buffer(screen, encoder, &patch, &among, &part);
+      wgpuCommandEncoderCopyBufferToTexture(encoder, &level, aspect, whole);
+      commands = wgpuCommandEncoderFinish(encoder, NULL);
+      gex_wgpu_local_encoder_release(screen, encoder);
+   }
+   if (commands) {
+      gex_wgpu_queue_submit(screen, 1, &commands);
+      wgpuCommandBufferRelease(commands);
+   }
+   gex_wgpu_free_texture(patch.texture);
+   gex_wgpu_free_buffer(level.buffer);
+   return commands != NULL;
+}
+
+/* The stencil half of a depth upload: tight rows of one byte. */
+static bool
+gex_wgpu_write_stencil(struct gex_wgpu_screen *screen,
+                       struct pipe_resource *resource, unsigned level,
+                       const struct pipe_box *box, const uint8_t *stencil)
+{
+   const WGPUExtent3D whole = {u_minify(resource->width0, level),
+                               u_minify(resource->height0, level), 1};
+   WGPUTexelCopyTextureInfo aspect = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   aspect.texture = gex_wgpu_texture_id(gex_resource(resource));
+   aspect.mipLevel = level;
+   aspect.origin.z = box->z;
+   aspect.aspect = WGPUTextureAspect_StencilOnly;
+   if ((uint32_t)box->width != whole.width ||
+       (uint32_t)box->height != whole.height)
+      return gex_wgpu_write_stencil_box(screen, &aspect, &whole, box, stencil);
+   WGPUTexelCopyBufferLayout rows = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+   rows.bytesPerRow = whole.width;
+   rows.rowsPerImage = whole.height;
+   gex_wgpu_queue_write_texture(screen, &aspect, stencil,
+                                (size_t)whole.width * whole.height, &rows,
+                                &whole);
+   return true;
 }
 
 /* Write depth (and stencil, if the format has it) into a texture.
@@ -27304,32 +27242,6 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
       wgpuRenderPassEncoderEnd(pass);
       wgpuRenderPassEncoderRelease(pass);
 
-      if (has_stencil) {
-         WGPUTexelCopyTextureInfo sdst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-         sdst.texture = gex_wgpu_texture_id(gex_resource(resource));
-         sdst.mipLevel = level;
-         sdst.origin.x = box->x;
-         sdst.origin.y = box->y;
-         /* And the array layer, which this did not set. The depth half of
-          * the same upload routes by layer -- target_view_desc.baseArrayLayer
-          * is box->z, a few lines up -- so a layered depth-stencil texture
-          * had its depth written to the right slice and every slice's
-          * stencil written to slice zero, silently. Four slices of
-          * GL_DEPTH32F_STENCIL8 uploaded with distinct stencil values ended
-          * up with three of them holding whatever slice zero got, so a
-          * stencil test against them rejected everything and the layer read
-          * back black: KHR-GL44.geometry_shader.layered_framebuffer
-          * .stencil_support. */
-         sdst.origin.z = box->z;
-         sdst.aspect = WGPUTextureAspect_StencilOnly;
-         WGPUTexelCopyBufferLayout slayout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
-         slayout.bytesPerRow = w;
-         slayout.rowsPerImage = h;
-         WGPUExtent3D sextent = {w, h, 1};
-         gex_wgpu_queue_write_texture(screen, &sdst, stencil, (size_t)w * h,
-                                      &slayout, &sextent);
-      }
-
       WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
       if (commands) {
          gex_wgpu_queue_submit(screen, 1, &commands);
@@ -27339,6 +27251,9 @@ gex_wgpu_write_depth(struct gex_wgpu_context *ctx,
       }
       gex_wgpu_local_encoder_release(screen, encoder);
    }
+
+   if (ok && has_stencil)
+      ok = gex_wgpu_write_stencil(screen, resource, level, box, stencil);
 
    if (getenv("GEX_WGPU_DEPTH_LOG"))
       log_dbg("write_depth %s level=%u box=%d,%d,%d "
@@ -31016,7 +30931,9 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
        gex_wgpu_texture_format(gex_wgpu_stored_format(iv->resource->format)) ||
        (images->access[i] != WGPUStorageTextureAccess_ReadOnly &&
-        gex_wgpu_image_also_sampled(ctx, iv->resource, true))) {
+        (gex_wgpu_image_also_sampled(ctx, iv->resource, true) ||
+         gex_wgpu_image_also_read(ctx, stage, images->slots, images->access,
+                                  images->count, iv)))) {
       image_texture = gex_wgpu_image_alias(
          ctx, iv, images->access[i] == WGPUStorageTextureAccess_ReadOnly ? NULL : writes,
          false);
@@ -35218,10 +35135,8 @@ gex_wgpu_resource_copy_region(struct pipe_context *pipe,
  * render pass that loads the multisampled texture, draws nothing, and ends.
  *
  * That mechanism is colour-only -- there is no depth resolveTarget and no
- * `depthResolveMode` in the API -- so depth goes to gex_wgpu_resolve_depth
- * above, which reads sample zero in a shader and writes frag_depth. Letting
- * depth through here instead produced a pass that raised no error and wrote
- * nothing: `gl44-msaa-depth-blit-probe` read 0.000000 everywhere.
+ * `depthResolveMode` in the API -- so gex_wgpu_blit_depth_stencil draws those
+ * two.
  */
 static bool
 gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
@@ -35263,23 +35178,6 @@ gex_wgpu_resolve(struct pipe_context *pipe, struct pipe_resource *dst,
       }
       return false;
    }
-   /* Depth has no resolve here, and saying so matters more than it looks.
-    *
-    * A WebGPU resolve is a side effect of ending a render pass whose *colour*
-    * attachment names a resolveTarget; there is no depth equivalent, and no
-    * `depthResolveMode` in the API. Handing a depth texture to the colour
-    * attachment below produced no error and no pixels:
-    * `gl44-msaa-depth-blit-probe` read 0.000000 for all four quadrants where
-    * native Mesa reads 0.125, 0.375, 0.625 and 0.875. Silently wrong depth is
-    * the worst answer available, so refuse and name it -- the caller turns a
-    * false into a GL error, which is at least true.
-    *
-    * Doing this properly means a shader that reads
-    * `texture_depth_multisampled_2d` and writes `frag_depth`, which is the
-    * same shape as the depth-upload pipeline this driver already builds. */
-   if (util_format_is_depth_or_stencil(src->format))
-      return gex_wgpu_resolve_depth(pipe, dst, src);
-
    /* The destination may have a complete mip chain. A resolve attachment
     * names one subresource, whereas the default view includes every mip. */
    WGPUTextureViewDescriptor vd = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
@@ -35382,24 +35280,30 @@ gex_wgpu_blit_source_has_view(struct gex_wgpu_context *ctx,
    return false;
 }
 
-/* A blit the copy path cannot serve -- a format conversion, a scale, a flip, a
- * partial write mask -- becomes a textured draw.
- *
- * That is what u_blitter is for, and using it rather than refusing matters far
- * beyond one operation: a refused blit latches the context, and one such
- * refusal early in a conformance run is what turned roughly 1845 packed_pixels
- * cases into failures that had nothing to do with the formats they name. */
-static void
-gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
-                           const struct pipe_blit_info *info)
+static bool
+gex_wgpu_box_is_first_layer(const struct pipe_box *box,
+                            const struct pipe_resource *resource, unsigned level)
 {
-   if (!ctx->blitter) {
-      gex_fail(ctx);
-      return;
-   }
-   /* Before anything is saved: only a blit lets go of the saved views. */
-   if (!gex_wgpu_blit_source_has_view(ctx, info))
-      return;
+   return box->x == 0 && box->y == 0 && box->z == 0 &&
+          box->width == u_minify(resource->width0, level) &&
+          box->height == u_minify(resource->height0, level);
+}
+
+/* gex_wgpu_resolve knows nothing of rectangles. */
+static bool
+gex_wgpu_blit_is_whole(const struct pipe_blit_info *info)
+{
+   return !info->scissor_enable && info->mask == PIPE_MASK_RGBA &&
+          gex_wgpu_box_is_first_layer(&info->src.box, info->src.resource,
+                                      info->src.level) &&
+          gex_wgpu_box_is_first_layer(&info->dst.box, info->dst.resource,
+                                      info->dst.level);
+}
+
+/* The state that u_blitter puts back after a blit. */
+static void
+gex_wgpu_save_for_blit(struct gex_wgpu_context *ctx)
+{
    util_blitter_save_blend(ctx->blitter, ctx->blend);
    util_blitter_save_depth_stencil_alpha(ctx->blitter, ctx->dsa);
    util_blitter_save_stencil_ref(ctx->blitter, &ctx->stencil_ref);
@@ -35425,12 +35329,87 @@ gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
       ctx->blitter, GEX_WGPU_MAX_SAMPLERS, ctx->sampler_views);
    util_blitter_save_so_targets(ctx->blitter, ctx->so_target_count,
                                 ctx->so_targets, MESA_PRIM_TRIANGLES);
+}
+
+/* A blit the copy path cannot serve -- a format conversion, a scale, a flip, a
+ * partial write mask -- becomes a textured draw.
+ *
+ * That is what u_blitter is for, and using it rather than refusing matters far
+ * beyond one operation: a refused blit latches the context, and one such
+ * refusal early in a conformance run is what turned roughly 1845 packed_pixels
+ * cases into failures that had nothing to do with the formats they name. */
+static void
+gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx,
+                           const struct pipe_blit_info *info)
+{
+   if (!ctx->blitter) {
+      gex_fail(ctx);
+      return;
+   }
+   /* Before anything is saved: only a blit lets go of the saved views. */
+   if (!gex_wgpu_blit_source_has_view(ctx, info))
+      return;
+   gex_wgpu_save_for_blit(ctx);
    /* A draw that is being set up may need this blit first, and what its shader
     * fetches from buffers is no concern of the blitter's. */
    const uint32_t buffer_fetches = ctx->buffer_fetches;
    ctx->buffer_fetches = 0;
    util_blitter_blit(ctx->blitter, info, NULL);
    ctx->buffer_fetches = buffer_fetches;
+}
+
+/* No shader can write a stencil value, so this clears the texels and then draws
+ * them once for each bit. */
+static void
+gex_wgpu_blit_stencil(struct gex_wgpu_context *ctx,
+                      const struct pipe_blit_info *info)
+{
+   if (!ctx->blitter) {
+      gex_fail(ctx);
+      return;
+   }
+   const struct pipe_box *box = &info->dst.box;
+   const struct pipe_scissor_state *scissor =
+      info->scissor_enable ? &info->scissor : NULL;
+   int left = box->x, top = box->y;
+   int right = left + box->width, bottom = top + box->height;
+   if (scissor) {
+      left = MAX2(left, scissor->minx);
+      top = MAX2(top, scissor->miny);
+      right = MIN2(right, scissor->maxx);
+      bottom = MIN2(bottom, scissor->maxy);
+   }
+   if (left >= right || top >= bottom)
+      return;
+   struct pipe_surface target;
+   util_blitter_default_dst_texture(&target, info->dst.resource,
+                                    info->dst.level, box->z);
+   const uint32_t buffer_fetches = ctx->buffer_fetches;
+   ctx->buffer_fetches = 0;
+   gex_wgpu_save_for_blit(ctx);
+   util_blitter_clear_depth_stencil(ctx->blitter, &target, PIPE_CLEAR_STENCIL,
+                                    0.0, 0, left, top, right - left,
+                                    bottom - top);
+   gex_wgpu_save_for_blit(ctx);
+   util_blitter_save_fragment_constant_buffer_slot(
+      ctx->blitter, ctx->constant_buffers[MESA_SHADER_FRAGMENT]);
+   util_blitter_stencil_fallback(ctx->blitter, info->dst.resource,
+                                 info->dst.level, box, info->src.resource,
+                                 info->src.level, &info->src.box, scissor);
+   ctx->buffer_fetches = buffer_fetches;
+}
+
+/* A blit of multisampled depth or stencil, of which GL takes one sample. */
+static void
+gex_wgpu_blit_depth_stencil(struct gex_wgpu_context *ctx,
+                            const struct pipe_blit_info *info)
+{
+   struct pipe_blit_info depth = *info;
+   depth.mask &= PIPE_MASK_Z;
+   if (depth.mask)
+      gex_wgpu_blit_with_blitter(ctx, &depth);
+   if (info->mask & PIPE_MASK_S)
+      gex_wgpu_blit_stencil(ctx, info);
 }
 
 /* A format-converting blit of the same region, done as a pixel transfer.
@@ -35954,28 +35933,11 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (info->src.resource && info->dst.resource &&
        MAX2(1, info->src.resource->nr_samples) > 1 &&
        MAX2(1, info->dst.resource->nr_samples) == 1) {
-      /* The stencil half of a packed depth-stencil resolve is dropped.
-       *
-       * gex_wgpu_resolve_depth resolves depth by rendering it -- a pipeline
-       * that samples texture_depth_multisampled_2d and writes frag_depth.
-       * There is no equivalent for stencil: WebGPU has no stencil resolve,
-       * and a shader cannot write an arbitrary stencil value at all, only
-       * apply stencil ops against a reference, so reconstructing an 8-bit
-       * pattern takes eight passes of bit tests. Saying so beats a silent
-       * drop -- KHR-GL33.packed_depth_stencil.blit fails on exactly this,
-       * having blitted DEPTH|STENCIL and then drawn with
-       * glStencilFunc(GL_EQUAL, 1). */
-      if (util_format_is_depth_or_stencil(info->src.format) &&
-          util_format_has_stencil(util_format_description(info->src.format))) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_wrn("multisample resolve of %s keeps depth "
-                    "and drops stencil\n",
-                    util_format_short_name(info->src.format));
-         }
+      if (util_format_is_depth_or_stencil(info->src.format)) {
+         gex_wgpu_blit_depth_stencil(ctx, info);
+         return;
       }
-      /* WebGPU's resolve is narrow: one level, matching formats, and no
+      /* WebGPU's resolve is narrow: one whole level, matching formats, and no
        * integer format at all, because averaging samples is what a resolve is
        * and there is no defined average of two integers. What it cannot do,
        * u_blitter can -- a textured draw that fetches the samples itself --
@@ -35991,7 +35953,8 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
        * either. Latching turned that into GL_OUT_OF_MEMORY from the next
        * glReadPixels, which dEQP treats as fatal: it is what ended the
        * mustpass run at framebuffer_blit, 864 cases in. */
-      if (!gex_wgpu_resolve(pipe, info->dst.resource, info->dst.level,
+      if (!gex_wgpu_blit_is_whole(info) ||
+          !gex_wgpu_resolve(pipe, info->dst.resource, info->dst.level,
                             info->src.resource, info->src.level))
          gex_wgpu_blit_with_blitter(ctx, info);
       return;
@@ -43231,7 +43194,8 @@ gex_wgpu_viewport_window(const struct gex_wgpu_context *ctx,
       window->fold[0] = width / full_width;
       window->fold[1] = height / full_height;
       window->fold[2] = (2.0f * x + width) / full_width - 1.0f;
-      window->fold[3] = (2.0f * y + height) / full_height - 1.0f;
+      /* y counts rows downwards and clip y points up. */
+      window->fold[3] = 1.0f - (2.0f * y + height) / full_height;
       window->folded = true;
       window->rect[0] = (float)ctx->ms_tile_x;
       window->rect[1] = 0.0f;
@@ -49839,6 +49803,36 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
             return true;
       }
    }
+   return false;
+}
+
+/* Whether a unit of `stage` that only reads has a layer of the image too. It
+ * binds a sampled texture, so the same rule holds as for a sampler. */
+static bool
+gex_wgpu_image_also_read(const struct gex_wgpu_context *ctx,
+                         mesa_shader_stage stage, const uint8_t *slots,
+                         const WGPUStorageTextureAccess *access, unsigned count,
+                         const struct pipe_image_view *iv)
+{
+   for (unsigned i = 0; i < count; ++i)
+      if (access[i] == WGPUStorageTextureAccess_ReadOnly &&
+          gex_wgpu_views_overlap(&ctx->shader_images[stage][slots[i]], iv))
+         return true;
+   return false;
+}
+
+static bool
+gex_wgpu_draw_reads_image(const struct gex_wgpu_context *ctx,
+                          const struct pipe_image_view *iv)
+{
+   const struct gex_wgpu_shader *const shaders[] = {ctx->fs, ctx->vs};
+   if (gex_wgpu_image_also_sampled(ctx, iv->resource, false))
+      return true;
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i)
+      if (gex_wgpu_image_also_read(ctx, shaders[i]->stage, shaders[i]->image_slots,
+                                   shaders[i]->image_access,
+                                   shaders[i]->image_count, iv))
+         return true;
    return false;
 }
 
@@ -58715,30 +58709,6 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
       }
    }
-   /* WebGPU checks the fragment output's base type against every colour
-    * target's, and rejects the pipeline when they differ. Catching it here
-    * costs one draw; letting it reach the device costs every command after it,
-    * because a validation error poisons the device rather than failing the
-    * call. TGSI carries no type on an output, so a shader built from it -- a
-    * u_blitter integer fetch, for one -- arrives declaring float whatever it
-    * actually writes. */
-   const nir_alu_type wanted_output =
-      ctx->color_count == 0 ? nir_type_invalid
-      : util_format_is_pure_uint(ctx->color_formats[0]) ? nir_type_uint
-      : util_format_is_pure_sint(ctx->color_formats[0]) ? nir_type_int
-      : nir_type_float;
-   /* A fragment output whose type disagrees with the colour target is
-    * retyped, not refused. gex_wgpu_fragment_module builds a variant that
-    * redeclares the output -- a NIR value is an untyped bit pattern, so the
-    * same bits simply become correctly described -- and WebGPU then accepts
-    * the pipeline.
-    *
-    * This was a refusal for a long time, on a measurement that said
-    * permitting scored worse. That measurement was taken while the module was
-    * crashing partway through every run, so what it compared was two
-    * different amounts of dead context. With the crash fixed it is worth
-    * exactly what it costs to retype a variable. */
-
    bool missing_texture = false;
    /* Which binding disagreed, and how. This check folds a dozen conditions
     * into one refusal, and a line number does not say which of them fired. */
@@ -58829,10 +58799,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          /* A multisampled texture is never filterable, whatever its format
           * would allow, and the shader's declaration has to match the texture
           * actually bound -- textureLoad with a sample index only exists for
-          * one of them. */
+          * one of them. No shader compares its depth, so that is a float. */
          WGPUTextureSampleType actual_type = gex_wgpu_format_sample_type(
             ctx->sampler_views[slot]->format);
-         if (multisampled && actual_type == WGPUTextureSampleType_Float)
+         if (multisampled && (actual_type == WGPUTextureSampleType_Float ||
+                              actual_type == WGPUTextureSampleType_Depth))
             actual_type = WGPUTextureSampleType_UnfilterableFloat;
          const struct gex_wgpu_sampler *sampler = ctx->samplers[slot];
          /* An unbound sampler counts: st/mesa leaves the slot's sampler
@@ -60364,7 +60335,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              gex_wgpu_texture_format(
                 gex_wgpu_stored_format(iv->resource->format)) ||
              colored ||
-             (writable && gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
+             (writable && gex_wgpu_draw_reads_image(ctx, iv))) {
             image_texture = gex_wgpu_image_alias(
                ctx, iv, writable ? &draw_aliases : NULL, writable && colored);
             if (!image_texture) {
@@ -61860,11 +61831,6 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
       wgpuRenderPipelineRelease(screen->depth_resolve);
    if (screen->depth_resolve_layout)
       wgpuBindGroupLayoutRelease(screen->depth_resolve_layout);
-   for (unsigned i = 0; i < ARRAY_SIZE(screen->msaa_depth); ++i)
-      if (screen->msaa_depth[i])
-         wgpuRenderPipelineRelease(screen->msaa_depth[i]);
-   if (screen->msaa_depth_layout)
-      wgpuBindGroupLayoutRelease(screen->msaa_depth_layout);
    gex_wgpu_dispatch_module_release(screen->gather_module);
    gex_wgpu_dispatch_module_release(screen->line_prefix_module);
    gex_wgpu_dispatch_module_release(screen->gs_scan_module);
