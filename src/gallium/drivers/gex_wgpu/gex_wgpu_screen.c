@@ -38706,8 +38706,13 @@ gex_wgpu_line_quad_nir(struct pipe_context *pipe,
       nir_def *major_x = nir_fge(&b, nir_fmul(&b, nir_fabs(&b, dx), aspect),
                                  nir_fabs(&b, dy));
       nir_def *zero = nir_imm_float(&b, 0.0f);
-      offset_x = nir_bcsel(&b, major_x, zero, nir_fmul(&b, side, half_x));
-      offset_y = nir_bcsel(&b, major_x, nir_fmul(&b, side, half_y), zero);
+      /* The side to the left of the line, as the perpendicular above is: every
+       * segment then winds the same way, whichever way it runs. */
+      nir_def *mirrored = nir_bcsel(&b, major_x, nir_flt(&b, dx, zero),
+                                    nir_flt(&b, zero, dy));
+      nir_def *left = nir_bcsel(&b, mirrored, nir_fneg(&b, side), side);
+      offset_x = nir_bcsel(&b, major_x, zero, nir_fmul(&b, left, half_x));
+      offset_y = nir_bcsel(&b, major_x, nir_fmul(&b, left, half_y), zero);
    }
 
    if (edge) {
@@ -44860,8 +44865,13 @@ gex_wgpu_line_draw(struct gex_wgpu_context *ctx,
     * outer half-pixel out. Without the widening there would be nothing for
     * the coverage to fall off across. */
    const float widened = perpendicular ? half + 0.5f : half;
-   const float half_x = widened * 2.0f / vp_width;
-   const float half_y = widened * 2.0f / vp_height;
+   /* A line faces the front, for gl_FrontFacing and the stencil test. Which
+    * winding that is depends on the vertex module, as gex_wgpu_cull_polygons
+    * explains. */
+   const bool vertex_flip = ctx->viewport_set && ctx->viewport.scale[1] > 0.0f;
+   const float winding = ctx->rasterizer->front_ccw != vertex_flip ? 1.0f : -1.0f;
+   const float half_x = winding * widened * 2.0f / vp_width;
+   const float half_y = winding * widened * 2.0f / vp_height;
    /* Triangle one is (A,-) (B,-) (B,+); triangle two is (A,-) (B,+) (A,+). */
    static const int8_t corners[6][2] = {
       {0, -1}, {1, -1}, {1, 1}, {0, -1}, {1, 1}, {0, 1},

@@ -21387,6 +21387,61 @@ wide_lines_culled(void)
    p_glDeleteProgram(program);
 }
 
+/* A line faces the front, whichever way it runs and whichever winding is the
+ * front of a polygon. */
+static void
+wide_lines_face_front(void)
+{
+   enum { SIDE = 64, WIDTH = 3, SEGMENTS = 8, ALL = 0, FRONT, COUNTED, TARGETS = 2 };
+   static const GLenum windings[2] = {GL_CCW, GL_CW};
+   static const char *const names[2] = {"counterclockwise", "clockwise"};
+   static const char *const places[TARGETS] = {"a texture", "the window"};
+   GLuint vao, target, texture, query;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenQueries(1, &query);
+   culled_target(SIDE, &target, &texture);
+   const GLuint program = link_program(
+      "#version 450 core\nvoid main() { float turn=float((gl_VertexID+1)/2)*0.7853982+0.2;\n"
+      " gl_Position=vec4(0.75*cos(turn),0.75*sin(turn),0,1); }",
+      "#version 450 core\nuniform bool front; out vec4 color;\n"
+      "void main() { if (front && !gl_FrontFacing) discard; color=vec4(1); }", "wide lines and gl_FrontFacing");
+   p_glUseProgram(program);
+   p_glLineWidth(WIDTH);
+   for (unsigned i = 0; i < 2 * 2 * TARGETS; ++i) {
+      const unsigned winding = i & 1, smooth = i >> 1 & 1, place = i >> 2;
+      GLuint samples[COUNTED];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, place ? 0 : target);
+      p_glFrontFace(windings[winding]);
+      if (smooth)
+         p_glEnable(GL_LINE_SMOOTH);
+      else
+         p_glDisable(GL_LINE_SMOOTH);
+      for (unsigned only = ALL; only < COUNTED; ++only) {
+         p_glUniform1i(p_glGetUniformLocation(program, "front"), only == FRONT);
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+         p_glDrawArrays(GL_LINES, 0, 2 * SEGMENTS);
+         p_glEndQuery(GL_SAMPLES_PASSED);
+         p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples[only]);
+      }
+      CHECK(samples[ALL] && samples[FRONT] == samples[ALL],
+            "%s lines, %d wide, in %s, polygons %s: %u of %u samples face front",
+            smooth ? "smooth" : "plain", WIDTH, places[place], names[winding], samples[FRONT], samples[ALL]);
+   }
+   p_glDisable(GL_LINE_SMOOTH);
+   p_glFrontFace(GL_CCW);
+   p_glLineWidth(1);
+   p_glUseProgram(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteQueries(1, &query);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
 /* gl_CullDistance drops whole polygons, also of shapes whose polygons share
  * vertices: none where no distance is negative, and some where a polygon
  * has only negative ones. All of them are counted. */
@@ -25679,6 +25734,7 @@ exercise(const char *label, int api, wink_surface *surface)
          outlines_drawn_together();
          shape_edges();
          wide_lines_culled();
+         wide_lines_face_front();
          restarted_draws_numbered();
          long_restarted_draw_recorded();
          wide_atomic_lines_beside_feedback();
