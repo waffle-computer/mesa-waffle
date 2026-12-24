@@ -12749,6 +12749,9 @@ static const struct fetch_case fetch_cases[] = {
     GL_RGBA16F, FETCH_WHOLE, 4,
     {FETCH_PLANE, {{7, 3, 2, 3}, 480}, {{8, 0, 1, 0}, 0}, {{0, 0, 3, 0}, 0}, {{0, 0, -1, 0}, 0},
      {{0, 0, 2, 4}, 0}, {{0, 0, 2, -1}, 0}, FETCH_END}},
+   {"multisample array uint", "usampler2DMSArray", "texelFetch(tex,p.xyz,p.w)", GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+    GL_RGBA16UI, FETCH_WHOLE, 4,
+    {FETCH_PLANE, {{7, 3, 2, 3}, 480}, {{0, 0, 3, 0}, 0}, {{0, 0, 2, 4}, 0}, FETCH_END}},
    {"multisample array view", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)", GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
     GL_RGBA16F, FETCH_VIEW, 4,
     {{{0}, 33}, {{7, 3, 1, 3}, 480}, {{0, 0, 2}, 0}, {{0, 0, -1}, 0}, {{8, 0}, 0}, {{0, 4}, 0}, FETCH_END}},
@@ -13208,17 +13211,15 @@ static bool
 fetch_in_every_stage(const struct fetch_case *c)
 {
    return c == fetch_cases || c->shape == FETCH_ONE_TEXEL ||
+          c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
           (c->shape == FETCH_VIEW && c->target == GL_TEXTURE_2D_MULTISAMPLE) ||
           (c->shape == FETCH_INCOMPLETE && c->target == GL_TEXTURE_2D);
 }
 
-/* Multisample storage and views need GL 4.3, and only two stages can read a
- * multisample array in WebGPU. */
+/* Multisample storage and views need GL 4.3. */
 static bool
-fetch_supported(const struct fetch_stage *stage, const struct fetch_case *c, bool all)
+fetch_supported(const struct fetch_case *c, bool all)
 {
-   if (c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY && stage > fetch_stages + 1)
-      return false;
    return all || (c->shape != FETCH_VIEW && !c->samples);
 }
 
@@ -13228,11 +13229,11 @@ fetch_stage_cases(const struct fetch_stage *stage, bool all, const char *context
    const bool fragment = stage == fetch_stages;
    for (unsigned i = 0; i < FETCH_COUNT(fetch_cases); ++i) {
       const struct fetch_case *c = &fetch_cases[i];
-      if (fetch_supported(stage, c, all) && (fragment || fetch_in_every_stage(c)))
+      if (fetch_supported(c, all) && (fragment || fetch_in_every_stage(c)))
          fetch_from_stage(stage, c, 1, context, target);
    }
    for (unsigned i = 0; i < FETCH_COUNT(fetch_rebinds); ++i)
-      if (fetch_supported(stage, fetch_rebinds[i], all) && fetch_supported(stage, &fetch_rebinds[i][1], all))
+      if (fetch_supported(fetch_rebinds[i], all) && fetch_supported(&fetch_rebinds[i][1], all))
          fetch_from_stage(stage, fetch_rebinds[i], 2, context, target);
 }
 
@@ -14023,6 +14024,9 @@ cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
 #define TURNS_LEVEL_RANGES                                                     \
    {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
     {0, 1, -1000, 1, {528454}}, {0, -0.75, -1000, 1000, {65547}}}
+#define TURNS_GRADIENTS                                                        \
+   {{0, 0, -1000, 1000, {70, 11}}, {0, 1, -1000, 1000, {129, 11}}, {0, -1, -1000, 1000, {11, 11}},  \
+    {0, 3, -1000, 1000, {129, 11}}}
 #define TURNS_WHOLE_RANGES                                                     \
    {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
     {0, 16, -1000, 1, {790598}}, {0, -0.75, -1000, 1000, {65547}}, {0, 0, -1000, -1, {262155}}}
@@ -14094,6 +14098,22 @@ static const struct turns_case {
      BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
      GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}},
     {{0, 1, -1000, 1000, {6}}, {0, 16, -1000, 1000, {6}}, {0, -16, -1000, 1000, {6}}}},
+   /* WebGPU takes no bias with gradients. The levels are 1 and -2, and a bias of
+    * 3 counts as 2, the most the driver allows. */
+   {{"no border, gradients and a bias", BORDER_COLOR(2D, "sampler2D",
+      "textureGrad(tex,vec2(p.xy)/8.0,vec2(float(p.w)/16.0,0),vec2(0)).rrrr"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{4, 4, 0, 8}}, {{4, 4, 0, 1}}}}, TURNS_GRADIENTS},
+   {{"no border, cube gradients and a bias", BORDER_COLOR(CUBE_MAP, "samplerCube",
+      "textureGrad(tex,vec3(p.xyz),vec3(0,p.w,0),vec3(0)).rrrr"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 8}}, {{8, -1, -1, 1}}}}, TURNS_GRADIENTS},
+   /* Nor does it take one with a comparison. Only level 2 passes. */
+   {{"no border, a comparison and a bias", BORDER_DEPTH(GL_DEPTH_COMPONENT32F,
+      "textureLod(tex,vec3(vec2(p.xy)/8.0,0.9),0.0)"), TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}},
+    {{0, 0, -1000, 1000, {0}}, {0, 1, -1000, 1000, {0}}, {0, 2, -1000, 1000, {1}}, {0, 2, -1000, 1, {0}}}},
+   {{"no border, a comparison at its own level and a bias", BORDER_DEPTH(GL_DEPTH_COMPONENT32F,
+      "texture(tex,vec3(gl_FragCoord.xy*0.5,0.9))"), TURNS_NEAREST, TURNS_EDGE, 1, {{{0}}}},
+    {{0, 0, -1000, 1000, {0}}, {0, 1, -1000, 1000, {1}}, {0, -1, -1000, 1000, {0}}, {0, 3, -1000, 1, {0}}},
+    .fragment_only = true},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
     * a nearest one without bias, in every stage. That is no answer in general,
     * but it is the right one here. */
