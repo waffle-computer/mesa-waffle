@@ -729,7 +729,12 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
 
    st->release_resources = UTIL_DYNARRAY_INIT;
 
-   ctx->Const.DriverSupportedPrimMask = screen->caps.supported_prim_modes |
+   /* Display lists merge fans and line loops once they are converted, which is
+    * worth more than drawing them as they are.
+    */
+   ctx->Const.DriverSupportedPrimMask = (screen->caps.supported_prim_modes &
+                                         ~(BITFIELD_BIT(MESA_PRIM_TRIANGLE_FAN) |
+                                           BITFIELD_BIT(MESA_PRIM_LINE_LOOP))) |
                                         /* patches is always supported */
                                         BITFIELD_BIT(MESA_PRIM_PATCHES);
    _mesa_set_active_states(ctx);
