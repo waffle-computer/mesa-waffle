@@ -60012,14 +60012,14 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
             gex_wgpu_texture_id(gex_resource(iv->resource));
          const bool writable =
             ctx->fs->image_access[i] != WGPUStorageTextureAccess_ReadOnly;
-         const bool colored = writable && gex_wgpu_image_also_colored(ctx, iv);
+         const bool colored = gex_wgpu_image_also_colored(ctx, iv);
          if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
              gex_wgpu_texture_format(
                 gex_wgpu_stored_format(iv->resource->format)) ||
              colored ||
              (writable && gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
             image_texture = gex_wgpu_image_alias(
-               ctx, iv, writable ? &draw_aliases : NULL, colored);
+               ctx, iv, writable ? &draw_aliases : NULL, writable && colored);
             if (!image_texture) {
                static bool said;
                if (!said) {
