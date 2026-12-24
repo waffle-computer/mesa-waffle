@@ -20688,6 +20688,330 @@ multisampled_layer_blits(void)
    p_glViewport(0, 0, W, H);
 }
 
+/* Targets of different sizes, and layers beside other layers or plain textures. A
+ * draw reaches the texels that they have in common, and nothing else. */
+enum mixed_kind { MIXED_NONE, MIXED_PLAIN, MIXED_LAYER, MIXED_VOLUME };
+enum { MIXED_SMALL = 4, MIXED_BIG = 8, MIXED_LAYERS = 4, MIXED_SAMPLES = 4, MIXED_RUNS = 2, MIXED_COLORS = 2, MIXED_TARGETS };
+enum { MIXED_DEPTH = MIXED_COLORS };
+
+struct mixed_target {
+   enum mixed_kind kind;
+   int side, layer, level;
+};
+
+struct shapes {
+   const char *name;
+   int samples;
+   GLenum format;
+   struct mixed_target targets[MIXED_TARGETS];
+   bool fetches; /* what is there, and adds to it without blending */
+   bool viewed; /* through a view of another format than the texture's */
+   bool one_texture; /* whose first layers are the first target's, and the rest the second one's */
+};
+
+static bool
+mixed_is_integer(GLenum format)
+{
+   return format == GL_RGBA8UI;
+}
+
+/* In 255ths. The first draw goes to the left half and two of the samples there, and
+ * the second one everywhere but the last row, behind the first. */
+static float
+mixed_wants(const struct shapes *t, int target, int x, int y, int sample, bool drawn)
+{
+   const bool first = drawn && x < MIXED_SMALL / 2 && sample % 2 == 0;
+   const bool second = drawn && y < MIXED_SMALL - 1 && !(first && t->targets[MIXED_DEPTH].kind);
+   if (target == MIXED_DEPTH)
+      return first ? 102 : second ? 153 : 204;
+   const int clear = 20 + 30 * target;
+   if (mixed_is_integer(t->format))
+      return second ? 60 : first ? 40 : clear;
+   const float value = (clear + 40 * first + 60 * second) / 255.0f;
+   if (t->format != GL_SRGB8_ALPHA8)
+      return value * 255;
+   return 255 * (value <= 0.04045f ? value / 12.92f : powf((value + 0.055f) / 1.055f, 2.4f));
+}
+
+static bool
+mixed_shares(const struct shapes *t, int index)
+{
+   return t->one_texture && index < MIXED_COLORS;
+}
+
+static GLuint
+mixed_texture(const struct shapes *t, const GLuint textures[MIXED_RUNS][MIXED_TARGETS], int run, int index)
+{
+   return textures[t->targets[index].kind == MIXED_PLAIN ? run : 0][mixed_shares(t, index) ? 0 : index];
+}
+
+/* Whether that layer is one of the target's. */
+static bool
+mixed_has_layer(const struct shapes *t, int index, int layer)
+{
+   if (t->targets[index].kind == MIXED_PLAIN)
+      return layer < MIXED_RUNS;
+   return t->targets[index].kind && (!mixed_shares(t, index) || layer / MIXED_RUNS == index);
+}
+
+static GLenum
+mixed_texture_target(const struct shapes *t, const struct mixed_target *target)
+{
+   if (target->kind == MIXED_VOLUME)
+      return GL_TEXTURE_3D;
+   if (target->kind == MIXED_LAYER)
+      return t->samples > 1 ? GL_TEXTURE_2D_MULTISAMPLE_ARRAY : GL_TEXTURE_2D_ARRAY;
+   return t->samples > 1 ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
+}
+
+static void
+mixed_make(const struct shapes *t, int index, GLuint texture)
+{
+   const struct mixed_target *target = &t->targets[index];
+   const GLenum format = index == MIXED_DEPTH ? GL_DEPTH_COMPONENT32F : t->format, bind = mixed_texture_target(t, target);
+   const int side = target->side << target->level, levels = target->level + 1;
+   if (t->viewed && index != MIXED_DEPTH) {
+      GLuint whole;
+      struct shapes stored = *t;
+      stored.format = GL_RGBA8;
+      stored.viewed = false;
+      p_glGenTextures(1, &whole);
+      mixed_make(&stored, index, whole);
+      p_glTextureView(texture, bind, whole, format, 0, levels, 0, target->kind == MIXED_LAYER ? MIXED_LAYERS : 1);
+      p_glDeleteTextures(1, &whole);
+      return;
+   }
+   p_glBindTexture(bind, texture);
+   if (bind == GL_TEXTURE_2D_MULTISAMPLE)
+      p_glTexStorage2DMultisample(bind, t->samples, format, side, side, GL_TRUE);
+   else if (bind == GL_TEXTURE_2D_MULTISAMPLE_ARRAY)
+      p_glTexStorage3DMultisample(bind, t->samples, format, side, side, MIXED_LAYERS, GL_TRUE);
+   else if (bind == GL_TEXTURE_2D)
+      p_glTexStorage2D(bind, levels, format, side, side);
+   else
+      p_glTexStorage3D(bind, levels, format, side, side, MIXED_LAYERS << (bind == GL_TEXTURE_3D ? target->level : 0));
+}
+
+static void
+mixed_attach(const struct shapes *t, int index, GLuint texture, int layer)
+{
+   const struct mixed_target *target = &t->targets[index];
+   const GLenum point = index == MIXED_DEPTH ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0 + index;
+   if (target->kind == MIXED_PLAIN)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, point, mixed_texture_target(t, target), texture, target->level);
+   else if (target->kind)
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, point, texture, target->level, layer);
+}
+
+/* Clears what is attached, each target to a value of its own. */
+static void
+mixed_clear(const struct shapes *t)
+{
+   const GLfloat far = 0.8f;
+   for (int i = 0; i < MIXED_COLORS; ++i) {
+      const GLuint value = 20 + 30 * i;
+      const GLfloat color[4] = {value / 255.0f, value / 255.0f, value / 255.0f, value / 255.0f};
+      const GLuint words[4] = {value, value, value, value};
+      if (t->targets[i].kind && mixed_is_integer(t->format))
+         p_glClearBufferuiv(GL_COLOR, i, words);
+      else if (t->targets[i].kind)
+         p_glClearBufferfv(GL_COLOR, i, color);
+   }
+   if (t->targets[MIXED_DEPTH].kind)
+      p_glClearBufferfv(GL_DEPTH, 0, &far);
+}
+
+static void
+mixed_check(const struct shapes *t, int index, GLuint texture, int layer, bool drawn)
+{
+   static const char vs[] = "#version 430 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *const kinds[2][MIXED_VOLUME + 1] = {{"", "2D", "2DArray", "3D"}, {"", "2DMS", "2DMSArray", ""}};
+   const struct mixed_target *target = &t->targets[index];
+   const bool integer = index != MIXED_DEPTH && mixed_is_integer(t->format);
+   const char *at = target->kind == MIXED_PLAIN ? "p.xy" : "p", *scale = integer ? "/255.0" : "";
+   char fetches[4][40], fs[600];
+   for (int i = 0; i < 4; ++i)
+      snprintf(fetches[i], sizeof(fetches[i]), "texelFetch(own,%s,%d).r", at, t->samples > 1 ? i : target->level);
+   snprintf(fs, sizeof(fs), "#version 430 core\nlayout(binding=0) uniform %ssampler%s own; uniform int place; out vec4 color;\n"
+            "void main() { ivec3 p=ivec3(gl_FragCoord.xy,place); color=vec4(%s,%s,%s,%s)%s; }\n", integer ? "u" : "",
+            kinds[t->samples > 1][target->kind], fetches[0], fetches[1], fetches[2], fetches[3], scale);
+   const GLuint program = link_program(vs, fs, t->name);
+   GLfloat got[MIXED_SMALL * MIXED_SMALL][4] = {{0}};
+   p_glUseProgram(program);
+   p_glUniform1i(p_glGetUniformLocation(program, "place"), layer);
+   p_glBindTexture(mixed_texture_target(t, target), texture);
+   if (t->samples == 1) {
+      p_glTexParameteri(mixed_texture_target(t, target), GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(mixed_texture_target(t, target), GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   }
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glReadPixels(0, 0, MIXED_SMALL, MIXED_SMALL, GL_RGBA, GL_FLOAT, got);
+   int wrong = 0;
+   for (int i = 0; i < MIXED_SMALL * MIXED_SMALL * t->samples; ++i) {
+      const int texel = i / t->samples, sample = i % t->samples;
+      const float want = mixed_wants(t, index, texel % MIXED_SMALL, texel / MIXED_SMALL, sample, drawn);
+      if (!(fabsf(got[texel][sample] * 255 - want) < 0.75f) && !wrong++)
+         note("%s: sample %d of texel %d is %g, not %g", t->name, sample, texel, got[texel][sample] * 255, want);
+   }
+   CHECK(!wrong, "%s: %d samples of target %d wrong in layer %d, which was %s", t->name, wrong, index, layer,
+         drawn ? "drawn" : "left alone");
+   p_glBindTexture(mixed_texture_target(t, target), 0);
+   p_glDeleteProgram(program);
+}
+
+static void
+mixed_draws(const struct shapes *t, GLuint program)
+{
+   const bool integer = mixed_is_integer(t->format);
+   p_glUseProgram(program);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glEnable(GL_DEPTH_TEST);
+   (integer || t->fetches ? p_glDisable : p_glEnable)(GL_BLEND);
+   p_glBlendFunc(GL_ONE, GL_ONE);
+   for (int i = 0; i < 2; ++i) {
+      p_glScissor(0, 0, i ? MIXED_SMALL : MIXED_SMALL / 2, i ? MIXED_SMALL - 1 : MIXED_SMALL);
+      p_glUniform1f(p_glGetUniformLocation(program, "value"), (i ? 60 : 40) / (integer ? 1.0f : 255.0f));
+      p_glUniform1f(p_glGetUniformLocation(program, "depth"), i ? 0.6f : 0.4f);
+      p_glUniform1i(p_glGetUniformLocation(program, "mask"), i ? 0xf : 0x5);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glBlendFunc(GL_ONE, GL_ZERO);
+   p_glDisable(GL_BLEND);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDisable(GL_SCISSOR_TEST);
+}
+
+static void
+mixed_case(const struct shapes *t)
+{
+   static const char vs[] = "#version 430 core\nuniform float depth;\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,depth*2.0-1.0,1); }\n";
+#define MIXED_FS(extension, access, type, sets) "#version 430 core\n" extension "uniform float value; uniform int mask;\n" \
+   "layout(location=0) " access " " type " a; layout(location=1) " access " " type " b;\n" \
+   "void main() { a" sets type "(value); b" sets type "(value); gl_SampleMask[0]=mask; }\n"
+   static const char fs[] = MIXED_FS("", "out", "vec4", "="), integer_fs[] = MIXED_FS("", "out", "uvec4", "=");
+   static const char fetch_fs[] = MIXED_FS("#extension GL_EXT_shader_framebuffer_fetch : require\n", "inout", "vec4", "+=");
+#undef MIXED_FS
+   static const GLenum buffers[MIXED_COLORS] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1};
+   const char *code = mixed_is_integer(t->format) ? integer_fs : fs;
+   if (t->fetches)
+      code = fetch_fs;
+   GLuint textures[MIXED_RUNS][MIXED_TARGETS], fbos[MIXED_RUNS], shown[2];
+   const GLuint program = link_program(vs, code, t->name);
+   p_glGenFramebuffers(MIXED_RUNS, fbos);
+   p_glGenFramebuffers(1, &shown[0]);
+   p_glGenTextures(1, &shown[1]);
+   for (int run = 0; run < MIXED_RUNS; ++run)
+      p_glGenTextures(MIXED_TARGETS, textures[run]);
+   p_glViewport(0, 0, MIXED_SMALL, MIXED_SMALL);
+   /* The runs draw into two layers, or into two plain textures. */
+   for (int i = 0; i < MIXED_RUNS * MIXED_TARGETS; ++i) {
+      const int run = i / MIXED_TARGETS, index = i % MIXED_TARGETS;
+      if (t->targets[index].kind && (!run || t->targets[index].kind == MIXED_PLAIN) && !(index && mixed_shares(t, index)))
+         mixed_make(t, index, textures[run][index]);
+   }
+   /* All layers with nothing beside them. */
+   for (int i = 0; i < MIXED_LAYERS * MIXED_TARGETS; ++i) {
+      const int index = i / MIXED_LAYERS;
+      if (t->targets[index].kind <= MIXED_PLAIN || !mixed_has_layer(t, index, i % MIXED_LAYERS))
+         continue;
+      GLuint alone;
+      struct shapes one = *t;
+      for (int k = 0; k < MIXED_TARGETS; ++k)
+         one.targets[k].kind = k == index ? t->targets[k].kind : MIXED_NONE;
+      p_glGenFramebuffers(1, &alone);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, alone);
+      mixed_attach(&one, index, mixed_texture(t, textures, 0, index), i % MIXED_LAYERS);
+      p_glDrawBuffers(MIXED_COLORS, buffers);
+      mixed_clear(&one);
+      p_glDeleteFramebuffers(1, &alone);
+   }
+   for (int run = 0; run < MIXED_RUNS; ++run) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[run]);
+      for (int i = 0; i < MIXED_TARGETS; ++i)
+         mixed_attach(t, i, mixed_texture(t, textures, run, i), t->targets[i].layer + run);
+      p_glDrawBuffers(MIXED_COLORS, buffers);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", t->name);
+      mixed_clear(t);
+   }
+   for (int run = 0; run < MIXED_RUNS; ++run) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[run]);
+      mixed_draws(t, program);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, shown[1]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, MIXED_SMALL, MIXED_SMALL);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, shown[0]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, shown[1], 0);
+   for (int i = 0; i < MIXED_LAYERS * MIXED_TARGETS; ++i) {
+      const int index = i / MIXED_LAYERS, layer = i % MIXED_LAYERS;
+      const struct mixed_target *target = &t->targets[index];
+      const bool plain = target->kind == MIXED_PLAIN;
+      const bool drawn = plain || (layer >= target->layer && layer < target->layer + MIXED_RUNS);
+      if (mixed_has_layer(t, index, layer))
+         mixed_check(t, index, mixed_texture(t, textures, plain ? layer : 0, index), plain ? 0 : layer, drawn);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", t->name);
+   p_glUseProgram(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(MIXED_RUNS, fbos);
+   p_glDeleteFramebuffers(1, &shown[0]);
+   p_glDeleteTextures(1, &shown[1]);
+   for (int run = 0; run < MIXED_RUNS; ++run)
+      p_glDeleteTextures(MIXED_TARGETS, textures[run]);
+   p_glDeleteProgram(program);
+}
+
+static void
+targets_of_different_shapes(void)
+{
+   const struct mixed_target none = {MIXED_NONE}, small = {MIXED_PLAIN, MIXED_SMALL}, big = {MIXED_PLAIN, MIXED_BIG};
+   const struct mixed_target first = {MIXED_LAYER, MIXED_SMALL, 0}, second = {MIXED_LAYER, MIXED_SMALL, 1};
+   const struct mixed_target third = {MIXED_LAYER, MIXED_SMALL, 2}, slice = {MIXED_VOLUME, MIXED_SMALL, 1};
+   const struct mixed_target level = {MIXED_LAYER, MIXED_SMALL, 1, 1}, slice_level = {MIXED_VOLUME, MIXED_SMALL, 2, 1};
+   const struct shapes all[] = {
+      {"a multisampled layer beside a plain depth", MIXED_SAMPLES, GL_RGBA8, {second, none, small}},
+      {"a plain multisampled color beside a depth layer", MIXED_SAMPLES, GL_RGBA8, {small, none, second}},
+      {"a multisampled layer beside another depth layer", MIXED_SAMPLES, GL_RGBA8, {first, none, third}},
+      {"a multisampled layer beside an earlier depth layer", MIXED_SAMPLES, GL_RGBA8, {third, none, first}},
+      {"a plain multisampled color beside a layer", MIXED_SAMPLES, GL_RGBA8, {small, second, none}},
+      {"two multisampled colors and a depth, each elsewhere", MIXED_SAMPLES, GL_RGBA8, {first, small, third}},
+      {"two layers of one multisampled array", MIXED_SAMPLES, GL_RGBA8, {first, third, none}, .one_texture = true},
+      {"two layers of one multisampled array and a depth layer", MIXED_SAMPLES, GL_RGBA8, {first, third, second}, .one_texture = true},
+      {"a multisampled color smaller than its depth", MIXED_SAMPLES, GL_RGBA8, {small, none, big}},
+      {"a multisampled color larger than its depth", MIXED_SAMPLES, GL_RGBA8, {big, none, small}},
+      {"a multisampled float layer beside a plain depth", MIXED_SAMPLES, GL_RGBA16F, {second, none, small}},
+      {"a multisampled integer layer beside a plain depth", MIXED_SAMPLES, GL_RGBA8UI, {second, none, small}},
+      {"a multisampled sRGB layer beside a plain depth", MIXED_SAMPLES, GL_SRGB8_ALPHA8, {second, none, small}},
+      {"a multisampled layer that is read, beside a plain depth", MIXED_SAMPLES, GL_RGBA8, {second, none, small}, .fetches = true},
+      {"a color smaller than its depth", 1, GL_RGBA8, {small, none, big}},
+      {"a color larger than its depth", 1, GL_RGBA8, {big, none, small}},
+      {"two colors of two sizes", 1, GL_RGBA8, {small, big, none}},
+      {"a level of a layer smaller than its depth", 1, GL_RGBA8, {level, none, big}},
+      {"a color that is read, larger than its depth", 1, GL_RGBA8, {big, none, small}, .fetches = true},
+      {"a layer in another format, smaller than its depth", 1, GL_RGBA8UI, {level, none, big}, .viewed = true},
+      {"a color in another format, larger than its depth", 1, GL_RGBA8UI, {big, none, small}, .viewed = true},
+      {"a slice smaller than its depth", 1, GL_RGBA8, {slice, none, big}},
+      {"a level of a slice smaller than its depth", 1, GL_SRGB8_ALPHA8, {slice_level, none, big}},
+   };
+   if (!offers_gl(43))
+      return;
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glActiveTexture(GL_TEXTURE0);
+   const bool fetches = offers_framebuffer_fetch();
+   for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i) {
+      if (all[i].fetches && !fetches)
+         note("%s: unavailable", all[i].name);
+      else
+         mixed_case(&all[i]);
+   }
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
 static void
 multisampled_depth_arrays(void)
 {
@@ -28989,6 +29313,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, depth_targets);
    newest_core_context(label, surface, sample_masks);
    newest_core_context(label, surface, multisampled_depth_arrays);
+   newest_core_context(label, surface, targets_of_different_shapes);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
