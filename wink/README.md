@@ -473,6 +473,46 @@ doubles.
   across the faces of a cube map and has no switch for it, so these ignore
   `GL_TEXTURE_CUBE_MAP_SEAMLESS` and `GL_CLAMP_TO_BORDER`. Integer cube maps are
   read as 2D arrays and follow both.
+* **`gl_PrimitiveID` counts what is drawn.** That is the triangles of quads and
+  polygons, and the edges or corners of polygons drawn with `GL_LINE` or
+  `GL_POINT`.
+* **Edges of polygons always face front** for `gl_FrontFacing`.
+* **`gl_CullDistance` misses some draws.** It does not drop wide lines, or
+  polygons of draws with several instances. It drops a `GL_POLYGON` drawn as
+  edges or corners as a whole or not at all.
+* **Per-instance attributes** (`glVertexAttribDivisor`) keep the edges and
+  corners of polygons from being culled, and make wide lines one pixel wide.
+  Wide lines of other draws with instances can be one pixel wide too.
+* **Atomics in a vertex shader.** A draw whose vertex shader uses the result of
+  an atomic has no picture when it has instances, or while transform feedback
+  records it, except for wide lines. What it stores, counts and captures is
+  right.
+* **Stores before a geometry shader.** A vertex shader that stores runs once for
+  each corner of the segments or triangles of a line loop or fan, not once for
+  each vertex.
+* **`GL_SAMPLES_PASSED` does not count samples on Apple GPUs.** The result is 1
+  for each draw call that reached the target, or a little more when Wink splits
+  a draw. A draw that covers 1000 samples and one that covers a single sample
+  both give 1. WebGPU only promises zero or not zero for an occlusion query, and
+  Chromium asks Metal for no more than that. Zero still means that nothing was
+  drawn, so `GL_ANY_SAMPLES_PASSED` is right. A program that compares the count
+  with a threshold will think that an object is almost hidden.
+* **Primitives of one draw call that overlap can blend with a value out of
+  range.** This concerns `GL_R16`, `GL_RG16`, `GL_RGBA16` and their signed
+  versions in the browser, where Wink keeps them as float textures. GL clamps
+  the target after each primitive. Wink clamps it between draw calls, because
+  WebGPU has nothing that runs between two primitives. An application sees a
+  difference if one primitive takes the target past 1, or below its lowest
+  value, and a later one of the same draw call starts from that value in one of
+  these ways:
+  * The factor of the target is not `GL_ONE`.
+  * The factor of the source reads the target, as `GL_DST_COLOR`,
+    `GL_DST_ALPHA` and `GL_SRC_ALPHA_SATURATE` do.
+  * The equation is `GL_FUNC_SUBTRACT`, which takes the target off the source.
+  * The format is signed and the later primitive goes the other way. With
+    `GL_ONE, GL_ONE`, 0.75 + 0.75 - 0.5 gives 1 here and 0.5 in GL.
+
+  Separate draw calls give the right result.
 
 ## Symbol checks
 
