@@ -23871,6 +23871,74 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
    p_glDeleteProgram(count);
 }
 
+/* The same triangles as one strip, with triangles of no area between them. The
+ * driver makes a list of a strip whose shader has a flat input. That list is
+ * still the whole command, so the draw has to be split like any other.
+ *
+ * The storing draws have an index buffer of their own, so that the first one
+ * makes its list and the second one finds it in the cache. */
+static void
+early_depth_strip(const char *label, GLuint plain, GLuint store, const GLuint *textures, bool split)
+{
+   enum { CORNERS = 6, INDICES = CORNERS * EARLY_TRIANGLES };
+   static const uint8_t corners[CORNERS] = {0, 0, 1, 2, 2, 2};
+   static const char *const names[] = {"new list", "cached list"};
+   static uint8_t want[EARLY_PIXELS][4], got[EARLY_PIXELS][4];
+   static GLuint stored[EARLY_PIXELS];
+   static const GLuint none[EARLY_PIXELS];
+   GLushort indices[INDICES];
+   GLuint buffers[2];
+   for (unsigned i = 0; i < INDICES; ++i)
+      indices[i] = (GLushort)(i / CORNERS * 3 + corners[i % CORNERS]);
+   p_glGenBuffers(2, buffers);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[i]);
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   }
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[0]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   p_glBindTexture(GL_TEXTURE_2D, textures[2]);
+   p_glBindImageTexture(0, textures[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   p_glClearColor(0, 0, 0, 0);
+
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glUseProgram(plain);
+   p_glDrawElements(GL_TRIANGLE_STRIP, INDICES, GL_UNSIGNED_SHORT, NULL);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawElements(GL_TRIANGLE_STRIP, INDICES, GL_UNSIGNED_SHORT, NULL);
+   p_glReadPixels(0, 0, EARLY_SIZE, EARLY_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, want);
+
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+   p_glUseProgram(store);
+   for (int draw = 0; draw < 2; ++draw) {
+      const uint64_t before = gex_wgpu_depth_splits;
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EARLY_SIZE, EARLY_SIZE,
+                        GL_RED_INTEGER, GL_UNSIGNED_INT, none);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawElements(GL_TRIANGLE_STRIP, INDICES, GL_UNSIGNED_SHORT, NULL);
+      CHECK(gex_wgpu_depth_splits - before == split, "%s: early depth, strip, %s: it is%s split",
+            label, names[draw], split ? " not" : "");
+      p_glReadPixels(0, 0, EARLY_SIZE, EARLY_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, stored);
+      unsigned passing = 0, colors = 0, stores = 0;
+      for (int i = 0; i < EARLY_PIXELS; ++i) {
+         passing += want[i][0] != 0;
+         colors += memcmp(got[i], want[i], sizeof(want[i])) != 0;
+         stores += stored[i] != want[i][0];
+      }
+      CHECK(passing > EARLY_PIXELS / 4, "%s: early depth, strip: only %u pixels drawn", label, passing);
+      CHECK(!colors && !stores, "%s: early depth, strip, %s: %u colours and %u stores wrong of %u",
+            label, names[draw], colors, stores, passing);
+   }
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+   p_glDeleteBuffers(2, buffers);
+}
+
 /* A fragment shader that stores, with the depth tested before it, draws over
  * its own prepass with GL_EQUAL. The GPU may then test the depth from the
  * shader, which is not always the prepass's, and the driver has to split the
@@ -23984,6 +24052,7 @@ early_depth_stores(const char *label, wink_surface *surface)
    early_depth_own_target(label, store_fs, textures[0], want, splits == 1);
    early_depth_atomics(label, want, splits == 1);
    early_depth_instances(label, want, splits == 1);
+   early_depth_strip(label, plain, store, textures, splits == 1);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
 
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);

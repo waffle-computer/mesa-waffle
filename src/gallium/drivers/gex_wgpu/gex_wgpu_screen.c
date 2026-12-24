@@ -3094,7 +3094,8 @@ struct gex_wgpu_context {
     * context's commands are lost, so nothing it left clean stays so. */
    uint64_t depth_generation;
    /* The command being drawn, as the application issued it: whether it is the
-    * only one of its draw, and its size before any rewrite. */
+    * only one of its draw, and its size. A list made of the whole command
+    * counts as the command (gex_wgpu_draw_turned). */
    struct gex_wgpu_command {
       bool single;
       uint32_t elements;
@@ -53074,6 +53075,29 @@ gex_wgpu_writes_counted(const struct gex_wgpu_resource *gex)
    return !gex->gpu_written && !gex->persistent_usage;
 }
 
+/* Draws the list that gex_wgpu_draw_provoking_last made of `issued`.
+ *
+ * The recursion has to be stopped explicitly: the rewritten draw is still
+ * flat-shaded, so the test that sent it here would send it here again.
+ *
+ * Where `issued` is the whole command, so is the list. A strip has other
+ * vertices than its list, and the depth split takes whole commands only. */
+static void
+gex_wgpu_draw_turned(struct gex_wgpu_context *ctx,
+                     const struct pipe_draw_info *info, unsigned drawid_offset,
+                     const struct pipe_draw_start_count_bias *issued,
+                     const struct pipe_draw_start_count_bias *turned)
+{
+   const uint32_t elements = ctx->command.elements;
+   if (issued->count == elements)
+      ctx->command.elements = turned->count;
+   ctx->provoking_rewritten = true;
+   ++gex_wgpu_provoking_draws;
+   gex_wgpu_draw_vbo(&ctx->base, info, drawid_offset, NULL, turned, 1);
+   ctx->provoking_rewritten = false;
+   ctx->command.elements = elements;
+}
+
 /* GL's default provoking vertex, which WGSL cannot name.
  *
  * A flat-shaded primitive takes its value from one vertex, and GL's default
@@ -53182,11 +53206,8 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
       cached_draw.start = 0;
       cached_draw.count = hit->out_nr;
       cached_draw.index_bias = 0;
-      ctx->provoking_rewritten = true;
-      ++gex_wgpu_provoking_draws;
       ++gex_wgpu_provoking_hits;
-      gex_wgpu_draw_vbo(pipe, &cached, drawid_offset, NULL, &cached_draw, 1);
-      ctx->provoking_rewritten = false;
+      gex_wgpu_draw_turned(ctx, &cached, drawid_offset, draw, &cached_draw);
       return true;
    }
 
@@ -53289,12 +53310,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
       rewritten.index.user = out;
    }
    rewritten_draw.index_bias = 0;
-   /* The recursion has to be stopped explicitly: the rewritten draw is still
-    * flat-shaded, so the test that sent it here would send it here again. */
-   ctx->provoking_rewritten = true;
-   ++gex_wgpu_provoking_draws;
-   gex_wgpu_draw_vbo(pipe, &rewritten, drawid_offset, NULL, &rewritten_draw, 1);
-   ctx->provoking_rewritten = false;
+   gex_wgpu_draw_turned(ctx, &rewritten, drawid_offset, draw, &rewritten_draw);
 
    if (!reusable) {
       FREE(out);
