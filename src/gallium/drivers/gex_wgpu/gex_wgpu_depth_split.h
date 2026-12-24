@@ -1541,7 +1541,7 @@ gex_wgpu_split_ready(struct gex_wgpu_screen *screen, struct gex_wgpu_split *spli
                      bool objects)
 {
    return gex_wgpu_split_settle(screen, split) && objects &&
-          split->visibility && split->cached;
+          split->visibility && split->cached && !gex_wgpu_depth_refuse_ready;
 }
 
 /* Something the split needs could not be made. The shader is not split again,

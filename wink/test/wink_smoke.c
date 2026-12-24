@@ -22541,14 +22541,38 @@ image_conversion_at_the_limit(void)
 #endif
 
 /* gex_wgpu_depth_split.h: how many draws were split, how many came before the
- * device had answered whether to, whether to leave its answer untaken, and
- * whether it has the primitive-index that takes. */
+ * device had answered whether to, whether to leave its answer untaken, whether
+ * to refuse a split that is ready, and whether the device has the
+ * primitive-index that takes. */
 extern uint64_t gex_wgpu_depth_splits;
 extern uint64_t gex_wgpu_depth_early_draws;
 extern bool gex_wgpu_depth_hold_answer;
+extern bool gex_wgpu_depth_refuse_ready;
 extern bool gex_wgpu_depth_split_supported;
 
 enum { EARLY_SIZE = 128, EARLY_PIXELS = EARLY_SIZE * EARLY_SIZE, EARLY_TRIANGLES = 64, EARLY_ANSWER_DRAWS = 100000 };
+
+/* The triangles. `number` is the shader's expression for what one of them
+ * draws and stores, and `inputs` declares what that reads. */
+#define EARLY_VERTICES(inputs, number)                                        \
+   "#version 430 core\n"                                                      \
+   "invariant gl_Position;\n"                                                 \
+   inputs                                                                     \
+   "flat out uint number;\n"                                                  \
+   "uint seed;\n"                                                             \
+   "float between(float low, float high) {\n"                                 \
+   "  seed = seed * 1664525u + 1013904223u;\n"                                \
+   "  return low + (high - low) * float(seed >> 8) / 16777216.0;\n"           \
+   "}\n"                                                                      \
+   "void main() {\n"                                                          \
+   "  seed = uint(gl_VertexID) * 2654435761u;\n"                              \
+   "  float w = between(0.6, 12.0);\n"                                        \
+   "  float x = between(-1.2, 1.2);\n"                                        \
+   "  float y = between(-1.2, 1.2);\n"                                        \
+   "  float z = between(-1.6, 0.98);\n"                                       \
+   "  gl_Position = vec4(x * w, y * w, z * w, w);\n"                          \
+   "  number = " number ";\n"                                                 \
+   "}\n"
 
 /* The triangles into the colour target, over the depth of their prepass. */
 static void
@@ -22586,6 +22610,49 @@ early_depth_scratch_picture(GLuint prog, uint8_t (*want)[4])
    return wrong;
 }
 
+/* The vertex shader reads the colour that the target was cleared to, and adds
+ * it to the number. Both passes of a split have to read the target as it was
+ * before the draw, and so does the draw that comes in place of a refused split.
+ * Each draw has another clear colour, so that an old copy shows.
+ *
+ * Only the first draw is split. On a device that needs the split, the others
+ * may lose pixels. */
+static void
+early_depth_own_target(const char *label, const char *store_fs, GLuint target,
+                       uint8_t (*want)[4], bool split)
+{
+   static const char *own_vs = EARLY_VERTICES("uniform sampler2D own;\n",
+      "uint(gl_VertexID / 3) + uint(texelFetch(own, ivec2(gl_VertexID % 128, gl_VertexID / 2), 0).b * 255.0 + 0.5)");
+   static const char *const names[] = {"first", "refused", "after the refusal"};
+   static uint8_t got[EARLY_PIXELS][4];
+   const GLuint prog = link_program(own_vs, store_fs, "early depth own target");
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   for (unsigned draw = 0; draw < sizeof(names) / sizeof(names[0]); ++draw) {
+      const uint8_t cleared[4] = {0, 0, (uint8_t)(draw + 1), 0};
+      const uint64_t before = gex_wgpu_depth_splits;
+      p_glClearColor(0, 0, cleared[2] / 255.0f, 0);
+      gex_wgpu_depth_refuse_ready = draw == 1;
+      early_depth_picture(prog, got);
+      gex_wgpu_depth_refuse_ready = false;
+      unsigned wrong = 0, lost = 0;
+      for (int i = 0; i < EARLY_PIXELS; ++i) {
+         const uint8_t drawn[4] = {(uint8_t)(want[i][0] + draw), 0, 0, 255};
+         const bool blank = !memcmp(got[i], cleared, sizeof(cleared));
+         lost += want[i][0] && blank;
+         wrong += !blank && (!want[i][0] || memcmp(got[i], drawn, sizeof(drawn)));
+      }
+      const bool splits = split && !draw;
+      const bool may_lose = split && draw && !getenv("GEX_WGPU_DEPTH_SPLIT");
+      CHECK(!wrong && (may_lose || !lost), "%s: early depth, own target, %s: %u texels wrong, %u lost",
+            label, names[draw], wrong, lost);
+      CHECK(gex_wgpu_depth_splits - before == splits, "%s: early depth, own target, %s: it is%s split",
+            label, names[draw], splits ? " not" : "");
+      note("%s: depth split, own target, %s: %u lost", label, names[draw], lost);
+   }
+   p_glDeleteProgram(prog);
+}
+
 /* A fragment shader that stores, with the depth tested before it, draws over
  * its own prepass with GL_EQUAL. The GPU may then test the depth from the
  * shader, which is not always the prepass's, and the driver has to split the
@@ -22597,23 +22664,7 @@ early_depth_scratch_picture(GLuint prog, uint8_t (*want)[4])
 static void
 early_depth_stores(const char *label, wink_surface *surface)
 {
-   static const char *vs = "#version 430 core\n"
-      "invariant gl_Position;\n"
-      "flat out uint number;\n"
-      "uint seed;\n"
-      "float between(float low, float high) {\n"
-      "  seed = seed * 1664525u + 1013904223u;\n"
-      "  return low + (high - low) * float(seed >> 8) / 16777216.0;\n"
-      "}\n"
-      "void main() {\n"
-      "  seed = uint(gl_VertexID) * 2654435761u;\n"
-      "  float w = between(0.6, 12.0);\n"
-      "  float x = between(-1.2, 1.2);\n"
-      "  float y = between(-1.2, 1.2);\n"
-      "  float z = between(-1.6, 0.98);\n"
-      "  gl_Position = vec4(x * w, y * w, z * w, w);\n"
-      "  number = uint(gl_VertexID / 3) + 1u;\n"
-      "}\n";
+   static const char *vs = EARLY_VERTICES("", "uint(gl_VertexID / 3) + 1u");
    static const char *plain_fs = "#version 430 core\n"
       "flat in uint number; out vec4 color;\n"
       "void main() { color = vec4(float(number) / 255.0, 0, 0, 1); }\n";
@@ -22710,6 +22761,7 @@ early_depth_stores(const char *label, wink_surface *surface)
    CHECK(!texels, "%s: early depth: %u texels wrong in a scratch target", label, texels);
    CHECK(gex_wgpu_depth_splits - before == 2 * splits,
          "%s: early depth: the draw to a scratch target is%s split", label, splits ? " not" : "");
+   early_depth_own_target(label, store_fs, textures[0], want, splits == 1);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
 
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
