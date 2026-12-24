@@ -211,6 +211,7 @@ note(const char *fmt, ...)
    X(void, VertexAttribDivisor, (GLuint, GLuint))                                \
    X(void, VertexAttrib2f, (GLuint, GLfloat, GLfloat))                           \
    X(void, UniformMatrix3fv, (GLint, GLsizei, GLboolean, const GLfloat *))       \
+   X(void, UniformMatrix4fv, (GLint, GLsizei, GLboolean, const GLfloat *))       \
    X(void, MultiDrawArrays, (GLenum, const GLint *, const GLsizei *, GLsizei))   \
    X(void, MultiDrawArraysIndirect, (GLenum, const void *, GLsizei, GLsizei))  \
    X(void, MultiDrawElementsIndirect, (GLenum, GLenum, const void *, GLsizei, GLsizei)) \
@@ -15456,6 +15457,105 @@ image_renderbuffers(void)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "image renderbuffer: context failed");
 }
 
+/* A depth pass, then a pass with GL_EQUAL that computes the position alike. One of the two
+ * computes more beside it. The second pass has to find every pixel of the first. */
+#define SAME_POSITION                                                                              \
+   "#version 150\n"                                                                                \
+   "uniform mat4 model, view, win;\n"                                                              \
+   "vec4 same_position(vec3 p) {\n"                                                                \
+   "  return win * (view * vec4((model * vec4(p, 1.0)).xyz, 1.0));\n"                              \
+   "}\n"                                                                                           \
+   "vec3 on_sphere() {\n" /* 24 by 24 squares of six vertices */                                    \
+   "  int square = gl_VertexID / 6, corner = gl_VertexID % 6;\n"                                   \
+   "  ivec2 at = ivec2(square % 24, square / 24)\n"                                                \
+   "           + ivec2(corner == 1 || corner == 2 || corner == 4, corner == 2 || corner > 3);\n"   \
+   "  vec2 angle = vec2(at) * vec2(6.2831853, 3.1415927) / 24.0;\n"                                \
+   "  return vec3(cos(angle.x) * sin(angle.y), sin(angle.x) * sin(angle.y), cos(angle.y));\n"      \
+   "}\n"
+
+static void
+same_positions(void)
+{
+   enum { SIDE = 64, VERTICES = 24 * 24 * 6 };
+   static const char *const vertex[] = {
+      SAME_POSITION
+      "void main() { gl_Position = same_position(on_sphere()); }\n",
+      SAME_POSITION
+      "uniform mat4 last_model, last_view, last_win;\n"
+      "out vec4 motion, now;\n"
+      "void main() {\n"
+      "  vec3 p = on_sphere();\n"
+      "  vec4 last = last_win * (last_view * vec4((last_model * vec4(p, 1.0)).xyz, 1.0));\n"
+      "  gl_Position = same_position(p);\n"
+      "  now = same_position(p);\n"
+      "  motion = vec4(now.xy / now.w - last.xy / last.w, last.zw);\n"
+      "}\n",
+   };
+   static const char *const fragment[] = {
+      "#version 150\nout vec4 color;\nvoid main() { color = vec4(1.0, 0.0, 0.0, 1.0); }\n",
+      "#version 150\nin vec4 motion, now;\nout vec4 color;\n"
+      "void main() { color = vec4(1.0, 0.0, min(abs(dot(motion, now)), 0.5), 1.0); }\n",
+      "#version 150\nout vec4 color;\nvoid main() { color = vec4(0.0, 1.0, 0.0, 1.0); }\n",
+      "#version 150\nin vec4 motion, now;\nout vec4 color;\n"
+      "void main() { color = vec4(0.0, 1.0, min(abs(dot(motion, now)), 0.5), 1.0); }\n",
+   };
+   static const GLfloat matrices[][16] = {
+      {0.83f, 0.21f, -0.47f, 0, -0.33f, 0.91f, -0.19f, 0, 0.41f, 0.29f, 0.85f, 0, 0.07f, -0.05f, 0.03f, 1},
+      {0.69f, -0.32f, 0.65f, 0, 0.73f, 0.31f, -0.61f, 0, -0.01f, 0.89f, 0.45f, 0, 0.11f, 0.13f, -4.37f, 1},
+      {2.73f, 0, 0, 0, 0, 2.73f, 0, 0, 0, 0, -1.02f, -1, 0, 0, -0.202f, 0},
+   };
+   static const char *const uniforms[][3] = {{"model", "view", "win"}, {"last_model", "last_view", "last_win"}};
+   GLuint textures[2], fbo, vao, programs[4];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, i ? GL_DEPTH_COMPONENT32F : GL_RGBA8, SIDE, SIDE);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+   }
+   for (int i = 0; i < 4; ++i) {
+      programs[i] = link_program(vertex[i % 2], fragment[i], "same positions");
+      p_glUseProgram(programs[i]);
+      for (int m = 0; m < 6; ++m)
+         p_glUniformMatrix4fv(p_glGetUniformLocation(programs[i], uniforms[m / 3][m % 3]), 1, GL_FALSE, matrices[m % 3]);
+   }
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glEnable(GL_DEPTH_TEST);
+   for (int first = 0; first < 2; ++first) {
+      static GLubyte got[SIDE * SIDE][4];
+      int kept = 0, found = 0;
+      p_glClearColor(0, 0, 0, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+      p_glDepthFunc(GL_LESS);
+      p_glUseProgram(programs[first]);
+      p_glDrawArrays(GL_TRIANGLES, 0, VERTICES);
+      p_glDepthFunc(GL_EQUAL);
+      p_glUseProgram(programs[2 + !first]);
+      p_glDrawArrays(GL_TRIANGLES, 0, VERTICES);
+      p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      for (int i = 0; i < SIDE * SIDE; ++i) {
+         kept += got[i][0] != 0;
+         found += got[i][1] != 0;
+      }
+      CHECK(!kept && found > 500, "same positions: the pass %s lost %d pixels and found %d",
+            first ? "without more outputs" : "with more outputs", kept, found);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR, "same positions: GL error");
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glUseProgram(0);
+   for (int i = 0; i < 4; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 static void
 newest_core_context(const char *label, wink_surface *surface, void (*check)(void))
 {
@@ -25153,6 +25253,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, rgb10_a2ui_clears);
    newest_core_context(label, surface, layered_clears);
    newest_core_context(label, surface, own_targets);
+   newest_core_context(label, surface, same_positions);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);

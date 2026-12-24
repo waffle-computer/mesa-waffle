@@ -1202,6 +1202,32 @@ gex_wgpu_wgsl_add_output_sampling(char *wgsl, const uint8_t *sampling,
    return out;
 }
 
+/* Two programs that compute gl_Position alike have to agree about it, or a
+ * pass with GL_EQUAL loses pixels of the one before. GL promises that only
+ * for `invariant` and for fixed function, but applications count on it
+ * without. Metal's fast math breaks it as soon as one of the two computes more
+ * beside the position: Blender's depth pass with velocity against its shading
+ * pass, on an M1. So every position is invariant.
+ *
+ * In the text, because Tint's reader drops SPIR-V's Invariant. Returns the
+ * string, which may have moved. */
+static char *
+gex_wgpu_wgsl_mark_position(char *wgsl)
+{
+   static const char mark[] = "@invariant ";
+   const size_t length = sizeof(mark) - 1;
+   const char *position = strstr(wgsl, "@builtin(position)");
+   if (!position)
+      return wgsl;
+   const size_t before = (size_t)(position - wgsl), rest = strlen(position) + 1;
+   char *out = realloc(wgsl, before + length + rest);
+   if (!out)
+      return wgsl;
+   memmove(out + before + length, out + before, rest);
+   memcpy(out + before, mark, length);
+   return out;
+}
+
 /* Tint's SPIR-V reader writes a value used once where its use is, so a
  * chain of them in a block is one expression, as deep as the chain --
  * deeper than Dawn's WGSL parser goes, for long ones. A value deep in
@@ -1878,6 +1904,8 @@ gex_wgpu_nir_to_wgsl(nir_shader *nir, mesa_shader_stage stage, bool flip_y,
       return NULL;
    wgsl = gex_wgpu_wgsl_add_output_sampling(wgsl, out_sampling,
                                             GEX_WGPU_MAX_VARYING_LOCATIONS);
+   if (stage == MESA_SHADER_VERTEX)
+      wgsl = gex_wgpu_wgsl_mark_position(wgsl);
    const double t_wgsl = os_time_get_nano() / 1000000.0;
    out->stage = dumped_stage;
    out->dump = dump_wgsl;
