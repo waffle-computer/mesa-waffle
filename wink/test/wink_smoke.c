@@ -20600,6 +20600,66 @@ outlines_drawn_together(void)
    p_glDeleteProgram(program);
 }
 
+/* The vertices after the last whole primitive draw nothing, in an indexed draw
+ * and in the draws of a command. */
+static void
+leftover_vertices_draw_nothing(void)
+{
+   enum { SIDE = 64, SINGLE = 0, MULTI, FORMS, DRAWS = 2 };
+   static const char *const forms[FORMS] = {"one draw", "a multi draw"};
+   static const struct { const char *name; GLenum mode; GLsizei count, step; } lists[] = {
+      {"triangles", GL_TRIANGLES, 6, 3}, {"quads", 7, 8, 4}, {"quad strip", 8, 6, 2},
+   };
+   enum { LISTS = sizeof(lists) / sizeof(lists[0]), INDICES = 16 };
+   void (*const draw_multi)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei) =
+      (void (*)(GLenum, const GLsizei *, GLenum, const void *const *, GLsizei))wink_get_proc_address("glMultiDrawElements");
+   GLubyte indices[INDICES];
+   for (unsigned i = 0; i < INDICES; ++i)
+      indices[i] = i;
+   GLuint vao, target, texture, elements, query;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &elements);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   p_glGenQueries(1, &query);
+   culled_target(SIDE, &target, &texture);
+   const GLuint program = link_program(
+      "#version 450 core\nvoid main() { gl_Position=vec4(vec2(4.5+3.5*float(gl_VertexID),gl_VertexID%2==0?6.5:54.5)/32.0-1.0,0,1); }",
+      "#version 450 core\nout vec4 color; void main() { color=vec4(1); }", "leftover vertices");
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < LISTS * FORMS; ++i) {
+      const unsigned at = i / FORMS, form = i % FORMS;
+      GLuint whole = 0;
+      for (GLsizei extra = 0; extra < lists[at].step; ++extra) {
+         const GLsizei counts[DRAWS] = {lists[at].count + extra, lists[at].count + extra};
+         const void *const starts[DRAWS] = {NULL, NULL};
+         GLuint samples = 0;
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+         if (form == MULTI)
+            draw_multi(lists[at].mode, counts, GL_UNSIGNED_BYTE, starts, DRAWS);
+         else
+            p_glDrawElements(lists[at].mode, counts[0], GL_UNSIGNED_BYTE, NULL);
+         p_glEndQuery(GL_SAMPLES_PASSED);
+         p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &samples);
+         if (!extra)
+            whole = samples;
+         CHECK(whole && samples == whole, "%s and %d more vertices, %s: %u samples instead of %u", lists[at].name, (int)extra,
+               forms[form], samples, whole);
+      }
+   }
+   p_glUseProgram(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteBuffers(1, &elements);
+   p_glDeleteQueries(1, &query);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
 /* The outlines of a geometry shader's polygons are the same in a multi draw as in
  * draws of their own, with everything that makes them take another step: wide
  * lines, culling, a restart, small indices and a base vertex. */
@@ -25808,6 +25868,7 @@ exercise(const char *label, int api, wink_surface *surface)
          shared_vertices_recorded();
          shapes_know_their_draw();
          outlines_drawn_together();
+         leftover_vertices_draw_nothing();
          geometry_outlines_drawn_together();
          shape_edges();
          wide_lines_culled();

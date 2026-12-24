@@ -118,7 +118,6 @@ primconvert_init_draw(struct primconvert_context *pc,
    const void *src = NULL;
    void *dst;
    unsigned ib_offset;
-   unsigned total_index_count = draws->count;
    void *rewrite_buffer = NULL;
    bool ret = false;
 
@@ -130,6 +129,7 @@ primconvert_init_draw(struct primconvert_context *pc,
    if (!info->primitive_restart &&
        !u_trim_pipe_prim(info->mode, (unsigned*)&draw.count))
       return false;
+   unsigned total_index_count = draw.count;
 
    util_draw_init_info(new_info);
 
