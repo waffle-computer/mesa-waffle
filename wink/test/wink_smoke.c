@@ -23796,21 +23796,27 @@ early_depth_own_depth(const char *label, GLuint plain, const char *store_fs, GLu
  * the one before ended. With all the triangles in each, the instances lie on
  * each other. With a quarter in each, they are the one copy's triangles, side
  * by side. The shader takes the instance from gl_InstanceID or from an
- * attribute with a divisor, which starts at the base instance. */
+ * attribute with a divisor, which starts at the base instance.
+ *
+ * A strip has triangles of no area between them, which the driver's list of it
+ * has too, so an instance has more triangles than the case names. The real ones
+ * are at even places, where their corners keep the prepass's order. */
 static void
 early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
 {
    enum { QUARTER = EARLY_TRIANGLES / 4, BASE_INSTANCE = 3 };
    static const char *vs = EARLY_VERTICES(
       "layout(location = 0) in uint group;\n"
-      "uniform int divisor, triangles;\n",
-      "gl_VertexID + 3 * triangles * (divisor > 0 ?"
+      "uniform int divisor, triangles;\n"
+      "uniform bool strip;\n",
+      "(strip ? gl_VertexID / 6 * 3 + int[6](0, 0, 0, 1, 2, 2)[gl_VertexID % 6] :"
+      " gl_VertexID) + 3 * triangles * (divisor > 0 ?"
       " int(group) * divisor + gl_InstanceID % divisor : gl_InstanceID)", "uint(vertex / 3)");
    static const struct {
       const char *name;
       GLsizei triangles, instances;
       GLuint divisor, base;
-      bool indirect;
+      bool indirect, strip;
    } cases[] = {
       {"2 instances on each other", EARLY_TRIANGLES, 2},
       {"3 instances on each other", EARLY_TRIANGLES, 3},
@@ -23823,6 +23829,9 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
       {"instance attribute, divisor 2, base instance", EARLY_TRIANGLES, 3, 2, BASE_INSTANCE},
       {"indirect instances", QUARTER, 4, .indirect = true},
       {"indirect instances, attribute, base instance", EARLY_TRIANGLES, 3, 1, BASE_INSTANCE, .indirect = true},
+      {"strip instances side by side", QUARTER, 4, .strip = true},
+      {"strip instances on each other", EARLY_TRIANGLES, 3, .strip = true},
+      {"indirect strip instances", EARLY_TRIANGLES, 3, .indirect = true, .strip = true},
    };
    /* The first ones stand before the base instance. */
    static const GLuint groups[2][BASE_INSTANCE + EARLY_COPIES] = {
@@ -23830,6 +23839,7 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
    const GLuint count = link_program(vs, EARLY_COUNT_FS, "early depth instances");
    const GLint triangles = p_glGetUniformLocation(count, "triangles");
    const GLint divisor = p_glGetUniformLocation(count, "divisor");
+   const GLint strip = p_glGetUniformLocation(count, "strip");
    GLuint buffers[2];
    p_glGenBuffers(2, buffers);
    p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
@@ -23840,18 +23850,21 @@ early_depth_instances(const char *label, uint8_t (*want)[4], bool split)
    early_counter_start(&counter, label);
    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
       const uint64_t before = gex_wgpu_depth_splits;
-      const GLuint command[4] = {3 * cases[i].triangles, cases[i].instances, 0, cases[i].base};
+      const GLenum mode = cases[i].strip ? GL_TRIANGLE_STRIP : GL_TRIANGLES;
+      const GLuint corners = cases[i].strip ? 6 : 3;
+      const GLuint command[4] = {corners * cases[i].triangles, cases[i].instances, 0, cases[i].base};
       early_counter_clear();
       p_glUseProgram(count);
       p_glUniform1i(triangles, cases[i].triangles);
       p_glUniform1i(divisor, cases[i].divisor);
+      p_glUniform1i(strip, cases[i].strip);
       p_glVertexAttribIPointer(0, 1, GL_UNSIGNED_INT, 0, (void *)(cases[i].base ? sizeof(groups[0]) : 0));
       p_glVertexAttribDivisor(0, cases[i].divisor ? cases[i].divisor : 1);
       p_glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof(command), command, GL_STREAM_DRAW);
       if (cases[i].indirect)
-         p_glDrawArraysIndirect(GL_TRIANGLES, NULL);
+         p_glDrawArraysIndirect(mode, NULL);
       else
-         p_glDrawArraysInstancedBaseInstance(GL_TRIANGLES, 0, command[0], command[1], command[3]);
+         p_glDrawArraysInstancedBaseInstance(mode, 0, command[0], command[1], command[3]);
       CHECK(gex_wgpu_depth_splits - before == split, "%s: early depth, %s: it is%s split",
             label, cases[i].name, split ? " not" : "");
       early_counter_check(&counter, cases[i].name, want, cases[i].triangles * cases[i].instances / EARLY_TRIANGLES, split);
