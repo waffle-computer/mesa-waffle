@@ -485,9 +485,17 @@ doubles.
   versions in the browser, where Wink keeps them as float textures. GL clamps
   the target after each primitive. Wink clamps it between draw calls, because
   WebGPU has nothing that runs between two primitives. An application sees a
-  difference only if one primitive takes the target past 1, or below its lowest
-  value, and a later one of the same draw call multiplies the target by
-  something other than `GL_ONE`. Two draw calls give the right result.
+  difference if one primitive takes the target past 1, or below its lowest
+  value, and a later one of the same draw call starts from that value in one of
+  these ways:
+  * The factor of the target is not `GL_ONE`.
+  * The factor of the source reads the target, as `GL_DST_COLOR`,
+    `GL_DST_ALPHA` and `GL_SRC_ALPHA_SATURATE` do.
+  * The equation is `GL_FUNC_SUBTRACT`, which takes the target off the source.
+  * The format is signed and the later primitive goes the other way. With
+    `GL_ONE, GL_ONE`, 0.75 + 0.75 - 0.5 gives 1 here and 0.5 in GL.
+
+  Separate draw calls give the right result.
 
 ## Symbol checks
 

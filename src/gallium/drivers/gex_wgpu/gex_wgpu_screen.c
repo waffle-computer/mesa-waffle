@@ -51482,8 +51482,11 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
  * drawing has them, need none.
  *
  * What it can't do is clamp between the primitives of one draw call. Where they
- * overlap, pass the range there, and scale the target with anything but ONE,
- * the later ones start from the sum as it is. */
+ * overlap and pass the range, the later ones start from the sum as it is. That
+ * shows if they scale the target with anything but ONE, weight the colour with
+ * the target, take the target off the colour (PIPE_BLEND_SUBTRACT), or go back
+ * into the range, as a negative colour in a signed format does with ONE and ONE:
+ * 0.75 + 0.75 - 0.5 gives 1 and not 0.5. See gex_wgpu_blend_part_waits. */
 
 /* Whether colour * src + texel * dst is at most 1, both of them being at least 0
  * and at most 1. */
