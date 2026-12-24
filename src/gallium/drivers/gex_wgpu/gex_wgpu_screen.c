@@ -3192,6 +3192,8 @@ struct gex_wgpu_context {
       WGPUTextureFormat format;
       WGPURenderPipeline pipeline;
    } sample_copy_pipelines[GEX_WGPU_SAMPLE_COPY_FORMATS];
+   /* How many rewrites of a draw are inside each other. */
+#define GEX_WGPU_DRAW_DEPTH_MAX 16u
    unsigned draw_depth;
    /* Whether an enclosing draw has already de-interleaved a divisor buffer.
     * Not the same question as "is this the outermost draw": an indirect draw
@@ -56712,9 +56714,10 @@ gex_wgpu_draw_vbo(struct pipe_context *pipe,
    }
 
    /* See draw_depth: the two re-entrant paths below can loop, and the abort
-    * that follows is not recoverable. Eight is far above the two levels a
-    * legitimate conversion needs. */
-   if (ctx->draw_depth >= 8) {
+    * that follows is not recoverable. The longest way there is has nine
+    * steps: the wide edges of a restarted draw through a geometry shader whose
+    * faces have different polygon modes. */
+   if (ctx->draw_depth >= GEX_WGPU_DRAW_DEPTH_MAX) {
       static bool said;
       if (!said) {
          said = true;

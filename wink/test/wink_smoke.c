@@ -23328,8 +23328,10 @@ geometry_outlines_drawn_together(void)
          lit += wanted[at][0] != 0;
          different += wanted[at][0] != drawn[at][0];
       }
-      CHECK(lit && !different, "%s of a geometry shader's polygons in a multi draw, %s: %u of %u pixels differ", modes[mode].name,
-            culled ? "culled" : "not culled", different, lit);
+      /* On an edge of each triangle that faces front. */
+      const bool edged = wanted[5 * SIDE + 15][0] && wanted[37 * SIDE + 15][0];
+      CHECK(edged && !different, "%s of a geometry shader's polygons in a multi draw, %s: %u of %u pixels differ, edges %s", modes[mode].name,
+            culled ? "culled" : "not culled", different, lit, edged ? "drawn" : "missing");
    }
    polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
    p_glLineWidth(1);
