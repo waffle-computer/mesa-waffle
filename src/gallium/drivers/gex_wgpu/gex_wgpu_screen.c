@@ -9797,8 +9797,9 @@ gex_wgpu_set_compile_error(struct pipe_shader_state *state, const char *message)
  * affine, so it can be done in clip space instead and the WebGPU viewport
  * left as the whole framebuffer: for window coordinate
  * w = (ndc + 1) * (size/2) + origin, matching a full-framebuffer viewport
- * means ndc' = ndc * (size/full) + (2*origin + size)/full - 1. Clip space
- * scales the translate by w.
+ * means ndc' = ndc * (size/full) + (2*origin + size)/full - 1, with the
+ * translate negated for y, whose window coordinate counts downwards. Clip
+ * space scales the translate by w.
  *
  * data points at four floats: x scale, y scale, x translate, y translate.
  */
@@ -43226,7 +43227,8 @@ gex_wgpu_viewport_window(const struct gex_wgpu_context *ctx,
       window->fold[0] = width / full_width;
       window->fold[1] = height / full_height;
       window->fold[2] = (2.0f * x + width) / full_width - 1.0f;
-      window->fold[3] = (2.0f * y + height) / full_height - 1.0f;
+      /* y counts rows downwards and clip y points up. */
+      window->fold[3] = 1.0f - (2.0f * y + height) / full_height;
       window->folded = true;
       window->rect[0] = (float)ctx->ms_tile_x;
       window->rect[1] = 0.0f;

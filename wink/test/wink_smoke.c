@@ -2413,6 +2413,58 @@ broadcast_color_targets(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* GL lets a viewport reach past any edge of the target and WebGPU does not.
+ * Each draw fills the lower left quarter of its viewport. */
+static void
+viewport_past_an_edge(void)
+{
+   static const char *const vs = "#version 150 core\n"
+      "void main() { gl_Position = vec4(-(gl_VertexID & 1), -(gl_VertexID >> 1), 0, 1); }\n";
+   static const char *const fs = "#version 150 core\nout vec4 color;\nvoid main() { color = vec4(0, 1, 0, 1); }\n";
+   static const int viewports[][4] = {
+      {0, 0, W, H + H / 2}, {0, -H / 4, W, H}, {0, H / 4, W, H}, {0, 0, W + W / 2, H},
+      {-W / 4, 0, W, H}, {W / 4, 0, W, H}, {-W / 4, H / 4, 2 * W, H},
+   };
+   static const GLfloat red[4] = {1, 0, 0, 1};
+   static uint8_t px[H][W][4];
+   const GLuint program = link_program(vs, fs, "viewport past an edge");
+   GLuint vao, fbo, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, W, H);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+   p_glUseProgram(program);
+   const unsigned count = sizeof(viewports) / sizeof(viewports[0]);
+   for (unsigned c = 0; c < 2 * count; ++c) {
+      const int *v = viewports[c % count];
+      p_glBindFramebuffer(GL_FRAMEBUFFER, c < count ? fbo : 0);
+      p_glClearBufferfv(GL_COLOR, 0, red);
+      p_glViewport(v[0], v[1], v[2], v[3]);
+      p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+      p_glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      int wrong = 0;
+      for (int i = 0; i < W * H; ++i) {
+         const int x = i % W, y = i / W;
+         const int inside = x >= v[0] && x < v[0] + v[2] / 2 && y >= v[1] && y < v[1] + v[3] / 2;
+         wrong += !near(px[y][x], inside ? 0 : 255, inside ? 255 : 0, 0);
+      }
+      CHECK(!wrong, "viewport %d,%d %dx%d of the %s: %d pixels are wrong", v[0], v[1], v[2], v[3],
+            c < count ? "texture" : "window", wrong);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "viewport past an edge: context failed");
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteProgram(program);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A draw that loads one texel of an image and stores the other: -32768 loads as
  * exactly -1, and is still -32768 in the integer texture behind the view. */
 static void
@@ -24129,6 +24181,7 @@ exercise(const char *label, int api, wink_surface *surface)
       open_batches_share_buffer(ctx, surface);
       vertex_input_types();
       snorm_attachments();
+      viewport_past_an_edge();
       norm16_filtering();
       first_texture_readback();
       vertex_depth();
