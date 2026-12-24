@@ -8985,6 +8985,12 @@ static WGPUTexture gex_wgpu_image_alias(struct gex_wgpu_context *ctx,
                                         const struct pipe_image_view *iv,
                                         struct gex_wgpu_image_aliases *writes,
                                         bool colored);
+static bool gex_wgpu_image_also_read(const struct gex_wgpu_context *ctx,
+                                     mesa_shader_stage stage,
+                                     const uint8_t *slots,
+                                     const WGPUStorageTextureAccess *access,
+                                     unsigned count,
+                                     const struct pipe_image_view *iv);
 static bool gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
                                         const struct pipe_resource *resource,
                                         bool compute);
@@ -31078,7 +31084,9 @@ gex_wgpu_stage_image_view(struct gex_wgpu_context *ctx,
    if (gex_wgpu_texture_format(gex_wgpu_stored_format(iv->format)) !=
        gex_wgpu_texture_format(gex_wgpu_stored_format(iv->resource->format)) ||
        (images->access[i] != WGPUStorageTextureAccess_ReadOnly &&
-        gex_wgpu_image_also_sampled(ctx, iv->resource, true))) {
+        (gex_wgpu_image_also_sampled(ctx, iv->resource, true) ||
+         gex_wgpu_image_also_read(ctx, stage, images->slots, images->access,
+                                  images->count, iv)))) {
       image_texture = gex_wgpu_image_alias(
          ctx, iv, images->access[i] == WGPUStorageTextureAccess_ReadOnly ? NULL : writes,
          false);
@@ -49901,6 +49909,36 @@ gex_wgpu_image_also_sampled(const struct gex_wgpu_context *ctx,
    return false;
 }
 
+/* Whether a unit of `stage` that only reads has a layer of the image too. It
+ * binds a sampled texture, so the same rule holds as for a sampler. */
+static bool
+gex_wgpu_image_also_read(const struct gex_wgpu_context *ctx,
+                         mesa_shader_stage stage, const uint8_t *slots,
+                         const WGPUStorageTextureAccess *access, unsigned count,
+                         const struct pipe_image_view *iv)
+{
+   for (unsigned i = 0; i < count; ++i)
+      if (access[i] == WGPUStorageTextureAccess_ReadOnly &&
+          gex_wgpu_views_overlap(&ctx->shader_images[stage][slots[i]], iv))
+         return true;
+   return false;
+}
+
+static bool
+gex_wgpu_draw_reads_image(const struct gex_wgpu_context *ctx,
+                          const struct pipe_image_view *iv)
+{
+   const struct gex_wgpu_shader *const shaders[] = {ctx->fs, ctx->vs};
+   if (gex_wgpu_image_also_sampled(ctx, iv->resource, false))
+      return true;
+   for (unsigned i = 0; i < ARRAY_SIZE(shaders); ++i)
+      if (gex_wgpu_image_also_read(ctx, shaders[i]->stage, shaders[i]->image_slots,
+                                   shaders[i]->image_access,
+                                   shaders[i]->image_count, iv))
+         return true;
+   return false;
+}
+
 /* Whether this draw also has a layer of the image as a colour target. WebGPU
  * takes no texture as both in one pass. */
 static bool
@@ -60387,7 +60425,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              gex_wgpu_texture_format(
                 gex_wgpu_stored_format(iv->resource->format)) ||
              colored ||
-             (writable && gex_wgpu_image_also_sampled(ctx, iv->resource, false))) {
+             (writable && gex_wgpu_draw_reads_image(ctx, iv))) {
             image_texture = gex_wgpu_image_alias(
                ctx, iv, writable ? &draw_aliases : NULL, colored);
             if (!image_texture) {

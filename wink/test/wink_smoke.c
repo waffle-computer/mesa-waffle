@@ -21119,6 +21119,100 @@ half_neighbour(int index)
 static const char half_vs[] =
    "#version 430 core\nvoid main() { gl_Position = " HALF_TRIANGLE "; }\n";
 
+/* A texel read through one unit and stored to through another, by one draw or
+ * dispatch. Each invocation has texels of its own, so no barrier is needed. */
+static void
+image_read_beside_store(void)
+{
+   enum { SIDE = 4, TEXELS = SIDE * SIDE };
+#define BESIDE_SOURCE "layout(%s, binding = 0) readonly uniform uimage2D source;\n"
+#define BESIDE_SINK "layout(%s, binding = 1) writeonly uniform uimage2D sink;\n"
+#define BESIDE_FRAGMENT "out vec4 color;\nvoid main() { color = vec4(1.0); ivec2 at = ivec2(gl_FragCoord.xy);\n"
+   static const struct {
+      const char *name;
+      const char *vs, *fs, *cs;
+      GLenum mode;
+      GLsizei count;
+   } readers[] = {
+      {"a fragment", half_vs,
+       "#version 430 core\n" BESIDE_SINK BESIDE_SOURCE BESIDE_FRAGMENT
+       "imageStore(sink, at, uvec4(imageLoad(source, at).r + 7u)); }\n", NULL, GL_TRIANGLES, 3},
+      {"a vertex", "#version 430 core\n" BESIDE_SOURCE "flat out uint held;\n"
+       "void main() { ivec2 at = ivec2(gl_VertexID & 3, gl_VertexID >> 2); held = imageLoad(source, at).r;\n"
+       "gl_Position = vec4((vec2(at) + 0.5) / 2.0 - 1.0, 0, 1); }\n",
+       "#version 430 core\n" BESIDE_SINK "flat in uint held;\n" BESIDE_FRAGMENT
+       "imageStore(sink, at, uvec4(held + 7u)); }\n", NULL, GL_POINTS, TEXELS},
+      {"a dispatch", NULL, NULL, "#version 430 core\n" BESIDE_SINK BESIDE_SOURCE
+       "layout(local_size_x = 4, local_size_y = 4) in;\nvoid main() { ivec2 at = ivec2(gl_GlobalInvocationID.xy);\n"
+       "imageStore(sink, at, uvec4(imageLoad(source, at).r + 7u)); }\n", 0, 0},
+   };
+#undef BESIDE_FRAGMENT
+#undef BESIDE_SINK
+#undef BESIDE_SOURCE
+   static const struct {
+      GLenum format;
+      const char *name;
+   } kinds[] = {{GL_R32UI, "r32ui"}, {GL_RGBA8UI, "rgba8ui"}};
+   enum { READERS = sizeof(readers) / sizeof(readers[0]), CASES = READERS * sizeof(kinds) / sizeof(kinds[0]) };
+   GLuint vao, fbo, target;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &target);
+   p_glBindTexture(GL_TEXTURE_2D, target);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIDE, SIDE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glViewport(0, 0, SIDE, SIDE);
+   for (unsigned n = 0; n < CASES; ++n) {
+      const unsigned r = n % READERS;
+      const GLenum format = kinds[n / READERS].format;
+      const char *const name = kinds[n / READERS].name;
+      char first[1024], second[1024];
+      GLuint program;
+      if (readers[r].cs) {
+         snprintf(first, sizeof(first), readers[r].cs, name, name);
+         program = view_compute_program(first);
+      } else {
+         snprintf(first, sizeof(first), readers[r].vs, name);
+         snprintf(second, sizeof(second), readers[r].fs, name, name);
+         program = link_program(first, second, "image read beside store");
+      }
+      GLuint image, texels[TEXELS];
+      for (int i = 0; i < TEXELS; ++i)
+         texels[i] = 100 + i;
+      p_glGenTextures(1, &image);
+      p_glBindTexture(GL_TEXTURE_2D, image);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, format, SIDE, SIDE);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, SIDE, SIDE, GL_RED_INTEGER, GL_UNSIGNED_INT, texels);
+      p_glBindImageTexture(0, image, 0, GL_FALSE, 0, GL_READ_ONLY, format);
+      p_glBindImageTexture(1, image, 0, GL_FALSE, 0, GL_WRITE_ONLY, format);
+      p_glUseProgram(program);
+      for (int turn = 0; turn < 2; ++turn) {
+         if (readers[r].cs)
+            p_glDispatchCompute(1, 1, 1);
+         else
+            p_glDrawArrays(readers[r].mode, 0, readers[r].count);
+         p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT);
+      }
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, texels);
+      for (int i = 0; i < TEXELS; ++i)
+         CHECK(texels[i] == 114u + i, "%s that reads %s beside its store: texel %d is %u", readers[r].name, name, i, texels[i]);
+      p_glDeleteTextures(1, &image);
+      p_glDeleteProgram(program);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "image read beside store: context failed");
+   for (int i = 0; i < 2; ++i)
+      p_glBindImageTexture(i, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &target);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 static GLuint
 half_geometry_program(void)
 {
@@ -24283,6 +24377,7 @@ exercise(const char *label, int api, wink_surface *surface)
          stage_image_alias(GL_GEOMETRY_SHADER, "geometry alias");
          dropped_fragment_image_alias();
          fragment_image_access();
+         image_read_beside_store();
          repeated_image_draws();
          norm16_view_targets();
          view_target_barriers();
