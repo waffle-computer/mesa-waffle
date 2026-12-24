@@ -3330,6 +3330,8 @@ struct gex_wgpu_context {
    struct pipe_framebuffer_state framebuffer;
    struct pipe_resource *fetch_copies[8];
    WGPUTextureView fetch_views[8];
+   /* Of a target that is seen through a view in another format. */
+   struct pipe_sampler_view *fetch_sources[8];
    struct pipe_resource *early_ds_copy;
    /* Render-pass attachment views, kept (gex_wgpu_attachment_view): a draw
     * that begins a pass used to create a view per attachment and release it
@@ -8978,6 +8980,18 @@ gex_wgpu_create_buffer(struct gex_wgpu_screen *screen,
       return gex_wgpu_create_checked_buffer(screen, desc);
 #endif
    return wgpuDeviceCreateBuffer(screen->device, desc);
+}
+
+/* The same for a texture of about `bytes`. */
+static WGPUTexture
+gex_wgpu_create_sized_texture(struct gex_wgpu_screen *screen,
+                              const WGPUTextureDescriptor *desc, uint64_t bytes)
+{
+#ifdef __wasi__
+   if (bytes >= GEX_WGPU_CHECKED_BYTES || wink_waffle_oom_seen())
+      return gex_wgpu_create_checked_texture(screen, desc);
+#endif
+   return wgpuDeviceCreateTexture(screen->device, desc);
 }
 
 static bool
@@ -25849,9 +25863,9 @@ gex_wgpu_create_sampler_view(struct pipe_context *pipe,
       scratch_desc.sampleCount = 1;
       scratch_desc.usage = WGPUTextureUsage_CopyDst |
                            WGPUTextureUsage_TextureBinding;
-      view->reinterpret =
-         wgpuDeviceCreateTexture(gex_screen(pipe->screen)->device,
-                                 &scratch_desc);
+      view->reinterpret = gex_wgpu_create_sized_texture(
+         gex_screen(pipe->screen), &scratch_desc,
+         (uint64_t)width * height * layers * texel);
       view->reinterpret_width = width;
       view->reinterpret_height = height;
       view->reinterpret_levels = levels;
@@ -33748,12 +33762,50 @@ gex_wgpu_copy_texture_region(struct pipe_context *pipe,
  */
 static void gex_wgpu_blit_with_blitter(struct gex_wgpu_context *ctx, const struct pipe_blit_info *info);
 
+/* The same for a target in another format than its texture. No copy goes from
+ * one to the other, but a sampler view of that format has a copy of its own. */
+static WGPUTextureView
+gex_wgpu_fetch_converted(struct gex_wgpu_context *ctx, unsigned rt)
+{
+   struct pipe_resource *attachment = ctx->colors[rt];
+   struct pipe_sampler_view templ = {
+      .format = ctx->color_formats[rt],
+      .target = PIPE_TEXTURE_2D,
+      .swizzle_r = PIPE_SWIZZLE_X,
+      .swizzle_g = PIPE_SWIZZLE_Y,
+      .swizzle_b = PIPE_SWIZZLE_Z,
+      .swizzle_a = PIPE_SWIZZLE_W,
+      .u.tex.first_level = ctx->color_levels[rt],
+      .u.tex.last_level = ctx->color_levels[rt],
+      .u.tex.first_layer = ctx->color_layers[rt],
+      .u.tex.last_layer = ctx->color_layers[rt],
+   };
+   struct pipe_sampler_view *source = ctx->fetch_sources[rt];
+   if (source && (source->texture != attachment || source->format != templ.format ||
+                  source->u.tex.first_level != templ.u.tex.first_level ||
+                  source->u.tex.first_layer != templ.u.tex.first_layer))
+      pipe_sampler_view_reference(&ctx->fetch_sources[rt], NULL);
+   if (!ctx->fetch_sources[rt])
+      ctx->fetch_sources[rt] =
+         ctx->base.create_sampler_view(&ctx->base, attachment, &templ);
+   struct gex_wgpu_sampler_view *view =
+      (struct gex_wgpu_sampler_view *)ctx->fetch_sources[rt];
+   if (!view || !gex_wgpu_view_has_copy(view) ||
+       !gex_wgpu_sampler_view_refresh(&ctx->base, view))
+      return NULL;
+   return view->view;
+}
+
 static WGPUTextureView
 gex_wgpu_fetch_snapshot(struct gex_wgpu_context *ctx, unsigned rt)
 {
    struct pipe_resource *attachment = ctx->colors[rt];
    if (!attachment)
       return NULL;
+   if (MAX2(attachment->nr_samples, 1) == 1 &&
+       util_format_linear(ctx->color_formats[rt]) !=
+          util_format_linear(attachment->format))
+      return gex_wgpu_fetch_converted(ctx, rt);
    const unsigned level = ctx->color_levels[rt];
    const unsigned width = u_minify(attachment->width0, level);
    const unsigned height = u_minify(attachment->height0, level);
@@ -35941,6 +35993,10 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    ++ctx->pipe_serial;   /* the pipeline memo: formats, samples, attachments */
    /* Kept whole for u_blitter, as above. */
    util_copy_framebuffer_state(&ctx->framebuffer, state);
+   /* A view that was fetched from keeps its texture alive. The driver's own
+    * blits come here too, and those may be part of the draw that fetches. */
+   for (unsigned rt = 0; ctx->draw_depth == 0 && rt < ARRAY_SIZE(ctx->fetch_sources); ++rt)
+      pipe_sampler_view_reference(&ctx->fetch_sources[rt], NULL);
    struct pipe_resource *colors[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
    enum pipe_format color_formats[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
    unsigned color_levels[GEX_WGPU_MAX_COLOR_TARGETS] = {0};
@@ -58087,7 +58143,11 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       dst_views[rt] = logicop ? gex_wgpu_feedback_snapshot(ctx, ctx->colors[rt], ctx->color_levels[rt])
                               : gex_wgpu_fetch_snapshot(ctx, rt);
       if (!dst_views[rt]) {
-         log_wrn("framebuffer fetch snapshot failed for RT%u\n", rt);
+         static bool said;
+         if (!said) {
+            said = true;
+            log_wrn("framebuffer fetch snapshot failed for RT%u\n", rt);
+         }
          GEX_DRAW_DROP();
       }
    }
@@ -60117,6 +60177,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (ordered)
          encoder = gex_wgpu_next_ordered_encoder(ctx, dst_mask, early_used_snapshot);
       if (!encoder) {
+         cut_short = ordered > 0 && !ctx->failed;
          pass = NULL;
          break;
       }
@@ -60521,9 +60582,9 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    if (!pipeline_cached)
       wgpuRenderPipelineRelease(pipeline);
    /* bind_groups[] and, when cached, the pipeline belong to the screen. */
-   /* No memory to fill the scratch of a later primitive. GL leaves the draw's
-    * result undefined then, so the recorded ones stay and are accounted for
-    * below, and the rest is left out. */
+   /* No memory for the snapshot or the scratch of a later primitive. GL leaves
+    * the draw's result undefined then, so the recorded ones stay and are
+    * accounted for below, and the rest is left out. */
    if (cut_short)
       gex_decline(ctx);
    /* Not for each primitive: a snapshot for the next one would copy the buffer
@@ -60889,6 +60950,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
       if (ctx->fetch_views[rt])
          wgpuTextureViewRelease(ctx->fetch_views[rt]);
       pipe_resource_reference(&ctx->fetch_copies[rt], NULL);
+      pipe_sampler_view_reference(&ctx->fetch_sources[rt], NULL);
    }
    pipe_resource_reference(&ctx->early_ds_copy, NULL);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i)
