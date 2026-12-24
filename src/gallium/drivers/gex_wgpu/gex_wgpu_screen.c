@@ -2717,6 +2717,39 @@ struct gex_wgpu_pass_targets {
    WGPUTextureView depth_view;
 };
 
+/* The size of the texture that WebGPU attaches for a surface, and where the
+ * surface's texels begin in it. */
+struct gex_wgpu_attachment_shape {
+   uint32_t width, height, x;
+};
+
+/* A colour target of another shape than the pass that draws into it.
+ *
+ * GL draws into what the targets of a framebuffer have in common. WebGPU wants
+ * one size for all of them, and a layer of a multisampled array is a part of a
+ * wider texture (gex_wgpu_resource::ms_tile_layers), which lines up with
+ * nothing but the same layer of an equal array. The pass has the shape of its
+ * depth target, or of its first colour target without one. A colour target of
+ * another shape gets a texture of that shape for the pass, with its texels
+ * copied in ahead of the pass and back after it. */
+struct gex_wgpu_stand_in {
+   /* The context keeps it for the next pass. */
+   WGPUTexture texture;
+   enum pipe_format format;
+   uint32_t width, height, samples;
+   /* The surface it stands in for, which has its texels from `surface_x` on.
+    * The reference is the open pass's. A surface with a scratch texture is
+    * copied from and to that, and the pass holds the scratch. */
+   struct pipe_resource *resource;
+   WGPUTexture scratch;
+   unsigned level, layer;
+   uint32_t x, surface_x;
+   WGPUExtent3D area;
+};
+
+/* Every format that WebGPU can both multisample and sample from. */
+#define GEX_WGPU_SAMPLE_COPY_FORMATS 32
+
 #define GEX_WGPU_MAX_RESOURCE_IMAGE_ALIASES (2 * GEX_WGPU_MAX_SHADER_IMAGES)
 
 struct gex_wgpu_image_alias {
@@ -3137,6 +3170,15 @@ struct gex_wgpu_context {
     * coordinates are relative to the tile and WebGPU's are relative to the
     * texture. See gex_wgpu_resource::ms_tile_layers. */
    uint32_t ms_tile_x;
+   struct gex_wgpu_attachment_shape pass_shape;
+   /* The colour targets that need a stand-in, and those that have one in the
+    * open pass. */
+   uint8_t stand_in_mask, pass_stand_in_mask;
+   struct gex_wgpu_stand_in stand_ins[GEX_WGPU_MAX_COLOR_TARGETS];
+   struct {
+      WGPUTextureFormat format;
+      WGPURenderPipeline pipeline;
+   } sample_copy_pipelines[GEX_WGPU_SAMPLE_COPY_FORMATS];
    unsigned draw_depth;
    /* Whether an enclosing draw has already de-interleaved a divisor buffer.
     * Not the same question as "is this the outermost draw": an indirect draw
@@ -23085,6 +23127,17 @@ gex_wgpu_texture_format(enum pipe_format format)
    }
 }
 
+/* The sRGB format of a linear one, or the other way round. */
+static WGPUTextureFormat
+gex_wgpu_counterpart_format(enum pipe_format format)
+{
+   const enum pipe_format linear = util_format_linear(format);
+   const enum pipe_format counterpart = format == linear ? util_format_srgb(format) : linear;
+   if (counterpart == PIPE_FORMAT_NONE || counterpart == format)
+      return WGPUTextureFormat_Undefined;
+   return gex_wgpu_texture_format(counterpart);
+}
+
 /* A view format that reads the stencil aspect rather than the depth one.
  *
  * These are not "depth formats that happen to hold stencil": the whole
@@ -24230,18 +24283,9 @@ gex_wgpu_resource_create(struct pipe_screen *screen,
     * it for ordinary blits too. WebGPU allows exactly that reinterpretation
     * and no other, but only if the alternative is declared now: a view whose
     * format is not in this list is rejected at creation. */
-   WGPUTextureFormat view_formats[1];
-   const enum pipe_format linear = util_format_linear(templ->format);
-   const enum pipe_format counterpart = templ->format == linear
-      ? util_format_srgb(templ->format) : linear;
-   if (counterpart != PIPE_FORMAT_NONE && counterpart != templ->format) {
-      const WGPUTextureFormat mapped = gex_wgpu_texture_format(counterpart);
-      if (mapped != WGPUTextureFormat_Undefined) {
-         view_formats[0] = mapped;
-         desc.viewFormatCount = 1;
-         desc.viewFormats = view_formats;
-      }
-   }
+   const WGPUTextureFormat counterpart = gex_wgpu_counterpart_format(templ->format);
+   desc.viewFormatCount = counterpart != WGPUTextureFormat_Undefined;
+   desc.viewFormats = &counterpart;
    resource->texture_usage = desc.usage;
    desc.dimension = templ->target == PIPE_TEXTURE_3D
       ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
@@ -36432,6 +36476,239 @@ gex_wgpu_clear(struct pipe_context *pipe, unsigned buffers,
    }
 }
 
+static struct gex_wgpu_attachment_shape
+gex_wgpu_attachment_shape(struct pipe_resource *resource, unsigned level, unsigned layer)
+{
+   const struct gex_wgpu_resource *gex = gex_resource(resource);
+   if (gex->ms_tile_layers)
+      return (struct gex_wgpu_attachment_shape){
+         gex->ms_tile_width * gex->ms_tile_layers, resource->height0, layer * gex->ms_tile_width};
+   return (struct gex_wgpu_attachment_shape){
+      u_minify(resource->width0, level), u_minify(resource->height0, level), 0};
+}
+
+static struct gex_wgpu_attachment_shape
+gex_wgpu_pass_shape(const struct gex_wgpu_context *ctx)
+{
+   if (ctx->depth)
+      return gex_wgpu_attachment_shape(ctx->depth, ctx->depth_level, ctx->depth_layer);
+   for (unsigned i = 0; i < ctx->color_count; ++i)
+      if (ctx->colors[i])
+         return gex_wgpu_attachment_shape(ctx->colors[i], ctx->color_levels[i], ctx->color_layers[i]);
+   return (struct gex_wgpu_attachment_shape){0};
+}
+
+/* A texture of the pass's shape for each colour target that has another. False
+ * where there is none, and then the pass must not begin. */
+static bool
+gex_wgpu_acquire_stand_ins(struct gex_wgpu_context *ctx, const struct gex_wgpu_scratch_target *scratches)
+{
+   if (!ctx->stand_in_mask)
+      return true;
+   /* The open pass may draw into the ones that are kept. */
+   GEX_WGPU_PASS_END(ctx, GEX_WGPU_PASS_END_TARGETS);
+   gex_wgpu_end_pass(ctx);
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const struct gex_wgpu_attachment_shape shape = ctx->pass_shape;
+   u_foreach_bit(i, ctx->stand_in_mask) {
+      struct gex_wgpu_stand_in *stand_in = &ctx->stand_ins[i];
+      struct pipe_resource *resource = ctx->colors[i];
+      const uint32_t samples = MAX2(resource->nr_samples, 1);
+      const struct gex_wgpu_rt_scratch *scratch = scratches[i].scratch;
+      const enum pipe_format format = scratch ? scratch->format : resource->format;
+      if (!stand_in->texture || stand_in->format != format || stand_in->samples != samples ||
+          stand_in->width != shape.width || stand_in->height != shape.height) {
+         gex_wgpu_doom_texture(screen, stand_in->texture);
+         const WGPUTextureFormat counterpart = gex_wgpu_counterpart_format(format);
+         WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+         desc.size = (WGPUExtent3D){shape.width, shape.height, 1};
+         desc.format = gex_wgpu_texture_format(format);
+         desc.sampleCount = samples;
+         desc.viewFormatCount = counterpart != WGPUTextureFormat_Undefined;
+         desc.viewFormats = &counterpart;
+         desc.usage = WGPUTextureUsage_RenderAttachment |
+                      (samples > 1 ? WGPUTextureUsage_TextureBinding
+                                   : WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst);
+         stand_in->texture = gex_wgpu_create_checked_texture(screen, &desc);
+         stand_in->format = format;
+         stand_in->samples = samples;
+         stand_in->width = shape.width;
+         stand_in->height = shape.height;
+      }
+      if (!stand_in->texture)
+         return false;
+      stand_in->scratch = scratch ? scratch->texture : NULL;
+      stand_in->level = scratch ? 0 : ctx->color_levels[i];
+      stand_in->layer = ctx->color_layers[i];
+      stand_in->x = shape.x;
+      stand_in->surface_x = gex_wgpu_attachment_shape(resource, stand_in->level, stand_in->layer).x;
+      stand_in->area = (WGPUExtent3D){ctx->fb_width, ctx->fb_height, 1};
+   }
+   return true;
+}
+
+/* Draws each sample of a multisampled texture into the same sample of another.
+ * The instance is how far to the right the source is, times two, and odd where
+ * that is to the left. */
+static WGPURenderPipeline
+gex_wgpu_sample_copy_pipeline(struct gex_wgpu_context *ctx, enum pipe_format format, uint32_t samples)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const WGPUTextureFormat target = gex_wgpu_texture_format(format);
+   unsigned slot = 0;
+   while (slot < GEX_WGPU_SAMPLE_COPY_FORMATS - 1 && ctx->sample_copy_pipelines[slot].pipeline &&
+          ctx->sample_copy_pipelines[slot].format != target)
+      ++slot;
+   if (ctx->sample_copy_pipelines[slot].pipeline && ctx->sample_copy_pipelines[slot].format == target)
+      return ctx->sample_copy_pipelines[slot].pipeline;
+   static const char wgsl[] =
+      "@group(0) @binding(0) var source: texture_multisampled_2d<%c32>;\n"
+      "struct Corner { @builtin(position) at: vec4f, @location(0) @interpolate(flat, either) right: i32 }\n"
+      "@vertex fn vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> Corner {\n"
+      "  let at = vec2f(f32((v << 1u) & 2u), f32(v & 2u)) * 2.0 - 1.0;\n"
+      "  let right = i32(i >> 1u);\n"
+      "  return Corner(vec4f(at, 0.0, 1.0), select(right, -right, (i & 1u) != 0u));\n"
+      "}\n"
+      "@fragment fn fs(corner: Corner, @builtin(sample_index) s: u32) -> @location(0) vec4<%c32> {\n"
+      "  return textureLoad(source, vec2i(corner.at.xy) + vec2i(corner.right, 0), s);\n"
+      "}\n";
+   char kind = util_format_is_pure_uint(format) ? 'u' : 'f';
+   if (util_format_is_pure_sint(format))
+      kind = 'i';
+   char code[sizeof(wgsl)];
+   snprintf(code, sizeof(code), wgsl, kind, kind);
+   WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+   source.code = (WGPUStringView){code, WGPU_STRLEN};
+   WGPUShaderModuleDescriptor module_desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   module_desc.nextInChain = &source.chain;
+   WGPUShaderModule module = wgpuDeviceCreateShaderModule(screen->device, &module_desc);
+   if (!module)
+      return NULL;
+   WGPUColorTargetState color = WGPU_COLOR_TARGET_STATE_INIT;
+   color.format = target;
+   WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+   fragment.module = module;
+   fragment.entryPoint = (WGPUStringView){"fs", WGPU_STRLEN};
+   fragment.targetCount = 1;
+   fragment.targets = &color;
+   WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+   desc.vertex.module = module;
+   desc.vertex.entryPoint = (WGPUStringView){"vs", WGPU_STRLEN};
+   desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+   desc.multisample.count = samples;
+   desc.fragment = &fragment;
+   desc.label = (WGPUStringView){"copy of samples", WGPU_STRLEN};
+   WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(screen->device, &desc);
+   wgpuShaderModuleRelease(module);
+   if (!pipeline)
+      return NULL;
+   if (ctx->sample_copy_pipelines[slot].pipeline)
+      wgpuRenderPipelineRelease(ctx->sample_copy_pipelines[slot].pipeline);
+   ctx->sample_copy_pipelines[slot].format = target;
+   ctx->sample_copy_pipelines[slot].pipeline = pipeline;
+   return pipeline;
+}
+
+static bool
+gex_wgpu_draw_stand_in(struct gex_wgpu_context *ctx, WGPUCommandEncoder encoder,
+                       const struct gex_wgpu_stand_in *stand_in, WGPUTexture surface, bool into)
+{
+   struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   /* Without a conversion on the way, which would round. */
+   const enum pipe_format format = util_format_linear(stand_in->format);
+   WGPURenderPipeline pipeline = gex_wgpu_sample_copy_pipeline(ctx, format, stand_in->samples);
+   if (!pipeline)
+      return false;
+   const uint32_t from_x = into ? stand_in->surface_x : stand_in->x;
+   const uint32_t to_x = into ? stand_in->x : stand_in->surface_x;
+   WGPUTextureViewDescriptor view = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+   view.format = gex_wgpu_texture_format(format);
+   WGPUTextureView from = wgpuTextureCreateView(into ? surface : stand_in->texture, &view);
+   WGPUTextureView to = wgpuTextureCreateView(into ? stand_in->texture : surface, &view);
+   WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(pipeline, 0);
+   WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+   entry.textureView = from;
+   WGPUBindGroupDescriptor group_desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+   group_desc.layout = layout;
+   group_desc.entryCount = 1;
+   group_desc.entries = &entry;
+   WGPUBindGroup group = from && layout ? wgpuDeviceCreateBindGroup(screen->device, &group_desc) : NULL;
+   WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+   color.view = to;
+   color.loadOp = WGPULoadOp_Load;
+   color.storeOp = WGPUStoreOp_Store;
+   WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+   pass_desc.colorAttachmentCount = 1;
+   pass_desc.colorAttachments = &color;
+   WGPURenderPassEncoder pass = group && to ? wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc) : NULL;
+   if (pass) {
+      wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+      wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, NULL);
+      wgpuRenderPassEncoderSetScissorRect(pass, to_x, 0, stand_in->area.width, stand_in->area.height);
+      wgpuRenderPassEncoderDraw(pass, 3, 1, 0, from_x < to_x ? (to_x - from_x) << 1 | 1 : (from_x - to_x) << 1);
+      wgpuRenderPassEncoderEnd(pass);
+      wgpuRenderPassEncoderRelease(pass);
+   }
+   if (group)
+      wgpuBindGroupRelease(group);
+   if (layout)
+      wgpuBindGroupLayoutRelease(layout);
+   if (to)
+      wgpuTextureViewRelease(to);
+   if (from)
+      wgpuTextureViewRelease(from);
+   return pass != NULL;
+}
+
+/* Recorded on the caller's encoder, outside any pass. False if it was not. */
+static bool
+gex_wgpu_copy_stand_in(struct gex_wgpu_context *ctx, WGPUCommandEncoder encoder,
+                       const struct gex_wgpu_stand_in *stand_in, bool into)
+{
+   WGPUTexture surface = stand_in->scratch;
+   if (!surface)
+      surface = gex_wgpu_texture_id(gex_resource(stand_in->resource));
+   if (!encoder || !surface)
+      return false;
+   if (stand_in->samples > 1)
+      return gex_wgpu_draw_stand_in(ctx, encoder, stand_in, surface, into);
+   WGPUTexelCopyTextureInfo theirs = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   theirs.texture = surface;
+   theirs.mipLevel = stand_in->level;
+   theirs.origin.z = stand_in->layer;
+   WGPUTexelCopyTextureInfo ours = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+   ours.texture = stand_in->texture;
+   wgpuCommandEncoderCopyTextureToTexture(encoder, into ? &theirs : &ours, into ? &ours : &theirs, &stand_in->area);
+   return true;
+}
+
+static bool
+gex_wgpu_fill_stand_ins(struct gex_wgpu_context *ctx, WGPUCommandEncoder encoder)
+{
+   u_foreach_bit(i, ctx->stand_in_mask) {
+      pipe_resource_reference(&ctx->stand_ins[i].resource, ctx->colors[i]);
+      if (!gex_wgpu_copy_stand_in(ctx, encoder, &ctx->stand_ins[i], true))
+         return false;
+   }
+   return true;
+}
+
+/* As for gex_wgpu_drain_scratches. */
+static void
+gex_wgpu_drain_stand_ins(struct gex_wgpu_context *ctx, WGPUCommandEncoder encoder)
+{
+   u_foreach_bit(i, ctx->pass_stand_in_mask) {
+      struct gex_wgpu_stand_in *stand_in = &ctx->stand_ins[i];
+      struct gex_wgpu_resource *gex = gex_resource(stand_in->resource);
+      if (!gex_wgpu_copy_stand_in(ctx, encoder, stand_in, false))
+         gex_decline(ctx);
+      gex->texture_written = true;
+      gex->write_serial++;
+      pipe_resource_reference(&stand_in->resource, NULL);
+   }
+   ctx->pass_stand_in_mask = 0;
+}
+
 /* Where this pass's layer of a tiled multisampled array begins.
  *
  * Recomputed rather than stored per attachment, because the layer is not
@@ -36441,26 +36718,20 @@ gex_wgpu_clear(struct pipe_context *pipe, unsigned buffers,
  * Missing that made every layer of a layered draw write over layer zero's
  * tile. */
 static void
-gex_wgpu_update_ms_tile_x(struct gex_wgpu_context *ctx)
+gex_wgpu_update_pass_shape(struct gex_wgpu_context *ctx)
 {
-   ctx->ms_tile_x = 0;
+   const struct gex_wgpu_attachment_shape shape = gex_wgpu_pass_shape(ctx);
+   ctx->pass_shape = shape;
+   ctx->ms_tile_x = shape.x;
+   ctx->stand_in_mask = 0;
    for (unsigned i = 0; i < ctx->color_count; ++i) {
       if (!ctx->colors[i])
          continue;
-      const struct gex_wgpu_resource *res = gex_resource(ctx->colors[i]);
-      if (res->ms_tile_layers) {
-         ctx->ms_tile_x = ctx->color_layers[i] * res->ms_tile_width;
-         if (getenv("GEX_WGPU_MSA_LOG"))
-            log_dbg("gex-msa: tile_x=%u from attachment %u layer %u "
-                    "(count=%u width=%u layers=%u)\n", ctx->ms_tile_x, i,
-                    ctx->color_layers[i], ctx->color_count,
-                    res->ms_tile_width, res->ms_tile_layers);
-         return;
-      }
+      const struct gex_wgpu_attachment_shape own =
+         gex_wgpu_attachment_shape(ctx->colors[i], ctx->color_levels[i], ctx->color_layers[i]);
+      if (own.width != shape.width || own.height != shape.height || own.x != shape.x)
+         ctx->stand_in_mask |= BITFIELD_BIT(i);
    }
-   const struct gex_wgpu_resource *depth = ctx->depth ? gex_resource(ctx->depth) : NULL;
-   if (depth && depth->ms_tile_layers)
-      ctx->ms_tile_x = ctx->depth_layer * depth->ms_tile_width;
 }
 
 static void
@@ -36771,7 +37042,7 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
    const bool has_attachment = color_count || depth;
    ctx->fb_width = has_attachment && state ? state->width : 0;
    ctx->fb_height = has_attachment && state ? state->height : 0;
-   gex_wgpu_update_ms_tile_x(ctx);
+   gex_wgpu_update_pass_shape(ctx);
    /* Every attachment must agree, which GL also requires of a complete
     * framebuffer -- but the count comes from whichever attachment there is,
     * not from colour attachment zero.
@@ -43257,7 +43528,7 @@ gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
       for (unsigned i = 0; i < ctx->color_count; ++i)
          ctx->color_layers[i] = saved_colors[i] + l;
       ctx->depth_layer = saved_depth + l;
-      gex_wgpu_update_ms_tile_x(ctx);
+      gex_wgpu_update_pass_shape(ctx);
       struct pipe_draw_start_count_bias run;
       memset(&run, 0, sizeof(run));
       run.start = starts[l];
@@ -43268,7 +43539,7 @@ gex_wgpu_gs_route_layers(struct gex_wgpu_context *ctx,
    for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
       ctx->color_layers[i] = saved_colors[i];
    ctx->depth_layer = saved_depth;
-   gex_wgpu_update_ms_tile_x(ctx);
+   gex_wgpu_update_pass_shape(ctx);
    if (getenv("GEX_WGPU_GS_LOG"))
       log_dbg("gs routed %u triangles through %u layer(s) "
               "of %u\n", kept / 3, passes, layer_count);
@@ -43714,7 +43985,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
          for (unsigned i = 0; i < ctx->color_count; ++i)
             ctx->color_layers[i] = saved_colors[i] + layer;
          ctx->depth_layer = saved_depth_layer + layer;
-         gex_wgpu_update_ms_tile_x(ctx);
+         gex_wgpu_update_pass_shape(ctx);
       }
       if (getenv("GEX_WGPU_VPROUTE_LOG"))
          log_dbg("gex-vp: v=%u tris=%u vp_set=%d sc_set=%d "
@@ -43733,7 +44004,7 @@ gex_wgpu_gs_route_viewports(struct gex_wgpu_context *ctx,
          for (unsigned i = 0; i < GEX_WGPU_MAX_COLOR_TARGETS; ++i)
             ctx->color_layers[i] = saved_colors[i];
          ctx->depth_layer = saved_depth_layer;
-         gex_wgpu_update_ms_tile_x(ctx);
+         gex_wgpu_update_pass_shape(ctx);
       }
       run = end;
    }
@@ -51462,6 +51733,7 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    memset(&ctx->emitted, 0, sizeof(ctx->emitted));
    /* After the pass is closed and while the encoder is still open, which is
     * the only window a texture copy can be recorded in. */
+   gex_wgpu_drain_stand_ins(ctx, ctx->pending_encoder);
    gex_wgpu_drain_scratches(ctx, ctx->pending_encoder);
    /* A texture that has both has its colours by now: see
     * gex_wgpu_image_alias_take_colors. */
@@ -60002,7 +60274,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    bool missing_view = false;
    /* Before any view, and before the encoder: this may submit too, and an
     * attachment that cannot be had drops this draw alone. */
-   if (!reuse && !gex_wgpu_acquire_scratches(ctx, targets.scratches)) {
+   if (!reuse && (!gex_wgpu_acquire_scratches(ctx, targets.scratches) ||
+                  !gex_wgpu_acquire_stand_ins(ctx, targets.scratches))) {
       if (pipeline && !pipeline_cached)
          wgpuRenderPipelineRelease(pipeline);
       gex_decline(ctx);
@@ -60073,6 +60346,13 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          color_view.baseMipLevel = 0;
          color_view.mipLevelCount = 1;
          color_view.baseArrayLayer = ctx->color_layers[i];
+         color_view.arrayLayerCount = 1;
+      }
+      if (ctx->stand_in_mask & BITFIELD_BIT(i)) {
+         attach = ctx->stand_ins[i].texture;
+         color_view.dimension = WGPUTextureViewDimension_2D;
+         color_view.baseMipLevel = 0;
+         color_view.baseArrayLayer = 0;
          color_view.arrayLayerCount = 1;
       }
       targets.views[i] = gex_wgpu_attachment_view(ctx, attach, &color_view);
@@ -60904,7 +61184,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
        * it is 2D, and a slice index on a 2D attachment is as invalid as the
        * 3D view was. The slice is applied when the scratch is copied back. */
       if (ctx->colors[i] && ctx->colors[i]->target == PIPE_TEXTURE_3D &&
-          !targets.scratches[i].scratch)
+          !targets.scratches[i].scratch && !(ctx->stand_in_mask & BITFIELD_BIT(i)))
          attachments[i].depthSlice = ctx->color_layers[i];
       attachments[i].loadOp = WGPULoadOp_Load;
       attachments[i].storeOp = WGPUStoreOp_Store;
@@ -61032,7 +61312,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          /* A split draw's are filled ahead of its visibility pass, which does
           * not draw into them. A refusal then finds nothing recorded yet. */
          if ((!split.on || visibility) &&
-             !gex_wgpu_fill_scratches(ctx, encoder, targets.scratches)) {
+             (!gex_wgpu_fill_scratches(ctx, encoder, targets.scratches) ||
+              !gex_wgpu_fill_stand_ins(ctx, encoder))) {
             cut_short = ordered > 0;
             pass = NULL;
             break;
@@ -61040,8 +61321,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          gex_wgpu_cmd_note("BEGIN-PASS");
          ctx->pending_pass =
             wgpuCommandEncoderBeginRenderPass(encoder, visibility ? &split_pass.desc : &pass_desc);
-         if (ctx->pending_pass && !visibility)
+         if (ctx->pending_pass && !visibility) {
             gex_wgpu_set_pass_scratches(ctx, targets.scratches);
+            ctx->pass_stand_in_mask = ctx->stand_in_mask;
+         }
          /* The descriptor, when the pass could not be begun.
           *
           * Dawn raises a validation error and returns an *invalid* object rather
@@ -61799,6 +62082,13 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->attachment_views); ++i)
       if (ctx->attachment_views[i].view)
          wgpuTextureViewRelease(ctx->attachment_views[i].view);
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->stand_ins); ++i) {
+      gex_wgpu_doom_texture(gex_screen(pipe->screen), ctx->stand_ins[i].texture);
+      pipe_resource_reference(&ctx->stand_ins[i].resource, NULL);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(ctx->sample_copy_pipelines); ++i)
+      if (ctx->sample_copy_pipelines[i].pipeline)
+         wgpuRenderPipelineRelease(ctx->sample_copy_pipelines[i].pipeline);
    for (unsigned i = 0; i < ARRAY_SIZE(ctx->image_views); ++i)
       for (unsigned way = 0; way < GEX_WGPU_IMAGE_VIEW_WAYS; ++way)
          if (ctx->image_views[i][way].view)
