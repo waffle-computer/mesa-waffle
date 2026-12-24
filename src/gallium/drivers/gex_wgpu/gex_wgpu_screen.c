@@ -44915,6 +44915,28 @@ gex_wgpu_wide_lines(const struct gex_wgpu_context *ctx,
            rasterizer->line_stipple_pattern != 0xffffu);
 }
 
+/* Whether each primitive may become a draw of its own, because the next one
+ * reads what it wrote to the color, depth or stencil buffer. */
+static bool
+gex_wgpu_may_draw_one_by_one(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_shader *fs = ctx->fs;
+   if (fs->fb_fetch && gex_screen(ctx->base.screen)->software_framebuffer_fetch)
+      return true;
+   return fs->early_fragment_tests_writes && ctx->depth && ctx->dsa &&
+          ((ctx->dsa->depth_enabled && ctx->dsa->depth_writemask) ||
+           gex_wgpu_pipeline_writes_stencil(ctx));
+}
+
+/* Whether WebGPU numbers the primitives of a draw. It starts again in each of
+ * its own draws. */
+static bool
+gex_wgpu_has_primitive_index(const struct gex_wgpu_context *ctx)
+{
+   return gex_screen(ctx->base.screen)->primitive_index &&
+          !gex_wgpu_may_draw_one_by_one(ctx);
+}
+
 /* Whether WebGPU's own number of a primitive is to be gl_PrimitiveID, because a
  * copy of the vertices would change gl_VertexID. A wide point is two triangles
  * and has none. */
@@ -44922,7 +44944,7 @@ static bool
 gex_wgpu_numbers_by_index(const struct gex_wgpu_context *ctx,
                           const struct pipe_draw_info *info)
 {
-   return gex_screen(ctx->base.screen)->primitive_index &&
+   return gex_wgpu_has_primitive_index(ctx) &&
           gex_wgpu_draw_reads_vertex_id(ctx) &&
           !(info->mode == MESA_PRIM_POINTS && gex_wgpu_wide_points(ctx));
 }
@@ -44968,7 +44990,7 @@ gex_wgpu_primitive_id_source(const struct gex_wgpu_context *ctx,
       return GEX_WGPU_PRIMITIVE_ID_IS_INSTANCE;
    /* The first vertex is not number 0 in a draw that starts later. */
    if (draw->start && !info->index_size && !ctx->point_expand.active &&
-       gex_screen(ctx->base.screen)->primitive_index)
+       gex_wgpu_has_primitive_index(ctx))
       return 0;
    return gex_wgpu_primitive_id_verts(info->mode);
 }

@@ -477,8 +477,10 @@ doubles.
   polygons, and the edges or corners of polygons drawn with `GL_LINE` or
   `GL_POINT`.
 * **`gl_PrimitiveID` skips what `gl_CullDistance` dropped** if the points are
-  wide or the vertex shader reads `gl_VertexID`. The number of a primitive that
-  is left counts only the ones before it that are left too.
+  wide, the vertex shader reads `gl_VertexID`, or `glPolygonMode` fills only one
+  face. The number of a primitive that is left counts only the ones before it
+  that are left too. If only one face is filled, its numbers also start again
+  after each restart.
 * **Wide points with `gl_VertexID`.** In an indexed draw their vertex shader gets
   the place in the draw instead of the index. If the draw starts after the first
   vertex, `gl_PrimitiveID` starts with the number of that vertex.
@@ -486,7 +488,11 @@ doubles.
   `gl_PrimitiveID` beside a vertex shader that reads `gl_VertexID` in strips,
   indexed draws and draws that start after the first vertex, or beside one that
   reads `gl_InstanceID` in draws with several instances. The number, the vertex
-  shader's own values or both are wrong.
+  shader's own values or both are wrong. A list from the first vertex has the
+  right number, but its flat values made from `gl_VertexID` are those of the
+  first vertex of each primitive. All this also goes for draws that are drawn one
+  primitive at a time: with advanced blend equations, and with early fragment
+  tests in a shader that stores while depth or stencil is written.
 * **Flat values of edges and corners** come from each vertex instead of the
   polygon's provoking vertex if the draw has several instances and its vertex
   shader reads `gl_InstanceID`, or if the fragment shader reads

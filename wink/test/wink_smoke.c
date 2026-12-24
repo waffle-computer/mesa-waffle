@@ -23807,6 +23807,97 @@ primitives_numbered(void)
       p_glDeleteProgram(programs[i]);
 }
 
+/* Primitives that read what the one before them wrote to the color or depth
+ * buffer are numbered through the draw too, also beside gl_VertexID. */
+static void
+dependent_primitives_numbered(void)
+{
+   enum { SIDE = 64, PLACES = 8, COUNT = 6, LATER = 2, ORDERS = 3, KINDS = 2, MULTIPLY = 0x9294 };
+   static const char *const kinds[KINDS] = {"early depth tests with stores", "advanced blending"};
+   static const char *const orders[ORDERS] = {"in order", "from the third vertex", "indexed"};
+   static const struct { GLenum mode; const char *name; int step, primitives; } forms[2] = {
+      {GL_TRIANGLES, "triangles", 3, COUNT / 3}, {GL_TRIANGLE_STRIP, "a triangle strip", 1, COUNT - 2}};
+   static const char *const fragments[KINDS] = {
+      "#version 450 core\nlayout(early_fragment_tests) in; layout(std430,binding=0) buffer Fragments { uint fragments; };\n"
+      "flat in int vertex; out vec4 color; void main() { atomicAdd(fragments,1u); color=vec4((gl_PrimitiveID+1)/255.0,vertex,0,1); }",
+      "#version 450 core\n#extension GL_KHR_blend_equation_advanced : require\nlayout(blend_support_multiply) out;\n"
+      "flat in int vertex; layout(location=0) out vec4 color; void main() { color=vec4((gl_PrimitiveID+1)/255.0,vertex,0,1); }"};
+   void (*const blend_equation)(GLenum) = (void (*)(GLenum))wink_get_proc_address("glBlendEquation");
+   GLint extensions = 0;
+   bool blends = false;
+   p_glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+   for (GLint i = 0; i < extensions; ++i)
+      blends |= !strcmp((const char *)p_glGetStringi(GL_EXTENSIONS, i), "GL_KHR_blend_equation_advanced");
+   GLuint vao, target, textures[2], buffers[3];
+   GLint numbers[PLACES];
+   GLushort indices[COUNT];
+   for (int i = 0; i < PLACES; ++i)
+      numbers[i] = i;
+   for (int i = 0; i < COUNT; ++i)
+      indices[i] = (GLushort)(PLACES - 1 - i);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(3, buffers);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(numbers), numbers, GL_STATIC_DRAW);
+   p_glVertexAttribIPointer(0, 1, GL_INT, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffers[2]);
+   p_glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(GLuint), NULL, GL_DYNAMIC_COPY);
+   culled_target(SIDE, &target, &textures[0]);
+   p_glGenTextures(1, &textures[1]);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT32F, SIDE, SIDE, 0, GL_DEPTH_COMPONENT, GL_FLOAT, NULL);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
+   p_glDepthFunc(GL_LESS);
+   p_glDepthMask(GL_TRUE);
+   for (unsigned kind = 0; kind < (blends ? KINDS : 1); ++kind) {
+      const GLuint program = link_program(
+         "#version 450 core\nlayout(location=0) in int number; flat out int vertex;\n"
+         "void main() { vertex=gl_VertexID; gl_Position=vec4((vec2(4+8*number,(number&1)==0 ? 4 : 28)+0.5)/32.0-1.0,0,1); }",
+         fragments[kind], kinds[kind]);
+      p_glUseProgram(program);
+      (kind == 0 ? p_glEnable : p_glDisable)(GL_DEPTH_TEST);
+      (kind == 1 ? p_glEnable : p_glDisable)(GL_BLEND);
+      if (kind == 1)
+         blend_equation(MULTIPLY);
+      for (unsigned i = 0; i < 2 * ORDERS; ++i) {
+         const unsigned form = i / ORDERS, order = i % ORDERS;
+         const int first = order == 1 ? LATER : 0;
+         GLubyte pixel[4];
+         int wrong = 0;
+         p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+         if (order == 2)
+            p_glDrawElements(forms[form].mode, COUNT, GL_UNSIGNED_SHORT, NULL);
+         else
+            p_glDrawArrays(forms[form].mode, first, COUNT);
+         for (int p = 0; p < forms[form].primitives; ++p) {
+            const int place = p * forms[form].step, left = order == 2 ? PLACES - 3 - place : first + place;
+            p_glReadPixels(4 + 8 * (left + 1), left & 1 ? 20 : 12, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            wrong += pixel[0] != p + 1;
+         }
+         CHECK(!wrong, "%s, %s %s: %d of %d primitives have another gl_PrimitiveID", kinds[kind], forms[form].name,
+               orders[order], wrong, forms[form].primitives);
+      }
+      p_glUseProgram(0);
+      p_glDeleteProgram(program);
+   }
+   if (blends)
+      blend_equation(GL_FUNC_ADD);
+   p_glDisable(GL_BLEND);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteBuffers(3, buffers);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* Edges and corners are there if the fragment shader reads the distances of
  * their polygon, with the values at their own place. */
 static void
@@ -29494,6 +29585,7 @@ exercise(const char *label, int api, wink_surface *surface)
          shapes_like_their_lists();
          disabled_planes_recorded();
          primitives_numbered();
+         dependent_primitives_numbered();
          distances_read_in_outlines();
          atomic_shapes_like_plain_ones();
          wide_lines_before_geometry();
