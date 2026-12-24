@@ -18107,9 +18107,43 @@ gex_wgpu_logicop_apply(nir_builder *b, unsigned func, nir_def *src,
    return nir_fmul_imm(b, nir_u2f32(b, value), 1.0 / 255.0);
 }
 
+static nir_variable *
+gex_wgpu_sample_id_variable(nir_shader *nir)
+{
+   nir_foreach_variable_with_modes(var, nir, nir_var_system_value)
+      if (var->data.location == SYSTEM_VALUE_SAMPLE_ID)
+         return var;
+   return NULL;
+}
+
+/* The texel of a render target's copy under this fragment. With more than one
+ * sample, reading the number of the sample makes the shader run for each. */
+static nir_def *
+gex_wgpu_fetch_target(nir_builder *b, nir_variable *texture, nir_def *position,
+                      nir_variable *sample_id, unsigned samples, nir_alu_type type)
+{
+   const bool multisampled = samples > 1;
+   nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
+   tex->op = multisampled ? nir_texop_txf_ms : nir_texop_txf;
+   tex->sampler_dim = multisampled ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
+   tex->dest_type = type;
+   tex->coord_components = 2;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(b, texture)->def);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_f2i32(b, nir_trim_vector(b, position, 2)));
+   nir_def *sample = nir_imm_int(b, 0);
+   if (multisampled)
+      sample = sample_id ? nir_load_var(b, sample_id) : nir_load_sample_id(b);
+   tex->src[2] = nir_tex_src_for_ssa(multisampled ? nir_tex_src_ms_index : nir_tex_src_lod, sample);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(b, &tex->instr);
+   return &tex->def;
+}
+
 struct gex_wgpu_logicop_lowering {
    unsigned func;
+   unsigned samples;
    nir_variable *texture;
+   nir_variable *sample_id;
    bool lowered;
 };
 
@@ -18131,21 +18165,8 @@ gex_wgpu_lower_logicop_store(nir_builder *b, nir_intrinsic_instr *intr,
    /* The destination texel, at this fragment. gl_FragCoord is already in the
     * framebuffer's own orientation -- the driver's y flip happens before the
     * fragment stage sees it -- so the snapshot is indexed directly. */
-   nir_def *coord = nir_f2i32(
-      b, nir_trim_vector(b, nir_load_frag_coord(b), 2));
-   nir_deref_instr *texture = nir_build_deref_var(b, state->texture);
-   nir_tex_instr *fetch = nir_tex_instr_create(b->shader, 3);
-   fetch->op = nir_texop_txf;
-   fetch->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   fetch->is_array = false;
-   fetch->dest_type = nir_type_float32;
-   fetch->coord_components = 2;
-   fetch->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref,
-                                       &texture->def);
-   fetch->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
-   fetch->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
-   nir_def_init(&fetch->instr, &fetch->def, 4, 32);
-   nir_builder_instr_insert(b, &fetch->instr);
+   nir_def *old = gex_wgpu_fetch_target(b, state->texture, nir_load_frag_coord(b), state->sample_id,
+                                        state->samples, nir_type_float32);
 
    nir_def *src = intr->src[1].ssa;
    const unsigned components = src->num_components;
@@ -18153,7 +18174,7 @@ gex_wgpu_lower_logicop_store(nir_builder *b, nir_intrinsic_instr *intr,
    for (unsigned i = 0; i < components; ++i)
       channels[i] = gex_wgpu_logicop_apply(b, state->func,
                                            nir_channel(b, src, i),
-                                           nir_channel(b, &fetch->def, i));
+                                           nir_channel(b, old, i));
    nir_src_rewrite(&intr->src[1], nir_vec(b, channels, components));
    state->lowered = true;
    return true;
@@ -18276,20 +18297,9 @@ gex_wgpu_fetch_value(nir_builder *b, struct gex_wgpu_fetch_state *state, unsigne
    }
    nir_def *value;
    if (state->snapshot) {
-      nir_tex_instr *tex = nir_tex_instr_create(b->shader, 3);
-      tex->op = state->samples > 1 ? nir_texop_txf_ms : nir_texop_txf;
-      tex->sampler_dim = state->samples > 1 ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D;
-      tex->dest_type = base == GLSL_TYPE_UINT ? nir_type_uint32 : base == GLSL_TYPE_INT ? nir_type_int32 : nir_type_float32;
-      tex->coord_components = 2;
-      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &nir_build_deref_var(b, state->inputs[rt])->def);
+      const nir_alu_type type = nir_get_nir_type_for_glsl_base_type(base);
       nir_def *position = state->frag_coord ? nir_load_var(b, state->frag_coord) : nir_load_frag_coord(b);
-      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_f2i32(b, nir_trim_vector(b, position, 2)));
-      nir_def *sample = state->sample_id ? nir_load_var(b, state->sample_id) :
-                                          state->samples > 1 ? nir_load_sample_id(b) : nir_imm_int(b, 0);
-      tex->src[2] = nir_tex_src_for_ssa(state->samples > 1 ? nir_tex_src_ms_index : nir_tex_src_lod, sample);
-      nir_def_init(&tex->instr, &tex->def, 4, 32);
-      nir_builder_instr_insert(b, &tex->instr);
-      value = &tex->def;
+      value = gex_wgpu_fetch_target(b, state->inputs[rt], position, state->sample_id, state->samples, type);
    } else {
       value = nir_load_var(b, state->inputs[rt]);
    }
@@ -18387,10 +18397,8 @@ gex_wgpu_framebuffer_fetch_load(nir_builder *b, nir_intrinsic_instr *intr, void 
 static void
 gex_wgpu_lower_framebuffer_fetch(nir_shader *nir, const enum pipe_format *formats, bool snapshot, unsigned samples)
 {
-   struct gex_wgpu_fetch_state state = { .formats = formats, .snapshot = snapshot, .samples = samples };
-   nir_foreach_variable_with_modes(var, nir, nir_var_system_value)
-      if (var->data.location == SYSTEM_VALUE_SAMPLE_ID)
-         state.sample_id = var;
+   struct gex_wgpu_fetch_state state = { .formats = formats, .snapshot = snapshot, .samples = samples,
+                                         .sample_id = gex_wgpu_sample_id_variable(nir) };
    nir_foreach_shader_in_variable(var, nir) {
       if (var->data.location == VARYING_SLOT_POS)
          state.frag_coord = var;
@@ -18451,11 +18459,12 @@ gex_wgpu_lower_framebuffer_fetch(nir_shader *nir, const enum pipe_format *format
 }
 
 static bool
-gex_wgpu_lower_logicop(nir_shader *nir, unsigned func)
+gex_wgpu_lower_logicop(nir_shader *nir, unsigned func, unsigned samples)
 {
-   struct gex_wgpu_logicop_lowering state = { .func = func };
+   struct gex_wgpu_logicop_lowering state = { .func = func, .samples = samples,
+                                              .sample_id = gex_wgpu_sample_id_variable(nir) };
    const struct glsl_type *type =
-      glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
+      glsl_texture_type(samples > 1 ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT);
    state.texture =
       nir_variable_create(nir, nir_var_uniform, type, "gex_logicop_dst");
    if (!state.texture)
@@ -19222,7 +19231,6 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
    for (unsigned i = 0; i < 8; ++i)
       if ((fs->fb_fetch_mask & BITFIELD_BIT(i)) && ctx->framebuffer.cbufs[i].texture)
          fetch_formats[i] = ctx->framebuffer.cbufs[i].format;
-   const unsigned fetch_samples = fs->fb_fetch_mask ? MAX2(ctx->fb_samples, 1) : 0;
    /* GL applies the multisample fragment operations only when SAMPLE_BUFFERS
     * is one, so a shader's gl_SampleMask write does nothing on an ordinary
     * framebuffer. WebGPU honours it whatever the sample count, so the write
@@ -19356,6 +19364,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
        ctx->blend->logicop_func != PIPE_LOGICOP_COPY &&
        ctx->blend->logicop_func != PIPE_LOGICOP_NOOP)
          ? (uint8_t)(ctx->blend->logicop_func + 1) : 0u;
+   const unsigned fetch_samples = fs->fb_fetch_mask || want_logicop ? MAX2(ctx->fb_samples, 1) : 0;
    const uint16_t want_norm = gex_wgpu_norm_outputs(ctx, fs->color_output_mask);
    /* Zero unless the shader reads gl_SamplePosition, so a shader that does
     * not is one variant however the framebuffer's sample count changes. */
@@ -19812,7 +19821,7 @@ gex_wgpu_fragment_module(struct gex_wgpu_context *ctx, bool drawing_points,
       gex_wgpu_lower_clip_distance_input(variant, want_clip_dist,
                                          clip_carrier);
    if (want_logicop)
-      gex_wgpu_lower_logicop(variant, (unsigned)want_logicop - 1u);
+      gex_wgpu_lower_logicop(variant, (unsigned)want_logicop - 1u, fetch_samples);
    if (want_line_smooth && !gex_wgpu_lower_line_smooth(variant,
                                                        line_edge_location)) {
       /* The pass found no colour write to modulate, so the line would be
@@ -58337,8 +58346,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    for (unsigned rt = 0; rt < 8; ++rt) {
       if (!(dst_mask & BITFIELD_BIT(rt)))
          continue;
-      dst_views[rt] = logicop ? gex_wgpu_feedback_snapshot(ctx, ctx->colors[rt], ctx->color_levels[rt])
-                              : gex_wgpu_fetch_snapshot(ctx, rt);
+      dst_views[rt] = gex_wgpu_fetch_snapshot(ctx, rt);
       if (!dst_views[rt]) {
          static bool said;
          if (!said) {
@@ -58824,7 +58832,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
              (util_format_is_pure_uint(ctx->color_formats[rt]) ? WGPUTextureSampleType_Uint :
               util_format_is_pure_sint(ctx->color_formats[rt]) ? WGPUTextureSampleType_Sint : WGPUTextureSampleType_UnfilterableFloat);
          entry->texture.viewDimension = WGPUTextureViewDimension_2D;
-         entry->texture.multisampled = !logicop && MAX2(ctx->fb_samples, 1) > 1;
+         entry->texture.multisampled = MAX2(ctx->fb_samples, 1) > 1;
       }
       if (early_key.needs_depth_tex) {
          WGPUBindGroupLayoutEntry *entry = &texture_layout_entries[dst_entry++];
