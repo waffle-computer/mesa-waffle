@@ -3377,6 +3377,9 @@ struct gex_wgpu_context {
    /* Samples per pixel of the bound framebuffer. WebGPU requires the render
     * pipeline's sample count to match its attachments exactly. */
    uint32_t fb_samples;
+   /* glSampleMaski and glSampleCoverage, for the pipelines of a multisampled
+    * framebuffer. */
+   uint32_t sample_mask;
    /* Whether the bound framebuffer's attachments are *multisample* at all,
     * which is GL's SAMPLE_BUFFERS and a different question from how many
     * samples they have. A texture made with glTexImage2DMultisample and
@@ -29215,6 +29218,7 @@ gex_wgpu_clear_by_drawing(struct gex_wgpu_context *ctx,
    util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
                                     ARRAY_SIZE(ctx->vertex_buffer_state));
    util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
+   util_blitter_save_sample_mask(ctx->blitter, ctx->sample_mask, 0);
    util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
    util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
    /* u_blitter asserts on this one rather than tolerating it --
@@ -29584,15 +29588,6 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
  * A scissored clear is deliberately refused rather than approximated: the
  * per-target clears below only do whole surfaces, and quietly clearing more
  * than GL asked for would be a wrong picture instead of a missing feature.
- */
-/* cso_context calls this unconditionally when it unbinds a context, unlike
- * set_min_samples next to it, which it null-checks.
- *
- * Every framebuffer this driver creates is single-sample, so sample zero is
- * the only sample there is: a mask with bit zero set covers it and any other
- * bits are about samples that do not exist.  A mask that clears bit zero means
- * "discard every fragment", which cannot be expressed here and is refused
- * rather than ignored.
  */
 /* State st/mesa sets on every draw or at context init, which this backend
  * either cannot express or does not need.
@@ -35602,6 +35597,7 @@ gex_wgpu_save_for_blit(struct gex_wgpu_context *ctx)
    util_blitter_save_vertex_buffers(ctx->blitter, ctx->vertex_buffer_state,
                                     ARRAY_SIZE(ctx->vertex_buffer_state));
    util_blitter_save_framebuffer(ctx->blitter, &ctx->framebuffer);
+   util_blitter_save_sample_mask(ctx->blitter, ctx->sample_mask, 0);
    util_blitter_save_viewport(ctx->blitter, &ctx->viewport);
    util_blitter_save_scissor(ctx->blitter, &ctx->scissor);
    /* The samplers that were bound, not what the current views made of them:
@@ -36427,10 +36423,10 @@ static void
 gex_wgpu_set_sample_mask(struct pipe_context *pipe, unsigned sample_mask)
 {
    struct gex_wgpu_context *ctx = (struct gex_wgpu_context *)pipe;
-   if (ctx->failed)
+   if (ctx->failed || ctx->sample_mask == sample_mask)
       return;
-   if (!(sample_mask & 1u))
-      gex_decline(ctx);
+   ctx->sample_mask = sample_mask;
+   ++ctx->pipe_serial;
 }
 
 static void
@@ -59259,7 +59255,7 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
    /* Must equal the attachments' sample count, or WebGPU rejects the pipeline
     * with "attachment state ... not compatible". This was hardcoded to one. */
    pipeline_desc.multisample.count = MAX2(1, ctx->fb_samples);
-   pipeline_desc.multisample.mask = 0xffffffffu;
+   pipeline_desc.multisample.mask = ctx->fb_samples > 1 ? ctx->sample_mask : ~0u;
    /* A depth-only pass keeps its fragment stage, with zero targets.
     *
     * This used to omit the stage whenever there were no colour attachments,
@@ -62910,6 +62906,7 @@ gex_wgpu_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
    if (!ctx)
       return NULL;
    ctx->base.screen = screen;
+   ctx->sample_mask = ~0u;
    ctx->base.priv = priv;
    ctx->no_copy_in_batch = getenv("GEX_WGPU_NO_COPY_INBATCH") != NULL;
    /* GL's defaults, which apply until glPatchParameterfv says otherwise --

@@ -99,6 +99,8 @@ note(const char *fmt, ...)
    X(void, StencilFunc, (GLenum, GLint, GLuint))                                 \
    X(void, StencilFuncSeparate, (GLenum, GLenum, GLint, GLuint))                 \
    X(void, StencilOp, (GLenum, GLenum, GLenum))                                  \
+   X(void, SampleMaski, (GLuint, GLbitfield))                                    \
+   X(void, SampleCoverage, (GLfloat, GLboolean))                                 \
    X(void, StencilOpSeparate, (GLenum, GLenum, GLenum, GLenum))                  \
    X(void, StencilMask, (GLuint))                                                \
    X(void, Uniform1f, (GLint, GLfloat))                                          \
@@ -20164,6 +20166,158 @@ own_targets(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* A draw reaches the samples that glSampleMaski, glSampleCoverage and the shader
+ * leave it. */
+enum { MASK_SIDE = 4, MASK_SAMPLES = 4 };
+
+struct mask_draw {
+   GLbitfield mask, shader;
+   float coverage; /* without glSampleCoverage when 0, inverted when negative */
+   int samples; /* that it should reach */
+};
+
+/* A blit in between, which the driver draws with a mask of its own. */
+static void
+masked_blit(const GLuint textures[2], GLuint target)
+{
+   GLuint fbos[2];
+   p_glGenFramebuffers(2, fbos);
+   for (int i = 0; i < 2; ++i) {
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[i], 0);
+   }
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+   p_glBlitFramebuffer(0, 0, MASK_SIDE, MASK_SIDE, 0, 0, 2, 2, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, target);
+   p_glDeleteFramebuffers(2, fbos);
+}
+
+static void
+masked_samples_check(const char *name, GLuint program, GLuint texture, bool stencil, const int want[MASK_SAMPLES])
+{
+   GLubyte got[MASK_SIDE * MASK_SIDE][4];
+   p_glUseProgram(program);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture);
+   if (stencil)
+      p_glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glReadPixels(0, 0, MASK_SIDE, MASK_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, got);
+   if (stencil)
+      p_glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+   int wrong = 0;
+   for (int i = 0; i < MASK_SIDE * MASK_SIDE * MASK_SAMPLES; ++i)
+      wrong += abs(got[i / MASK_SAMPLES][i % MASK_SAMPLES] - want[i % MASK_SAMPLES]) > !stencil;
+   CHECK(!wrong, "sample masks: %d %s samples wrong, the first pixel has %d,%d,%d,%d and not %d,%d,%d,%d", wrong, name,
+         got[0][0], got[0][1], got[0][2], got[0][3], want[0], want[1], want[2], want[3]);
+}
+
+static void
+sample_masks(void)
+{
+   static const char vs[] = "#version 430 core\nuniform float value;\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,value*2.0-1.0,1); }\n";
+   static const char fs[] = "#version 430 core\nuniform float value; uniform int mask; out vec4 color;\n"
+      "void main() { color=vec4(value); gl_SampleMask[0]=mask; }\n";
+#define MASK_READER(type, scale) "#version 430 core\nlayout(binding=0) uniform " type "sampler2DMS own; out vec4 color;\n" \
+   "void main() { ivec2 p=ivec2(gl_FragCoord.xy);\n" \
+   "color=vec4(texelFetch(own,p,0).r,texelFetch(own,p,1).r,texelFetch(own,p,2).r,texelFetch(own,p,3).r)" scale "; }\n"
+   static const char read[] = MASK_READER("", ""), read_stencil[] = MASK_READER("u", "/255.0");
+#undef MASK_READER
+   /* One after the other over the same target, with nothing else changed. */
+   static const struct mask_draw draws[] = {
+      {0xf, 0xf, 0, 4}, {0x5, 0xf, 0, 2}, {0x8, 0xf, 0, 1}, {0x6, 0xc, 0, 1}, {0xf, 0xf, 0.5f, 2}, {0xf, 0xf, -0.75f, 1}, {0x1, 0xf, -0.5f, 0}, {0, 0xf, 0, 0},
+   };
+   const GLenum flat = GL_TEXTURE_2D_MULTISAMPLE;
+   GLuint vao, textures[4], blitted[2], fbos[2], query;
+   if (!offers_gl(43))
+      return;
+   const GLuint draw = link_program(vs, fs, "sample masks");
+   const GLuint reads[2] = {link_program(vs, read, "sample masks"), link_program(vs, read_stencil, "sample masks")};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(4, textures);
+   p_glGenTextures(2, blitted);
+   p_glGenFramebuffers(2, fbos);
+   p_glGenQueries(1, &query);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(flat, textures[0]);
+   p_glTexStorage2DMultisample(flat, MASK_SAMPLES, GL_RGBA8, MASK_SIDE, MASK_SIDE, GL_TRUE);
+   p_glBindTexture(flat, textures[1]);
+   p_glTexStorage2DMultisample(flat, MASK_SAMPLES, GL_DEPTH24_STENCIL8, MASK_SIDE, MASK_SIDE, GL_TRUE);
+   for (int i = 0; i < 4; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, i < 2 ? textures[2 + i] : blitted[i - 2]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, i == 3 ? 2 : MASK_SIDE, i == 3 ? 2 : MASK_SIDE);
+   }
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[2], 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, flat, textures[0], 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, flat, textures[1], 0);
+   p_glViewport(0, 0, MASK_SIDE, MASK_SIDE);
+   p_glClearColor(0, 0, 0, 0);
+   p_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   p_glUseProgram(draw);
+   p_glEnable(GL_SAMPLE_MASK);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_ALWAYS);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   int want[MASK_SAMPLES] = {0};
+   for (int i = 0; i < (int)(sizeof(draws) / sizeof(draws[0])); ++i) {
+      const struct mask_draw *d = &draws[i];
+      const int value = 20 * (i + 1), covered = (int)(fabsf(d->coverage) * MASK_SAMPLES);
+      GLuint passed = ~0u;
+      const int all = (1 << MASK_SAMPLES) - 1, some = (1 << covered) - 1;
+      const int coverage = !d->coverage ? all : d->coverage < 0 ? all & ~some : some;
+      for (int s = 0; s < MASK_SAMPLES; ++s)
+         want[s] = d->mask & d->shader & coverage & 1u << s ? value : want[s];
+      (d->coverage ? p_glEnable : p_glDisable)(GL_SAMPLE_COVERAGE);
+      p_glSampleCoverage(fabsf(d->coverage), d->coverage < 0);
+      p_glSampleMaski(0, d->mask);
+      if (i == 2)
+         masked_blit(blitted, fbos[0]);
+      p_glUniform1f(p_glGetUniformLocation(draw, "value"), value / 255.0f);
+      p_glUniform1i(p_glGetUniformLocation(draw, "mask"), d->shader);
+      p_glStencilFunc(GL_ALWAYS, value, 0xff);
+      p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glEndQuery(GL_SAMPLES_PASSED);
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &passed);
+      /* WebGPU promises zero or not zero, and Metal gives no more. A count is never too high. */
+      const GLuint reached = d->samples * MASK_SIDE * MASK_SIDE;
+      CHECK(passed <= reached && !passed == !reached, "sample masks: draw %d reached %u samples, not %u", i, passed, reached);
+   }
+   p_glDisable(GL_SAMPLE_COVERAGE);
+   p_glSampleCoverage(1, GL_FALSE);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glStencilFunc(GL_ALWAYS, 0, 0xff);
+   p_glDepthFunc(GL_LESS);
+   p_glDisable(GL_DEPTH_TEST);
+   /* A target without samples ignores the mask, which leaves out all of them. */
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   masked_samples_check("color", reads[0], textures[0], false, want);
+   masked_samples_check("depth", reads[0], textures[1], false, want);
+   masked_samples_check("stencil", reads[1], textures[1], true, want);
+   p_glDisable(GL_SAMPLE_MASK);
+   p_glSampleMaski(0, ~0u);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "sample masks: context failed");
+   p_glUseProgram(0);
+   p_glBindTexture(flat, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(4, textures);
+   p_glDeleteTextures(2, blitted);
+   p_glDeleteQueries(1, &query);
+   p_glDeleteProgram(draw);
+   p_glDeleteProgram(reads[0]);
+   p_glDeleteProgram(reads[1]);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
 /* The same for the depth and stencil of a target. The draw covers the left half of
  * it, and what it reads goes to a color target. A part that the draw doesn't write
  * can be sampled from the target itself, without a copy. */
@@ -28435,6 +28589,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, own_targets);
    newest_core_context(label, surface, same_positions);
    newest_core_context(label, surface, depth_targets);
+   newest_core_context(label, surface, sample_masks);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
