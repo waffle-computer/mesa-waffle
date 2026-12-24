@@ -86,6 +86,7 @@ note(const char *fmt, ...)
    X(void, ClipControl, (GLenum, GLenum))                                        \
    X(void, ProvokingVertex, (GLenum))                                            \
    X(void, PolygonMode, (GLenum, GLenum))                                        \
+   X(void, LineWidth, (GLfloat))                                                 \
    X(void, CullFace, (GLenum))                                                   \
    X(void, LogicOp, (GLenum))                                                    \
    X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
