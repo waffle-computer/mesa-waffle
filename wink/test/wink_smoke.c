@@ -18690,6 +18690,367 @@ scratch_target_sampled_refused(void)
 #endif
 #undef SAMPLED_NORM
 
+/* A draw that reads some texels of a texture and colours others. GL allows that,
+ * and WebGPU takes no texture as both in one pass. */
+enum own_read {
+   OWN_SAMPLED,
+   OWN_SAMPLED_IN_VERTEX,
+   OWN_SAMPLED_TWICE, /* through a view of one layer and through the array */
+   OWN_IMAGE,    /* readonly */
+   OWN_LOGIC_OP, /* reads the texels it colours */
+};
+
+enum { OWN_SIDE = 4, OWN_FACES = 6, OWN_TEXELS = OWN_FACES * (OWN_SIDE * OWN_SIDE + OWN_SIDE) };
+
+struct own_target {
+   const char *name;
+   enum own_read how;
+   GLenum target;
+   int layers, levels;
+   struct { int level, layer; } drawn, read;
+   /* A view of these layers instead of the texture. A logic op draws into it. */
+   GLenum view;
+   int first, count;
+   GLenum storage; /* 0: rgba8, as the view */
+};
+
+static int
+own_texel(const struct own_target *t, int level, int layer, int x, int y)
+{
+   const int side = OWN_SIDE >> level;
+   return (level ? t->layers * OWN_SIDE * OWN_SIDE : 0) + (layer * side + y) * side + x;
+}
+
+/* All of the texture, level by level and layer by layer, to it or from it. */
+static void
+own_target_texels(const struct own_target *t, bool upload, GLubyte texels[][4])
+{
+   const bool words = t->storage == GL_R32UI, cube = t->target == GL_TEXTURE_CUBE_MAP;
+   const GLenum format = words ? GL_RED_INTEGER : GL_RGBA, type = words ? GL_UNSIGNED_INT : GL_UNSIGNED_BYTE;
+   for (int level = 0; level < t->levels; ++level) {
+      const int side = OWN_SIDE >> level;
+      for (int part = 0; part < (cube ? OWN_FACES : 1); ++part) {
+         const GLenum target = cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + part : t->target;
+         GLubyte *at = texels[own_texel(t, level, part, 0, 0)];
+         if (!upload)
+            p_glGetTexImage(target, level, format, type, at);
+         else if (cube || target == GL_TEXTURE_2D)
+            p_glTexSubImage2D(target, level, 0, 0, side, side, format, type, at);
+         else
+            p_glTexSubImage3D(target, level, 0, 0, 0, side, side, t->layers, format, type, at);
+      }
+   }
+}
+
+/* A texel in the right half of what is read, for each one in the left half of what
+ * is drawn. */
+static GLuint
+own_target_program(const struct own_target *t)
+{
+   const GLenum seen = t->view ? t->view : t->target;
+   const int layer = t->read.layer - (t->view ? t->first : 0), side = OWN_SIDE >> t->read.level;
+   const bool flat_view = seen == GL_TEXTURE_2D;
+   const char *shape = flat_view ? "2D" : seen == GL_TEXTURE_3D ? "3D" : seen == GL_TEXTURE_CUBE_MAP ? "Cube" : "2DArray";
+   char declared[96], at[96], read[512], texel[800], vs[1024], fs[1024];
+   snprintf(declared, sizeof(declared), t->how == OWN_IMAGE ? "layout(rgba8,binding=0) readonly uniform image%s own;"
+                                                            : "layout(binding=0) uniform sampler%s own;", shape);
+   snprintf(at, sizeof(at), flat_view ? "p" : "ivec3(p,%d)", layer);
+   if (seen == GL_TEXTURE_CUBE_MAP) /* face 5 */
+      snprintf(read, sizeof(read), "vec2 c=(vec2(p)+0.5)*%f-1.0; return textureLod(own,vec3(-c,-1),%d.0);",
+               2.0 / side, t->read.level);
+   else if (t->how == OWN_IMAGE)
+      snprintf(read, sizeof(read), "return imageLoad(own,%s);", at);
+   else if (t->how == OWN_SAMPLED_TWICE)
+      snprintf(read, sizeof(read), "return min(texelFetch(own,%s,%d),texelFetch(whole,ivec3(p,%d),%d));", at,
+               t->read.level, t->read.layer, t->read.level);
+   else
+      snprintf(read, sizeof(read), "return texelFetch(own,%s,%d);", at, t->read.level);
+   snprintf(texel, sizeof(texel), "%s\nlayout(binding=1) uniform sampler2DArray whole;\nvec4 texel(ivec2 at) { ivec2 p=ivec2(%d+at.x%%%d,at.y%%%d); %s }\n", declared,
+            side / 2, side / 2, side, read);
+   const bool in_vertex = t->how == OWN_SAMPLED_IN_VERTEX;
+   snprintf(vs, sizeof(vs), "#version 430 core\n%s%s"
+            "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1);%s }\n",
+            in_vertex ? texel : "", in_vertex ? "flat out vec4 value;\n" : "", in_vertex ? " value=texel(ivec2(0));" : "");
+   if (t->how == OWN_LOGIC_OP)
+      snprintf(fs, sizeof(fs), "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(15.0/255.0); }\n");
+   else
+      snprintf(fs, sizeof(fs), "#version 430 core\n%sout vec4 color;\nvoid main() { color=%s+vec4(128.0/255.0,0,0,0); }\n",
+               in_vertex ? "flat in vec4 value;\n" : texel, in_vertex ? "value" : "texel(ivec2(gl_FragCoord.xy))");
+   return link_program(vs, fs, t->name);
+}
+
+static void
+own_target_attach(const struct own_target *t, const GLuint textures[2])
+{
+   const bool viewed = t->how == OWN_LOGIC_OP && t->view;
+   if (viewed)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t->view, textures[1], 0);
+   else if (t->target == GL_TEXTURE_2D)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t->target, textures[0], t->drawn.level);
+   else if (t->target == GL_TEXTURE_CUBE_MAP)
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + t->drawn.layer,
+                               textures[0], t->drawn.level);
+   else
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[0], t->drawn.level, t->drawn.layer);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", t->name);
+}
+
+/* What the draw leaves in the texel at `x`, `y` of its target. */
+static void
+own_target_want(const struct own_target *t, GLubyte (*before)[4], int x, int y, GLubyte want[4])
+{
+   if (t->how == OWN_LOGIC_OP) {
+      const GLubyte *old = before[own_texel(t, t->drawn.level, t->drawn.layer, x, y)];
+      for (int c = 0; c < 4; ++c)
+         want[c] = old[c] ^ 15;
+      return;
+   }
+   const int side = OWN_SIDE >> t->read.level, half = side / 2;
+   const bool all_one = t->how == OWN_SAMPLED_IN_VERTEX;
+   memcpy(want, before[own_texel(t, t->read.level, t->read.layer, half + (all_one ? 0 : x % half),
+                                 all_one ? 0 : y % side)], 4);
+   want[0] += 128;
+}
+
+static void
+own_target_check(const struct own_target *t, GLubyte (*before)[4])
+{
+   GLubyte got[OWN_TEXELS][4] = {{0}};
+   int wrong = 0;
+   own_target_texels(t, false, got);
+   for (int level = 0; level < t->levels; ++level) {
+      const int side = OWN_SIDE >> level;
+      for (int i = 0; i < t->layers * side * side; ++i) {
+         const int layer = i / (side * side), x = i % side, y = i / side % side;
+         const int texel = own_texel(t, level, layer, x, y);
+         const bool drawn = level == t->drawn.level && layer == t->drawn.layer && x < side / 2;
+         GLubyte want[4];
+         memcpy(want, before[texel], 4);
+         if (drawn)
+            own_target_want(t, before, x, y, want);
+         if (!memcmp(got[texel], want, 4))
+            continue;
+         if (!wrong++)
+            note("%s: level %d, layer %d, %d, %d has %u,%u,%u,%u, not %u,%u,%u,%u", t->name, level, layer, x, y,
+                 got[texel][0], got[texel][1], got[texel][2], got[texel][3], want[0], want[1], want[2], want[3]);
+      }
+   }
+   CHECK(!wrong, "%s: %d texels wrong", t->name, wrong);
+}
+
+static void
+own_target_draw(const struct own_target *t)
+{
+   GLubyte before[OWN_TEXELS][4];
+   for (int i = 0; i < OWN_TEXELS; ++i)
+      memcpy(before[i], (const GLubyte[4]){i + 1, 255 - i, 3, 255}, 4);
+   GLuint textures[2], fbo;
+   p_glGenTextures(2, textures);
+   p_glBindTexture(t->target, textures[0]);
+   const GLenum storage = t->storage ? t->storage : GL_RGBA8;
+   if (t->target == GL_TEXTURE_2D || t->target == GL_TEXTURE_CUBE_MAP)
+      p_glTexStorage2D(t->target, t->levels, storage, OWN_SIDE, OWN_SIDE);
+   else
+      p_glTexStorage3D(t->target, t->levels, storage, OWN_SIDE, OWN_SIDE, t->layers);
+   own_target_texels(t, true, before);
+   const GLenum seen = t->view ? t->view : t->target;
+   if (t->view)
+      p_glTextureView(textures[1], t->view, textures[0], GL_RGBA8, 0, t->levels, t->first, t->count);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(seen, textures[t->view ? 1 : 0]);
+   p_glTexParameteri(seen, GL_TEXTURE_MIN_FILTER, t->levels > 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+   p_glTexParameteri(seen, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   if (t->how == OWN_IMAGE)
+      p_glBindImageTexture(0, textures[t->view ? 1 : 0], t->read.level, seen != GL_TEXTURE_2D, 0, GL_READ_ONLY, GL_RGBA8);
+   const GLuint program = own_target_program(t);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   own_target_attach(t, textures);
+   if (t->how == OWN_LOGIC_OP)
+      p_glBindTexture(seen, 0);
+   else
+      p_glBindTexture(seen, textures[t->view ? 1 : 0]);
+   if (t->how == OWN_SAMPLED_TWICE) {
+      p_glActiveTexture(GL_TEXTURE1);
+      p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[0]);
+      p_glActiveTexture(GL_TEXTURE0);
+   }
+   const int side = OWN_SIDE >> t->drawn.level;
+   p_glViewport(0, 0, side, side);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, side / 2, side);
+   p_glUseProgram(program);
+   if (t->how == OWN_LOGIC_OP)
+      p_glEnable(GL_COLOR_LOGIC_OP);
+   p_glLogicOp(GL_XOR);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glLogicOp(GL_COPY);
+   p_glDisable(GL_COLOR_LOGIC_OP);
+   p_glDisable(GL_SCISSOR_TEST);
+   bystanders_end(&others, t->name);
+   p_glBindTexture(seen, 0);
+   p_glBindTexture(t->target, textures[0]);
+   own_target_check(t, before);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", t->name);
+   p_glBindTexture(t->target, 0);
+   p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glViewport(0, 0, W, H);
+}
+
+/* And with four samples. Each layer is cleared to a color of its own, and the draw
+ * goes to the left half of one. For a logic op, two of the samples there have
+ * another color, so each has to be combined with its own. */
+static void
+own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
+{
+   static const char vs[] =
+      "#version 430 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char flat_fs[] =
+      "#version 430 core\nlayout(binding=0) uniform sampler2DMS own; out vec4 color;\n"
+      "void main() { color=texelFetch(own,ivec2(3,gl_FragCoord.y),2)+vec4(128.0/255.0,0,0,0); }\n";
+   static const char array_fs[] =
+      "#version 430 core\nlayout(binding=0) uniform sampler2DMSArray own; out vec4 color;\n"
+      "void main() { color=texelFetch(own,ivec3(3,gl_FragCoord.y,2),2)+vec4(128.0/255.0,0,0,0); }\n";
+   static const char two_samples_fs[] =
+      "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(vec3(64.0/255.0),1); gl_SampleMask[0]=12; }\n";
+   static const char plain_fs[] = "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(15.0/255.0); }\n";
+   const GLenum target = layers > 1 ? GL_TEXTURE_2D_MULTISAMPLE_ARRAY : GL_TEXTURE_2D_MULTISAMPLE;
+   const char *sampling_fs = layers > 1 ? array_fs : flat_fs;
+   const GLuint program = link_program(vs, logic_op ? plain_fs : sampling_fs, name);
+   const GLuint two_samples = link_program(vs, two_samples_fs, name);
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   GLuint texture, resolved, fbos[2];
+   p_glGenTextures(1, &texture);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBindTexture(target, texture);
+   if (layers > 1)
+      p_glTexStorage3DMultisample(target, 4, GL_RGBA8, OWN_SIDE, OWN_SIDE, layers, GL_TRUE);
+   else
+      p_glTexStorage2DMultisample(target, 4, GL_RGBA8, OWN_SIDE, OWN_SIDE, GL_TRUE);
+   p_glGenRenderbuffers(1, &resolved);
+   p_glBindRenderbuffer(GL_RENDERBUFFER, resolved);
+   p_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, OWN_SIDE, OWN_SIDE);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+   p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolved);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   for (int i = 1; i <= layers; ++i) {
+      const int layer = (drawn_layer + i) % layers; /* the one to draw to comes last */
+      if (layers > 1)
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      else
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, texture, 0);
+      p_glClearColor((16 + 2 * layer) / 255.0f, 32 / 255.0f, 48 / 255.0f, 1);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+   }
+   p_glViewport(0, 0, OWN_SIDE, OWN_SIDE);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, OWN_SIDE / 2, OWN_SIDE);
+   if (logic_op) {
+      p_glUseProgram(two_samples);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glEnable(GL_COLOR_LOGIC_OP);
+      p_glLogicOp(GL_XOR);
+      p_glBindTexture(target, 0);
+   }
+   p_glUseProgram(program);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glLogicOp(GL_COPY);
+   p_glDisable(GL_COLOR_LOGIC_OP);
+   p_glDisable(GL_SCISSOR_TEST);
+   bystanders_end(&others, name);
+   for (int layer = 0; layer < layers; ++layer) {
+      GLubyte got[OWN_SIDE * OWN_SIDE][4] = {{0}};
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+      if (layers > 1)
+         p_glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layer);
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+      p_glBlitFramebuffer(0, 0, OWN_SIDE, OWN_SIDE, 0, 0, OWN_SIDE, OWN_SIDE, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      p_glReadPixels(0, 0, OWN_SIDE, OWN_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, got);
+      const GLubyte cleared[4] = {16 + 2 * layer, 32, 48, 255};
+      GLubyte drawn[4] = {128 + 16 + 2 * (layers - 1), 32, 48, 255};
+      for (int c = 0; logic_op && c < 4; ++c)
+         drawn[c] = ((cleared[c] ^ 15) + ((c < 3 ? 64 : 255) ^ 15)) / 2;
+      int wrong = 0;
+      for (int i = 0; i < OWN_SIDE * OWN_SIDE; ++i) {
+         const GLubyte *want = layer == drawn_layer && i % OWN_SIDE < OWN_SIDE / 2 ? drawn : cleared;
+         if (memcmp(got[i], want, 4) && !wrong++)
+            note("%s: layer %d, texel %d has %u,%u,%u,%u, not %u,%u,%u,%u", name, layer, i, got[i][0], got[i][1],
+                 got[i][2], got[i][3], want[0], want[1], want[2], want[3]);
+      }
+      CHECK(!wrong, "%s: %d texels of layer %d wrong", name, wrong, layer);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glBindTexture(target, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteRenderbuffers(1, &resolved);
+   p_glDeleteTextures(1, &texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteProgram(two_samples);
+   p_glClearColor(0, 0, 0, 0);
+   p_glViewport(0, 0, W, H);
+}
+
+static void
+own_targets(void)
+{
+   enum { FLAT = GL_TEXTURE_2D, ARRAY = GL_TEXTURE_2D_ARRAY, CUBE = GL_TEXTURE_CUBE_MAP, VOLUME = GL_TEXTURE_3D };
+   static const struct own_target targets[] = {
+      {"own target, sampled", OWN_SAMPLED, FLAT, 1, 1, {0, 0}, {0, 0}},
+      {"own target, level 0 samples level 1", OWN_SAMPLED, FLAT, 1, 2, {0, 0}, {1, 0}},
+      {"own target, level 1 samples level 0", OWN_SAMPLED, FLAT, 1, 2, {1, 0}, {0, 0}},
+      {"own target, level 1 samples itself", OWN_SAMPLED, FLAT, 1, 2, {1, 0}, {1, 0}},
+      {"own target, layer 0 samples layer 1", OWN_SAMPLED, ARRAY, 3, 1, {0, 0}, {0, 1}},
+      {"own target, layer 1 samples layer 2", OWN_SAMPLED, ARRAY, 3, 1, {0, 1}, {0, 2}},
+      {"own target, layer 1 samples itself", OWN_SAMPLED, ARRAY, 3, 1, {0, 1}, {0, 1}},
+      {"own target, layer 1 of level 1 samples layer 2 of level 0", OWN_SAMPLED, ARRAY, 3, 2, {1, 1}, {0, 2}},
+      {"own target, layer 2 through a view of it", OWN_SAMPLED, ARRAY, 3, 1, {0, 2}, {0, 2}, FLAT, 2, 1},
+      {"own target, layer 2 samples a view of two layers", OWN_SAMPLED, ARRAY, 3, 1, {0, 2}, {0, 1}, ARRAY, 1, 2},
+      {"own target, layer 2 through a view of it and the array", OWN_SAMPLED_TWICE, ARRAY, 3, 1, {0, 2}, {0, 2}, FLAT, 2, 1},
+      {"own target, face 2 samples face 5", OWN_SAMPLED, CUBE, 6, 1, {0, 2}, {0, 5}},
+      {"own target, face 5 of level 1 samples level 0", OWN_SAMPLED, CUBE, 6, 2, {1, 5}, {0, 5}},
+      {"own target, slice 1 samples slice 2", OWN_SAMPLED, VOLUME, 3, 1, {0, 1}, {0, 2}},
+      {"own target, sampled in the vertex shader", OWN_SAMPLED_IN_VERTEX, FLAT, 1, 1, {0, 0}, {0, 0}},
+      {"own target, layer 1 samples layer 2 in the vertex shader", OWN_SAMPLED_IN_VERTEX, ARRAY, 3, 1, {0, 1}, {0, 2}},
+      {"own target, read as an image", OWN_IMAGE, FLAT, 1, 1, {0, 0}, {0, 0}},
+      {"own target, layer 1 reads layer 2 of an image", OWN_IMAGE, ARRAY, 3, 1, {0, 1}, {0, 2}},
+      {"own target, layer 2 reads an image of it", OWN_IMAGE, ARRAY, 3, 1, {0, 2}, {0, 2}, FLAT, 2, 1},
+      {"own target, slice 1 reads slice 2 of an image", OWN_IMAGE, VOLUME, 3, 1, {0, 1}, {0, 2}},
+      {"own target, logic op", OWN_LOGIC_OP, FLAT, 1, 1, {0, 0}},
+      {"own target, logic op on level 1", OWN_LOGIC_OP, FLAT, 1, 2, {1, 0}},
+      {"own target, logic op on layer 2", OWN_LOGIC_OP, ARRAY, 3, 1, {0, 2}},
+      {"own target, logic op on face 5", OWN_LOGIC_OP, CUBE, 6, 1, {0, 5}},
+      {"own target, logic op on slice 1", OWN_LOGIC_OP, VOLUME, 3, 1, {0, 1}},
+      {"own target, logic op on a view of layer 1", OWN_LOGIC_OP, ARRAY, 3, 1, {0, 1}, {0, 0}, FLAT, 1, 1},
+      {"own target, logic op on a view of r32ui", OWN_LOGIC_OP, FLAT, 1, 1, {0, 0}, {0, 0}, FLAT, 0, 1, GL_R32UI},
+      {"own target, logic op on srgb8_alpha8", OWN_LOGIC_OP, FLAT, 1, 1, {0, 0}, {0, 0}, 0, 0, 0, GL_SRGB8_ALPHA8},
+   };
+   if (!offers_gl(43))
+      return;
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i)
+      own_target_draw(&targets[i]);
+   own_target_samples("own target, multisampled", 1, 0, false);
+   own_target_samples("own target, layer 0 samples layer 2 of a multisampled array", 3, 0, false);
+   own_target_samples("own target, multisampled logic op", 1, 0, true);
+   own_target_samples("own target, logic op on layer 1 of a multisampled array", 3, 1, true);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* Clears of one texture through more formats than it keeps scratches for, each
  * to a value that needs one, while another context has a batch open that is
  * older than they are. What they let go of does not wait for that batch
@@ -23724,6 +24085,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, multisample_array_clears);
    newest_core_context(label, surface, rgb10_a2ui_clears);
    newest_core_context(label, surface, layered_clears);
+   newest_core_context(label, surface, own_targets);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
