@@ -5729,7 +5729,7 @@ eft_run_msaa_depth_resolve_check(GLuint ms_fbo, GLuint ss_fbo, GLuint ss_tex,
 }
 
 /* Verifies the D24 quantization probe (single-sample depth_resolve_layout) and
- * 4-sample D32F MSAA depth resolve (msaa_depth_layout) do not stomp each other
+ * 4-sample D32F MSAA depth resolve do not stomp each other
  * in either ordering across multiple resolves. */
 static void
 eft_test_msaa_resolve_ordering(GLuint vbo)
@@ -6839,6 +6839,83 @@ partial_depth_stencil_upload(void)
    }
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "partial depth and stencil: context failed");
    p_glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+/* Blits from multisampled depth and stencil, of either or both, to another
+ * place and cut by a scissor. All else in the target stays. */
+static void
+depth_stencil_resolve(void)
+{
+   enum { SIDE = 16, X = 2, Y = 3, WIDTH = 11, HEIGHT = 9, RIGHT = 1, UP = 2 };
+   static const GLenum formats[] = {GL_DEPTH32F_STENCIL8, GL_DEPTH24_STENCIL8};
+   static const struct {
+      const char *name;
+      GLbitfield bits;
+      bool scissored;
+   } blits[] = {
+      {"a stencil resolve", GL_STENCIL_BUFFER_BIT, false},
+      {"a depth resolve", GL_DEPTH_BUFFER_BIT, false},
+      {"a depth and stencil resolve", GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, false},
+      {"a scissored resolve", GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT, true},
+   };
+   enum { BLITS = sizeof(blits) / sizeof(blits[0]), CASES = BLITS * sizeof(formats) / sizeof(formats[0]) };
+   const GLenum none = GL_NONE;
+   for (unsigned n = 0; n < CASES; ++n) {
+      const unsigned b = n % BLITS;
+      GLuint textures[2], fbos[2];
+      p_glGenTextures(2, textures);
+      p_glGenFramebuffers(2, fbos);
+      p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, textures[0]);
+      p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, formats[n / BLITS], SIDE, SIDE, GL_TRUE);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, formats[n / BLITS], SIDE, SIDE);
+      for (int i = 0; i < 2; ++i) {
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+         p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                                  i ? GL_TEXTURE_2D : GL_TEXTURE_2D_MULTISAMPLE, textures[i], 0);
+         p_glDrawBuffers(1, &none);
+         p_glReadBuffer(GL_NONE);
+      }
+      p_glClearDepth(0.75);
+      p_glClearStencil(0x0f);
+      p_glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+      p_glEnable(GL_SCISSOR_TEST);
+      for (int quarter = 0; quarter < 4; ++quarter) {
+         p_glScissor(quarter % 2 * SIDE / 2, quarter / 2 * SIDE / 2, SIDE / 2, SIDE / 2);
+         p_glClearDepth(quarter * 0.125);
+         p_glClearStencil(0x5a + quarter);
+         p_glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+      }
+      p_glDisable(GL_SCISSOR_TEST);
+      if (blits[b].scissored) {
+         p_glEnable(GL_SCISSOR_TEST);
+         p_glScissor(SIDE / 4, SIDE / 4, SIDE / 2, SIDE / 2);
+      }
+      p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbos[1]);
+      p_glBlitFramebuffer(X, Y, X + WIDTH, Y + HEIGHT, X + RIGHT, Y + UP, X + RIGHT + WIDTH, Y + UP + HEIGHT,
+                          blits[b].bits, GL_NEAREST);
+      p_glDisable(GL_SCISSOR_TEST);
+      struct depth_stencil want[SIDE * SIDE];
+      for (int i = 0; i < SIDE * SIDE; ++i) {
+         const int x = i % SIDE, y = i / SIDE, from_x = x - RIGHT, from_y = y - UP;
+         const int quarter = (from_x >= SIDE / 2) + 2 * (from_y >= SIDE / 2);
+         const bool blitted = from_x >= X && from_x < X + WIDTH && from_y >= Y && from_y < Y + HEIGHT &&
+            (!blits[b].scissored || (x >= SIDE / 4 && x < 3 * SIDE / 4 && y >= SIDE / 4 && y < 3 * SIDE / 4));
+         want[i] = (struct depth_stencil){0.75f, 0x0f};
+         if (blitted && (blits[b].bits & GL_DEPTH_BUFFER_BIT))
+            want[i].depth = quarter * 0.125f;
+         if (blitted && (blits[b].bits & GL_STENCIL_BUFFER_BIT))
+            want[i].stencil = 0x5a + quarter;
+      }
+      depth_stencil_holds(blits[b].name, 0, want, SIDE * SIDE);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      p_glDeleteFramebuffers(2, fbos);
+      p_glDeleteTextures(2, textures);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "depth and stencil resolve: context failed");
+   p_glClearDepth(1.0);
+   p_glClearStencil(0);
 }
 
 static void
@@ -24409,6 +24486,7 @@ exercise(const char *label, int api, wink_surface *surface)
       view_follows_msaa_resolve();
       depth_resolve_updates_destination();
       partial_depth_stencil_upload();
+      depth_stencil_resolve();
       if (offers_shader_images()) {
          unused_storage_block();
          wide_line_stores();
