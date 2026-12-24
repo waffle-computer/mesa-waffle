@@ -252,21 +252,35 @@ color_input(const std::string &name, uint32_t *index)
    return true;
 }
 
-/* An invalid Program where nothing needed it. */
+/* The number of the primitive, in the same way: the reader has no builtin
+ * for it, and the input named wink_primitive_index is made
+ * @builtin(primitive_index). */
+bool
+primitive_index_input(const std::string &name)
+{
+   return name.find("wink_primitive_index") != std::string::npos;
+}
+
+/* The inputs that go by a name. An invalid Program where there are none. */
 Program
-fetch_colors(const Program &src)
+name_inputs(const Program &src)
 {
    ProgramBuilder b;
    program::CloneContext ctx(&b, &src, true);
-   bool any = false;
+   bool colors = false;
+   bool primitive_index = false;
    auto rewrite = [&](const std::string &name, const auto &attributes) {
       uint32_t index;
-      if (!color_input(name, &index))
+      const bool color = color_input(name, &index);
+      if (!color && !primitive_index_input(name))
          return;
       for (const ast::Attribute *attr : attributes) {
-         if (attr->Is<ast::LocationAttribute>()) {
+         if (attr->Is<ast::LocationAttribute>() && color) {
             ctx.Replace(attr, b.Color(core::u32(index)));
-            any = true;
+            colors = true;
+         } else if (attr->Is<ast::LocationAttribute>()) {
+            ctx.Replace(attr, b.Builtin(core::BuiltinValue::kPrimitiveIndex));
+            primitive_index = true;
          } else if (attr->Is<ast::InterpolateAttribute>()) {
             ctx.Remove(attributes, attr);
          }
@@ -284,9 +298,12 @@ fetch_colors(const Program &src)
             rewrite(member->name->symbol.Name(), member->attributes);
       }
    }
-   if (!any)
+   if (!colors && !primitive_index)
       return Program{};
-   b.Enable(wgsl::Extension::kChromiumExperimentalFramebufferFetch);
+   if (colors)
+      b.Enable(wgsl::Extension::kChromiumExperimentalFramebufferFetch);
+   if (primitive_index)
+      b.Enable(wgsl::Extension::kPrimitiveIndex);
    ctx.Clone();
    return resolver::Resolve(b, wgsl::AllowedFeatures::Everything());
 }
@@ -455,11 +472,11 @@ translate_here(const uint32_t *words, size_t word_count, char **error_out)
    }
 
    {
-      tint::Program fetched = fetch_colors(program);
-      if (fetched.IsValid())
-         program = std::move(fetched);
-      else if (!fetched.Diagnostics().IsEmpty())
-         log_dbg("framebuffer fetch not made: %s\n", fetched.Diagnostics().Str().c_str());
+      tint::Program named = name_inputs(program);
+      if (named.IsValid())
+         program = std::move(named);
+      else if (!named.Diagnostics().IsEmpty())
+         log_dbg("named inputs not made: %s\n", named.Diagnostics().Str().c_str());
    }
    auto generated = tint::wgsl::writer::Generate(program, {});
    if (generated != tint::Success) {

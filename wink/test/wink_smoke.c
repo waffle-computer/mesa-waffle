@@ -146,7 +146,8 @@ note(const char *fmt, ...)
    X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void *, GLsizei)) \
    X(void, DrawElements, (GLenum, GLsizei, GLenum, const void *))               \
    X(void, DrawElementsBaseVertex, (GLenum, GLsizei, GLenum, const void *, GLint)) \
-   X(void, PrimitiveRestartIndex, (GLuint))                                  \
+   X(void, MultiDrawElements, (GLenum, const GLsizei *, GLenum, const void *const *, GLsizei)) \
+   X(void, PrimitiveRestartIndex, (GLuint))                                      \
    X(void, BindVertexBuffer, (GLuint, GLuint, GLintptr, GLsizei))                \
    X(void, VertexAttribFormat, (GLuint, GLint, GLenum, GLboolean, GLuint))       \
    X(void, VertexAttribBinding, (GLuint, GLuint))                                \
@@ -2732,6 +2733,16 @@ wink_test_refuse_conversion(void)
    ++asked_conversions;
    refused_conversions >>= 1;
    return refused;
+}
+
+/* Whether the driver cannot read the samples that its passes counted. */
+static bool refused_counts;
+
+bool wink_test_refuse_counts(void);
+bool
+wink_test_refuse_counts(void)
+{
+   return refused_counts;
 }
 
 /* The driver converts a view between a 16-bit normalized format and another in
@@ -11045,6 +11056,86 @@ large_buffers(void)
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "large buffers: context failed");
 }
 
+/* The picture is blue without the draw under test and green with it, and the
+ * plain draw after it is always green. */
+static void
+restart_check(const char *name, bool draws)
+{
+   uint8_t px[4];
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   read_center(px, W, H);
+   CHECK(draws ? near(px, 0, 255, 0) : near(px, 0, 0, 255), "restart with %s: read %u,%u,%u",
+         name, px[0], px[1], px[2]);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   read_center(px, W, H);
+   const GLenum error = p_glGetError();
+   CHECK(near(px, 0, 255, 0) && error == GL_NO_ERROR,
+         "the draw after a restart with %s: read %u,%u,%u, GL error 0x%x", name, px[0], px[1],
+         px[2], error);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+}
+
+/* With primitive restart, a draw can have indices and no primitive: they are
+ * all restarts, or too few stand between them. One of several draws can also
+ * have no indices at all. Those draw nothing, and what follows still draws. */
+static void
+restart_without_primitives(void)
+{
+   enum { CUT = 0xffff };
+   static const struct {
+      const char *name;
+      GLenum mode;
+      GLsizei start, count;
+      GLushort indices[9];
+      bool draws;
+   } cases[] = {
+      {"nothing else", GL_TRIANGLES, 0, 3, {CUT, CUT, CUT}, false},
+      {"nothing else in a strip", GL_TRIANGLE_STRIP, 0, 3, {CUT, CUT, CUT}, false},
+      {"too few indices", GL_TRIANGLES, 0, 5, {0, 1, CUT, 2, CUT}, false},
+      {"a triangle at the end", GL_TRIANGLES, 3, 6, {0, 1, 2, CUT, 0, CUT, 0, 1, 2}, true},
+   };
+   GLuint prog = link_program(
+      "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n",
+      "#version 150 core\nout vec4 color; void main() { color=vec4(0,1,0,1); }\n",
+      "restart without primitives");
+   GLuint vao, elements;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(1, &elements);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, elements);
+   p_glUseProgram(prog);
+   p_glViewport(0, 0, W, H);
+   p_glClearColor(0, 0, 1, 1);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glPrimitiveRestartIndex(CUT);
+   p_glEnable(GL_PRIMITIVE_RESTART);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+      p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(cases[i].indices), cases[i].indices,
+                     GL_STATIC_DRAW);
+      p_glDrawElements(cases[i].mode, cases[i].count, GL_UNSIGNED_SHORT,
+                       (const void *)(cases[i].start * sizeof(GLushort)));
+      restart_check(cases[i].name, cases[i].draws);
+   }
+
+   static const GLushort triangle[3] = {0, 1, 2};
+   static const GLsizei counts[2] = {0, 3};
+   static const void *const offsets[2] = {NULL, NULL};
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(triangle), triangle, GL_STATIC_DRAW);
+   p_glMultiDrawElements(GL_TRIANGLES, counts, GL_UNSIGNED_SHORT, offsets, 2);
+   restart_check("an empty draw before a triangle", true);
+
+   p_glDisable(GL_PRIMITIVE_RESTART);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &elements);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+}
+
 /* Repeated triangles in a single draw must read earlier primitives' writes.
  * Three increments distinguish coherent fetch from a once-per-draw snapshot. */
 static void
@@ -12658,6 +12749,9 @@ static const struct fetch_case fetch_cases[] = {
     GL_RGBA16F, FETCH_WHOLE, 4,
     {FETCH_PLANE, {{7, 3, 2, 3}, 480}, {{8, 0, 1, 0}, 0}, {{0, 0, 3, 0}, 0}, {{0, 0, -1, 0}, 0},
      {{0, 0, 2, 4}, 0}, {{0, 0, 2, -1}, 0}, FETCH_END}},
+   {"multisample array uint", "usampler2DMSArray", "texelFetch(tex,p.xyz,p.w)", GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+    GL_RGBA16UI, FETCH_WHOLE, 4,
+    {FETCH_PLANE, {{7, 3, 2, 3}, 480}, {{0, 0, 3, 0}, 0}, {{0, 0, 2, 4}, 0}, FETCH_END}},
    {"multisample array view", "sampler2DMSArray", "texelFetch(tex,p.xyz,p.w)", GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
     GL_RGBA16F, FETCH_VIEW, 4,
     {{{0}, 33}, {{7, 3, 1, 3}, 480}, {{0, 0, 2}, 0}, {{0, 0, -1}, 0}, {{8, 0}, 0}, {{0, 4}, 0}, FETCH_END}},
@@ -13117,17 +13211,15 @@ static bool
 fetch_in_every_stage(const struct fetch_case *c)
 {
    return c == fetch_cases || c->shape == FETCH_ONE_TEXEL ||
+          c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY ||
           (c->shape == FETCH_VIEW && c->target == GL_TEXTURE_2D_MULTISAMPLE) ||
           (c->shape == FETCH_INCOMPLETE && c->target == GL_TEXTURE_2D);
 }
 
-/* Multisample storage and views need GL 4.3, and only two stages can read a
- * multisample array in WebGPU. */
+/* Multisample storage and views need GL 4.3. */
 static bool
-fetch_supported(const struct fetch_stage *stage, const struct fetch_case *c, bool all)
+fetch_supported(const struct fetch_case *c, bool all)
 {
-   if (c->target == GL_TEXTURE_2D_MULTISAMPLE_ARRAY && stage > fetch_stages + 1)
-      return false;
    return all || (c->shape != FETCH_VIEW && !c->samples);
 }
 
@@ -13137,11 +13229,11 @@ fetch_stage_cases(const struct fetch_stage *stage, bool all, const char *context
    const bool fragment = stage == fetch_stages;
    for (unsigned i = 0; i < FETCH_COUNT(fetch_cases); ++i) {
       const struct fetch_case *c = &fetch_cases[i];
-      if (fetch_supported(stage, c, all) && (fragment || fetch_in_every_stage(c)))
+      if (fetch_supported(c, all) && (fragment || fetch_in_every_stage(c)))
          fetch_from_stage(stage, c, 1, context, target);
    }
    for (unsigned i = 0; i < FETCH_COUNT(fetch_rebinds); ++i)
-      if (fetch_supported(stage, fetch_rebinds[i], all) && fetch_supported(stage, &fetch_rebinds[i][1], all))
+      if (fetch_supported(fetch_rebinds[i], all) && fetch_supported(&fetch_rebinds[i][1], all))
          fetch_from_stage(stage, fetch_rebinds[i], 2, context, target);
 }
 
@@ -13932,6 +14024,9 @@ cube_edges_from_stage(const struct fetch_stage *stage, GLuint target)
 #define TURNS_LEVEL_RANGES                                                     \
    {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
     {0, 1, -1000, 1, {528454}}, {0, -0.75, -1000, 1000, {65547}}}
+#define TURNS_GRADIENTS                                                        \
+   {{0, 0, -1000, 1000, {70, 11}}, {0, 1, -1000, 1000, {129, 11}}, {0, -1, -1000, 1000, {11, 11}},  \
+    {0, 3, -1000, 1000, {129, 11}}}
 #define TURNS_WHOLE_RANGES                                                     \
    {{0, 0, -1000, 1000, {266251}}, {0, 0, 1, 1000, {266310}}, {0, 1, -1000, 1000, {532550}},  \
     {0, 16, -1000, 1, {790598}}, {0, -0.75, -1000, 1000, {65547}}, {0, 0, -1000, -1, {262155}}}
@@ -14003,6 +14098,22 @@ static const struct turns_case {
      BORDER_WHOLE(RECTANGLE, "isampler2DRect", "texture(tex,vec2(p.xy)/2.0).rrrr"),
      GL_NEAREST, GL_NEAREST, TURNS_EDGE, 1, {{{3, 3}}}},
     {{0, 1, -1000, 1000, {6}}, {0, 16, -1000, 1000, {6}}, {0, -16, -1000, 1000, {6}}}},
+   /* WebGPU takes no bias with gradients. The levels are 1 and -2, and a bias of
+    * 3 counts as 2, the most the driver allows. */
+   {{"no border, gradients and a bias", BORDER_COLOR(2D, "sampler2D",
+      "textureGrad(tex,vec2(p.xy)/8.0,vec2(float(p.w)/16.0,0),vec2(0)).rrrr"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{4, 4, 0, 8}}, {{4, 4, 0, 1}}}}, TURNS_GRADIENTS},
+   {{"no border, cube gradients and a bias", BORDER_COLOR(CUBE_MAP, "samplerCube",
+      "textureGrad(tex,vec3(p.xyz),vec3(0,p.w,0),vec3(0)).rrrr"),
+     TURNS_NEAREST, TURNS_EDGE, 2, {{{8, -1, -1, 8}}, {{8, -1, -1, 1}}}}, TURNS_GRADIENTS},
+   /* Nor does it take one with a comparison. Only level 2 passes. */
+   {{"no border, a comparison and a bias", BORDER_DEPTH(GL_DEPTH_COMPONENT32F,
+      "textureLod(tex,vec3(vec2(p.xy)/8.0,0.9),0.0)"), TURNS_NEAREST, TURNS_EDGE, 1, {{{4, 4}}}},
+    {{0, 0, -1000, 1000, {0}}, {0, 1, -1000, 1000, {0}}, {0, 2, -1000, 1000, {1}}, {0, 2, -1000, 1, {0}}}},
+   {{"no border, a comparison at its own level and a bias", BORDER_DEPTH(GL_DEPTH_COMPONENT32F,
+      "texture(tex,vec3(gl_FragCoord.xy*0.5,0.9))"), TURNS_NEAREST, TURNS_EDGE, 1, {{{0}}}},
+    {{0, 0, -1000, 1000, {0}}, {0, 1, -1000, 1000, {1}}, {0, -1, -1000, 1000, {0}}, {0, 3, -1000, 1, {0}}},
+    .fragment_only = true},
    /* Without a border the driver replaces a sampler that WebGPU cannot make by
     * a nearest one without bias, in every stage. That is no answer in general,
     * but it is the right one here. */
@@ -19911,6 +20022,123 @@ culled_target(int side, GLuint *target, GLuint *texture)
    p_glClear(GL_COLOR_BUFFER_BIT);
 }
 
+#ifdef __wasi__
+/* Samples whose count is lost may have passed. The query says so whenever it is
+ * asked, and the next one that uses the object starts over. */
+static void
+lost_sample_counts(void)
+{
+   static const struct { GLenum target; const char *name; } kinds[3] = {
+      {GL_SAMPLES_PASSED, "samples"}, {GL_ANY_SAMPLES_PASSED, "any samples"},
+      {GL_ANY_SAMPLES_PASSED_CONSERVATIVE, "any samples, conservative"}};
+   const GLuint program = link_program(
+      "#version 330 core\nvoid main() { gl_Position=vec4(vec2(gl_VertexID&1,gl_VertexID>>1)*4.0-1.0,0,1); }",
+      "#version 330 core\nout vec4 color; void main() { color=vec4(1); }", "lost sample counts");
+   GLuint vao, target, texture, query;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(8, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < 6; ++i) {
+      const bool polled = i % 2;
+      GLuint ready = 1, first = 0, again = 0, empty = 99;
+      p_glGenQueries(1, &query);
+      p_glBeginQuery(kinds[i / 2].target, query);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glEndQuery(kinds[i / 2].target);
+      refused_counts = true;
+      if (polled)
+         p_glGetQueryObjectuiv(query, GL_QUERY_RESULT_AVAILABLE, &ready);
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &first);
+      refused_counts = false;
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &again);
+      CHECK(ready && first && again == first, "lost count of %s%s: ready %u, %u, then %u", kinds[i / 2].name,
+            polled ? ", polled" : "", ready, first, again);
+      p_glBeginQuery(kinds[i / 2].target, query);
+      p_glEndQuery(kinds[i / 2].target);
+      p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &empty);
+      CHECK(!empty, "after a lost count of %s%s: %u and not 0", kinds[i / 2].name, polled ? ", polled" : "", empty);
+      p_glDeleteQueries(1, &query);
+   }
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+#endif
+
+/* An attribute that advances every second or third instance starts at the base
+ * instance, whose number is not divided. Drawn as a point for each instance and
+ * captured. */
+static void
+divided_base_instances(void)
+{
+   enum { RECORDS = 12, INSTANCES = 7, SIDE = 8 };
+   static const struct { GLuint divisor, base; GLsizei instances; } draws[] = {
+      {1, 3, INSTANCES}, {2, 0, INSTANCES}, {2, 3, INSTANCES}, {3, 4, INSTANCES}, {3, 2, 1}, {2, 8, INSTANCES}};
+   static const char *const varying = "captured";
+   GLfloat records[RECORDS];
+   for (unsigned i = 0; i < RECORDS; ++i)
+      records[i] = (GLfloat)(i + 1);
+   const GLuint program = link_program(
+      "#version 430 core\nlayout(location=0) in float value; out float captured; flat out float number;\n"
+      "void main() { captured=number=value; gl_Position=vec4((float(gl_InstanceID)+0.5)/4.0-1.0,0.5/4.0-1.0,0,1); }",
+      "#version 430 core\nflat in float number; out vec4 color; void main() { color=vec4(number/255.0); }",
+      "divided base instances");
+   p_glTransformFeedbackVaryings(program, 1, &varying, GL_INTERLEAVED_ATTRIBS);
+   p_glLinkProgram(program);
+   GLuint vao, target, texture, buffers[2];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, buffers);
+   p_glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+   p_glBufferData(GL_ARRAY_BUFFER, sizeof(records), records, GL_STATIC_DRAW);
+   p_glVertexAttribPointer(0, 1, GL_FLOAT, GL_FALSE, 0, NULL);
+   p_glEnableVertexAttribArray(0);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffers[1]);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < sizeof(draws) / sizeof(draws[0]) * 2; ++i) {
+      const bool captures = i % 2;
+      GLfloat got[INSTANCES] = {0};
+      GLubyte pixels[SIDE][4];
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      p_glVertexAttribDivisor(0, draws[i / 2].divisor);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      if (captures)
+         p_glBeginTransformFeedback(GL_POINTS);
+      p_glDrawArraysInstancedBaseInstance(GL_POINTS, 0, 1, draws[i / 2].instances, draws[i / 2].base);
+      if (captures)
+         p_glEndTransformFeedback();
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      p_glReadPixels(0, 0, SIDE, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+      int wrong = -1;
+      for (int n = draws[i / 2].instances - 1; n >= 0; --n) {
+         const unsigned want = (unsigned)n / draws[i / 2].divisor + draws[i / 2].base + 1;
+         if (pixels[n][0] != want || (captures && got[n] != (GLfloat)want))
+            wrong = n;
+      }
+      const int at = wrong < 0 ? 0 : wrong;
+      CHECK(wrong < 0, "divisor %u from instance %u%s: instance %d drew %u, captured %g, and not %u", draws[i / 2].divisor,
+            draws[i / 2].base, captures ? ", captured" : "", at, pixels[at][0], got[at],
+            (unsigned)at / draws[i / 2].divisor + draws[i / 2].base + 1);
+   }
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteBuffers(2, buffers);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
 /* A primitive whose instance is culled still runs its vertex shader, and one
  * that gl_CullDistance drops is still counted and captured. The first is a
  * triangle drawn as points, the second one with an attribute for each instance.
@@ -20243,6 +20471,120 @@ unfilled_stores(void)
    p_glDeleteProgram(program);
 }
 
+/* A disabled plane cuts nothing away and an enabled one does, whichever stage of
+ * a pipeline is the last one. */
+static void
+last_stage_of_pipeline(void)
+{
+   enum { SIDE = 64, VERTEX = 0, EVALUATION, GEOMETRY, FRAGMENT, STAGES };
+#define PER_VERTEX "gl_PerVertex { vec4 gl_Position; float gl_ClipDistance[1]; }"
+   static const struct { GLenum type; GLbitfield bit; const char *source; } stages[STAGES] = {
+      {GL_VERTEX_SHADER, GL_VERTEX_SHADER_BIT,
+       "#version 430 core\nout " PER_VERTEX ";\nvoid main() { gl_ClipDistance[0]=-1.0;"
+       " gl_Position=vec4(vec2(8.5+16.0*float(gl_VertexID==1),4.5+16.0*float(gl_VertexID==2))/32.0-1.0,0,1); }"},
+      {GL_TESS_EVALUATION_SHADER, GL_TESS_EVALUATION_SHADER_BIT,
+       "#version 430 core\nlayout(triangles) in; in " PER_VERTEX " gl_in[];\n"
+       "out " PER_VERTEX ";\nvoid main() { gl_ClipDistance[0]=-1.0;"
+       " gl_Position=gl_TessCoord.x*gl_in[0].gl_Position+gl_TessCoord.y*gl_in[1].gl_Position+gl_TessCoord.z*gl_in[2].gl_Position; }"},
+      {GL_GEOMETRY_SHADER, GL_GEOMETRY_SHADER_BIT,
+       "#version 430 core\nlayout(triangles) in; layout(triangle_strip, max_vertices=3) out; in " PER_VERTEX " gl_in[];\n"
+       "out " PER_VERTEX ";\nvoid main() { for (int i=0; i<3; ++i) {"
+       " gl_ClipDistance[0]=-1.0; gl_Position=gl_in[i].gl_Position; EmitVertex(); } }"},
+      {GL_FRAGMENT_SHADER, GL_FRAGMENT_SHADER_BIT, "#version 430 core\nout vec4 color; void main() { color=vec4(1); }"}};
+#undef PER_VERTEX
+   static const struct { bool evaluation, geometry; const char *name; } steps[] = {
+      {false, false, "a vertex shader"},
+      {false, true, "a geometry shader joins"},
+      {false, false, "the geometry shader leaves"},
+      {true, false, "an evaluation shader joins"},
+      {true, true, "a geometry shader joins the evaluation shader"},
+      {true, false, "the geometry shader leaves the evaluation shader"},
+      {false, false, "the evaluation shader leaves"}};
+   void (*const patch_parameter)(GLenum, GLint) = (void (*)(GLenum, GLint))wink_get_proc_address("glPatchParameteri");
+   GLuint vao, target, texture, pipeline, programs[STAGES];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(SIDE, &target, &texture);
+   p_glGenProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < STAGES; ++i) {
+      GLint linked = 0;
+      programs[i] = p_glCreateShaderProgramv(stages[i].type, 1, &stages[i].source);
+      p_glGetProgramiv(programs[i], GL_LINK_STATUS, &linked);
+      CHECK(linked, "last stage of a pipeline: stage %u does not link", i);
+   }
+   p_glUseProgramStages(pipeline, GL_VERTEX_SHADER_BIT, programs[VERTEX]);
+   p_glUseProgramStages(pipeline, GL_FRAGMENT_SHADER_BIT, programs[FRAGMENT]);
+   p_glUseProgram(0);
+   p_glBindProgramPipeline(pipeline);
+   patch_parameter(GL_PATCH_VERTICES, 3);
+   for (unsigned i = 0; i < sizeof(steps) / sizeof(steps[0]) * 2; ++i) {
+      const unsigned step = i / 2;
+      const bool enabled = i % 2;
+      GLubyte pixel[4] = {0};
+      p_glUseProgramStages(pipeline, GL_TESS_EVALUATION_SHADER_BIT, steps[step].evaluation ? programs[EVALUATION] : 0);
+      p_glUseProgramStages(pipeline, GL_GEOMETRY_SHADER_BIT, steps[step].geometry ? programs[GEOMETRY] : 0);
+      if (enabled)
+         p_glEnable(GL_CLIP_DISTANCE0);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glDrawArrays(steps[step].evaluation ? GL_PATCHES : GL_TRIANGLES, 0, 3);
+      p_glDisable(GL_CLIP_DISTANCE0);
+      p_glReadPixels(12, 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+      CHECK(!pixel[0] == enabled, "last stage of a pipeline, %s, plane %s: %s", steps[step].name,
+            enabled ? "enabled" : "disabled", pixel[0] ? "drawn" : "cut away");
+   }
+   p_glBindProgramPipeline(0);
+   p_glDeleteProgramPipelines(1, &pipeline);
+   for (unsigned i = 0; i < STAGES; ++i)
+      p_glDeleteProgram(programs[i]);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* gl_CullDistance follows no plane. It has its place behind gl_ClipDistance,
+ * where another plane would have its distance. */
+static void
+cull_distance_beside_planes(void)
+{
+   enum { SIDE = 16 };
+   static const GLenum planes[] = {GL_NONE, GL_CLIP_DISTANCE1};
+   const GLuint program = link_program(
+      "#version 450\nout float gl_ClipDistance[1]; out float gl_CullDistance[1];\n"
+      "void main() { int i=gl_VertexID%4; gl_Position=vec4(vec2(i%2,i/2)*4.0-1.0,0,1); gl_ClipDistance[0]=-1.0;"
+      " gl_CullDistance[0]=gl_VertexID<4 ? 1.0 : -1.0; }",
+      "#version 450\nout vec4 color; void main() { color=vec4(1); }", "cull distance beside planes");
+   GLuint vao, target, texture;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   culled_target(SIDE, &target, &texture);
+   p_glUseProgram(program);
+   for (unsigned i = 0; i < 4; ++i) {
+      const GLenum plane = planes[i / 2];
+      const bool dropped = i % 2;
+      GLubyte px[4] = {0};
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      if (plane)
+         p_glEnable(plane);
+      p_glDrawArrays(GL_TRIANGLES, dropped ? 4 : 0, 3);
+      if (plane)
+         p_glDisable(plane);
+      p_glReadPixels(SIDE / 4, SIDE / 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      CHECK(!px[0] == dropped, "cull distance beside planes, %s enabled: a triangle %s", plane ? "another" : "none",
+            dropped ? "was not dropped" : "is missing");
+   }
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glViewport(0, 0, W, H);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(program);
+}
+
 /* A vertex shader's stores happen for wide lines of instances as well. */
 static void
 wide_line_stores(void)
@@ -20464,16 +20806,14 @@ flat_case_drops(const struct flat_case *c)
  * something records or gl_CullDistance drops have checks of their own.
  *
  * Without a geometry shader, corners and the edges of only one face do not
- * take the value of the provoking vertex, and edges outside a plane are
- * drawn. */
+ * take the value of the provoking vertex. */
 static bool
 flat_case_applies(const struct flat_case *c, enum flat_source source)
 {
    switch (source) {
    case FLAT_PIPELINE: return c->record != FLAT_CAPTURED;
    case FLAT_VERTEX:
-      if (c->front == GL_POINT || (c->front == GL_LINE && c->back == GL_FILL) ||
-          (c->distance && !strcmp(c->distance, FLAT_OUTSIDE)))
+      if (c->front == GL_POINT || (c->front == GL_LINE && c->back == GL_FILL))
          return false;
       return c->vertices == FLAT_TRIANGLE && !c->unread && !c->record && !flat_case_drops(c);
    default:            return true;
@@ -20771,6 +21111,75 @@ flat_values(struct state_scene *s, enum flat_source source)
          flat_value_draw(s, &flat_cases[i / 2], source, i % 2);
 }
 
+/* gl_ClipDistance clips only by the planes that are enabled. What transform
+ * feedback records of it does not depend on them. */
+static void
+disabled_planes(struct state_scene *s)
+{
+   static const GLfloat corners[3][2] = {{8.5f, 4.5f}, {24.5f, 4.5f}, {8.5f, 20.5f}};
+   static const struct { GLenum mode; int x, y; const char *name; } modes[] = {
+      {GL_FILL, 12, 8, "filled"}, {GL_LINE, 16, 4, "edges"}, {GL_POINT, 8, 4, "corners"}};
+   static const struct { GLenum plane; const char *name; } planes[] = {
+      {GL_CLIP_DISTANCE0, "its plane"}, {GL_CLIP_DISTANCE1, "another plane"}, {GL_NONE, "no plane"}};
+   static const char *const fragment = "#version 150\nout vec4 color; void main() { color=vec4(1.0/255.0); }";
+   static const char *const varying = "gl_ClipDistance";
+   void (*polygon_mode)(GLenum, GLenum) = (void (*)(GLenum, GLenum))wink_get_proc_address("glPolygonMode");
+   const GLuint programs[2] = {
+      link_program(
+         "#version 150\n#extension GL_ARB_explicit_attrib_location : require\n"
+         "layout(location=0) in vec2 pos; out float gl_ClipDistance[2];\n"
+         "void main() { gl_Position=vec4(pos/32.0-1.0,0,1); gl_ClipDistance[0]=-1.0; gl_ClipDistance[1]=1.0; }",
+         fragment, "disabled planes"),
+      link_gs_program(
+         state_vertex,
+         "#version 150\nlayout(triangles) in; layout(triangle_strip, max_vertices=3) out; out float gl_ClipDistance[2];\n"
+         "void main() { for (int i=0; i<3; ++i) { gl_Position=gl_in[i].gl_Position; gl_ClipDistance[0]=-1.0;"
+         " gl_ClipDistance[1]=1.0; EmitVertex(); } }",
+         fragment, "disabled planes, geometry shader")};
+   state_positions(s, corners, 3);
+   for (unsigned i = 0; i < 18; ++i) {
+      const unsigned mode = i / 2 % 3, plane = i / 6;
+      char what[100];
+      snprintf(what, sizeof(what), "%s, %s enabled, %s shader", modes[mode].name, planes[plane].name,
+               i % 2 ? "geometry" : "vertex");
+      state_clear(s, plane ? STATE_ANY : 0);
+      if (plane)
+         state_expect(s, modes[mode].x, modes[mode].y, 1, 1, 1);
+      p_glUseProgram(programs[i % 2]);
+      polygon_mode(GL_FRONT_AND_BACK, modes[mode].mode);
+      if (planes[plane].plane)
+         p_glEnable(planes[plane].plane);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      if (planes[plane].plane)
+         p_glDisable(planes[plane].plane);
+      state_compare(s, what);
+   }
+   polygon_mode(GL_FRONT_AND_BACK, GL_FILL);
+
+   GLuint buffer;
+   p_glGenBuffers(1, &buffer);
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buffer);
+   for (unsigned i = 0; i < 2; ++i) {
+      static const GLfloat want[6] = {-1, 1, -1, 1, -1, 1};
+      GLfloat got[6] = {0};
+      p_glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(got), got, GL_DYNAMIC_COPY);
+      p_glTransformFeedbackVaryings(programs[i], 1, &varying, GL_INTERLEAVED_ATTRIBS);
+      p_glLinkProgram(programs[i]);
+      p_glUseProgram(programs[i]);
+      p_glBeginTransformFeedback(GL_TRIANGLES);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glEndTransformFeedback();
+      p_glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+      CHECK(!memcmp(got, want, sizeof(got)), "draw state, captured distances of disabled planes, %s shader: %g %g %g %g %g %g",
+            i ? "geometry" : "vertex", got[0], got[1], got[2], got[3], got[4], got[5]);
+   }
+   p_glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0);
+   p_glDeleteBuffers(1, &buffer);
+   p_glUseProgram(s->numbered);
+   p_glDeleteProgram(programs[0]);
+   p_glDeleteProgram(programs[1]);
+}
+
 static void
 draw_state(void)
 {
@@ -20828,6 +21237,7 @@ draw_state(void)
       flat_values(&s, source);
    for (unsigned i = 0; i < sizeof(clip_cases) / sizeof(clip_cases[0]) * 2; ++i)
       clip_case_draw(&s, &clip_cases[i / 2], i % 2);
+   disabled_planes(&s);
    p_glUseProgram(0);
    p_glBindVertexArray(0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
@@ -22129,6 +22539,188 @@ image_conversion_at_the_limit(void)
    p_glDeleteProgram(program);
 }
 #endif
+
+/* gex_wgpu_depth_split.h: how many draws were split, how many came before the
+ * device had answered whether to, whether to leave its answer untaken, and
+ * whether it has the primitive-index that takes. */
+extern uint64_t gex_wgpu_depth_splits;
+extern uint64_t gex_wgpu_depth_early_draws;
+extern bool gex_wgpu_depth_hold_answer;
+extern bool gex_wgpu_depth_split_supported;
+
+enum { EARLY_SIZE = 128, EARLY_PIXELS = EARLY_SIZE * EARLY_SIZE, EARLY_TRIANGLES = 64, EARLY_ANSWER_DRAWS = 100000 };
+
+/* The triangles into the colour target, over the depth of their prepass. */
+static void
+early_depth_picture(GLuint prog, uint8_t (*pixels)[4])
+{
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glReadPixels(0, 0, EARLY_SIZE, EARLY_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+/* The same into a target whose view names another format class, so that it is
+ * drawn through a scratch texture. Returns how many texels are not those of
+ * `want`, or the clear's where it has none. */
+static unsigned
+early_depth_scratch_picture(GLuint prog, uint8_t (*want)[4])
+{
+   static const uint8_t cleared[4] = {0, 0, 255, 0};
+   static uint8_t got[EARLY_PIXELS][4];
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, EARLY_SIZE, EARLY_SIZE);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8, 0, 1, 0, 1);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[1], 0);
+   p_glClearColor(0, 0, 1, 0);
+   p_glClear(GL_COLOR_BUFFER_BIT);
+   p_glUseProgram(prog);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
+   unsigned wrong = 0;
+   for (int i = 0; i < EARLY_PIXELS; ++i)
+      wrong += memcmp(got[i], want[i][0] ? want[i] : cleared, sizeof(cleared)) != 0;
+   p_glDeleteTextures(2, textures);
+   return wrong;
+}
+
+/* A fragment shader that stores, with the depth tested before it, draws over
+ * its own prepass with GL_EQUAL. The GPU may then test the depth from the
+ * shader, which is not always the prepass's, and the driver has to split the
+ * draw. The triangles cross the near plane, where the two differ most.
+ *
+ * A draw that comes before the device's answer is not split and may lose
+ * pixels. It must leave the depth good for the first one that is. The case is
+ * the first of its pass, so the answer is not taken yet. */
+static void
+early_depth_stores(const char *label, wink_surface *surface)
+{
+   static const char *vs = "#version 430 core\n"
+      "invariant gl_Position;\n"
+      "flat out uint number;\n"
+      "uint seed;\n"
+      "float between(float low, float high) {\n"
+      "  seed = seed * 1664525u + 1013904223u;\n"
+      "  return low + (high - low) * float(seed >> 8) / 16777216.0;\n"
+      "}\n"
+      "void main() {\n"
+      "  seed = uint(gl_VertexID) * 2654435761u;\n"
+      "  float w = between(0.6, 12.0);\n"
+      "  float x = between(-1.2, 1.2);\n"
+      "  float y = between(-1.2, 1.2);\n"
+      "  float z = between(-1.6, 0.98);\n"
+      "  gl_Position = vec4(x * w, y * w, z * w, w);\n"
+      "  number = uint(gl_VertexID / 3) + 1u;\n"
+      "}\n";
+   static const char *plain_fs = "#version 430 core\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() { color = vec4(float(number) / 255.0, 0, 0, 1); }\n";
+   static const char *store_fs = "#version 430 core\n"
+      "layout(early_fragment_tests) in;\n"
+      "layout(r32ui, binding = 0) writeonly uniform uimage2D dst;\n"
+      "flat in uint number; out vec4 color;\n"
+      "void main() {\n"
+      "  imageStore(dst, ivec2(gl_FragCoord.xy), uvec4(number));\n"
+      "  color = vec4(float(number) / 255.0, 0, 0, 1);\n"
+      "}\n";
+   static uint8_t want[EARLY_PIXELS][4], got[EARLY_PIXELS][4];
+   static GLuint stored[EARLY_PIXELS];
+   static const GLuint none[EARLY_PIXELS];
+
+   if (!gex_wgpu_depth_split_supported) {
+      note("%s: depth split skipped (no primitive-index or float32-blendable)", label);
+      return;
+   }
+   wink_context_attribs ca;
+   wink_context_attribs_default(&ca);
+   ca.api = WINK_API_OPENGL_CORE;
+   int status = 0;
+   wink_context *ctx = wink_context_create(&ca, &status);
+   CHECK(ctx, "%s: early depth context: %s", label, wink_status_string(status));
+   if (!ctx)
+      return;
+   int api, major, minor;
+   wink_context_get_version(ctx, &api, &major, &minor);
+   if (major * 10 + minor < 43) {
+      note("%s: depth split skipped (core %d.%d)", label, major, minor);
+      wink_context_destroy(ctx);
+      return;
+   }
+   wink_make_current(ctx, surface, surface);
+   const GLuint plain = link_program(vs, plain_fs, "early depth plain");
+   const GLuint store = link_program(vs, store_fs, "early depth store");
+   const GLenum formats[] = {GL_RGBA8, GL_DEPTH_COMPONENT32F, GL_R32UI};
+   GLuint vao = 0, fbo = 0, textures[3] = {0};
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(3, textures);
+   for (int i = 0; i < 3; ++i) {
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, formats[i], EARLY_SIZE, EARLY_SIZE);
+   }
+   p_glBindImageTexture(0, textures[2], 0, GL_FALSE, 0, GL_WRITE_ONLY, GL_R32UI);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
+   p_glViewport(0, 0, EARLY_SIZE, EARLY_SIZE);
+   p_glClearColor(0, 0, 0, 0);
+   p_glEnable(GL_DEPTH_TEST);
+
+   p_glDepthFunc(GL_LESS);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   early_depth_picture(plain, want);
+   const uint64_t before = gex_wgpu_depth_splits;
+   uint64_t early = gex_wgpu_depth_early_draws;
+   gex_wgpu_depth_hold_answer = true;
+   early_depth_picture(store, got);
+   gex_wgpu_depth_hold_answer = false;
+   CHECK(gex_wgpu_depth_early_draws == early + 1 && gex_wgpu_depth_splits == before,
+         "%s: early depth: no draw before the answer", label);
+   unsigned draws = 1;
+   do {
+      early = gex_wgpu_depth_early_draws;
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, EARLY_SIZE, EARLY_SIZE,
+                        GL_RED_INTEGER, GL_UNSIGNED_INT, none);
+      early_depth_picture(store, got);
+   } while (gex_wgpu_depth_early_draws != early && ++draws < EARLY_ANSWER_DRAWS);
+   const unsigned splits = (unsigned)(gex_wgpu_depth_splits - before);
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, stored);
+   unsigned passing = 0, colors = 0, stores = 0;
+   for (int i = 0; i < EARLY_PIXELS; ++i) {
+      passing += want[i][0] != 0;
+      colors += memcmp(got[i], want[i], sizeof(want[i])) != 0;
+      stores += stored[i] != want[i][0];
+   }
+   CHECK(passing > EARLY_PIXELS / 4, "%s: early depth: only %u pixels drawn", label, passing);
+   CHECK(!colors && !stores, "%s: early depth: %u colours and %u stores wrong of %u", label,
+         colors, stores, passing);
+   const char *forced = getenv("GEX_WGPU_DEPTH_SPLIT");
+   CHECK(splits == 1 || (!forced && !splits), "%s: early depth: %u draws split", label, splits);
+   note("%s: depth split %s, %u draws before the answer", label,
+        splits ? "done" : "not needed by this device", draws);
+   const unsigned texels = early_depth_scratch_picture(store, want);
+   CHECK(!texels, "%s: early depth: %u texels wrong in a scratch target", label, texels);
+   CHECK(gex_wgpu_depth_splits - before == 2 * splits,
+         "%s: early depth: the draw to a scratch target is%s split", label, splits ? " not" : "");
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
+
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(3, textures);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteProgram(plain);
+   p_glDeleteProgram(store);
+   wink_make_current(NULL, NULL, NULL);
+   wink_context_destroy(ctx);
+}
 
 /* A coordinate outside a packed image names no texel. In the buffer it can be
  * the address of another one: a row is padded to 64 words, and the next layer
@@ -23913,6 +24505,12 @@ exercise(const char *label, int api, wink_surface *surface)
          wide_line_stores();
          unfilled_stores();
          culled_draws();
+         cull_distance_beside_planes();
+         last_stage_of_pipeline();
+         divided_base_instances();
+#ifdef __wasi__
+         lost_sample_counts();
+#endif
          recorded_culled_draws();
          culled_point_instances();
          stage_image_alias(GL_VERTEX_SHADER, "vertex alias");
@@ -24000,6 +24598,7 @@ exercise(const char *label, int api, wink_surface *surface)
 #ifndef __wasi__
       unlimited_frames(surface);
 #endif
+      restart_without_primitives();
    }
 
    p_glBindVertexArray(0);
@@ -24064,6 +24663,7 @@ run_pass(const char *label, bool texture_lookups)
    }
    CHECK(wink_swap_interval(surface, -2) == WINK_ERROR_BAD_ATTRIBUTE, "swap interval -2 accepted");
 
+   early_depth_stores(label, surface);
    exercise("es", WINK_API_OPENGL_ES, surface);
    exercise("core", WINK_API_OPENGL_CORE, surface);
    exercise("compat", WINK_API_OPENGL_COMPAT, surface);
@@ -24184,9 +24784,12 @@ run_all(void)
     * driver: st/mesa must still expose GL ES 3.2, decoding on the CPU. */
    wink_setenv("GEX_WGPU_NO_ASTC", "1");
    wink_setenv("GEX_WGPU_NO_ETC2", "1");
+   /* And storage draws split whether the device needs it or not. */
+   wink_setenv("GEX_WGPU_DEPTH_SPLIT", "1");
    run_pass("cpu-decoded compression", false);
    wink_setenv("GEX_WGPU_NO_ASTC", NULL);
    wink_setenv("GEX_WGPU_NO_ETC2", NULL);
+   wink_setenv("GEX_WGPU_DEPTH_SPLIT", NULL);
    kept_compute_limits();
    pipelines_past_the_limit("0", NULL, pipelines_kept_by_none);
    pipelines_past_the_limit("1", NULL, pipelines_with_one_place);
