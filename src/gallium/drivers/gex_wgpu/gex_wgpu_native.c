@@ -249,6 +249,8 @@ create_device(void)
       WGPUFeatureName_DualSourceBlending,
       WGPUFeatureName_FramebufferFetch,
       WGPUFeatureName_TimestampQuery,
+      /* gex_wgpu_depth_split.h numbers the triangles of a draw with it. */
+      WGPUFeatureName_PrimitiveIndex,
       /* Subgroups. Requested although nothing uses it yet: WGSL has the
        * ballots ARB_shader_group_vote needs and this adapter grants the
        * feature, but Tint's SPIR-V reader does not know

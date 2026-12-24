@@ -315,6 +315,10 @@ Driver switches worth knowing:
   format.
 * `GEX_WGPU_BARRIER_SUBMIT=1` submits the batch at every `glMemoryBarrier`
   between shaders, which otherwise only ends the render pass.
+* `GEX_WGPU_DEPTH_SPLIT=0` never splits a draw that stores with forced early
+  depth tests into two passes, and `1` does it on a GPU that doesn't need it
+  too. Without either, a check on the device decides
+  (`gex_wgpu_depth_split.h`).
 * `GEX_WGPU_NO_PROVOKING=1` draws flat varyings from the first vertex, as
   WebGPU has them, where GL's are the last's: wrong, but it shows what the
   reordered index buffers cost.
