@@ -490,6 +490,29 @@ doubles.
 * **Stores before a geometry shader.** A vertex shader that stores runs once for
   each corner of the segments or triangles of a line loop or fan, not once for
   each vertex.
+* **`GL_SAMPLES_PASSED` does not count samples on Apple GPUs.** The result is 1
+  for each draw call that reached the target, or a little more when Wink splits
+  a draw. A draw that covers 1000 samples and one that covers a single sample
+  both give 1. WebGPU only promises zero or not zero for an occlusion query, and
+  Chromium asks Metal for no more than that. Zero still means that nothing was
+  drawn, so `GL_ANY_SAMPLES_PASSED` is right. A program that compares the count
+  with a threshold will think that an object is almost hidden.
+* **Primitives of one draw call that overlap can blend with a value out of
+  range.** This concerns `GL_R16`, `GL_RG16`, `GL_RGBA16` and their signed
+  versions in the browser, where Wink keeps them as float textures. GL clamps
+  the target after each primitive. Wink clamps it between draw calls, because
+  WebGPU has nothing that runs between two primitives. An application sees a
+  difference if one primitive takes the target past 1, or below its lowest
+  value, and a later one of the same draw call starts from that value in one of
+  these ways:
+  * The factor of the target is not `GL_ONE`.
+  * The factor of the source reads the target, as `GL_DST_COLOR`,
+    `GL_DST_ALPHA` and `GL_SRC_ALPHA_SATURATE` do.
+  * The equation is `GL_FUNC_SUBTRACT`, which takes the target off the source.
+  * The format is signed and the later primitive goes the other way. With
+    `GL_ONE, GL_ONE`, 0.75 + 0.75 - 0.5 gives 1 here and 0.5 in GL.
+
+  Separate draw calls give the right result.
 
 ## Symbol checks
 

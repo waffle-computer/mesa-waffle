@@ -222,6 +222,10 @@ note(const char *fmt, ...)
    X(void, VertexPointer, (GLint, GLenum, GLsizei, const void *))                \
    X(void, ColorPointer, (GLint, GLenum, GLsizei, const void *))                 \
    X(void, BlendFunc, (GLenum, GLenum))                                          \
+   X(void, BlendEquationSeparate, (GLenum, GLenum))                             \
+   X(void, BlendFuncSeparate, (GLenum, GLenum, GLenum, GLenum))                 \
+   X(void, Enablei, (GLenum, GLuint))                                            \
+   X(void, Disablei, (GLenum, GLuint))                                           \
    X(void, BlendColor, (GLfloat, GLfloat, GLfloat, GLfloat))                     \
    X(GLint, GetUniformLocation, (GLuint, const GLchar *))                        \
    X(void, GenQueries, (GLsizei, GLuint *))                                  \
@@ -2554,6 +2558,342 @@ integer_target_beside_float(void)
    p_glDeleteVertexArrays(1, &vao);
 }
 
+/* What blending leaves in a 16-bit normalized target is clamped after each draw,
+ * and the next one blends with that. The driver may keep such a target as
+ * float32, where nothing clamps by itself. A second texel, which no draw
+ * covers, keeps what it was cleared to. */
+struct blend_step {
+   GLenum rgb_equation, alpha_equation, rgb_source, rgb_target, alpha_source, alpha_target;
+   GLfloat color[4];
+   GLsizei times; /* instances, each over the ones before it */
+};
+
+struct blend_case {
+   const char *name;
+   bool snorm;
+   GLfloat start[4];
+   struct blend_step steps[3];
+   GLfloat want[4];
+   unsigned clamps; /* the driver's draws for it, in a target of four channels */
+};
+
+#define BLEND_ALL(equation, source, target, ...) \
+   {equation, equation, source, target, source, target, __VA_ARGS__}
+#define BLEND_GRAY(v) {v, v, v, v}
+
+static const struct blend_case blend_cases[] = {
+   {"a sum", false, BLEND_GRAY(0.75f), {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1)}, BLEND_GRAY(1), 1},
+   {"a sum, then less", false, BLEND_GRAY(0.75f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1),
+     BLEND_ALL(GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, BLEND_GRAY(0.5f), 1)}, BLEND_GRAY(0.5f), 2},
+   {"two sums, then less", false, BLEND_GRAY(0.75f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE, BLEND_GRAY(0.5f), 1),
+     BLEND_ALL(GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1)}, BLEND_GRAY(0.25f), 2},
+   {"sums in one draw", false, BLEND_GRAY(0),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.5f), 4),
+     BLEND_ALL(GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, BLEND_GRAY(0.25f), 1)}, BLEND_GRAY(0.75f), 2},
+   {"less, then a sum", false, BLEND_GRAY(0.25f),
+    {BLEND_ALL(GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.5f), 1)}, BLEND_GRAY(0.5f), 2},
+   {"a difference, then a sum", false, BLEND_GRAY(0.75f),
+    {BLEND_ALL(GL_FUNC_SUBTRACT, GL_ONE, GL_ONE, BLEND_GRAY(0.25f), 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.25f), 1)}, BLEND_GRAY(0.25f), 2},
+   {"bright premultiplied colours", false, BLEND_GRAY(0.75f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, {0.9f, 0.9f, 0.9f, 0.25f}, 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, {0, 0, 0, 0.5f}, 1)}, {0.5f, 0.5f, 0.5f, 0.90625f}, 2},
+   {"a sum, then a smaller one of both", false, BLEND_GRAY(0.75f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1),
+     BLEND_ALL(GL_MIN, GL_ONE, GL_ONE, BLEND_GRAY(0.5f), 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_ZERO, GL_DST_COLOR, BLEND_GRAY(1), 1)}, BLEND_GRAY(0.25f), 1},
+   {"colour and alpha apart", false, {0.75f, 0.75f, 0.75f, 0.25f},
+    {{GL_FUNC_ADD, GL_FUNC_REVERSE_SUBTRACT, GL_ONE, GL_ONE, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1},
+     {GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_ADD, GL_ONE, GL_ONE, GL_ONE, GL_ONE, BLEND_GRAY(0.25f), 1}},
+    {0.75f, 0.75f, 0.75f, 0.25f}, 4},
+   /* The blend colour is 2 in every channel, and is clamped as well. */
+   {"a bright blend colour", false, BLEND_GRAY(0),
+    {BLEND_ALL(GL_FUNC_ADD, GL_CONSTANT_COLOR, GL_ZERO, BLEND_GRAY(0.5f), 1)}, BLEND_GRAY(0.5f), 0},
+   {"what cannot pass 1", false, BLEND_GRAY(0.25f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, {1, 1, 1, 0.5f}, 1)}, {0.625f, 0.625f, 0.625f, 0.375f}, 0},
+   {"a signed sum, then more", true, BLEND_GRAY(-0.75f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(-0.75f), 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.5f), 1)}, BLEND_GRAY(-0.5f), 4},
+   {"a signed sum, then less", true, BLEND_GRAY(0.75f),
+    {BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(0.75f), 1),
+     BLEND_ALL(GL_FUNC_ADD, GL_ONE, GL_ONE, BLEND_GRAY(-0.5f), 1)}, BLEND_GRAY(0.5f), 4},
+};
+
+static const char *const blend_vs = "#version 150 core\n"
+   "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+
+/* Draws the steps over what the viewport covers. */
+static void
+draw_blend_steps(const struct blend_case *c, GLint color)
+{
+   for (unsigned s = 0; s < 3 && c->steps[s].times; ++s) {
+      const struct blend_step *step = &c->steps[s];
+      p_glBlendEquationSeparate(step->rgb_equation, step->alpha_equation);
+      p_glBlendFuncSeparate(step->rgb_source, step->rgb_target, step->alpha_source, step->alpha_target);
+      p_glUniform4fv(color, 1, step->color);
+      p_glDrawArraysInstanced(GL_TRIANGLES, 0, 3, step->times);
+   }
+}
+
+/* The draws with which the driver has clamped such targets. */
+extern uint64_t gex_wgpu_norm_clamp_draws;
+
+static void
+norm16_blending(void)
+{
+   static const struct { GLenum format; const char *name; unsigned channels; bool snorm; float close; } formats[] = {
+      {GL_RGBA8, "RGBA8", 4, false, 0.005f},
+      {GL_R16, "R16", 1, false, 0.0001f},
+      {GL_RG16, "RG16", 2, false, 0.0001f},
+      {GL_RGBA16, "RGBA16", 4, false, 0.0001f},
+      {GL_RGBA16_SNORM, "RGBA16_SNORM", 4, true, 0.0001f},
+   };
+   static const char *const write = "#version 150 core\nuniform vec4 value; out vec4 color; void main() { color = value; }\n";
+   /* The texels as they are stored. A read back to the CPU would clamp them. */
+   static const char *const read = "#version 150 core\n"
+      "uniform sampler2D tex; out vec4 color; void main() { color = texelFetch(tex, ivec2(gl_FragCoord.xy), 0); }\n";
+   const GLuint writer = link_program(blend_vs, write, "norm16 blending"), reader = link_program(blend_vs, read, "norm16 blending");
+   GLuint vao, fbo[2], result;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(2, fbo);
+   p_glGenTextures(1, &result);
+   p_glBindTexture(GL_TEXTURE_2D, result);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, 2, 1);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, result, 0);
+   p_glBlendColor(2, 2, 2, 2);
+   for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
+      GLuint texture;
+      p_glGenTextures(1, &texture);
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, formats[f].format, 2, 1);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+      CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "norm16 blending: %s incomplete", formats[f].name);
+      for (unsigned i = 0; i < sizeof(blend_cases) / sizeof(blend_cases[0]); ++i) {
+         const struct blend_case *c = &blend_cases[i];
+         if (c->snorm != formats[f].snorm)
+            continue;
+         const bool counted = formats[f].channels == 4;
+         const unsigned wanted_clamps = formats[f].format == GL_RGBA8 ? 0 : c->clamps;
+         const uint64_t clamps = gex_wgpu_norm_clamp_draws;
+         GLfloat got[2][4];
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+         p_glClearBufferfv(GL_COLOR, 0, c->start);
+         p_glUseProgram(writer);
+         p_glEnable(GL_BLEND);
+         p_glViewport(0, 0, 1, 1);
+         draw_blend_steps(c, p_glGetUniformLocation(writer, "value"));
+         p_glDisable(GL_BLEND);
+         p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+         p_glViewport(0, 0, 2, 1);
+         p_glUseProgram(reader);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         p_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_FLOAT, got);
+         const unsigned drawn_clamps = gex_wgpu_norm_clamp_draws - clamps;
+         CHECK(!counted || drawn_clamps == wanted_clamps, "norm16 blending: %s, %s: clamped with %u draws, wanted %u",
+               formats[f].name, c->name, drawn_clamps, wanted_clamps);
+         for (unsigned channel = 0; channel < formats[f].channels; ++channel) {
+            const float drawn = got[0][channel], beside = got[1][channel];
+            CHECK(fabsf(drawn - c->want[channel]) < formats[f].close, "norm16 blending: %s, %s: channel %u is %g, wanted %g",
+                  formats[f].name, c->name, channel, drawn, c->want[channel]);
+            CHECK(fabsf(beside - c->start[channel]) < formats[f].close, "norm16 blending: %s, %s: channel %u beside it is %g, not %g",
+                  formats[f].name, c->name, channel, beside, c->start[channel]);
+         }
+      }
+      p_glDeleteTextures(1, &texture);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "norm16 blending: context failed");
+   p_glBlendColor(0, 0, 0, 0);
+   p_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+   p_glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbo);
+   p_glDeleteTextures(1, &result);
+   p_glUseProgram(0);
+   p_glDeleteProgram(writer);
+   p_glDeleteProgram(reader);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
+/* The same beside other targets: a float one keeps its sums, one without
+ * blending and an integer one get the last colour, the depth buffer still
+ * rejects, and an occlusion query counts the program's draws alone. */
+static void
+norm16_blending_beside_others(void)
+{
+   enum { FLOATS, SUMS, INTEGERS, PLAIN, COLORS, SIDE = 4, TEXELS = SIDE * SIDE };
+   static const GLenum formats[COLORS + 1] = {GL_RGBA32F, GL_RG16, GL_R32UI, GL_RGBA16, GL_DEPTH_COMPONENT32F};
+   static const char *const write = "#version 150 core\n#extension GL_ARB_explicit_attrib_location : require\n"
+      "layout(location=0) out vec4 floats; layout(location=1) out vec4 sums; layout(location=2) out uint integers;\n"
+      "layout(location=3) out vec4 plain; uniform vec4 value;\n"
+      "void main() { floats = sums = plain = value; integers = uint(value.x * 100.0); }\n";
+   static const char *const read = "#version 150 core\n"
+      "uniform sampler2D floats, sums, plain; out vec4 color;\n"
+      "void main() { ivec2 at = ivec2(gl_FragCoord.xy); color = vec4(texelFetch(floats, at, 0).x, texelFetch(sums, at, 0).xy,\n"
+      "   texelFetch(plain, at, 0).x); }\n";
+   static const char *const vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0.5,1); }\n";
+   static const GLfloat start[4] = {0.75f, 0.75f, 0.75f, 0.75f};
+   static const GLfloat colors[3][4] = {{0.75f, 0.5f, 0, 1}, {0.5f, 0.5f, 0, 1}, {0.25f, 0.25f, 0, 1}};
+   GLenum buffers[COLORS];
+   GLuint vao, fbo[2], textures[COLORS + 1], result, query, passed = 0, integers[TEXELS];
+   GLfloat got[TEXELS][4];
+   const GLuint writer = link_program(vs, write, "norm16 blending beside others");
+   const GLuint reader = link_program(vs, read, "norm16 blending beside others");
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenFramebuffers(2, fbo);
+   p_glGenTextures(1, &result);
+   p_glBindTexture(GL_TEXTURE_2D, result);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA32F, SIDE, SIDE);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, result, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+   p_glGenTextures(COLORS + 1, textures);
+   for (unsigned i = 0; i <= COLORS; ++i) {
+      p_glActiveTexture(GL_TEXTURE0 + i);
+      p_glBindTexture(GL_TEXTURE_2D, textures[i]);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, formats[i], SIDE, SIDE);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, i < COLORS ? GL_COLOR_ATTACHMENT0 + i : GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[i], 0);
+      if (i < COLORS)
+         buffers[i] = GL_COLOR_ATTACHMENT0 + i;
+   }
+   p_glDrawBuffers(COLORS, buffers);
+   p_glClearBufferfv(GL_COLOR, FLOATS, start);
+   p_glClearBufferfv(GL_COLOR, SUMS, start);
+   p_glClearBufferfv(GL_COLOR, PLAIN, start);
+   p_glClearBufferuiv(GL_COLOR, INTEGERS, (const GLuint[4]){7, 7, 7, 7});
+   /* The upper half is nearer than the draws. */
+   p_glClearDepth(1.0);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, SIDE / 2, SIDE, SIDE / 2);
+   p_glClearDepth(0.0);
+   p_glClear(GL_DEPTH_BUFFER_BIT);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glClearDepth(1.0);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LEQUAL);
+   p_glEnablei(GL_BLEND, FLOATS);
+   p_glEnablei(GL_BLEND, SUMS);
+   p_glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+   p_glViewport(0, 0, SIDE / 2, SIDE);
+   p_glUseProgram(writer);
+   p_glGenQueries(1, &query);
+   for (unsigned i = 0; i < 3; ++i) {
+      p_glUniform4fv(p_glGetUniformLocation(writer, "value"), 1, colors[i]);
+      p_glBlendEquationSeparate(i == 2 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD, GL_FUNC_ADD);
+      if (i == 1)
+         p_glBeginQuery(GL_SAMPLES_PASSED, query);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
+   p_glEndQuery(GL_SAMPLES_PASSED);
+   p_glGetQueryObjectuiv(query, GL_QUERY_RESULT, &passed);
+   /* WebGPU promises zero or not zero, and Metal gives no more. A count is never too high. */
+   CHECK(passed && passed <= 2 * SIDE, "norm16 blending beside others: %u samples passed", passed);
+   p_glDisablei(GL_BLEND, FLOATS);
+   p_glDisablei(GL_BLEND, SUMS);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDepthFunc(GL_LESS);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[1]);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(reader);
+   p_glUniform1i(p_glGetUniformLocation(reader, "floats"), FLOATS);
+   p_glUniform1i(p_glGetUniformLocation(reader, "sums"), SUMS);
+   p_glUniform1i(p_glGetUniformLocation(reader, "plain"), PLAIN);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_FLOAT, got);
+   p_glActiveTexture(GL_TEXTURE0 + INTEGERS);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, integers);
+   for (unsigned i = 0; i < TEXELS; ++i) {
+      const bool drawn = i % SIDE < SIDE / 2 && i / SIDE < SIDE / 2;
+      const GLfloat want[4] = {drawn ? 1.75f : 0.75f, 0.75f, 0.75f, drawn ? 0.25f : 0.75f};
+      for (unsigned channel = 0; channel < 4; ++channel)
+         CHECK(fabsf(got[i][channel] - want[channel]) < 0.0001f, "norm16 blending beside others: value %u of texel %u is %g, wanted %g",
+               channel, i, got[i][channel], want[channel]);
+      CHECK(integers[i] == (drawn ? 25 : 7), "norm16 blending beside others: integer %u is %u", i, integers[i]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "norm16 blending beside others: context failed");
+   p_glDeleteQueries(1, &query);
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+   p_glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbo);
+   p_glDeleteTextures(COLORS + 1, textures);
+   p_glDeleteTextures(1, &result);
+   p_glUseProgram(0);
+   p_glDeleteProgram(writer);
+   p_glDeleteProgram(reader);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
+/* Sums in two corners, and then less of everything. The texels between the
+ * corners never pass 1. */
+static void
+norm16_blending_in_corners(void)
+{
+   enum { SIDE = 4 };
+   static const GLfloat start[4] = {0.75f, 0.75f, 0.75f, 0.75f};
+   static const char *const write = "#version 150 core\nuniform vec4 value; out vec4 color; void main() { color = value; }\n";
+   GLuint vao, fbo, texture;
+   GLfloat got[SIDE * SIDE];
+   const GLuint program = link_program(blend_vs, write, "norm16 blending in corners");
+   const GLint value = p_glGetUniformLocation(program, "value");
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16, SIDE, SIDE);
+   p_glGenFramebuffers(1, &fbo);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+   p_glClearBufferfv(GL_COLOR, 0, start);
+   p_glViewport(0, 0, SIDE, SIDE);
+   p_glUseProgram(program);
+   p_glEnable(GL_BLEND);
+   p_glBlendFuncSeparate(GL_ONE, GL_ONE, GL_ONE, GL_ONE);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glUniform4f(value, 0.75f, 0.75f, 0.75f, 0.75f);
+   p_glScissor(SIDE - 1, SIDE - 1, 1, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glScissor(0, 0, 1, 1);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glBlendEquationSeparate(GL_FUNC_REVERSE_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT);
+   p_glUniform4f(value, 0.5f, 0.5f, 0.5f, 0.5f);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glReadPixels(0, 0, SIDE, SIDE, GL_RED, GL_FLOAT, got);
+   for (unsigned i = 0; i < SIDE * SIDE; ++i) {
+      const GLfloat want = i == 0 || i == SIDE * SIDE - 1 ? 0.5f : 0.25f;
+      CHECK(fabsf(got[i] - want) < 0.0001f, "norm16 blending in corners: texel %u is %g, wanted %g", i, got[i], want);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "norm16 blending in corners: context failed");
+   p_glDisable(GL_BLEND);
+   p_glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+   p_glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &fbo);
+   p_glDeleteTextures(1, &texture);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
 /* A draw that loads one texel of an image and stores the other: -32768 loads as
  * exactly -1, and is still -32768 in the integer texture behind the view. */
 static void
@@ -2874,6 +3214,45 @@ wink_test_refuse_conversion(void)
    ++asked_conversions;
    refused_conversions >>= 1;
    return refused;
+}
+
+/* Whether the driver gets no memory for the next upload that it converts. */
+static bool refused_upload;
+
+bool wink_test_refuse_upload(void);
+bool
+wink_test_refuse_upload(void)
+{
+   const bool refused = refused_upload;
+   refused_upload = false;
+   return refused;
+}
+
+/* GL reports an upload that the driver has no memory for. The texels stay as
+ * they were, and the next upload arrives. */
+static void
+norm16_upload_without_memory(void)
+{
+   static const GLushort old[4] = {0x1234, 0x5678, 0x9abc, 0xdef0}, new[4] = {0x0fed, 0xcba9, 0x8765, 0x4321};
+   GLuint texture;
+   GLushort got[4];
+   p_glGenTextures(1, &texture);
+   p_glBindTexture(GL_TEXTURE_2D, texture);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RG16, 2, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RG, GL_UNSIGNED_SHORT, old);
+   CHECK(p_glGetError() == GL_NO_ERROR, "upload without memory: the first one failed");
+   refused_upload = true;
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RG, GL_UNSIGNED_SHORT, new);
+   const GLenum error = p_glGetError();
+   CHECK(!refused_upload && error == GL_OUT_OF_MEMORY, "upload without memory: error %#x, refused %d", error, !refused_upload);
+   refused_upload = false;
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_UNSIGNED_SHORT, got);
+   CHECK(!memcmp(got, old, sizeof(old)), "upload without memory: left %04x,%04x,%04x,%04x", got[0], got[1], got[2], got[3]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RG, GL_UNSIGNED_SHORT, new);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RG, GL_UNSIGNED_SHORT, got);
+   CHECK(!memcmp(got, new, sizeof(new)), "upload without memory: the next one gave %04x,%04x,%04x,%04x", got[0], got[1], got[2], got[3]);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "upload without memory: context failed");
+   p_glDeleteTextures(1, &texture);
 }
 
 /* Whether the driver cannot read the samples that its passes counted. */
@@ -7741,6 +8120,115 @@ view_follows_other_context(wink_context *original, wink_surface *surface, enum o
    wink_context_destroy(other);
 }
 
+/* The same for a whole level, which GL writes without a draw of the program's:
+ * a blit that turns the rows around, and mipmaps. */
+enum other_level_write { OTHER_FLIPPED_BLIT, OTHER_MIPMAPS, OTHER_LEVEL_WRITES };
+
+/* Records the write to level 1 of `texture`, of 4 by 4 texels, in the current
+ * context. Red tells the turns apart, green the rows. */
+static GLuint
+other_context_writes_level(enum other_level_write how, GLuint texture, uint8_t red)
+{
+   uint8_t rows[4][4][4];
+   for (unsigned i = 0; i < 16; ++i)
+      memcpy(rows[i / 4][i % 4], (uint8_t[4]){red, how == OTHER_MIPMAPS ? 90 : 10 + 100 * (i / 4), 0, 255}, 4);
+   GLuint source = 0, fbo[2];
+   if (how == OTHER_MIPMAPS) {
+      p_glBindTexture(GL_TEXTURE_2D, texture);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+      p_glFinish();
+      p_glGenerateMipmap(GL_TEXTURE_2D);
+      return source;
+   }
+   p_glGenTextures(1, &source);
+   p_glBindTexture(GL_TEXTURE_2D, source);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2);
+   p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, rows);
+   p_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+   p_glFinish();
+   p_glGenFramebuffers(2, fbo);
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo[0]);
+   p_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, source, 0);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[1]);
+   p_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 1);
+   p_glBlitFramebuffer(0, 2, 2, 0, 0, 0, 2, 2, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbo);
+   return source;
+}
+
+static void
+view_follows_other_level(wink_context *original, wink_surface *surface, enum other_level_write how)
+{
+   static const char *const labels[OTHER_LEVEL_WRITES] = {
+      "view follows another context's flipped blit", "view follows another context's mipmaps"};
+   static const char *const vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   static const char *const show = "#version 150 core\n"
+      "uniform usampler2D tex; uniform ivec3 at; out vec4 color;\n"
+      "void main() { color = vec4(texelFetch(tex, at.xy, at.z)) / 255.0; }\n";
+   const char *label = labels[how];
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
+   if (!other)
+      return;
+   const uint8_t base[4] = {5, 6, 7, 255};
+   uint8_t levels[2][16][4], px[4];
+   for (unsigned i = 0; i < 32; ++i)
+      memcpy(levels[i / 16][i % 16], base, 4);
+   GLuint vao, textures[2];
+   const GLuint shown = link_program(vs, show, label);
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 2, GL_RGBA8, 4, 4);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_RGBA, GL_UNSIGNED_BYTE, levels[0]);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 1, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, levels[1]);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_RGBA8UI, 0, 2, 0, 1);
+   p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glUseProgram(shown);
+   const GLint at = p_glGetUniformLocation(shown, "at");
+   p_glViewport(0, 0, W, H);
+   p_glFinish();
+   for (int turn = 0; turn < 4; ++turn) {
+      const uint8_t red = turn & 1 ? 100 : 200;
+      wink_make_current(other, surface, surface);
+      const GLuint source = other_context_writes_level(how, textures[0], red);
+      /* Level 1 is not read before its writer has finished. */
+      wink_make_current(original, surface, surface);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      p_glUniform3i(at, 3, 1, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      read_center(px, W, H);
+      CHECK(how == OTHER_MIPMAPS ? near(px, red, 90, 0) : near(px, base[0], base[1], base[2]),
+            "%s: turn %d, level 0 reads %u,%u,%u", label, turn, px[0], px[1], px[2]);
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      CHECK(p_glGetError() == GL_NO_ERROR, "%s: writer failed", label);
+      p_glDeleteTextures(1, &source);
+      wink_make_current(original, surface, surface);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      for (int row = 0; row < 2; ++row) {
+         p_glUniform3i(at, 1, row, 1);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+         read_center(px, W, H);
+         CHECK(near(px, red, how == OTHER_MIPMAPS ? 90 : row ? 10 : 110, 0), "%s: turn %d, row %d reads %u,%u,%u",
+               label, turn, row, px[0], px[1], px[2]);
+      }
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(2, textures);
+   p_glDeleteProgram(shown);
+   wink_context_destroy(other);
+}
+
 /* One context's mapping, written while another context's calls can be the ones
  * that mapped, unmapped or draw from the buffer. */
 #define SHARED_MAP_WRITES 4
@@ -11331,6 +11819,68 @@ deleted_index_buffers(wink_context *original, wink_surface *surface)
    wink_context_destroy(other);
 }
 #endif
+
+/* Another context copies other indices into the buffer of a kept list. Until it
+ * has finished, a draw may use either. After that only the new ones are right,
+ * whatever the draws in between have kept. */
+static void
+flat_indices_follow_other_context(wink_context *original, wink_surface *surface)
+{
+   static const char *label = "flat indices of another context";
+   static const GLuint triangles[2][3] = {{0, 1, 2}, {3, 4, 5}};
+   wink_context *other = shared_context_flags(original, WINK_CONTEXT_RELEASE_NONE, label);
+   if (!other)
+      return;
+   const GLuint draw = link_program(flat_corners_vs, flat_corners_fs, label);
+   GLuint vao, indices, sources[2];
+   uint8_t px[4];
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenBuffers(2, sources);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glBindBuffer(GL_COPY_READ_BUFFER, sources[i]);
+      p_glBufferData(GL_COPY_READ_BUFFER, sizeof(triangles[i]), triangles[i], GL_STATIC_DRAW);
+   }
+   p_glGenBuffers(1, &indices);
+   p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+   p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(triangles[0]), triangles[0], GL_STATIC_DRAW);
+   p_glUseProgram(draw);
+   p_glViewport(0, 0, W, H);
+   p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+   read_center(px, W, H);
+   CHECK(near(px, 255, 0, 0), "%s: first draw is %u,%u,%u", label, px[0], px[1], px[2]);
+   for (unsigned turn = 1; turn < 4; ++turn) {
+      const unsigned now = turn & 1;
+      wink_make_current(other, surface, surface);
+      p_glBindBuffer(GL_COPY_READ_BUFFER, sources[now]);
+      p_glBindBuffer(GL_COPY_WRITE_BUFFER, indices);
+      p_glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, sizeof(triangles[0]));
+      wink_make_current(original, surface, surface);
+      for (unsigned i = 0; i < 2; ++i) {
+         p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+         read_center(px, W, H);
+         CHECK(near(px, 255, 0, 0) || near(px, 0, 255, 0), "%s: turn %u, draw %u is %u,%u,%u", label, turn, i,
+               px[0], px[1], px[2]);
+      }
+      wink_make_current(other, surface, surface);
+      p_glFinish();
+      wink_make_current(original, surface, surface);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+      p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, indices);
+      p_glDrawElements(GL_TRIANGLES, 3, GL_UNSIGNED_INT, NULL);
+      read_center(px, W, H);
+      CHECK(near(px, now ? 0 : 255, now ? 255 : 0, 0), "%s: turn %u ends with %u,%u,%u", label, turn,
+            px[0], px[1], px[2]);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", label);
+   p_glUseProgram(0);
+   p_glDeleteProgram(draw);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteBuffers(1, &indices);
+   p_glDeleteBuffers(2, sources);
+   wink_context_destroy(other);
+}
 
 /* A buffer no device takes is GL_OUT_OF_MEMORY, and larger than what GL says a
  * storage block can be. */
@@ -27663,6 +28213,12 @@ exercise(const char *label, int api, wink_surface *surface)
       snorm_attachments();
       viewport_past_an_edge();
       integer_target_beside_float();
+      norm16_blending();
+      norm16_blending_beside_others();
+      norm16_blending_in_corners();
+#ifdef __wasi__
+      norm16_upload_without_memory();
+#endif
       norm16_filtering();
       first_texture_readback();
       vertex_depth();
@@ -27751,6 +28307,8 @@ exercise(const char *label, int api, wink_surface *surface)
          multimip_reinterpret_views();
          for (enum other_write how = OTHER_DRAW; how < OTHER_WRITES; ++how)
             view_follows_other_context(ctx, surface, how);
+         for (enum other_level_write how = OTHER_FLIPPED_BLIT; how < OTHER_LEVEL_WRITES; ++how)
+            view_follows_other_level(ctx, surface, how);
          swizzled_compute();
          compute_sampler_state_lowering();
          packed_image_headers();
@@ -27776,6 +28334,7 @@ exercise(const char *label, int api, wink_surface *surface)
       large_buffers();
       run_from_gl(33, flat_varyings, "flat varyings");
       rewritten_flat_indices(false);
+      flat_indices_follow_other_context(ctx, surface);
 #ifdef __wasi__
       deleted_index_buffers(ctx, surface);
 #endif

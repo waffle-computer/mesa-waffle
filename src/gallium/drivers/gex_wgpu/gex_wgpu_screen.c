@@ -2369,6 +2369,8 @@ struct gex_wgpu_screen {
     * cache was full each draw would make all three again and keep them. */
    struct hash_table *bgl_cache;
    struct hash_table *pl_cache;
+   /* The pipelines of gex_wgpu_clamp_norm_end, kept in the same way. */
+   struct hash_table *norm_clamps;
    /* How many more layouts and pipelines dispatches may keep. Taken under
     * cache_lock. A module gives its pipelines' places back without it. */
    unsigned compute_room;
@@ -3566,6 +3568,20 @@ struct gex_wgpu_context {
    } emitted;
    uint64_t emitted_epoch;
    uint64_t emitted_handle_epoch;
+   /* gex_wgpu_norm_kind of the bound targets, two bits each. */
+   uint16_t norm_targets;
+   /* What blending in the open pass may have left past the range of those, and
+    * the texels it is in. Clamped at the end of the pass at the latest. */
+   struct gex_wgpu_norm_excess {
+      struct gex_wgpu_norm_ends {
+         uint32_t above, below; /* channels, four bits a target */
+      } ends;
+      struct gex_wgpu_norm_clamp_key {
+         WGPUTextureFormat colors[GEX_WGPU_MAX_COLOR_TARGETS], depth;
+         uint32_t color_count, norm_targets, channels, above;
+      } pass;
+      struct { uint32_t x0, y0, x1, y1; } area;
+   } norm_excess;
    /* Everything those draws read or write. A map or an upload has to push the
     * batch out only if it lands on one of these -- and almost none of them
     * do: an application streaming geometry maps a fresh buffer every time.
@@ -6394,6 +6410,8 @@ gex_wgpu_split_image_arrays(nir_shader *nir)
    return true;
 }
 
+enum { GEX_WGPU_NORM_NONE, GEX_WGPU_NORM_UNORM, GEX_WGPU_NORM_SNORM };
+
 /* What a normalized format makes of a colour, where the texture behind it is
  * a float one (gex_wgpu_format_backing) and would keep it as it came: at
  * most 1, at least 0 or -1, and zero for NaN. BSL blends each frame's image
@@ -6401,8 +6419,8 @@ gex_wgpu_split_image_arrays(nir_shader *nir)
  * out of one; here a pixel's stayed, spread with the filter, and left the
  * screen black until the texture was made anew.
  *
- * Two bits a target, as the shader's key has them: 1 unorm, 2 snorm. What
- * blending adds to past 1 is not held. */
+ * Two bits a target, as the shader's key has them. What blending makes of it
+ * is gex_wgpu_clamp_norm_targets' part. */
 static nir_def *
 gex_wgpu_norm_value(nir_builder *b, nir_def *value, unsigned kind)
 {
@@ -6411,20 +6429,21 @@ gex_wgpu_norm_value(nir_builder *b, nir_def *value, unsigned kind)
    /* By its bits: a compiler may take it that no float is NaN. */
    nir_def *nan = nir_ult(b, nir_imm_int(b, 0x7f800000), nir_iand_imm(b, v, 0x7fffffff));
    v = nir_bcsel(b, nan, nir_imm_float(b, 0.0f), v);
-   v = kind == 1 ? nir_fsat(b, v)
-                 : nir_fclamp(b, v, nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
+   v = kind == GEX_WGPU_NORM_UNORM
+      ? nir_fsat(b, v)
+      : nir_fclamp(b, v, nir_imm_float(b, -1.0f), nir_imm_float(b, 1.0f));
    return bits == 32 ? v : nir_f2fN(b, v, bits);
 }
 
-/* 1 for a unorm format kept as float32, 2 for an snorm one, or 0. */
+/* Which normalized format is kept as float32 here, if it is one. */
 static unsigned
 gex_wgpu_norm_kind(enum pipe_format format)
 {
    if (gex_wgpu_format_backing(format) == PIPE_FORMAT_NONE)
-      return 0;
+      return GEX_WGPU_NORM_NONE;
    if (util_format_is_unorm(format))
-      return 1;
-   return util_format_is_snorm(format) ? 2 : 0;
+      return GEX_WGPU_NORM_UNORM;
+   return util_format_is_snorm(format) ? GEX_WGPU_NORM_SNORM : GEX_WGPU_NORM_NONE;
 }
 
 /* imageStore, whose variable names the format. A load of an snorm one is at
@@ -21065,6 +21084,30 @@ gex_wgpu_factor_is_constant_color(unsigned factor)
           factor == PIPE_BLENDFACTOR_INV_CONST_COLOR;
 }
 
+/* The blend colour within the range of the blended targets. The device sees to
+ * it for a format that is normalized to it, and not for the float one that a
+ * 16-bit one is kept as. There is one constant for all targets, so beside a
+ * blended target that is float to GL as well it stays as it came. */
+static void
+gex_wgpu_norm_blend_color(const struct gex_wgpu_context *ctx, float color[4])
+{
+   memcpy(color, ctx->blend_color.color, sizeof(ctx->blend_color.color));
+   if (!ctx->norm_targets || !ctx->blend)
+      return;
+   float lowest = 0.0f;
+   for (unsigned i = 0; i < ctx->color_count; ++i) {
+      const unsigned rt = ctx->blend->independent_blend_enable ? i : 0;
+      if (!ctx->colors[i] || !ctx->blend->rt[rt].blend_enable)
+         continue;
+      if (util_format_is_float(ctx->color_formats[i]))
+         return;
+      if (gex_wgpu_norm_kind(ctx->color_formats[i]) == GEX_WGPU_NORM_SNORM)
+         lowest = -1.0f;
+   }
+   for (unsigned i = 0; i < 4; ++i)
+      color[i] = CLAMP(color[i], lowest, 1.0f);
+}
+
 /* The blend constant WebGPU is given for a draw.
  *
  * WebGPU's `constant` factor is the blend colour channel by channel, and
@@ -21077,7 +21120,8 @@ gex_wgpu_factor_is_constant_color(unsigned factor)
 static WGPUColor
 gex_wgpu_blend_constant(const struct gex_wgpu_context *ctx)
 {
-   const float *c = ctx->blend_color.color;
+   float c[4];
+   gex_wgpu_norm_blend_color(ctx, c);
    WGPUColor color = {c[0], c[1], c[2], c[3]};
    if (!ctx->blend)
       return color;
@@ -25614,6 +25658,18 @@ gex_wgpu_clear_texture(struct pipe_context *pipe, struct pipe_resource *res,
    FREE(fill);
 }
 
+/* Whether the next upload that is converted gets no memory. Only wink_smoke
+ * defines it, as it does wink_test_refuse_conversion. */
+extern bool wink_test_refuse_upload(void) __attribute__((weak));
+
+static void *
+gex_wgpu_upload_memory(uint64_t bytes)
+{
+   if (bytes > SIZE_MAX || (wink_test_refuse_upload && wink_test_refuse_upload()))
+      return NULL;
+   return MALLOC((size_t)bytes);
+}
+
 static void
 gex_wgpu_texture_subdata(struct pipe_context *pipe,
                          struct pipe_resource *resource, unsigned level,
@@ -25830,14 +25886,9 @@ gex_wgpu_texture_subdata(struct pipe_context *pipe,
          (unsigned)box->width * util_format_get_blocksize(backing);
       const uint64_t dst_layer = (uint64_t)dst_stride * box->height;
       const uint64_t dst_size = dst_layer * (unsigned)box->depth;
-      converted = dst_size <= SIZE_MAX ? MALLOC((size_t)dst_size) : NULL;
+      converted = gex_wgpu_upload_memory(dst_size);
       if (!converted) {
-         static bool said;
-         if (!said) {
-            said = true;
-            log_wrn("no memory to convert %s upload\n",
-                    util_format_short_name(resource->format));
-         }
+         _mesa_error_no_memory("a texture upload");
          return;
       }
       util_format_translate_3d(backing, converted, dst_stride, dst_layer,
@@ -29606,10 +29657,11 @@ gex_wgpu_set_clip_state(struct pipe_context *pipe,
 
 /* Occlusion queries.
  *
- * GL asks how many samples passed the depth and stencil tests; WebGPU's
- * occlusion query set answers exactly that, counted across a render pass.  The
- * pass has to be told which query set it writes to, so the draw path picks
- * this up from ctx->active_queries.
+ * GL asks how many samples passed the depth and stencil tests.  WebGPU's
+ * occlusion query set only promises zero or not zero for a render pass.  Most
+ * devices count anyway; on Metal the answer is 1 (see "Known limits" in
+ * wink/README.md).  The pass has to be told which query set it writes to, so
+ * the draw path picks this up from ctx->active_queries.
  *
  * Only PIPE_QUERY_OCCLUSION_COUNTER and _PREDICATE are supported.  Timestamps
  * would need the timestamp-query feature and a different resolve; anything
@@ -33460,8 +33512,7 @@ gex_wgpu_generate_mipmap(struct pipe_context *pipe,
    /* Written by this batch: a CPU upload or read of it has to wait for the
     * submit, and views copied from it have to refresh. */
    gex_wgpu_batch_touch(ctx, resource);
-   gex->texture_written = true;
-   gex->write_serial++;
+   gex_wgpu_batch_texture_write(ctx, resource);
    return true;
 }
 
@@ -36092,8 +36143,7 @@ gex_wgpu_flip_blit(struct gex_wgpu_context *ctx, const struct pipe_blit_info *in
     * destination, waits for the submit. */
    gex_wgpu_batch_touch(ctx, src);
    gex_wgpu_batch_touch(ctx, dst);
-   gdst->texture_written = true;
-   gdst->write_serial++;
+   gex_wgpu_batch_texture_write(ctx, dst);
    if (gex_wgpu_flip_draws++ == 0)
       log_dbg("flipping blits are drawn (%ux%u %s; "
               "GEX_WGPU_NO_FLIP_DRAW=1 copies them by row)\n",
@@ -36817,6 +36867,7 @@ gex_wgpu_set_framebuffer_state(struct pipe_context *pipe,
       ctx->color_layers[i] = i < color_count ? color_layers[i] : 0;
    }
    ctx->color_count = color_count;
+   ctx->norm_targets = gex_wgpu_norm_outputs(ctx, ~0u);
    pipe_resource_reference(&ctx->depth, depth);
    ctx->depth_level = depth_level;
    ctx->depth_layer = depth_layer;
@@ -51668,6 +51719,302 @@ gex_wgpu_flush_image_aliases(struct gex_wgpu_context *ctx,
    }
 }
 
+/* ---- Blending past the range of a normalized format ----
+ *
+ * GL clamps what blending makes of a colour and a texel, and the next draw
+ * blends with that. The shader's colour is held to the range already
+ * (gex_wgpu_norm_value), but a sum of two such values need not be in it, and the
+ * float texture behind a 16-bit normalized format keeps it: a target at 0.75
+ * that got 0.75 added and 0.5 taken off again was at 1 and not at 0.5.
+ *
+ * So after a draw whose sums can pass 1, or fall below 0 or -1, a triangle over
+ * its scissor blends with the end of the range: the minimum of 1 and the texel,
+ * or the maximum of it and the lowest value. It is a draw in the same pass, and
+ * it waits while that comes to the same. Of draws that only add, one triangle
+ * does for all of them. Weights that add up to 1, as most transparent
+ * drawing has them, need none.
+ *
+ * What it can't do is clamp between the primitives of one draw call. Where they
+ * overlap and pass the range, the later ones start from the sum as it is. That
+ * shows if they scale the target with anything but ONE, weight the colour with
+ * the target, take the target off the colour (PIPE_BLEND_SUBTRACT), or go back
+ * into the range, as a negative colour in a signed format does with ONE and ONE:
+ * 0.75 + 0.75 - 0.5 gives 1 and not 0.5. See gex_wgpu_blend_part_waits. */
+
+/* Whether colour * src + texel * dst is at most 1, both of them being at least 0
+ * and at most 1. */
+static bool
+gex_wgpu_blend_sum_fits(enum pipe_blendfactor src, enum pipe_blendfactor dst,
+                        bool alpha)
+{
+   if (src == PIPE_BLENDFACTOR_ZERO || dst == PIPE_BLENDFACTOR_ZERO ||
+       src == (enum pipe_blendfactor)(dst ^ PIPE_BLENDFACTOR_INVERT_BIT))
+      return true;
+   /* c + t(1 - c) and c(1 - t) + t are both 1 - (1 - c)(1 - t). */
+   if (src == PIPE_BLENDFACTOR_ONE)
+      return dst == (alpha ? PIPE_BLENDFACTOR_INV_SRC_ALPHA
+                           : PIPE_BLENDFACTOR_INV_SRC_COLOR);
+   return dst == PIPE_BLENDFACTOR_ONE &&
+          src == (alpha ? PIPE_BLENDFACTOR_INV_DST_ALPHA
+                        : PIPE_BLENDFACTOR_INV_DST_COLOR);
+}
+
+static bool
+gex_wgpu_factor_reads_target(enum pipe_blendfactor factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_DST_COLOR:
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+   case PIPE_BLENDFACTOR_INV_DST_COLOR:
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* How a draw blends the colour or the alpha of a target. */
+struct gex_wgpu_blend_part {
+   enum pipe_blend_func func;
+   enum pipe_blendfactor src, dst;
+   bool alpha, above, below; /* the ends that it can pass */
+};
+
+static struct gex_wgpu_blend_part
+gex_wgpu_blend_part(const struct pipe_rt_blend_state *rt, bool alpha, bool snorm)
+{
+   struct gex_wgpu_blend_part part = {
+      .func = alpha ? rt->alpha_func : rt->rgb_func,
+      .src = alpha ? util_blendfactor_to_alpha(rt->alpha_src_factor) : rt->rgb_src_factor,
+      .dst = alpha ? util_blendfactor_to_alpha(rt->alpha_dst_factor) : rt->rgb_dst_factor,
+      .alpha = alpha,
+   };
+   if (part.func == PIPE_BLEND_MIN || part.func == PIPE_BLEND_MAX)
+      return part;
+   const bool adds = part.func == PIPE_BLEND_ADD;
+   part.above = snorm || (adds && !gex_wgpu_blend_sum_fits(part.src, part.dst, alpha));
+   part.below = snorm || !adds;
+   return part;
+}
+
+/* Whether it comes to the same if the target is clamped after this blending and
+ * not before it, too. `above` and `below` are what earlier draws left there. */
+static bool
+gex_wgpu_blend_part_waits(const struct gex_wgpu_blend_part *part, bool above, bool below)
+{
+   if (part->func == PIPE_BLEND_MIN || part->func == PIPE_BLEND_MAX)
+      return true;
+   if (part->dst != PIPE_BLENDFACTOR_ONE || gex_wgpu_factor_reads_target(part->src))
+      return false;
+   if (!above && !below)
+      return true;
+   /* All of them add, or all of them take off. */
+   return part->func != PIPE_BLEND_SUBTRACT && above != below &&
+          part->above == above && part->below == below;
+}
+
+enum { GEX_WGPU_COLOR_CHANNELS = 0x7, GEX_WGPU_ALPHA_CHANNEL = 0x8,
+       GEX_WGPU_TARGET_CHANNELS = 0xf, GEX_WGPU_TARGET_CHANNEL_BITS = 4 };
+
+/* Finds what this draw can leave past the range, and returns whether what is
+ * there already can wait until after it. */
+static bool
+gex_wgpu_norm_blend_waits(const struct gex_wgpu_context *ctx,
+                          const WGPUColorTargetState *targets,
+                          struct gex_wgpu_norm_ends *left)
+{
+   const struct gex_wgpu_norm_ends *ends = &ctx->norm_excess.ends;
+   bool waits = true;
+   for (unsigned at = 0; at < 2 * ctx->color_count; ++at) {
+      const unsigned i = at / 2, shift = i * GEX_WGPU_TARGET_CHANNEL_BITS;
+      const unsigned kind = (ctx->norm_targets >> (2 * i)) & 3;
+      const bool alpha = at & 1;
+      if (!kind || !targets[i].blend)
+         continue;
+      const unsigned channels = targets[i].writeMask &
+         BITFIELD_MASK(util_format_get_nr_components(ctx->color_formats[i])) &
+         (alpha ? GEX_WGPU_ALPHA_CHANNEL : GEX_WGPU_COLOR_CHANNELS);
+      if (!channels)
+         continue;
+      const struct gex_wgpu_blend_part part = gex_wgpu_blend_part(
+         &ctx->blend->rt[ctx->blend->independent_blend_enable ? i : 0], alpha,
+         kind == GEX_WGPU_NORM_SNORM);
+      left->above |= part.above ? channels << shift : 0;
+      left->below |= part.below ? channels << shift : 0;
+      if ((ends->above | ends->below) >> shift & GEX_WGPU_TARGET_CHANNELS)
+         waits &= gex_wgpu_blend_part_waits(&part, ends->above >> shift & channels,
+                                            ends->below >> shift & channels);
+   }
+   return waits;
+}
+
+/* After such a draw: for the end of the pass, or a draw that can't wait. */
+static void
+gex_wgpu_norm_targets_left(struct gex_wgpu_context *ctx,
+                           const struct gex_wgpu_norm_ends *left,
+                           const WGPURenderPipelineDescriptor *drawn,
+                           const uint32_t scissor[4])
+{
+   struct gex_wgpu_norm_excess *excess = &ctx->norm_excess;
+   const bool first = !(excess->ends.above | excess->ends.below);
+   const uint32_t x1 = scissor[0] + scissor[2], y1 = scissor[1] + scissor[3];
+   excess->ends.above |= left->above;
+   excess->ends.below |= left->below;
+   excess->area.x0 = first ? scissor[0] : MIN2(excess->area.x0, scissor[0]);
+   excess->area.y0 = first ? scissor[1] : MIN2(excess->area.y0, scissor[1]);
+   excess->area.x1 = first ? x1 : MAX2(excess->area.x1, x1);
+   excess->area.y1 = first ? y1 : MAX2(excess->area.y1, y1);
+   if (!first)
+      return;
+   memset(&excess->pass, 0, sizeof(excess->pass));
+   excess->pass.color_count = drawn->fragment->targetCount;
+   for (unsigned i = 0; i < excess->pass.color_count; ++i)
+      excess->pass.colors[i] = drawn->fragment->targets[i].format;
+   if (drawn->depthStencil)
+      excess->pass.depth = drawn->depthStencil->format;
+   excess->pass.norm_targets = ctx->norm_targets;
+}
+
+/* A module that writes the end of the range to the targets the key names, and
+ * to no other: an integer one beside them takes no float. */
+static WGPUShaderModule
+gex_wgpu_norm_clamp_module(struct gex_wgpu_screen *screen,
+                           const struct gex_wgpu_norm_clamp_key *key)
+{
+   char members[GEX_WGPU_MAX_COLOR_TARGETS * 40] = "", values[GEX_WGPU_MAX_COLOR_TARGETS * 24] = "";
+   unsigned member_length = 0, value_length = 0;
+   for (unsigned i = 0; i < key->color_count; ++i) {
+      if (!(key->channels >> (i * GEX_WGPU_TARGET_CHANNEL_BITS) & GEX_WGPU_TARGET_CHANNELS))
+         continue;
+      const bool snorm = ((key->norm_targets >> (2 * i)) & 3) == GEX_WGPU_NORM_SNORM;
+      const int lowest = snorm ? -1 : 0;
+      member_length += snprintf(members + member_length, sizeof(members) - member_length,
+                                " @location(%u) c%u: vec4<f32>,", i, i);
+      value_length += snprintf(values + value_length, sizeof(values) - value_length,
+                               " vec4<f32>(%d.0),", key->above ? 1 : lowest);
+   }
+   char wgsl[sizeof(members) + sizeof(values) + 320];
+   snprintf(wgsl, sizeof(wgsl),
+            "struct Ends {%s }\n"
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {\n"
+            "  return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);\n"
+            "}\n"
+            "@fragment fn fs() -> Ends { return Ends(%s ); }\n", members, values);
+   WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+   source.code = (WGPUStringView){wgsl, WGPU_STRLEN};
+   WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+   desc.nextInChain = &source.chain;
+   desc.label = (WGPUStringView){"gex norm clamp", WGPU_STRLEN};
+   return wgpuDeviceCreateShaderModule(screen->device, &desc);
+}
+
+static WGPURenderPipeline
+gex_wgpu_make_norm_clamp(struct gex_wgpu_screen *screen,
+                         const struct gex_wgpu_norm_clamp_key *key)
+{
+   WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
+   blend.color.operation = key->above ? WGPUBlendOperation_Min : WGPUBlendOperation_Max;
+   blend.color.srcFactor = blend.color.dstFactor = WGPUBlendFactor_One;
+   blend.alpha = blend.color;
+   WGPUColorTargetState targets[GEX_WGPU_MAX_COLOR_TARGETS];
+   for (unsigned i = 0; i < key->color_count; ++i) {
+      targets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
+      targets[i].format = key->colors[i];
+      targets[i].writeMask = key->channels >> (i * GEX_WGPU_TARGET_CHANNEL_BITS) & GEX_WGPU_TARGET_CHANNELS;
+      targets[i].blend = targets[i].writeMask ? &blend : NULL;
+   }
+   WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
+   depth.format = key->depth;
+   depth.depthWriteEnabled = WGPUOptionalBool_False;
+   depth.depthCompare = WGPUCompareFunction_Always;
+   depth.stencilWriteMask = 0;
+   const WGPUShaderModule module = gex_wgpu_norm_clamp_module(screen, key);
+   const WGPUPipelineLayout layout =
+      gex_wgpu_make_pipeline_layout(screen, "gex norm clamp", NULL, 0);
+   WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+   fragment.module = module;
+   fragment.entryPoint = (WGPUStringView){"fs", WGPU_STRLEN};
+   fragment.targetCount = key->color_count;
+   fragment.targets = targets;
+   WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+   desc.label = (WGPUStringView){"gex norm clamp", WGPU_STRLEN};
+   desc.layout = layout;
+   desc.vertex.module = module;
+   desc.vertex.entryPoint = (WGPUStringView){"vs", WGPU_STRLEN};
+   desc.fragment = &fragment;
+   desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+   desc.depthStencil = key->depth != WGPUTextureFormat_Undefined ? &depth : NULL;
+   /* None of these formats is one that WebGPU multisamples. */
+   desc.multisample.count = 1;
+   desc.multisample.mask = 0xffffffffu;
+   WGPURenderPipeline pipeline =
+      module && layout ? wgpuDeviceCreateRenderPipeline(screen->device, &desc) : NULL;
+   if (module)
+      wgpuShaderModuleRelease(module);
+   if (layout)
+      wgpuPipelineLayoutRelease(layout);
+   return pipeline;
+}
+
+static WGPURenderPipeline
+gex_wgpu_kept_norm_clamp(struct gex_wgpu_screen *screen,
+                         const struct gex_wgpu_norm_clamp_key *key)
+{
+   const uint32_t hash = gex_wgpu_cache_hash(key, sizeof(*key));
+   simple_mtx_lock(&screen->cache_lock);
+   WGPURenderPipeline pipeline =
+      gex_wgpu_layout_cache_find(screen->norm_clamps, hash, key, sizeof(*key));
+   if (!pipeline) {
+      pipeline = gex_wgpu_make_norm_clamp(screen, key);
+      if (pipeline && !gex_wgpu_layout_cache_add(screen->norm_clamps, hash, key,
+                                                 sizeof(*key), pipeline)) {
+         wgpuRenderPipelineRelease(pipeline);
+         pipeline = NULL;
+      }
+   }
+   simple_mtx_unlock(&screen->cache_lock);
+   return pipeline;
+}
+
+/* The triangles so far. */
+uint64_t gex_wgpu_norm_clamp_draws;
+
+static void
+gex_wgpu_clamp_norm_end(struct gex_wgpu_context *ctx, uint32_t channels, bool above)
+{
+   if (!channels)
+      return;
+   struct gex_wgpu_norm_clamp_key key = ctx->norm_excess.pass;
+   key.channels = channels;
+   key.above = above;
+   const WGPURenderPipeline pipeline =
+      gex_wgpu_kept_norm_clamp(gex_screen(ctx->base.screen), &key);
+   if (!pipeline)
+      return;
+   wgpuRenderPassEncoderSetPipeline(ctx->pending_pass, pipeline);
+   ctx->emitted.pipeline = pipeline;
+   wgpuRenderPassEncoderDraw(ctx->pending_pass, 3, 1, 0, 0);
+   ++gex_wgpu_norm_clamp_draws;
+}
+
+static void
+gex_wgpu_clamp_norm_targets(struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_norm_excess *excess = &ctx->norm_excess;
+   if (!(excess->ends.above | excess->ends.below))
+      return;
+   const uint32_t scissor[4] = {
+      excess->area.x0, excess->area.y0, excess->area.x1 - excess->area.x0,
+      excess->area.y1 - excess->area.y0};
+   const float viewport[6] = {scissor[0], scissor[1], scissor[2], scissor[3], 0, 1};
+   gex_wgpu_emit_viewport(ctx, ctx->pending_pass, viewport);
+   gex_wgpu_emit_scissor(ctx, ctx->pending_pass, scissor);
+   gex_wgpu_clamp_norm_end(ctx, excess->ends.above, true);
+   gex_wgpu_clamp_norm_end(ctx, excess->ends.below, false);
+   ctx->norm_excess.ends = (struct gex_wgpu_norm_ends){0};
+}
+
 /* Closes the open render pass, leaving the encoder to carry on. Every path
  * that stops recording draws goes through here: a different framebuffer, a
  * clear, an occlusion query, or the submit itself. */
@@ -51677,6 +52024,7 @@ gex_wgpu_end_pass(struct gex_wgpu_context *ctx)
    if (!ctx->pending_pass)
       return;
    ++gex_wgpu_pass_ends[GEX_WGPU_PASS_END_COUNT];
+   gex_wgpu_clamp_norm_targets(ctx);
    wgpuRenderPassEncoderEnd(ctx->pending_pass);
    wgpuRenderPassEncoderRelease(ctx->pending_pass);
    ctx->pending_pass = NULL;
@@ -53367,6 +53715,17 @@ gex_wgpu_draw_turned(struct gex_wgpu_context *ctx,
    ctx->command.elements = elements;
 }
 
+/* Whether its bytes are the ones bytes_written counts, for every context. A
+ * write counts when it is recorded, and until its batch is submitted another
+ * context may still read the bytes from before it. */
+static bool
+gex_wgpu_index_writes_known(const struct gex_wgpu_context *ctx,
+                            const struct gex_wgpu_resource *gex)
+{
+   return gex_wgpu_writes_counted(gex) && !gex->unsent_writes &&
+          !gex_wgpu_shadow_is_ahead(ctx, gex);
+}
+
 /* GL's default provoking vertex, which WGSL cannot name.
  *
  * A flat-shaded primitive takes its value from one vertex, and GL's default
@@ -53432,7 +53791,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
     * that is most of its cost. Keyed on everything the output depends on,
     * including how many bytes have ever been written to the source buffer --
     * a rewritten list is only valid for the bytes it was built from. Where
-    * that count does not tell, as for a buffer the GPU writes or for the
+    * that count does not tell (gex_wgpu_index_writes_known), and for the
     * application's own memory, each draw is rewritten. */
    struct pipe_resource *key_source =
       info->index_size && !info->has_user_indices ? info->index.resource : NULL;
@@ -53440,7 +53799,7 @@ gex_wgpu_draw_provoking_last(struct pipe_context *pipe,
    const uint64_t key_writes =
       key_source ? gex_resource(key_source)->bytes_written : 0;
    const bool reusable = !info->has_user_indices &&
-      (!key_source || gex_wgpu_writes_counted(gex_resource(key_source)));
+      (!key_source || gex_wgpu_index_writes_known(ctx, gex_resource(key_source)));
    uint32_t key_hash = _mesa_hash_data(&key_id, sizeof(key_id));
    const uint32_t key_scalars[6] = {
       draw->start, count, info->index_size, info->mode,
@@ -61337,6 +61696,10 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
       if (gex_timing)
          t_set = gex_wgpu_clock();
       if (pass) {
+         struct gex_wgpu_norm_ends norm_left = {0};
+         if (ctx->norm_targets && !visibility &&
+             !gex_wgpu_norm_blend_waits(ctx, color_targets, &norm_left))
+            gex_wgpu_clamp_norm_targets(ctx);
          if (counting) {
             const unsigned slot = ctx->occlusion_used++;
             ctx->occlusion_owner[slot] =
@@ -61634,6 +61997,8 @@ gex_wgpu_draw_vbo_inner(struct pipe_context *pipe,
          }
          if (counting)
             wgpuRenderPassEncoderEndOcclusionQuery(pass);
+         if (norm_left.above | norm_left.below)
+            gex_wgpu_norm_targets_left(ctx, &norm_left, &pipeline_desc, scissor);
          GEX_SET_CALL(GEX_SET_DRAW);
          GEX_SET_MARK(GEX_SET_DRAW);
          const int64_t t_end_start = gex_timing ? gex_wgpu_clock() : 0;
@@ -62713,6 +63078,9 @@ gex_wgpu_screen_destroy(struct pipe_screen *base)
    hash_table_foreach(screen->bgl_cache, entry)
       wgpuBindGroupLayoutRelease(entry->data);
    _mesa_hash_table_destroy(screen->bgl_cache, NULL);
+   hash_table_foreach(screen->norm_clamps, entry)
+      wgpuRenderPipelineRelease(entry->data);
+   _mesa_hash_table_destroy(screen->norm_clamps, NULL);
    /* Every context is gone, and with it every open encoder. */
    util_dynarray_foreach(&screen->doomed, struct gex_wgpu_doomed, d) {
       gex_wgpu_doomed_bytes -= d->bytes;
@@ -64281,9 +64649,11 @@ gex_wgpu_screen_create(WGPUDevice device)
    rb_tree_init(&screen->gpu_written);
    screen->bgl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
    screen->pl_cache = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
-   if (!screen->queue || !screen->bgl_cache || !screen->pl_cache) {
+   screen->norm_clamps = _mesa_hash_table_create(NULL, NULL, gex_wgpu_layout_keys_equal);
+   if (!screen->queue || !screen->bgl_cache || !screen->pl_cache || !screen->norm_clamps) {
       _mesa_hash_table_destroy(screen->bgl_cache, NULL);
       _mesa_hash_table_destroy(screen->pl_cache, NULL);
+      _mesa_hash_table_destroy(screen->norm_clamps, NULL);
       if (screen->queue)
          wgpuQueueRelease(screen->queue);
       FREE(screen);
