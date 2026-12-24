@@ -19432,9 +19432,17 @@ own_target_draw(const struct own_target *t)
 /* And with four samples. Each layer is cleared to a color of its own, and the draw
  * goes to the left half of one. For a logic op, two of the samples there have
  * another color, so each has to be combined with its own. */
+enum own_samples {
+   OWN_SAMPLES,
+   OWN_SAMPLES_VIEW, /* through a view of the last layer alone */
+   OWN_SAMPLES_BLIT, /* from the last layer */
+   OWN_SAMPLES_LOGIC_OP,
+};
+
 static void
-own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
+own_target_samples(const char *name, int layers, int drawn_layer, enum own_samples how)
 {
+   const bool logic_op = how == OWN_SAMPLES_LOGIC_OP, viewed = how == OWN_SAMPLES_VIEW;
    static const char vs[] =
       "#version 430 core\nvoid main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(p*2.0-1.0,0,1); }\n";
    static const char flat_fs[] =
@@ -19447,13 +19455,14 @@ own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
       "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(vec3(64.0/255.0),1); gl_SampleMask[0]=12; }\n";
    static const char plain_fs[] = "#version 430 core\nout vec4 color;\nvoid main() { color=vec4(15.0/255.0); }\n";
    const GLenum target = layers > 1 ? GL_TEXTURE_2D_MULTISAMPLE_ARRAY : GL_TEXTURE_2D_MULTISAMPLE;
-   const char *sampling_fs = layers > 1 ? array_fs : flat_fs;
+   const char *sampling_fs = layers > 1 && !viewed ? array_fs : flat_fs;
    const GLuint program = link_program(vs, logic_op ? plain_fs : sampling_fs, name);
    const GLuint two_samples = link_program(vs, two_samples_fs, name);
    struct bystanders others;
    bystanders_begin(&others, false);
-   GLuint texture, resolved, fbos[2];
+   GLuint texture, view, resolved, fbos[3];
    p_glGenTextures(1, &texture);
+   p_glGenTextures(1, &view);
    p_glActiveTexture(GL_TEXTURE0);
    p_glBindTexture(target, texture);
    if (layers > 1)
@@ -19463,7 +19472,7 @@ own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
    p_glGenRenderbuffers(1, &resolved);
    p_glBindRenderbuffer(GL_RENDERBUFFER, resolved);
    p_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, OWN_SIDE, OWN_SIDE);
-   p_glGenFramebuffers(2, fbos);
+   p_glGenFramebuffers(3, fbos);
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
    p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolved);
    p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
@@ -19486,8 +19495,18 @@ own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
       p_glLogicOp(GL_XOR);
       p_glBindTexture(target, 0);
    }
-   p_glUseProgram(program);
-   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   if (viewed) {
+      p_glTextureView(view, GL_TEXTURE_2D_MULTISAMPLE, texture, GL_RGBA8, 0, 1, layers - 1, 1);
+      p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, view);
+   }
+   if (how == OWN_SAMPLES_BLIT) {
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[2]);
+      p_glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, texture, 0, layers - 1);
+      p_glBlitFramebuffer(0, 0, OWN_SIDE, OWN_SIDE, 0, 0, OWN_SIDE, OWN_SIDE, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   } else {
+      p_glUseProgram(program);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   }
    p_glLogicOp(GL_COPY);
    p_glDisable(GL_COLOR_LOGIC_OP);
    p_glDisable(GL_SCISSOR_TEST);
@@ -19502,7 +19521,7 @@ own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
       p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
       p_glReadPixels(0, 0, OWN_SIDE, OWN_SIDE, GL_RGBA, GL_UNSIGNED_BYTE, got);
       const GLubyte cleared[4] = {16 + 2 * layer, 32, 48, 255};
-      GLubyte drawn[4] = {128 + 16 + 2 * (layers - 1), 32, 48, 255};
+      GLubyte drawn[4] = {(how == OWN_SAMPLES_BLIT ? 0 : 128) + 16 + 2 * (layers - 1), 32, 48, 255};
       for (int c = 0; logic_op && c < 4; ++c)
          drawn[c] = ((cleared[c] ^ 15) + ((c < 3 ? 64 : 255) ^ 15)) / 2;
       int wrong = 0;
@@ -19515,10 +19534,12 @@ own_target_samples(const char *name, int layers, int drawn_layer, bool logic_op)
       CHECK(!wrong, "%s: %d texels of layer %d wrong", name, wrong, layer);
    }
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", name);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
    p_glBindTexture(target, 0);
    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteFramebuffers(3, fbos);
    p_glDeleteRenderbuffers(1, &resolved);
+   p_glDeleteTextures(1, &view);
    p_glDeleteTextures(1, &texture);
    p_glUseProgram(0);
    p_glDeleteProgram(program);
@@ -19568,10 +19589,383 @@ own_targets(void)
    p_glBindVertexArray(vao);
    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i)
       own_target_draw(&targets[i]);
-   own_target_samples("own target, multisampled", 1, 0, false);
-   own_target_samples("own target, layer 0 samples layer 2 of a multisampled array", 3, 0, false);
-   own_target_samples("own target, multisampled logic op", 1, 0, true);
-   own_target_samples("own target, logic op on layer 1 of a multisampled array", 3, 1, true);
+   own_target_samples("own target, multisampled", 1, 0, OWN_SAMPLES);
+   own_target_samples("own target, layer 0 samples layer 2 of a multisampled array", 3, 0, OWN_SAMPLES);
+   own_target_samples("own target, layer 0 of a multisampled array samples a view of layer 2", 3, 0, OWN_SAMPLES_VIEW);
+   own_target_samples("own target, layer 2 of a multisampled array to layer 0", 3, 0, OWN_SAMPLES_BLIT);
+   own_target_samples("own target, multisampled logic op", 1, 0, OWN_SAMPLES_LOGIC_OP);
+   own_target_samples("own target, logic op on layer 1 of a multisampled array", 3, 1, OWN_SAMPLES_LOGIC_OP);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+}
+
+/* The same for the depth and stencil of a target. The draw covers the left half of
+ * it, and what it reads goes to a color target. A part that the draw doesn't write
+ * can be sampled from the target itself, without a copy. */
+extern uint64_t gex_wgpu_feedback_copies;
+
+enum depth_read { READ_DEPTH, READ_COMPARED, READ_STENCIL };
+enum { DEPTH_TURNS = 2, DEPTH_DRAWN = 250, DEPTH_CLEARED = 9, DEPTH_SAMPLES = 4 };
+
+struct depth_target {
+   const char *name;
+   enum depth_read how;
+   GLenum target, storage;
+   int layers, levels;
+   struct { int level, layer; } drawn, read;
+   int copies; /* for each draw */
+   bool in_vertex, keeps_depth, writes_stencil;
+   int first, count; /* sampled through a view of these layers */
+};
+
+/* The textures: the target, the view that is sampled, views to check the depth and
+ * the stencil with, the color target, and what is read back. */
+enum { DEPTH_TARGET, DEPTH_SEEN, DEPTH_CHECKS, DEPTH_COLOR = DEPTH_CHECKS + 2, DEPTH_RESULT, DEPTH_TEXTURES };
+enum { DEPTH_FILLED_FBO, DEPTH_DRAWN_FBO, DEPTH_RESULT_FBO, DEPTH_FBOS };
+
+struct depth_target_names {
+   GLuint textures[DEPTH_TEXTURES], fbos[DEPTH_FBOS], fill, draw, checks[2];
+};
+
+static bool
+depth_target_has_stencil(const struct depth_target *t)
+{
+   return t->storage == GL_DEPTH24_STENCIL8 || t->storage == GL_DEPTH32F_STENCIL8;
+}
+
+/* What a texel has before the draw, in 255ths for depth. The stencil is the same all
+ * along a column. */
+static int
+depth_target_number(const struct depth_target *t, bool stencil, int turn, int level, int layer, int x, int y)
+{
+   const int side = OWN_SIDE >> level, first = level ? t->layers * OWN_SIDE * OWN_SIDE : 0;
+   const int texel = first + (layer * side + (stencil ? 0 : y)) * side + x;
+   return turn ? 240 - texel : 1 + texel;
+}
+
+/* `texel` gives the smallest and the largest sample. With a comparison it gives
+ * whether the texel is more than its number less a half, and more than that plus a
+ * half. `at` has the layer, the level, the number of texel 0 and the step. */
+static void
+depth_target_reader(enum depth_read how, GLenum seen, char *reader, size_t size)
+{
+   static const struct { GLenum target; const char *shape, *fetch, *place; } shapes[] = {
+      {GL_TEXTURE_2D, "2D", "texelFetch(own,p,at.y)", "vec3((vec2(p)+0.5)/4.0,ref)"},
+      {GL_TEXTURE_2D_ARRAY, "2DArray", "texelFetch(own,ivec3(p,at.x),at.y)", "vec4((vec2(p)+0.5)/4.0,at.x,ref)"},
+      {GL_TEXTURE_CUBE_MAP, "Cube", /* face 5 */
+       "textureLod(own,vec3(1.0-(vec2(p)+0.5)*2.0/float(4>>at.y),-1),float(at.y))", NULL},
+      {GL_TEXTURE_2D_MULTISAMPLE, "2DMS", "texelFetch(own,p,s)", NULL},
+   };
+   int i = 0;
+   while (shapes[i].target != seen)
+      ++i;
+   if (how == READ_COMPARED) {
+      snprintf(reader, size, "layout(binding=0) uniform sampler%sShadow own;\nuniform ivec4 at;\n"
+               "float compared(ivec2 p, float ref) { return textureGrad(own,%s,vec2(0),vec2(0)); }\n"
+               "vec4 texel(ivec2 p) { float n=float(at.z+at.w*(p.y*4+p.x));\n"
+               "return vec4(compared(p,(n-0.5)/255.0),compared(p,(n+0.5)/255.0),1,1); }\n", shapes[i].shape, shapes[i].place);
+      return;
+   }
+   const bool stencil = how == READ_STENCIL;
+   snprintf(reader, size, "layout(binding=0) uniform %ssampler%s own;\nuniform ivec4 at;\n"
+            "vec4 texel(ivec2 p) { float low=1.0,high=0.0;\n"
+            "for (int s=0; s<%d; ++s) { float value=float(%s.r)/%s; low=min(low,value); high=max(high,value); }\n"
+            "return vec4(low,high,1,1); }\n", stencil ? "u" : "", shapes[i].shape,
+            seen == GL_TEXTURE_2D_MULTISAMPLE ? DEPTH_SAMPLES : 1, shapes[i].fetch, stencil ? "255.0" : "1.0");
+}
+
+#define DEPTH_TARGET_VS(declared, z, more) "#version 430 core\n" declared                    \
+   "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);\n"                          \
+   "gl_Position=vec4(p*2.0-1.0," z "*2.0-1.0,1); " more "}\n"
+#define DEPTH_TARGET_FS(declared, value) "#version 430 core\n" declared                      \
+   "out vec4 color;\nvoid main() { ivec2 p=ivec2(gl_FragCoord.xy); color=" value "; }\n"
+
+static void
+depth_target_programs(const struct depth_target *t, struct depth_target_names *gl, GLenum seen, GLenum whole)
+{
+   static const char flat_vs[] = DEPTH_TARGET_VS("", "0.0", "");
+   static const char fill_fs[] = "#version 430 core\nuniform ivec4 at;\n"
+      "void main() { ivec2 p=ivec2(gl_FragCoord.xy); gl_FragDepth=float(at.z+at.w*(p.y*at.x+p.x))/255.0; }\n";
+   char reader[1024], vs[1536], fs[1536];
+   gl->fill = link_program(flat_vs, fill_fs, t->name);
+   for (int stencil = 0; stencil < 2; ++stencil) {
+      depth_target_reader(stencil ? READ_STENCIL : READ_DEPTH, whole, reader, sizeof(reader));
+      snprintf(fs, sizeof(fs), DEPTH_TARGET_FS("%s", "texel(p)"), reader);
+      gl->checks[stencil] = link_program(flat_vs, fs, t->name);
+   }
+   const int side = OWN_SIDE >> t->read.level, half = side / 2;
+   depth_target_reader(t->how, seen, reader, sizeof(reader));
+   if (t->in_vertex) {
+      snprintf(vs, sizeof(vs), DEPTH_TARGET_VS("%sflat out vec4 value;\n", "%d.0/255.0", "value=texel(ivec2(%d,0)); "),
+               reader, DEPTH_DRAWN, half);
+      snprintf(fs, sizeof(fs), DEPTH_TARGET_FS("flat in vec4 value;\n", "value"));
+   } else {
+      snprintf(vs, sizeof(vs), DEPTH_TARGET_VS("", "%d.0/255.0", ""), DEPTH_DRAWN);
+      snprintf(fs, sizeof(fs), DEPTH_TARGET_FS("%s", "texel(ivec2(%d+p.x%%%d,p.y%%%d))"), reader, half, half, side);
+   }
+   gl->draw = link_program(vs, fs, t->name);
+}
+
+static void
+depth_target_storage(GLenum target, GLenum storage, int layers, int levels, int side)
+{
+   if (target == GL_TEXTURE_2D_MULTISAMPLE)
+      p_glTexStorage2DMultisample(target, DEPTH_SAMPLES, storage, side, side, GL_TRUE);
+   else if (target == GL_TEXTURE_2D_ARRAY)
+      p_glTexStorage3D(target, levels, storage, side, side, layers);
+   else
+      p_glTexStorage2D(target, levels, storage, side, side);
+}
+
+static void
+depth_target_sampling(GLenum target, enum depth_read how)
+{
+   if (how == READ_STENCIL)
+      p_glTexParameteri(target, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+   if (target == GL_TEXTURE_2D_MULTISAMPLE)
+      return;
+   p_glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+   p_glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   if (how == READ_COMPARED)
+      p_glTexParameteri(target, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+}
+
+static void
+depth_target_attach(const struct depth_target *t, GLuint texture, int level, int layer)
+{
+   const GLenum point = depth_target_has_stencil(t) ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+   if (t->target == GL_TEXTURE_2D_ARRAY)
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, point, texture, level, layer);
+   else
+      p_glFramebufferTexture2D(GL_FRAMEBUFFER, point, t->target == GL_TEXTURE_CUBE_MAP ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer
+                                                                                     : t->target, texture, level);
+   CHECK(p_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "%s: incomplete", t->name);
+}
+
+/* Writes the numbers of a turn, a column at a time for the stencil. */
+static void
+depth_target_fill(const struct depth_target *t, const struct depth_target_names *gl, int turn)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, gl->fbos[DEPTH_FILLED_FBO]);
+   p_glUseProgram(gl->fill);
+   p_glEnable(GL_DEPTH_TEST);
+   p_glEnable(GL_STENCIL_TEST);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (int i = 0; i < t->levels * t->layers; ++i) {
+      const int level = i / t->layers, layer = i % t->layers, side = OWN_SIDE >> level;
+      depth_target_attach(t, gl->textures[DEPTH_TARGET], level, layer);
+      p_glViewport(0, 0, side, side);
+      p_glUniform4i(p_glGetUniformLocation(gl->fill, "at"), side, 0, depth_target_number(t, false, turn, level, layer, 0, 0),
+                    turn ? -1 : 1);
+      for (int x = 0; x < side; ++x) {
+         p_glScissor(x, 0, 1, side);
+         p_glStencilFunc(GL_ALWAYS, depth_target_number(t, true, turn, level, layer, x, 0), 0xff);
+         p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      }
+   }
+   p_glDisable(GL_STENCIL_TEST);
+}
+
+/* What the result has, against `want`. */
+static void
+depth_target_compare(const struct depth_target *t, const char *what, int turn, int side, GLubyte (*want)[4])
+{
+   GLubyte got[OWN_SIDE * OWN_SIDE][4] = {{0}};
+   int wrong = 0;
+   p_glReadPixels(0, 0, side, side, GL_RGBA, GL_UNSIGNED_BYTE, got);
+   for (int i = 0; i < side * side; ++i)
+      if (memcmp(got[i], want[i], 4) && !wrong++)
+         note("%s, turn %d, %s: texel %d has %u,%u,%u,%u, not %u,%u,%u,%u", t->name, turn, what, i, got[i][0],
+              got[i][1], got[i][2], got[i][3], want[i][0], want[i][1], want[i][2], want[i][3]);
+   CHECK(!wrong, "%s, turn %d, %s: %d texels wrong", t->name, turn, what, wrong);
+}
+
+/* The left half of the color target has what the draw read. */
+static void
+depth_target_check_color(const struct depth_target *t, const struct depth_target_names *gl, int turn)
+{
+   const int side = OWN_SIDE >> t->drawn.level, half = OWN_SIDE >> t->read.level >> 1;
+   GLubyte want[OWN_SIDE * OWN_SIDE][4];
+   for (int i = 0; i < side * side; ++i) {
+      const int x = i % side, y = i / side;
+      const int from_x = half + (t->in_vertex ? 0 : x % half), from_y = t->in_vertex ? 0 : y % (2 * half);
+      const GLubyte n = depth_target_number(t, t->how == READ_STENCIL, turn, t->read.level, t->read.layer, from_x, from_y);
+      const bool compared = t->how == READ_COMPARED;
+      memset(want[i], DEPTH_CLEARED, 4);
+      if (x < side / 2)
+         memcpy(want[i], (const GLubyte[4]){compared ? 255 : n, compared ? 0 : n, 255, 255}, 4);
+   }
+   p_glBindFramebuffer(GL_READ_FRAMEBUFFER, gl->fbos[DEPTH_DRAWN_FBO]);
+   p_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gl->fbos[DEPTH_RESULT_FBO]);
+   p_glBlitFramebuffer(0, 0, side, side, 0, 0, side, side, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, gl->fbos[DEPTH_RESULT_FBO]);
+   depth_target_compare(t, "color", turn, side, want);
+}
+
+/* All of the depth or the stencil, which only the left half of the target has new. */
+static void
+depth_target_check_part(const struct depth_target *t, const struct depth_target_names *gl, GLenum whole, bool stencil, int turn)
+{
+   const bool written = stencil ? t->writes_stencil : !t->keeps_depth;
+   p_glBindFramebuffer(GL_FRAMEBUFFER, gl->fbos[DEPTH_RESULT_FBO]);
+   p_glBindTexture(whole, gl->textures[DEPTH_CHECKS + stencil]);
+   p_glUseProgram(gl->checks[stencil]);
+   for (int i = 0; i < t->levels * t->layers; ++i) {
+      const int level = i / t->layers, layer = i % t->layers, side = OWN_SIDE >> level;
+      const bool drawn = written && level == t->drawn.level && layer == t->drawn.layer;
+      GLubyte want[OWN_SIDE * OWN_SIDE][4];
+      for (int texel = 0; texel < side * side; ++texel) {
+         const int x = texel % side, y = texel / side;
+         const GLubyte n = drawn && x < side / 2 ? DEPTH_DRAWN : depth_target_number(t, stencil, turn, level, layer, x, y);
+         memcpy(want[texel], (const GLubyte[4]){n, n, 255, 255}, 4);
+      }
+      char what[48];
+      snprintf(what, sizeof(what), "%s, level %d, layer %d", stencil ? "stencil" : "depth", level, layer);
+      p_glViewport(0, 0, side, side);
+      p_glUniform4i(p_glGetUniformLocation(gl->checks[stencil], "at"), layer, level, 0, 0);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      depth_target_compare(t, what, turn, side, want);
+   }
+   p_glBindTexture(whole, 0);
+}
+
+/* The next turn fills the target with other texels, and samples the same view. */
+static void
+depth_target_turn(const struct depth_target *t, const struct depth_target_names *gl, GLenum seen, GLenum whole, int turn)
+{
+   struct bystanders others;
+   bystanders_begin(&others, false);
+   depth_target_fill(t, gl, turn);
+   const int side = OWN_SIDE >> t->drawn.level;
+   const float cleared = DEPTH_CLEARED / 255.0f;
+   p_glBindFramebuffer(GL_FRAMEBUFFER, gl->fbos[DEPTH_DRAWN_FBO]);
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glClearBufferfv(GL_COLOR, 0, (const GLfloat[4]){cleared, cleared, cleared, cleared});
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(0, 0, side / 2, side);
+   p_glViewport(0, 0, side, side);
+   p_glDepthMask(!t->keeps_depth);
+   if (t->writes_stencil)
+      p_glEnable(GL_STENCIL_TEST);
+   p_glStencilFunc(GL_ALWAYS, DEPTH_DRAWN, 0xff);
+   p_glBindTexture(seen, gl->textures[t->count ? DEPTH_SEEN : DEPTH_TARGET]);
+   p_glUseProgram(gl->draw);
+   p_glUniform4i(p_glGetUniformLocation(gl->draw, "at"), t->read.layer - t->first, t->read.level,
+                 depth_target_number(t, false, turn, t->read.level, t->read.layer, 0, 0), turn ? -1 : 1);
+   const uint64_t before = gex_wgpu_feedback_copies;
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   const int copies = (int)(gex_wgpu_feedback_copies - before);
+   CHECK(copies == t->copies, "%s, turn %d: %d copies, not %d", t->name, turn, copies, t->copies);
+   p_glBindTexture(seen, 0);
+   p_glDepthMask(GL_TRUE);
+   p_glDisable(GL_DEPTH_TEST);
+   p_glDisable(GL_STENCIL_TEST);
+   p_glDisable(GL_SCISSOR_TEST);
+   bystanders_end(&others, t->name);
+   depth_target_check_color(t, gl, turn);
+   depth_target_check_part(t, gl, whole, false, turn);
+   if (depth_target_has_stencil(t))
+      depth_target_check_part(t, gl, whole, true, turn);
+}
+
+static void
+depth_target_draw(const struct depth_target *t)
+{
+   const bool samples = t->target == GL_TEXTURE_2D_MULTISAMPLE;
+   const GLenum whole = samples ? t->target : GL_TEXTURE_2D_ARRAY;
+   const GLenum viewed = t->count > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, seen = t->count ? viewed : t->target;
+   struct depth_target_names gl;
+   p_glActiveTexture(GL_TEXTURE0);
+   p_glGenTextures(DEPTH_TEXTURES, gl.textures);
+   p_glBindTexture(t->target, gl.textures[DEPTH_TARGET]);
+   depth_target_storage(t->target, t->storage, t->layers, t->levels, OWN_SIDE);
+   if (t->count)
+      p_glTextureView(gl.textures[DEPTH_SEEN], seen, gl.textures[DEPTH_TARGET], t->storage, 0, t->levels, t->first, t->count);
+   p_glBindTexture(seen, gl.textures[t->count ? DEPTH_SEEN : DEPTH_TARGET]);
+   depth_target_sampling(seen, t->how);
+   p_glBindTexture(seen, 0);
+   for (int stencil = 0; stencil <= depth_target_has_stencil(t); ++stencil) {
+      p_glTextureView(gl.textures[DEPTH_CHECKS + stencil], whole, gl.textures[DEPTH_TARGET], t->storage, 0, t->levels, 0, t->layers);
+      p_glBindTexture(whole, gl.textures[DEPTH_CHECKS + stencil]);
+      depth_target_sampling(whole, stencil ? READ_STENCIL : READ_DEPTH);
+      p_glBindTexture(whole, 0);
+   }
+   const GLenum flat = samples ? GL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
+   p_glBindTexture(flat, gl.textures[DEPTH_COLOR]);
+   depth_target_storage(flat, GL_RGBA8, 1, 1, OWN_SIDE >> t->drawn.level);
+   p_glBindTexture(flat, 0);
+   p_glBindTexture(GL_TEXTURE_2D, gl.textures[DEPTH_RESULT]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, OWN_SIDE, OWN_SIDE);
+   p_glBindTexture(GL_TEXTURE_2D, 0);
+   p_glGenFramebuffers(DEPTH_FBOS, gl.fbos);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, gl.fbos[DEPTH_RESULT_FBO]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gl.textures[DEPTH_RESULT], 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, gl.fbos[DEPTH_DRAWN_FBO]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, flat, gl.textures[DEPTH_COLOR], 0);
+   depth_target_attach(t, gl.textures[DEPTH_TARGET], t->drawn.level, t->drawn.layer);
+   depth_target_programs(t, &gl, seen, whole);
+   p_glDepthFunc(GL_ALWAYS);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   for (int turn = 0; turn < DEPTH_TURNS; ++turn)
+      depth_target_turn(t, &gl, seen, whole, turn);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: context failed", t->name);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glStencilFunc(GL_ALWAYS, 0, 0xff);
+   p_glDepthFunc(GL_LESS);
+   p_glUseProgram(0);
+   p_glDeleteProgram(gl.fill);
+   p_glDeleteProgram(gl.draw);
+   for (int stencil = 0; stencil < 2; ++stencil)
+      p_glDeleteProgram(gl.checks[stencil]);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(DEPTH_FBOS, gl.fbos);
+   p_glDeleteTextures(DEPTH_TEXTURES, gl.textures);
+   p_glViewport(0, 0, W, H);
+}
+
+static void
+depth_targets(void)
+{
+   enum { FLAT = GL_TEXTURE_2D, ARRAY = GL_TEXTURE_2D_ARRAY, CUBE = GL_TEXTURE_CUBE_MAP, SAMPLES = GL_TEXTURE_2D_MULTISAMPLE };
+   enum { D32F = GL_DEPTH_COMPONENT32F, D16 = GL_DEPTH_COMPONENT16, D24S8 = GL_DEPTH24_STENCIL8, D32FS8 = GL_DEPTH32F_STENCIL8 };
+   static const struct depth_target targets[] = {
+      {"depth target, sampled", READ_DEPTH, FLAT, D32F, 1, 1, {0, 0}, {0, 0}, 1},
+      {"depth target, compared", READ_COMPARED, FLAT, D32F, 1, 1, {0, 0}, {0, 0}, 1},
+      {"depth target, sampled in the vertex shader", READ_DEPTH, FLAT, D32F, 1, 1, {0, 0}, {0, 0}, 1, true},
+      {"depth target, layer 0 samples layer 1", READ_DEPTH, ARRAY, D32F, 3, 1, {0, 0}, {0, 1}, 1},
+      {"depth target, layer 0 compares layer 1", READ_COMPARED, ARRAY, D32F, 3, 1, {0, 0}, {0, 1}, 1},
+      {"depth target, layer 1 samples layer 2 in the vertex shader", READ_DEPTH, ARRAY, D32F, 3, 1, {0, 1}, {0, 2}, 1, true},
+      {"depth target, layer 1 compares layer 2 in the vertex shader", READ_COMPARED, ARRAY, D32F, 3, 1, {0, 1}, {0, 2}, 1, true},
+      {"depth target, level 0 samples level 1", READ_DEPTH, FLAT, D32F, 1, 2, {0, 0}, {1, 0}, 1},
+      {"depth target, layer 1 of level 1 samples layer 2 of level 0", READ_DEPTH, ARRAY, D32F, 3, 2, {1, 1}, {0, 2}, 1},
+      {"depth target, layer 1 of level 1 compares layer 2 of level 0", READ_COMPARED, ARRAY, D32F, 3, 2, {1, 1}, {0, 2}, 1},
+      {"depth target, face 2 samples face 5", READ_DEPTH, CUBE, D32F, 6, 1, {0, 2}, {0, 5}, 1},
+      {"depth target, layer 2 through a view of it", READ_DEPTH, ARRAY, D32F, 3, 1, {0, 2}, {0, 2}, 1, .first = 2, .count = 1},
+      {"depth target, layer 2 samples a view of two layers", READ_DEPTH, ARRAY, D32F, 3, 1, {0, 2}, {0, 1}, 1, .first = 1, .count = 2},
+      {"depth target, layer 1 samples a view of layer 2", READ_DEPTH, ARRAY, D32F, 3, 1, {0, 1}, {0, 2}, 0, .first = 2, .count = 1},
+      {"depth target, d16, layer 1 samples layer 0", READ_DEPTH, ARRAY, D16, 3, 1, {0, 1}, {0, 0}, 1},
+      {"depth target, d24s8, layer 1 samples layer 0", READ_DEPTH, ARRAY, D24S8, 3, 1, {0, 1}, {0, 0}, 1},
+      {"depth target, d32fs8, layer 1 compares layer 0 and writes stencil", READ_COMPARED, ARRAY, D32FS8, 3, 1, {0, 1}, {0, 0}, 1, .writes_stencil = true},
+      {"stencil target, layer 1 samples layer 0", READ_STENCIL, ARRAY, D24S8, 3, 1, {0, 1}, {0, 0}, 1, .keeps_depth = true, .writes_stencil = true},
+      {"stencil target, layer 1 samples layer 0 and writes depth", READ_STENCIL, ARRAY, D24S8, 3, 1, {0, 1}, {0, 0}, 1, .writes_stencil = true},
+      {"stencil target, sampled in the vertex shader", READ_STENCIL, FLAT, D32FS8, 1, 1, {0, 0}, {0, 0}, 1, true, .writes_stencil = true},
+      {"stencil target, not written", READ_STENCIL, ARRAY, D24S8, 3, 1, {0, 1}, {0, 1}, 0},
+      {"depth target, only the stencil written", READ_DEPTH, ARRAY, D24S8, 3, 1, {0, 1}, {0, 1}, 0, .keeps_depth = true, .writes_stencil = true},
+      {"depth target, not written", READ_DEPTH, FLAT, D32F, 1, 1, {0, 0}, {0, 0}, 0, .keeps_depth = true},
+      {"depth target, not written, layer 1 compares itself", READ_COMPARED, ARRAY, D32F, 3, 1, {0, 1}, {0, 1}, 0, .keeps_depth = true},
+      {"depth target, not written, sampled in the vertex shader", READ_DEPTH, FLAT, D32F, 1, 1, {0, 0}, {0, 0}, 0, true, true},
+      {"depth target, multisampled", READ_DEPTH, SAMPLES, D32F, 1, 1, {0, 0}, {0, 0}, 1},
+      {"depth target, multisampled, in the vertex shader", READ_DEPTH, SAMPLES, D32F, 1, 1, {0, 0}, {0, 0}, 1, true},
+      {"depth target, multisampled, not written", READ_DEPTH, SAMPLES, D32F, 1, 1, {0, 0}, {0, 0}, 0, .keeps_depth = true},
+      {"stencil target, multisampled", READ_STENCIL, SAMPLES, D24S8, 1, 1, {0, 0}, {0, 0}, 1, .writes_stencil = true},
+   };
+   if (!offers_gl(43))
+      return;
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i)
+      depth_target_draw(&targets[i]);
    p_glBindVertexArray(0);
    p_glDeleteVertexArrays(1, &vao);
 }
@@ -23260,6 +23654,90 @@ early_depth_atomics(const char *label, uint8_t (*want)[4], bool split)
    p_glDeleteProgram(order);
 }
 
+/* The vertex shader reads the depth and the stencil that the draw tests against, at
+ * a pixel without a triangle and at one with. Neither pass of a split writes the
+ * depth, and the first one writes the stencil, so that is read from a copy. */
+static void
+early_depth_own_depth(const char *label, GLuint plain, const char *store_fs, GLuint target,
+                      uint8_t (*want)[4], bool split)
+{
+   static const char *own_vs = EARLY_VERTICES(
+      "layout(binding = 1) uniform sampler2D own_depth;\n"
+      "layout(binding = 2) uniform usampler2D own_stencil;\nuniform ivec4 at;\n",
+      "uint(gl_VertexID / 3) + uint(texelFetch(own_depth, at.xy, 0).r) + texelFetch(own_stencil, at.zw, 0).r");
+   /* What the stencil has at first, and what each draw sets it to. */
+   static const struct { GLuint before, after; } turns[] = {{1, 1}, {1, 7}, {7, 9}, {9, 9}};
+   static uint8_t got[EARLY_PIXELS][4];
+   int blank = 0, drawn = 0;
+   while (want[blank][0])
+      ++blank;
+   while (!want[drawn][0])
+      ++drawn;
+   GLuint textures[2];
+   p_glGenTextures(2, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH32F_STENCIL8, EARLY_SIZE, EARLY_SIZE);
+   p_glTextureView(textures[1], GL_TEXTURE_2D, textures[0], GL_DEPTH32F_STENCIL8, 0, 1, 0, 1);
+   for (int unit = 1; unit <= 2; ++unit) {
+      p_glActiveTexture(GL_TEXTURE0 + unit);
+      p_glBindTexture(GL_TEXTURE_2D, textures[unit - 1]);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+      p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   }
+   p_glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, textures[0], 0);
+   p_glClearColor(0, 0, 0, 0);
+   p_glDepthMask(GL_TRUE);
+   p_glDepthFunc(GL_LESS);
+   p_glClearStencil(turns[0].before);
+   p_glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+   p_glUseProgram(plain);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3 * EARLY_TRIANGLES);
+   p_glDepthMask(GL_FALSE);
+   p_glDepthFunc(GL_EQUAL);
+   const GLuint prog = link_program(own_vs, store_fs, "early depth own depth");
+   p_glUseProgram(prog);
+   p_glUniform4i(p_glGetUniformLocation(prog, "at"), blank % EARLY_SIZE, blank / EARLY_SIZE, drawn % EARLY_SIZE, drawn / EARLY_SIZE);
+   /* The device answers for each format of the depth. */
+   uint64_t early;
+   unsigned draws = 0;
+   do {
+      early = gex_wgpu_depth_early_draws;
+      early_depth_picture(prog, got);
+   } while (gex_wgpu_depth_early_draws != early && ++draws < EARLY_ANSWER_DRAWS);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+   for (unsigned turn = 0; turn < sizeof(turns) / sizeof(turns[0]); ++turn) {
+      const bool writes = turns[turn].before != turns[turn].after;
+      const uint64_t splits = gex_wgpu_depth_splits, copies = gex_wgpu_feedback_copies;
+      if (writes)
+         p_glEnable(GL_STENCIL_TEST);
+      p_glStencilFunc(GL_ALWAYS, turns[turn].after, 0xff);
+      early_depth_picture(prog, got);
+      p_glDisable(GL_STENCIL_TEST);
+      unsigned wrong = 0;
+      for (int i = 0; i < EARLY_PIXELS; ++i)
+         wrong += got[i][0] != (want[i][0] ? want[i][0] + turns[turn].before : 0);
+      CHECK(!wrong, "%s: early depth, own depth, turn %u: %u texels wrong", label, turn, wrong);
+      CHECK(gex_wgpu_depth_splits - splits == split, "%s: early depth, own depth, turn %u: it is%s split", label, turn,
+            split ? " not" : "");
+      CHECK(gex_wgpu_feedback_copies - copies == writes, "%s: early depth, own depth, turn %u: %u copies", label, turn,
+            (unsigned)(gex_wgpu_feedback_copies - copies));
+   }
+   note("%s: depth split, own depth, %u draws before the answer", label, draws);
+   p_glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+   p_glStencilFunc(GL_ALWAYS, 0, 0xff);
+   p_glClearStencil(0);
+   for (int unit = 2; unit >= 0; --unit) {
+      p_glActiveTexture(GL_TEXTURE0 + unit);
+      p_glBindTexture(GL_TEXTURE_2D, 0);
+   }
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+   p_glDeleteTextures(2, textures);
+   p_glUseProgram(0);
+   p_glDeleteProgram(prog);
+}
+
 /* A fragment shader that stores, with the depth tested before it, draws over
  * its own prepass with GL_EQUAL. The GPU may then test the depth from the
  * shader, which is not always the prepass's, and the driver has to split the
@@ -23368,6 +23846,8 @@ early_depth_stores(const char *label, wink_surface *surface)
    CHECK(!texels, "%s: early depth: %u texels wrong in a scratch target", label, texels);
    CHECK(gex_wgpu_depth_splits - before == 2 * splits,
          "%s: early depth: the draw to a scratch target is%s split", label, splits ? " not" : "");
+   early_depth_own_depth(label, plain, store_fs, textures[0], want, splits == 1);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, textures[1], 0);
    early_depth_own_target(label, store_fs, textures[0], want, splits == 1);
    early_depth_atomics(label, want, splits == 1);
    CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "%s: early depth: context failed", label);
@@ -24745,6 +25225,63 @@ packed_units_in_a_draw(const struct half_context *context, const char *format)
    p_glDeleteProgram(program);
 }
 
+/* Each stage swaps a texel through each of two units. On the same layer they need
+ * one binding, because WebGPU takes no two that write to one place. */
+static void
+packed_units_in_stage(const struct storing_stage *storing, bool layered)
+{
+   static const int layers[][2] = {{0, 2}, {1, 1}, {2, 1}, {0, 0}, {1, 1}};
+   enum { SIDE = 4, OTHER = PACKED_WIDTH + 1, ALL = 1 /* the layer of the first unit that has all */ };
+   const GLuint program = storing_program(storing, layered
+      ? "layout(r32ui,binding=0) uniform uimage2DArray one; layout(r32ui,binding=1) uniform uimage2D other; uniform uint value;"
+      : "layout(r32ui,binding=0) uniform uimage2D one; layout(r32ui,binding=1) uniform uimage2D other; uniform uint value;",
+      layered ? "imageAtomicExchange(one,ivec3(0,0,1),value); imageAtomicExchange(other,ivec2(1),value+1u);"
+              : "imageAtomicExchange(one,ivec2(0),value); imageAtomicExchange(other,ivec2(1),value+1u);");
+   GLuint target, texture;
+   culled_target(SIDE, &target, &texture);
+   struct packed_store_image image;
+   packed_store_image_create(&image, 100);
+   for (unsigned i = 0; i < sizeof(layers) / sizeof(layers[0]); ++i) {
+      const int one = layered ? ALL : layers[i][0], other = layers[i][1];
+      const uint32_t value = 5000 + 2 * i;
+      char label[96];
+      snprintf(label, sizeof(label), "swaps in the %s stage, layer%s %d and layer %d", storing->name,
+               layered ? " of all," : "", one, other);
+      p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+      p_glBindImageTexture(0, image.texture, 0, layered, layered ? 0 : one, GL_READ_WRITE, GL_R32UI);
+      p_glBindImageTexture(1, image.texture, 0, GL_FALSE, other, GL_READ_WRITE, GL_R32UI);
+      p_glClear(GL_COLOR_BUFFER_BIT);
+      p_glUseProgram(program);
+      p_glUniform1ui(p_glGetUniformLocation(program, "value"), value);
+      storing_work(storing);
+      image.want[one * UNIT_LAYER] = value;
+      image.want[other * UNIT_LAYER + OTHER] = value + 1;
+      GLubyte pixel[4] = {0};
+      p_glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+      CHECK(pixel[1] == 255 || storing->stage == GL_COMPUTE_SHADER, "packed stores: %s: nothing drawn", label);
+      packed_store_holds(&image, label);
+   }
+   for (int unit = 0; unit < 2; ++unit)
+      p_glBindImageTexture(unit, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32UI);
+   p_glUseProgram(0);
+   p_glDeleteProgram(program);
+   p_glDeleteTextures(1, &image.texture);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(1, &target);
+   p_glDeleteTextures(1, &texture);
+   p_glViewport(0, 0, W, H);
+}
+
+static void
+packed_units_in_stages(void)
+{
+   void (*const patch_parameter)(GLenum, GLint) = (void (*)(GLenum, GLint))wink_get_proc_address("glPatchParameteri");
+   patch_parameter(GL_PATCH_VERTICES, 3);
+   for (size_t i = 0; i < sizeof(storing_stages) / sizeof(storing_stages[0]); ++i)
+      for (int layered = 0; layered < 2; ++layered)
+         packed_units_in_stage(&storing_stages[i], layered);
+}
+
 /* A draw whose colour output and image writes go to different texels of one
  * layer. */
 struct store_beside_target {
@@ -24997,6 +25534,7 @@ packed_units(void)
    packed_units_reader(&context, &programs);
    packed_units_in_a_draw(&context, "r32ui, ");
    packed_units_in_a_draw(&context, "");
+   packed_units_in_stages();
    stores_beside_targets(&context, packed_beside_targets,
                          sizeof(packed_beside_targets) / sizeof(packed_beside_targets[0]));
    stores_beside_targets(&context, written_beside_targets,
@@ -25353,6 +25891,7 @@ run_pass(const char *label, bool texture_lookups)
    newest_core_context(label, surface, layered_clears);
    newest_core_context(label, surface, own_targets);
    newest_core_context(label, surface, same_positions);
+   newest_core_context(label, surface, depth_targets);
    newest_core_context(label, surface, view_conversions);
    newest_core_context(label, surface, image_renderbuffers);
    partial_store_context(label, surface);
