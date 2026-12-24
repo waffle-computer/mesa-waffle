@@ -29573,10 +29573,11 @@ gex_wgpu_set_clip_state(struct pipe_context *pipe,
 
 /* Occlusion queries.
  *
- * GL asks how many samples passed the depth and stencil tests; WebGPU's
- * occlusion query set answers exactly that, counted across a render pass.  The
- * pass has to be told which query set it writes to, so the draw path picks
- * this up from ctx->active_queries.
+ * GL asks how many samples passed the depth and stencil tests.  WebGPU's
+ * occlusion query set only promises zero or not zero for a render pass.  Most
+ * devices count anyway; on Metal the answer is 1 (see "Known limits" in
+ * wink/README.md).  The pass has to be told which query set it writes to, so
+ * the draw path picks this up from ctx->active_queries.
  *
  * Only PIPE_QUERY_OCCLUSION_COUNTER and _PREDICATE are supported.  Timestamps
  * would need the timestamp-query feature and a different resolve; anything
