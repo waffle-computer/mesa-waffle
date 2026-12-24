@@ -1924,6 +1924,174 @@ packed_image_headers(void)
    p_glDeleteTextures(1, &lone);
 }
 
+/* The same value, or both a NaN. */
+static bool
+same_floats(const float *got, const float *wanted, unsigned count)
+{
+   for (unsigned i = 0; i < count; ++i)
+      if (isnan(wanted[i]) ? !isnan(got[i]) : memcmp(&got[i], &wanted[i], sizeof(float)) != 0)
+         return false;
+   return true;
+}
+
+/* A value between two that a small float can hold is stored as the one nearer
+ * zero, as a GPU stores it in such a texture. */
+static void
+packed_image_rounding(void)
+{
+   const char *vs = "#version 150 core\n"
+      "void main() { vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);"
+      "gl_Position=vec4(p*2.0-1.0,0,1); }\n";
+   const char *fs = "#version 430 core\n"
+      "layout(%s, binding=0) uniform image2D image;\n"
+      "uniform vec4 value; out vec4 color;\n"
+      "void main() { color=imageLoad(image, ivec2(0));\n"
+      "imageStore(image, ivec2(0), value); }\n";
+   const float step = 1.0f / 1024, smallest = 1.0f / (1 << 24);
+   const float below_normal = 0x1.fffffep-15f; /* a 16-bit float is normal from 2^-14 */
+   const struct {
+      const char *layout;
+      GLenum format;
+      float stored[4], wanted[4];
+   } cases[] = {
+      {"rgba16f", GL_RGBA16F,
+       {1 + 0.75f * step, -1 - 0.75f * step, 3.75f * smallest, 1e5f},
+       {1, -1, 3 * smallest, 65504}},
+      {"rgba16f", GL_RGBA16F,
+       {INFINITY, -INFINITY, NAN, below_normal},
+       {INFINITY, -INFINITY, NAN, 1023 * smallest}},
+      {"rg16f", GL_RG16F, {1 + 0.75f * step, -1e5f, 0, 0}, {1, -65504, 0, 1}},
+      {"r16f", GL_R16F, {-below_normal, 0, 0, 0}, {-1023 * smallest, 0, 0, 1}},
+      {"r11f_g11f_b10f", GL_R11F_G11F_B10F,
+       {1 + 15.75f * step, 2, 1 + 31.75f * step, 1}, {1, 2, 1, 1}},
+      {"r11f_g11f_b10f", GL_R11F_G11F_B10F,
+       {NAN, -INFINITY, 1e5f, 1}, {NAN, 0, 64512, 1}},
+      {"r11f_g11f_b10f", GL_R11F_G11F_B10F,
+       {INFINITY, -1, below_normal, 1}, {INFINITY, 0, 31 * 32 * smallest, 1}},
+   };
+   GLuint vao;
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   /* One fragment, so that one writes the texel. */
+   p_glViewport(0, 0, 1, 1);
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      char source[512];
+      snprintf(source, sizeof(source), fs, cases[i].layout);
+      const GLuint prog = link_program(vs, source, "packed images: rounding");
+      const float zero[4] = {0};
+      float got[4] = {0};
+      GLuint image;
+      p_glGenTextures(1, &image);
+      p_glBindTexture(GL_TEXTURE_2D, image);
+      p_glTexStorage2D(GL_TEXTURE_2D, 1, cases[i].format, 1, 1);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, zero);
+      p_glBindImageTexture(0, image, 0, GL_FALSE, 0, GL_READ_WRITE, cases[i].format);
+      p_glUseProgram(prog);
+      p_glUniform4fv(p_glGetUniformLocation(prog, "value"), 1, cases[i].stored);
+      p_glDrawArrays(GL_TRIANGLES, 0, 3);
+      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+      p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, got);
+      const float *wanted = cases[i].wanted;
+      CHECK(same_floats(got, wanted, 4),
+            "packed images: %s holds %.9g,%.9g,%.9g,%.9g, wanted %.9g,%.9g,%.9g,%.9g",
+            cases[i].layout, got[0], got[1], got[2], got[3], wanted[0], wanted[1],
+            wanted[2], wanted[3]);
+      p_glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_R32F);
+      p_glDeleteTextures(1, &image);
+      p_glDeleteProgram(prog);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(),
+         "packed images: rounding: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glViewport(0, 0, W, H);
+}
+
+/* The driver also makes such values itself when it copies between two formats, and
+ * they have to be what a draw leaves. An upload and packHalf2x16 are not
+ * drawing, and round here. */
+static void
+small_float_conversions(void)
+{
+   const float step = 1.0f / 1024, tiny = 1.0f / 64;
+   const float between[4] = {1 + 15 * step, 2, 1 + 31 * step, 1};
+   const float narrow[4] = {1 + 0.75f * step, -1 - 0.75f * step, 1e5f, 0.5f};
+   const struct {
+      const char *name;
+      GLenum from, to;
+      const float *color;
+      float wanted[4];
+   } copies[] = {
+      {"rgba16f to r11f_g11f_b10f", GL_RGBA16F, GL_R11F_G11F_B10F, between, {1, 2, 1, 1}},
+      {"rgba32f to rgba16f", GL_RGBA32F, GL_RGBA16F, narrow, {1, -1, 65504, 0.5f}},
+   };
+   const float zero[4] = {0};
+   GLuint fbo[2], textures[2];
+   float got[4];
+   p_glGenFramebuffers(2, fbo);
+   for (unsigned i = 0; i < 2; ++i) {
+      p_glGenTextures(2, textures);
+      for (unsigned t = 0; t < 2; ++t) {
+         p_glBindTexture(GL_TEXTURE_2D, textures[t]);
+         p_glTexStorage2D(GL_TEXTURE_2D, 1, t ? copies[i].to : copies[i].from, 1, 1);
+         p_glBindFramebuffer(t ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER, fbo[t]);
+         p_glFramebufferTexture2D(t ? GL_DRAW_FRAMEBUFFER : GL_READ_FRAMEBUFFER,
+                                  GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[t], 0);
+      }
+      p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+      p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, copies[i].color);
+      p_glBindTexture(GL_TEXTURE_2D, textures[1]);
+      for (unsigned blit = 0; blit < 2; ++blit) {
+         p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGBA, GL_FLOAT, zero);
+         if (blit)
+            p_glBlitFramebuffer(0, 0, 1, 1, 0, 0, 1, 1, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+         else
+            p_glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 1, 1);
+         p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, got);
+         CHECK(!memcmp(got, copies[i].wanted, sizeof(got)), "small floats: a %s from %s left %.9g,%.9g,%.9g,%.9g",
+               blit ? "blit" : "copy", copies[i].name, got[0], got[1], got[2], got[3]);
+      }
+      p_glDeleteTextures(2, textures);
+   }
+
+   const float nearest[4] = {1 + tiny, 2, 1 + 2 * tiny, 1};
+   p_glGenTextures(1, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R11F_G11F_B10F, 1, 1);
+   p_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1, 1, GL_RGB, GL_FLOAT, between);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_FLOAT, got);
+   CHECK(!memcmp(got, nearest, sizeof(got)), "small floats: an upload left %.9g,%.9g,%.9g,%.9g", got[0], got[1], got[2], got[3]);
+   p_glDeleteTextures(1, textures);
+
+   GLuint vao, packed = 0;
+   const GLuint prog = link_program(
+      "#version 430 core\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0, 1); }",
+      "#version 430 core\nuniform vec4 value; out uint c; void main() { c = packHalf2x16(value.xy); }", "packHalf2x16");
+   p_glGenVertexArrays(1, &vao);
+   p_glBindVertexArray(vao);
+   p_glGenTextures(1, textures);
+   p_glBindTexture(GL_TEXTURE_2D, textures[0]);
+   p_glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32UI, 1, 1);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, textures[0], 0);
+   p_glViewport(0, 0, 1, 1);
+   p_glUseProgram(prog);
+   p_glUniform4fv(p_glGetUniformLocation(prog, "value"), 1, narrow);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glGetTexImage(GL_TEXTURE_2D, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, &packed);
+   CHECK(packed == 0xbc013c01, "small floats: packHalf2x16 gave %08x", packed);
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "small floats: context failed");
+   p_glUseProgram(0);
+   p_glBindVertexArray(0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteProgram(prog);
+   p_glDeleteVertexArrays(1, &vao);
+   p_glDeleteTextures(1, textures);
+   p_glDeleteFramebuffers(2, fbo);
+   p_glViewport(0, 0, W, H);
+}
+
 /* Draws that only write such images, and so have nothing else to make them
  * part ways: ones over images of different sizes, programs taking turns over
  * the same images, and a stage reading one while the next writes another. */
@@ -29188,6 +29356,8 @@ exercise(const char *label, int api, wink_surface *surface)
          swizzled_compute();
          compute_sampler_state_lowering();
          packed_image_headers();
+         packed_image_rounding();
+         small_float_conversions();
          packed_image_switches();
          packed_image_multimip();
          packed_image_aliases();
