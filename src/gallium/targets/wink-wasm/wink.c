@@ -1536,12 +1536,15 @@ wink_test_written_serial(uint32_t texture)
    return gex_wgpu_test_written_serial(obj->Image[0][0]->pt);
 }
 
-unsigned wink_test_queued_image_copies(void);
+unsigned wink_test_layers_ahead(uint32_t);
 unsigned
-wink_test_queued_image_copies(void)
+wink_test_layers_ahead(uint32_t texture)
 {
-   extern unsigned gex_wgpu_test_queued_image_copies(struct pipe_context *);
-   return tls_current ? gex_wgpu_test_queued_image_copies(tls_current->st->pipe) : 0;
+   extern unsigned gex_wgpu_test_layers_ahead(struct pipe_resource *);
+   if (!tls_current)
+      return 0;
+   struct gl_texture_object *obj = _mesa_lookup_texture(tls_current->st->ctx, texture);
+   return obj && obj->pt ? gex_wgpu_test_layers_ahead(obj->pt) : 0;
 }
 
 bool wink_test_buffer_written(uint32_t);
