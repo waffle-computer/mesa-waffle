@@ -18,6 +18,10 @@
  *   alpha  how many fragments passed, and in the fraction the sum of their
  *          numbers
  *
+ * The number goes on from one instance to the next. @builtin(primitive_index)
+ * starts again with each, so the vertex shader of an instanced draw passes on
+ * how many triangles came before (gex_wgpu_emit_split_before).
+ *
  * Up to three passing fragments are known exactly, the third one from the
  * sum. With four or more, and with three where a number is too large for the
  * sum, a fragment between the lowest and the highest falls back to the
@@ -32,6 +36,8 @@ static struct gex_wgpu_resource *gex_resource(struct pipe_resource *resource);
 static bool gex_wgpu_pipeline_writes_stencil(const struct gex_wgpu_context *ctx);
 static bool gex_wgpu_driver_owned_block(const nir_variable *var);
 static bool gex_wgpu_has_storage_side_effects(nir_shader *nir);
+static bool gex_wgpu_free_varying_locations(const struct gex_wgpu_context *ctx,
+                                            unsigned want, unsigned *out);
 static WGPUPipelineLayout
 gex_wgpu_cached_pipeline_layout(struct gex_wgpu_screen *screen,
                                 const char *label,
@@ -440,13 +446,24 @@ gex_wgpu_effects_lowered(nir_shader *nir, struct gex_wgpu_fs_effects *e)
 
 /* ---- The key ---- */
 
+#define GEX_SPLIT_KEY_WGSL                                                    \
+   "enable primitive_index;\n"                                                \
+   "fn key(number: u32) -> vec4f {\n"                                         \
+   "  let id = f32(number);\n"                                                \
+   "  let part = select(0.0, id * 0x1p-22, id <= 0x1p20);\n"                  \
+   "  return vec4f(id, 0x1p24 - id, 0.0, 1.0 + part);\n"                      \
+   "}\n"
 static const char gex_wgpu_split_key_wgsl[] =
-   "enable primitive_index;\n"
+   GEX_SPLIT_KEY_WGSL
    "@fragment fn main(@builtin(primitive_index) i: u32)"
    " -> @location(0) vec4f {\n"
-   "  let id = f32(i + 1u);\n"
-   "  let part = select(0.0, id * 0x1p-22, id <= 0x1p20);\n"
-   "  return vec4f(id, 0x1p24 - id, 0.0, 1.0 + part);\n"
+   "  return key(i + 1u);\n"
+   "}\n";
+static const char gex_wgpu_split_instanced_key_wgsl[] =
+   GEX_SPLIT_KEY_WGSL
+   "@fragment fn main(@builtin(primitive_index) i: u32,"
+   " @location(%u) @interpolate(flat) before: u32) -> @location(0) vec4f {\n"
+   "  return key(before + i + 1u);\n"
    "}\n";
 static_assert(GEX_SPLIT_TOP == 1u << 24 && GEX_SPLIT_SUM_UNITS == 1u << 22 &&
               GEX_SPLIT_SUM_TOP == 1u << 20,
@@ -461,6 +478,25 @@ gex_wgpu_split_module(struct gex_wgpu_screen *screen, const char *wgsl)
    desc.nextInChain = &source.chain;
    desc.label = (WGPUStringView){"depth split", WGPU_STRLEN};
    return wgpuDeviceCreateShaderModule(screen->device, &desc);
+}
+
+/* The key's fragment stage, for a draw whose vertex shader writes `before`
+ * there. */
+static WGPUShaderModule
+gex_wgpu_split_key_module(struct gex_wgpu_screen *screen, unsigned before)
+{
+   char instanced[sizeof(gex_wgpu_split_instanced_key_wgsl)];
+   const char *wgsl = gex_wgpu_split_key_wgsl;
+   if (before != GEX_SPLIT_ONE_INSTANCE) {
+      snprintf(instanced, sizeof(instanced), gex_wgpu_split_instanced_key_wgsl, before);
+      wgsl = instanced;
+   }
+   mtx_lock(&screen->split_lock);
+   WGPUShaderModule *module = &screen->split_key_modules[before];
+   if (!*module)
+      *module = gex_wgpu_split_module(screen, wgsl);
+   mtx_unlock(&screen->split_lock);
+   return *module;
 }
 
 static WGPUBlendState
@@ -695,7 +731,8 @@ gex_wgpu_check_pipeline(struct gex_wgpu_screen *screen,
    target.format = GEX_SPLIT_KEY_FORMAT;
    target.blend = &blend;
    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-   fragment.module = kind->entry ? run->module : screen->split_key_module;
+   fragment.module = kind->entry ? run->module
+      : gex_wgpu_split_key_module(screen, GEX_SPLIT_ONE_INSTANCE);
    fragment.entryPoint =
       (WGPUStringView){kind->entry ? kind->entry : "main", WGPU_STRLEN};
    fragment.targetCount = 1;
@@ -975,9 +1012,6 @@ gex_wgpu_split_check_start(struct gex_wgpu_screen *screen, unsigned slot)
    run->started = os_time_get_nano();
    gex_wgpu_scope_enter(screen, &run->scope);
    gex_wgpu_scope_open(screen);
-   if (!screen->split_key_module)
-      screen->split_key_module =
-         gex_wgpu_split_module(screen, gex_wgpu_split_key_wgsl);
    if (!screen->split_empty_layout)
       screen->split_empty_layout = gex_wgpu_split_empty_layout(screen);
    gex_wgpu_check_run(screen, run,
@@ -1424,8 +1458,32 @@ gex_wgpu_split_state_ok(struct gex_wgpu_context *ctx)
           !ctx->vs->raster_invalid && !ctx->gs && !ctx->tes;
 }
 
+/* Where the vertex shader can say how many triangles the instances before have:
+ * the first location that neither stage uses, after the driver's own varyings.
+ * GEX_SPLIT_ONE_INSTANCE if it can't. */
+static unsigned
+gex_wgpu_split_before_location(const struct gex_wgpu_context *ctx)
+{
+   const struct gex_wgpu_shader *vs = ctx->vs;
+   const struct gex_wgpu_screen *screen = gex_screen(ctx->base.screen);
+   const unsigned own = vs->clip_carrier_count + ctx->fs->reads_interp_offset +
+                        ctx->fs->reads_primitive_id;
+   unsigned free_locations[GEX_SPLIT_LOCATIONS];
+   if (!vs->original_nir || own >= GEX_SPLIT_LOCATIONS ||
+       !gex_wgpu_free_varying_locations(ctx, own + 1, free_locations))
+      return GEX_SPLIT_ONE_INSTANCE;
+   /* The packed images' header, and the block of the draw's parameters. */
+   const unsigned storage_buffers =
+      util_bitcount(vs->ubo_storage_mask) + vs->ssbo_count + vs->buftex_count +
+      vs->packed_image_count + 2;
+   if (!vs->reads_draw_params && screen->max_storage_buffers &&
+       storage_buffers > screen->max_storage_buffers)
+      return GEX_SPLIT_ONE_INSTANCE;
+   return free_locations[own];
+}
+
 /* One command of the application's, recorded as it was issued. The triangle's
- * number restarts with every command and every instance. */
+ * number restarts with every command. */
 static bool
 gex_wgpu_split_command_ok(const struct gex_wgpu_context *ctx,
                           const struct pipe_draw_info *info,
@@ -1435,9 +1493,10 @@ gex_wgpu_split_command_ok(const struct gex_wgpu_context *ctx,
    const struct gex_wgpu_command *command = &ctx->command;
    return !indirect && command->single && num_draws == 1 &&
           info->mode == MESA_PRIM_TRIANGLES && !ctx->stencil_face &&
-          command->instances == 1 &&
-          info->instance_count == 1 && draws[0].count == command->elements &&
-          draws[0].count / 3 <= GEX_SPLIT_MAX_TRIANGLES;
+          info->instance_count == command->instances &&
+          draws[0].count == command->elements &&
+          (uint64_t)info->instance_count * (draws[0].count / 3) <=
+             GEX_SPLIT_MAX_TRIANGLES;
 }
 
 static void
@@ -1516,7 +1575,14 @@ gex_wgpu_split_begin(struct gex_wgpu_context *ctx, struct gex_wgpu_split *split,
    split->cached = false;
    split->on = early->needs_depth_tex && !early->needs_stencil_tex &&
                gex_wgpu_split_wanted(ctx, info, draws, num_draws, indirect);
+   split->before = GEX_SPLIT_ONE_INSTANCE;
+   if (split->on && info->instance_count > 1) {
+      split->before = gex_wgpu_split_before_location(ctx);
+      split->on = split->before != GEX_SPLIT_ONE_INSTANCE;
+   }
    early->split = split->on;
+   if (split->on)
+      early->split_before = split->before;
    early->split_keeps_quads = split->on && ctx->fs->effects.derivatives;
 }
 
@@ -1569,7 +1635,7 @@ gex_wgpu_split_make_visibility(struct gex_wgpu_screen *screen,
    target.format = GEX_SPLIT_KEY_FORMAT;
    target.blend = &blend;
    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-   fragment.module = screen->split_key_module;
+   fragment.module = gex_wgpu_split_key_module(screen, split->before);
    fragment.entryPoint = (WGPUStringView){"main", WGPU_STRLEN};
    fragment.targetCount = 1;
    fragment.targets = &target;
@@ -1678,8 +1744,9 @@ gex_wgpu_split_screen_fini(struct gex_wgpu_screen *screen)
       /* `run` stays: an answer that is still to come is written there. */
       gex_wgpu_check_release(run);
    }
-   if (screen->split_key_module)
-      wgpuShaderModuleRelease(screen->split_key_module);
+   for (unsigned i = 0; i < ARRAY_SIZE(screen->split_key_modules); ++i)
+      if (screen->split_key_modules[i])
+         wgpuShaderModuleRelease(screen->split_key_modules[i]);
    if (screen->split_empty_layout)
       wgpuBindGroupLayoutRelease(screen->split_empty_layout);
    mtx_destroy(&screen->split_lock);
