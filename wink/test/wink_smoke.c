@@ -6841,6 +6841,70 @@ partial_depth_stencil_upload(void)
    p_glBindTexture(GL_TEXTURE_2D, 0);
 }
 
+/* Color resolves that leave part of the target alone: a rectangle, one that
+ * moves, one layer of two and a scissor. */
+static void
+partial_color_resolve(void)
+{
+   enum { SIDE = 16, HALF = SIDE / 2 };
+   static const struct { int from[2], to[2], size[2], layer, scissor; } cases[] = {
+      {{4, 2}, {4, 2}, {8, 6}, 0, SIDE},
+      {{0, 4}, {8, 0}, {8, 8}, 1, SIDE},
+      {{0, 0}, {0, 0}, {SIDE, SIDE}, 1, SIDE},
+      {{0, 0}, {0, 0}, {SIDE, SIDE}, 0, 11},
+   };
+   static const GLfloat colors[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 1, 1}};
+   static const GLfloat black[4] = {0};
+   GLuint textures[2], fbos[2];
+   p_glGenTextures(2, textures);
+   p_glGenFramebuffers(2, fbos);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[0]);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, textures[0]);
+   p_glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, SIDE, SIDE, GL_TRUE);
+   p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, textures[0], 0);
+   p_glEnable(GL_SCISSOR_TEST);
+   for (int i = 0; i < 4; ++i) {
+      p_glScissor(i % 2 * HALF, i / 2 * HALF, HALF, HALF);
+      p_glClearBufferfv(GL_COLOR, 0, colors[i]);
+   }
+   p_glDisable(GL_SCISSOR_TEST);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, textures[1]);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8, SIDE, SIDE, 2);
+   for (unsigned c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+      const int *from = cases[c].from, *to = cases[c].to, *size = cases[c].size;
+      p_glBindFramebuffer(GL_FRAMEBUFFER, fbos[1]);
+      for (int layer = 0; layer < 2; ++layer) {
+         p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, layer);
+         p_glClearBufferfv(GL_COLOR, 0, black);
+      }
+      p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, textures[1], 0, cases[c].layer);
+      p_glBindFramebuffer(GL_READ_FRAMEBUFFER, fbos[0]);
+      p_glEnable(GL_SCISSOR_TEST);
+      p_glScissor(0, 0, cases[c].scissor, cases[c].scissor);
+      p_glBlitFramebuffer(from[0], from[1], from[0] + size[0], from[1] + size[1],
+                          to[0], to[1], to[0] + size[0], to[1] + size[1], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      p_glDisable(GL_SCISSOR_TEST);
+      static uint8_t px[2][SIDE][SIDE][4];
+      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+      int wrong = 0;
+      for (int i = 0; i < 2 * SIDE * SIDE; ++i) {
+         const int layer = i / (SIDE * SIDE), y = i / SIDE % SIDE, x = i % SIDE;
+         const int in = layer == cases[c].layer && x >= to[0] && x < to[0] + size[0] && y >= to[1] &&
+                        y < to[1] + size[1] && x < cases[c].scissor && y < cases[c].scissor;
+         const int right = x - to[0] + from[0] >= HALF, upper = y - to[1] + from[1] >= HALF;
+         const GLfloat *want = in ? colors[2 * upper + right] : black;
+         wrong += !near(px[layer][y][x], 255 * want[0], 255 * want[1], 255 * want[2]);
+      }
+      CHECK(!wrong, "partial color resolve %u: %d texels are wrong", c, wrong);
+   }
+   CHECK(p_glGetError() == GL_NO_ERROR && !wink_device_lost(), "partial color resolve: context failed");
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+   p_glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, 0);
+   p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+   p_glDeleteFramebuffers(2, fbos);
+   p_glDeleteTextures(2, textures);
+}
+
 /* Blits from multisampled depth and stencil, of either or both, to another
  * place and cut by a scissor. All else in the target stays. */
 static void
@@ -24487,6 +24551,7 @@ exercise(const char *label, int api, wink_surface *surface)
       depth_resolve_updates_destination();
       partial_depth_stencil_upload();
       depth_stencil_resolve();
+      partial_color_resolve();
       if (offers_shader_images()) {
          unused_storage_block();
          wide_line_stores();

@@ -35275,6 +35275,26 @@ gex_wgpu_blit_source_has_view(struct gex_wgpu_context *ctx,
    return false;
 }
 
+static bool
+gex_wgpu_box_is_first_layer(const struct pipe_box *box,
+                            const struct pipe_resource *resource, unsigned level)
+{
+   return box->x == 0 && box->y == 0 && box->z == 0 &&
+          box->width == u_minify(resource->width0, level) &&
+          box->height == u_minify(resource->height0, level);
+}
+
+/* gex_wgpu_resolve knows nothing of rectangles. */
+static bool
+gex_wgpu_blit_is_whole(const struct pipe_blit_info *info)
+{
+   return !info->scissor_enable && info->mask == PIPE_MASK_RGBA &&
+          gex_wgpu_box_is_first_layer(&info->src.box, info->src.resource,
+                                      info->src.level) &&
+          gex_wgpu_box_is_first_layer(&info->dst.box, info->dst.resource,
+                                      info->dst.level);
+}
+
 /* The state that u_blitter puts back after a blit. */
 static void
 gex_wgpu_save_for_blit(struct gex_wgpu_context *ctx)
@@ -35912,7 +35932,7 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          gex_wgpu_blit_depth_stencil(ctx, info);
          return;
       }
-      /* WebGPU's resolve is narrow: one level, matching formats, and no
+      /* WebGPU's resolve is narrow: one whole level, matching formats, and no
        * integer format at all, because averaging samples is what a resolve is
        * and there is no defined average of two integers. What it cannot do,
        * u_blitter can -- a textured draw that fetches the samples itself --
@@ -35928,7 +35948,8 @@ gex_wgpu_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
        * either. Latching turned that into GL_OUT_OF_MEMORY from the next
        * glReadPixels, which dEQP treats as fatal: it is what ended the
        * mustpass run at framebuffer_blit, 864 cases in. */
-      if (!gex_wgpu_resolve(pipe, info->dst.resource, info->dst.level,
+      if (!gex_wgpu_blit_is_whole(info) ||
+          !gex_wgpu_resolve(pipe, info->dst.resource, info->dst.level,
                             info->src.resource, info->src.level))
          gex_wgpu_blit_with_blitter(ctx, info);
       return;
