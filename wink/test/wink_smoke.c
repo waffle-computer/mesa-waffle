@@ -22635,10 +22635,8 @@ packed_units_reader(const struct half_context *context, const struct packed_stor
       p_glDeleteProgram(adds[i]);
 }
 
-/* One draw that counts through one unit and stores through another. On one
- * layer the stores can be lost: a fragment shader's stay on the texture, and
- * the copy of the buffer that holds the count covers the whole layer. Nothing
- * but the texel that was stored to may show that. */
+/* One draw that counts through one unit and stores through another. The counts
+ * go to a buffer and the stores to the texture, and on one layer both arrive. */
 static void
 packed_units_in_a_draw(const struct half_context *context, const char *format)
 {
@@ -22656,23 +22654,13 @@ packed_units_in_a_draw(const struct half_context *context, const char *format)
    for (unsigned i = 0; i < 2 * sizeof(layers) / sizeof(layers[0]); ++i) {
       const int *at = layers[i % (sizeof(layers) / sizeof(layers[0]))];
       const uint32_t value = 5000 + i;
-      uint32_t *stored = &image.want[at[1] * UNIT_LAYER + STORED];
       p_glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
       p_glBindImageTexture(0, image.texture, 0, GL_FALSE, at[0], GL_READ_WRITE, GL_R32UI);
       p_glBindImageTexture(1, image.texture, 0, GL_FALSE, at[1], GL_WRITE_ONLY, GL_R32UI);
       half_use_program(program, packed_store_at(0, 0, 0), value);
       p_glDrawArrays(GL_TRIANGLES, 0, 3);
       image.want[at[0] * UNIT_LAYER] += 1;
-      if (at[0] != at[1]) {
-         *stored = value;
-         continue;
-      }
-      uint32_t got[PACKED_TEXELS] = {0};
-      p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
-      p_glBindTexture(GL_TEXTURE_2D_ARRAY, image.texture);
-      p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, got);
-      if (got[at[1] * UNIT_LAYER + STORED] == value)
-         *stored = value;
+      image.want[at[1] * UNIT_LAYER + STORED] = value;
    }
    packed_store_holds(&image, "draws with two units");
    p_glUseProgram(0);
@@ -22680,6 +22668,188 @@ packed_units_in_a_draw(const struct half_context *context, const char *format)
    p_glDeleteTextures(1, &image.texture);
    p_glDeleteProgram(program);
 }
+
+/* A draw whose colour output and image writes go to different texels of one
+ * layer. The driver has the image writes in a buffer. It keeps a 16-bit image
+ * that is only written in a texture, so that one is read as well, which adds
+ * nothing to what it stores. It can't draw to that texture in another format. */
+static const struct store_beside_target {
+   const char *name;
+   GLenum parent, target, image;
+   const char *declaration, *store, *output, *extension;
+} stores_beside_targets[] = {
+#define STORE_WORDS "layout(r32ui, binding = 0) uniform uimage2DArray image;\n"
+#define STORE_NORM16 "layout(rg16, binding = 0) uniform image2DArray image;\n"
+#define SWAP_WORD "imageAtomicExchange(image, p, v);"
+#define STORE_PAIR "v += uint(imageLoad(image, p).x * 0.5);\n" \
+   "imageStore(image, p, vec4(unpackUnorm2x16(v), 0.0, 1.0));"
+#define OUTPUT_WORD "layout(location = 0) out uvec4 color;\nvoid put(uint v) { color = uvec4(v); }\n"
+#define OUTPUT_PAIR "layout(location = 0) out vec4 color;\nvoid put(uint v) { color = vec4(unpackUnorm2x16(v), 0.0, 1.0); }\n"
+   {"a store beside its own target", GL_R32UI, GL_R32UI, GL_R32UI, STORE_WORDS, SWAP_WORD, OUTPUT_WORD},
+   {"a store beside a view's target", GL_R32UI, GL_RG16, GL_R32UI, STORE_WORDS, SWAP_WORD, OUTPUT_PAIR},
+   {"a store beside a 16-bit target", GL_RG16, GL_RG16, GL_RG16, STORE_NORM16, STORE_PAIR, OUTPUT_PAIR},
+};
+
+struct beside_target {
+   GLuint texture, view, program;
+   GLenum layout, type, image;
+   uint32_t want[PACKED_TEXELS];
+};
+
+static void
+beside_target_create(struct beside_target *scene, const struct store_beside_target *kind)
+{
+   char source[1024];
+   snprintf(source, sizeof(source), "#version 430 core\n%s%suniform ivec3 at;\nuniform uint value;\n%s"
+            "void main() { uint x = uint(gl_FragCoord.x); uint v = value + 256u + x; ivec3 p = at + ivec3(x, 0, 0);\n"
+            "%s\nput(value + x); }\n", kind->extension ? kind->extension : "", kind->declaration, kind->output,
+            kind->store);
+   scene->program = link_program(half_vs, source, kind->name);
+   const bool pairs = kind->parent == GL_RG16;
+   scene->layout = pairs ? GL_RG : GL_RED_INTEGER;
+   scene->type = pairs ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT;
+   scene->image = kind->image;
+   for (int i = 0; i < PACKED_TEXELS; ++i)
+      scene->want[i] = 0x01000100u + i;
+   p_glGenTextures(1, &scene->texture);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, scene->texture);
+   p_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, kind->parent, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS);
+   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   p_glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   p_glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, PACKED_WIDTH, PACKED_HEIGHT, PACKED_LAYERS,
+                     scene->layout, scene->type, scene->want);
+   p_glGenTextures(1, &scene->view);
+   p_glTextureView(scene->view, GL_TEXTURE_2D_ARRAY, scene->texture, kind->target, 0, 1, 0, PACKED_LAYERS);
+}
+
+static void
+beside_target_destroy(struct beside_target *scene)
+{
+   p_glUseProgram(0);
+   p_glDeleteProgram(scene->program);
+   p_glDeleteTextures(1, &scene->view);
+   p_glDeleteTextures(1, &scene->texture);
+}
+
+/* For a draw that colours `count` texels of row `row` from `x` on, and stores to
+ * those of the other row. */
+static void
+beside_target_bind(struct beside_target *scene, const struct half_context *context, int x, int count, int row,
+                   int color_layer, int store_layer, uint32_t value)
+{
+   p_glBindFramebuffer(GL_FRAMEBUFFER, context->target);
+   p_glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, scene->view, 0, color_layer);
+   p_glViewport(0, 0, PACKED_WIDTH, PACKED_HEIGHT);
+   p_glEnable(GL_SCISSOR_TEST);
+   p_glScissor(x, row, count, 1);
+   p_glBindImageTexture(0, scene->texture, 0, GL_TRUE, 0, GL_READ_WRITE, scene->image);
+   half_use_program(scene->program, packed_store_at(0, !row, store_layer), value);
+   for (int i = x; i < x + count; ++i) {
+      scene->want[color_layer * PACKED_WIDTH * PACKED_HEIGHT + row * PACKED_WIDTH + i] = value + i;
+      scene->want[store_layer * PACKED_WIDTH * PACKED_HEIGHT + !row * PACKED_WIDTH + i] = value + 256 + i;
+   }
+}
+
+static void
+beside_target_draw(struct beside_target *scene, const struct half_context *context, int x, int count, int row,
+                   int color_layer, int store_layer, uint32_t value)
+{
+   beside_target_bind(scene, context, x, count, row, color_layer, store_layer, value);
+   p_glDrawArrays(GL_TRIANGLES, 0, 3);
+   p_glDisable(GL_SCISSOR_TEST);
+}
+
+static void
+beside_target_read(const struct beside_target *scene, uint32_t got[PACKED_TEXELS])
+{
+   p_glMemoryBarrier(GL_TEXTURE_UPDATE_BARRIER_BIT);
+   p_glBindTexture(GL_TEXTURE_2D_ARRAY, scene->texture);
+   p_glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, scene->layout, scene->type, got);
+}
+
+static void
+beside_target_holds(const struct beside_target *scene, const char *name, const char *when)
+{
+   uint32_t got[PACKED_TEXELS] = {0};
+   beside_target_read(scene, got);
+   for (int i = 0; i < PACKED_TEXELS; ++i)
+      CHECK(got[i] == scene->want[i], "%s: texel %d %s is %08x, not %08x", name, i, when, got[i], scene->want[i]);
+}
+
+static void
+packed_stores_beside_targets(const struct half_context *context)
+{
+   for (unsigned i = 0; i < sizeof(stores_beside_targets) / sizeof(stores_beside_targets[0]); ++i) {
+      const struct store_beside_target *kind = &stores_beside_targets[i];
+      struct beside_target scene;
+      beside_target_create(&scene, kind);
+      beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x02000200u);
+      beside_target_holds(&scene, kind->name, "after a draw");
+      /* Without a look in between, on the same texels and on others. */
+      beside_target_draw(&scene, context, 0, 2, 1, 1, 1, 0x03000300u);
+      p_glMemoryBarrier(GL_ALL_BARRIER_BITS);
+      beside_target_draw(&scene, context, 1, 2, 0, 1, 1, 0x04000400u);
+      beside_target_draw(&scene, context, 3, 1, 1, 2, 0, 0x05000500u);
+      beside_target_holds(&scene, kind->name, "after more draws");
+      beside_target_destroy(&scene);
+   }
+}
+
+/* A shader that fetches its target has a pass of its own for each triangle, and
+ * the second one needs what the first one left there. It covers all texels but
+ * the first. */
+static void
+packed_store_beside_fetch(const struct half_context *context)
+{
+   enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
+   const uint32_t value = 0x02000200u;
+   const char *name = "a store beside a fetch";
+   const struct store_beside_target kind = {
+      name, GL_R32UI, GL_R32UI, GL_R32UI, STORE_WORDS, SWAP_WORD,
+      "layout(location = 0) inout uvec4 color;\nvoid put(uint v) { color = uvec4(2u * color.r + v); }\n",
+      "#extension GL_EXT_shader_framebuffer_fetch : require\n"};
+   struct beside_target scene;
+   beside_target_create(&scene, &kind);
+   uint32_t want[PACKED_WIDTH];
+   for (uint32_t x = 0; x < PACKED_WIDTH; ++x) {
+      const uint32_t once = 2 * scene.want[COLORED + x] + value + x;
+      want[x] = x ? 2 * once + value + x : once;
+   }
+   beside_target_bind(&scene, context, 0, PACKED_WIDTH, 0, 1, 1, value);
+   p_glDrawArrays(GL_TRIANGLES, 0, 6);
+   p_glDisable(GL_SCISSOR_TEST);
+   memcpy(scene.want + COLORED, want, sizeof(want));
+   beside_target_holds(&scene, name, "after the draw");
+   beside_target_destroy(&scene);
+}
+
+#ifdef __wasi__
+/* Without memory for the copies of the target, its colour may be lost. The
+ * image writes are not, nor is the draw after that. */
+static void
+packed_store_beside_target_refused(const struct half_context *context, unsigned nth)
+{
+   enum { COLORED = PACKED_WIDTH * PACKED_HEIGHT };
+   const struct store_beside_target *kind = &stores_beside_targets[2];
+   struct beside_target scene;
+   beside_target_create(&scene, kind);
+   uint32_t before[PACKED_TEXELS], got[PACKED_TEXELS] = {0};
+   memcpy(before, scene.want, sizeof(before));
+   refused_conversions = 1ull << nth;
+   beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x02000200u);
+   CHECK(!refused_conversions, "%s: no conversion %u", kind->name, nth);
+   refused_conversions = 0;
+   beside_target_read(&scene, got);
+   for (int i = 0; i < PACKED_TEXELS; ++i) {
+      const bool colored = i >= COLORED && i < COLORED + PACKED_WIDTH;
+      CHECK(got[i] == scene.want[i] || (colored && got[i] == before[i]),
+            "%s: texel %d without conversion %u is %08x", kind->name, i, nth, got[i]);
+   }
+   beside_target_draw(&scene, context, 0, 4, 0, 1, 1, 0x06000600u);
+   beside_target_holds(&scene, kind->name, "after a refused conversion");
+   beside_target_destroy(&scene);
+}
+#endif
 
 static void
 packed_units(void)
@@ -22692,6 +22862,13 @@ packed_units(void)
    packed_units_reader(&context, &programs);
    packed_units_in_a_draw(&context, "r32ui, ");
    packed_units_in_a_draw(&context, "");
+   packed_stores_beside_targets(&context);
+   packed_store_beside_fetch(&context);
+#ifdef __wasi__
+   /* The first conversions fill the buffer. The next two are the copies. */
+   packed_store_beside_target_refused(&context, PACKED_LAYERS);
+   packed_store_beside_target_refused(&context, PACKED_LAYERS + 1);
+#endif
    const GLuint all[] = {programs.swap, programs.store, programs.any, programs.layer, programs.across, programs.pair};
    for (unsigned i = 0; i < sizeof(all) / sizeof(all[0]); ++i)
       p_glDeleteProgram(all[i]);
