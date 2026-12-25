@@ -274,10 +274,12 @@ util_draw_vbo_without_prim_restart(struct pipe_context *context,
          + new_draw.start * info->index_size;
    }
 
-   unsigned total_index_count;
+   /* The bounds this finds are of the ranges in the index buffer. Those of the
+    * vertices, if the caller gave any, hold for the ranges as well. */
+   unsigned first_position, last_position, total_index_count;
    const bool converted =
       util_prim_restart_convert_to_direct(src_map, &new_info, &new_draw, &direct_draws, &num_draws,
-                                          &new_info.min_index, &new_info.max_index,
+                                          &first_position, &last_position,
                                           &total_index_count);
    /* unmap index buffer */
    if (src_transfer)
@@ -286,7 +288,6 @@ util_draw_vbo_without_prim_restart(struct pipe_context *context,
       return PIPE_ERROR_OUT_OF_MEMORY;
 
    new_info.primitive_restart = false;
-   new_info.index_bounds_valid = true;
    if (direct_draws)
       context->draw_vbo(context, &new_info, drawid_offset, NULL, direct_draws, num_draws);
    free(direct_draws);

@@ -319,6 +319,10 @@ struct pipe_shader_state
     * and freeing the error message.
     */
    bool report_compile_error;
+   /* The clip distances of disabled planes, of a shader whose clip distances
+    * transform feedback records. It records what the shader writes, but nothing
+    * is to be clipped by them. Only set with pipe_caps::recorded_clip_disable. */
+   uint8_t recorded_clip_disable;
    char *error_message;
 };
 

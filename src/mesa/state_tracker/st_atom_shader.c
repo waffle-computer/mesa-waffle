@@ -200,18 +200,6 @@ st_update_fp( struct st_context *st )
 }
 
 
-static bool
-captures_clip_distances(const struct gl_program *prog)
-{
-   const struct gl_transform_feedback_info *info = prog->sh.LinkedTransformFeedback;
-   for (unsigned i = 0; info && i < info->NumOutputs; i++) {
-      const unsigned slot = info->Outputs[i].OutputRegister;
-      if (slot == VARYING_SLOT_CLIP_DIST0 || slot == VARYING_SLOT_CLIP_DIST1)
-         return true;
-   }
-   return false;
-}
-
 /* A driver without clip planes clips by every gl_ClipDistance it is given. The
  * last stage before rasterization computes those of the fixed-function planes,
  * and leaves out those whose plane is disabled. */
@@ -230,7 +218,8 @@ update_clip_lowering(const struct st_context *st, const struct gl_program *prog,
    }
 
    /* The pass would change what transform feedback records of them. */
-   if (user_planes || !captures_clip_distances(prog))
+   if (user_planes || st->screen->caps.recorded_clip_disable ||
+       !st_captures_clip_distances(prog))
       key->lower_ucp = BITFIELD_MASK(prog->info.clip_distance_array_size) & ~enabled;
 }
 
