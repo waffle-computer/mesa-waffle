@@ -2182,12 +2182,9 @@ enum gex_wgpu_split_state {
    GEX_SPLIT_REFUSED,
 };
 
-/* For wink_smoke: how many draws were split, how many came before the device
- * had answered, whether to leave its answer untaken, whether to refuse a split
- * that is ready, and whether the last device has the features for it. */
+/* For wink_smoke: how many draws were split, whether to refuse a split that is
+ * ready, and whether the last device has the features for it. */
 uint64_t gex_wgpu_depth_splits;
-uint64_t gex_wgpu_depth_early_draws;
-bool gex_wgpu_depth_hold_answer;
 bool gex_wgpu_depth_refuse_ready;
 bool gex_wgpu_depth_split_supported;
 
@@ -2898,9 +2895,10 @@ struct gex_wgpu_resource {
     * reinterprets the format keeps a copy of the bytes in another format and
     * uses this to know when that copy is stale. */
    uint64_t write_serial;
-   /* The context generation in which every depth value of this texture came
-    * from a full clear or from draws that the hardware tested. Zero is
-    * unknown. See gex_wgpu_depth_is_clean. */
+   /* The layers in which every depth value came from a full clear or from draws
+    * that the hardware tested, and the generation of the context that cleared
+    * and drew. Zero is unknown. See gex_wgpu_depth_is_clean. */
+   uint64_t depth_clean_layers;
    uint64_t depth_generation;
    /* The contexts (their batch_bit) whose pending batch has a staged write
     * to this buffer: a copy the batch has yet to run, which a carry ahead of
@@ -29627,7 +29625,7 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
       if (!pass)
          gex_decline(ctx);
       if (depth_cleared)
-         gex_wgpu_depth_cleared(ctx, resource);
+         gex_wgpu_depth_cleared(ctx, resource, dst->first_layer);
       return;
    }
    WGPUCommandBuffer command = pass
@@ -29642,7 +29640,7 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
    if (depth_cleared)
-      gex_wgpu_depth_cleared(ctx, resource);
+      gex_wgpu_depth_cleared(ctx, resource, dst->first_layer);
 }
 
 /* The whole-framebuffer clear.
