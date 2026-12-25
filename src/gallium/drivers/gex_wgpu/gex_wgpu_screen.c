@@ -2182,13 +2182,10 @@ enum gex_wgpu_split_state {
    GEX_SPLIT_REFUSED,
 };
 
-/* For wink_smoke: how many draws were split, how many came before the device
- * had answered, whether to leave its answer untaken, whether to refuse a split
- * that is ready, and whether the last device has the features for it. The last
- * one is whether that device has WGSL's primitive_index at all. */
+/* For wink_smoke: how many draws were split, whether to refuse a split that is
+ * ready, and whether the last device has the features for it. The last one is
+ * whether that device has WGSL's primitive_index at all. */
 uint64_t gex_wgpu_depth_splits;
-uint64_t gex_wgpu_depth_early_draws;
-bool gex_wgpu_depth_hold_answer;
 bool gex_wgpu_depth_refuse_ready;
 bool gex_wgpu_depth_split_supported;
 bool gex_wgpu_primitive_index_supported;
@@ -2901,9 +2898,10 @@ struct gex_wgpu_resource {
     * reinterprets the format keeps a copy of the bytes in another format and
     * uses this to know when that copy is stale. */
    uint64_t write_serial;
-   /* The context generation in which every depth value of this texture came
-    * from a full clear or from draws that the hardware tested. Zero is
-    * unknown. See gex_wgpu_depth_is_clean. */
+   /* The layers in which every depth value came from a full clear or from draws
+    * that the hardware tested, and the generation of the context that cleared
+    * and drew. Zero is unknown. See gex_wgpu_depth_is_clean. */
+   uint64_t depth_clean_layers;
    uint64_t depth_generation;
    /* The contexts (their batch_bit) whose pending batch has a staged write
     * to this buffer: a copy the batch has yet to run, which a carry ahead of
@@ -6851,6 +6849,94 @@ gex_wgpu_unpack_image_texel(nir_builder *b, nir_def *packed,
    return nir_vec(b, component, 4);
 }
 
+/* How many 16-bit floats a texel of an image starts with, red first. None for a
+ * format of anything else. */
+static unsigned
+gex_wgpu_format_halves(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R16_FLOAT:          return 1;
+   case PIPE_FORMAT_R16G16_FLOAT:       return 2;
+   case PIPE_FORMAT_R16G16B16X16_FLOAT: return 3;
+   case PIPE_FORMAT_R16G16B16A16_FLOAT: return 4;
+   default:                             return 0;
+   }
+}
+
+/* The bits of a float with 5 bits of exponent, as a GPU stores it in a texture:
+ * what does not fit is dropped, and a finite value stays finite. The opposite of
+ * gex_wgpu_small_float_to_float. Without a sign, less than zero is zero.
+ *
+ * The packing instruction rounds to the nearest value instead. An application may
+ * count on the first: one that keeps a running average in a texture adds half a
+ * step to each value it stores, and with the second every sample can push the
+ * average up a step. That instruction may also flush what is below 2^-14, and
+ * make anything of an infinity or a NaN, so the field is made of integers. */
+static nir_def *
+gex_wgpu_float_to_small_float(nir_builder *b, nir_def *value,
+                              unsigned mantissa_bits, bool has_sign)
+{
+   const uint32_t float_infinity = 0x7f800000;
+   const uint32_t smallest_normal = 0x38800000; /* 2^-14 */
+   const uint32_t infinity = 0x1fu << mantissa_bits;
+   const uint32_t nan = infinity | 1u << (mantissa_bits - 1);
+   nir_def *size = nir_iand_imm(b, value, 0x7fffffff);
+   /* The bias goes from 127 to 15. */
+   nir_def *normal = nir_umin(
+      b, nir_iadd_imm(b, nir_ushr_imm(b, size, 23 - mantissa_bits),
+                      -(int64_t)(112u << mantissa_bits)),
+      nir_imm_int(b, infinity - 1));
+   /* Below the normal ones the step is the same everywhere. The limit keeps the
+    * product small where it is not used. */
+   nir_def *steps = nir_fmul_imm(
+      b, nir_umin(b, size, nir_imm_int(b, smallest_normal)),
+      ldexp(1.0, 14 + mantissa_bits));
+   nir_def *finite =
+      nir_bcsel(b, nir_ult(b, size, nir_imm_int(b, smallest_normal)),
+                nir_f2u32(b, steps), normal);
+   nir_def *field =
+      nir_bcsel(b, nir_ult(b, size, nir_imm_int(b, float_infinity)), finite,
+                nir_imm_int(b, infinity));
+   field = has_sign
+      ? nir_ior(b, field, nir_ishl_imm(b, nir_ushr_imm(b, value, 31),
+                                       mantissa_bits + 5))
+      : nir_bcsel(b, nir_ilt_imm(b, value, 0), nir_imm_int(b, 0), field);
+   return nir_bcsel(b, nir_ult(b, nir_imm_int(b, float_infinity), size),
+                    nir_imm_int(b, nan), field);
+}
+
+/* The words of a texel of that colour. nir_format_pack_rgba does all formats
+ * except the small floats. */
+static nir_def *
+gex_wgpu_pack_image_texel(nir_builder *b, enum pipe_format format,
+                          nir_def *color)
+{
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
+      nir_def *red_green = gex_wgpu_float_to_small_float(
+         b, nir_trim_vector(b, color, 2), 6, false);
+      nir_def *blue = gex_wgpu_float_to_small_float(
+         b, nir_channel(b, color, 2), 5, false);
+      return nir_ior(
+         b, nir_channel(b, red_green, 0),
+         nir_ior(b, nir_ishl_imm(b, nir_channel(b, red_green, 1), 11),
+                 nir_ishl_imm(b, blue, 22)));
+   }
+   const unsigned halves = gex_wgpu_format_halves(format);
+   if (!halves)
+      return nir_format_pack_rgba(b, format, color);
+   nir_def *fields = gex_wgpu_float_to_small_float(
+      b, nir_trim_vector(b, color, halves), 10, true);
+   nir_def *words[2];
+   for (unsigned c = 0; c < halves; c += 2) {
+      words[c / 2] = nir_channel(b, fields, c);
+      if (c + 1 < halves)
+         words[c / 2] = nir_ior(
+            b, words[c / 2],
+            nir_ishl_imm(b, nir_channel(b, fields, c + 1), 16));
+   }
+   return nir_vec(b, words, DIV_ROUND_UP(halves, 2));
+}
+
 /* One load, store or atomic of a texel inside the image, on the buffer. Returns
  * what a load or an atomic gives. */
 static nir_def *
@@ -6931,7 +7017,7 @@ gex_wgpu_packed_image_access(nir_builder *b,
                               : nir_imm_int(b, i == 3 ? 1 : 0));
       value = nir_vec(b, padded, 4);
    }
-   nir_def *packed = nir_format_pack_rgba(b, format, value);
+   nir_def *packed = gex_wgpu_pack_image_texel(b, format, value);
    nir_deref_instr *words = texels;
 
    if (bytes >= 4) {
@@ -29677,7 +29763,7 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
       if (!pass)
          gex_decline(ctx);
       if (depth_cleared)
-         gex_wgpu_depth_cleared(ctx, resource);
+         gex_wgpu_depth_cleared(ctx, resource, dst->first_layer);
       return;
    }
    WGPUCommandBuffer command = pass
@@ -29692,7 +29778,7 @@ gex_wgpu_clear_depth_stencil(struct pipe_context *pipe,
    gex_wgpu_queue_submit(screen, 1, &command);
    wgpuCommandBufferRelease(command);
    if (depth_cleared)
-      gex_wgpu_depth_cleared(ctx, resource);
+      gex_wgpu_depth_cleared(ctx, resource, dst->first_layer);
 }
 
 /* The whole-framebuffer clear.
@@ -35880,6 +35966,33 @@ gex_wgpu_translate_mixed_sign(enum pipe_format dst_format, void *dst,
    return ok;
 }
 
+/* The part of a value that a float with so many mantissa bits, and the exponent
+ * of a 16-bit one, can hold: what a GPU stores of it. */
+static float
+gex_wgpu_cut_float(float value, unsigned mantissa_bits)
+{
+   if (!isfinite(value))
+      return value;
+   if (fabsf(value) < 0x1p-14f) {
+      const int step = -14 - (int)mantissa_bits;
+      return ldexpf(truncf(ldexpf(value, -step)), step);
+   }
+   return uif(fui(value) & ~BITFIELD_MASK(23 - mantissa_bits));
+}
+
+/* Make a colour one that a target of this format holds exactly, the way a GPU
+ * does when it draws. Only for r11f_g11f_b10f: Mesa's packing rounds
+ * that one to the nearest value, and cuts a 16-bit float off already. */
+static void
+gex_wgpu_cut_color(enum pipe_format format, float color[4])
+{
+   static const unsigned mantissa_bits[3] = {6, 6, 5};
+   if (format != PIPE_FORMAT_R11G11B10_FLOAT)
+      return;
+   for (unsigned c = 0; c < 3; ++c)
+      color[c] = gex_wgpu_cut_float(color[c], mantissa_bits[c]);
+}
+
 /* util_format_translate takes an 8-bit-unorm route whenever *either* side
  * fits in 8-bit unorm, and that route needs the source's
  * unpack_rgba_8unorm. Mesa leaves that entry a stub for the signed RGTC
@@ -35892,12 +36005,13 @@ gex_wgpu_translate_mixed_sign(enum pipe_format dst_format, void *dst,
  * A source that does not fit 8-bit unorm is signed, wider than 8 bits, or
  * floating, so float is a lossless intermediate for it, and the second step
  * clamps into the destination's range the way GL asks. This costs one
- * temporary and is only taken for the mixed pair. */
+ * temporary and is only taken for the mixed pair, and where the values have to
+ * be the ones that a draw would leave, `as_drawn`. */
 static bool
 gex_wgpu_translate_via_float(enum pipe_format dst_format, void *dst,
                              unsigned dst_stride, enum pipe_format src_format,
                              const void *src, unsigned src_stride,
-                             unsigned width, unsigned height)
+                             unsigned width, unsigned height, bool as_drawn)
 {
    if (!width || !height || (uint64_t)width * 16 * height > UINT32_MAX)
       return false;
@@ -35908,6 +36022,9 @@ gex_wgpu_translate_via_float(enum pipe_format dst_format, void *dst,
    bool ok = util_format_translate(PIPE_FORMAT_R32G32B32A32_FLOAT, texels,
                                    wide_stride, 0, 0, src_format, src,
                                    src_stride, 0, 0, width, height);
+   if (ok && as_drawn)
+      for (size_t i = 0; i < (size_t)width * height; ++i)
+         gex_wgpu_cut_color(dst_format, &texels[i * 4]);
    if (ok)
       ok = util_format_translate(dst_format, dst, dst_stride, 0, 0,
                                  PIPE_FORMAT_R32G32B32A32_FLOAT, texels,
@@ -35935,12 +36052,14 @@ static bool
 gex_wgpu_transfer_rect(enum pipe_format dst_format, void *dst,
                        unsigned dst_stride, enum pipe_format src_format,
                        const void *src, unsigned src_stride, unsigned width,
-                       unsigned height)
+                       unsigned height, bool as_drawn)
 {
-   if (gex_wgpu_needs_float_intermediate(src_format, dst_format))
+   as_drawn = as_drawn && dst_format == PIPE_FORMAT_R11G11B10_FLOAT &&
+              src_format != dst_format;
+   if (as_drawn || gex_wgpu_needs_float_intermediate(src_format, dst_format))
       return gex_wgpu_translate_via_float(dst_format, dst, dst_stride,
                                           src_format, src, src_stride, width,
-                                          height);
+                                          height, as_drawn);
    if (util_format_translate(dst_format, dst, dst_stride, 0, 0, src_format,
                              src, src_stride, 0, 0, width, height))
       return true;
@@ -35992,6 +36111,10 @@ gex_wgpu_blit_by_transfer(struct pipe_context *pipe,
       gex_wgpu_texture_unmap(pipe, read);
       return false;
    }
+   /* st/mesa also uploads and reads back with a blit, from or to a texture for
+    * staging. Those are GL's pixel transfers, which Mesa's packing is for. */
+   const bool as_drawn = info->src.resource->usage != PIPE_USAGE_STAGING &&
+                         info->dst.resource->usage != PIPE_USAGE_STAGING;
    bool ok;
    if (!flip_y) {
       /* Whole rect at once. A block-compressed side has to be translated this
@@ -35999,7 +36122,7 @@ gex_wgpu_blit_by_transfer(struct pipe_context *pipe,
        * would cut a 4x4 block in four. */
       ok = gex_wgpu_transfer_rect(info->dst.format, dst, write->stride,
                                   info->src.format, src, read->stride,
-                                  (unsigned)src_box.width, height);
+                                  (unsigned)src_box.width, height, as_drawn);
    } else {
       ok = true;
       for (unsigned row = 0; ok && row < height; ++row) {
@@ -36009,7 +36132,7 @@ gex_wgpu_blit_by_transfer(struct pipe_context *pipe,
             (const uint8_t *)src + (size_t)from * read->stride;
          ok = gex_wgpu_transfer_rect(info->dst.format, dst_row, write->stride,
                                      info->src.format, src_row, read->stride,
-                                     (unsigned)src_box.width, 1);
+                                     (unsigned)src_box.width, 1, as_drawn);
       }
    }
    gex_wgpu_texture_unmap(pipe, write);
