@@ -2462,9 +2462,11 @@ struct gex_wgpu_screen {
     * half-recorded render pass. Recursive, because these paths call each
     * other -- a blit submits, a snapshot copies, a map flushes the batch.
     *
-    * Only taken once a second context exists. Almost every application has
-    * one, and an uncontended lock on every encoder and every map is still
-    * hundreds of nanoseconds a draw that those applications need not pay. */
+    * An only context takes it too: a second one can be created on another
+    * thread at any time, also while the first is in one of these paths. The
+    * WASI build takes it once a second context exists. Every driver call runs
+    * on one thread there, and most applications have one context and need not
+    * pay for a lock on every encoder and every map. */
    mtx_t device_lock;
    bool device_lock_needed;
    unsigned context_count;
@@ -2472,7 +2474,7 @@ struct gex_wgpu_screen {
    /* Contexts not yet destroyed (context_count never goes down). */
    unsigned live_contexts;
    /* Every context is driven from one thread (gex_wgpu_screen_one_thread):
-    * a second context does not need the device lock. */
+    * no context needs the device lock. */
    bool one_thread;
    /* Every persistently mapped buffer, grown as the application makes them.
     * On the screen because contexts share buffers: one can map a buffer and
@@ -63613,7 +63615,7 @@ gex_wgpu_context_destroy(struct pipe_context *pipe)
 static struct pipe_context *
 gex_wgpu_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
 {
-   /* The second context is the one that makes this a shared device; see
+   /* In the WASI build the second context is the one that turns on
     * gex_wgpu_screen::device_lock. Never turned off again: a context that
     * went away may still have work in flight. */
    {
@@ -65407,6 +65409,11 @@ gex_wgpu_screen_create(WGPUDevice device)
    util_dynarray_init(&screen->doomed, NULL);
    list_inithead(&screen->open_encoders);
    mtx_init(&screen->device_lock, mtx_plain | mtx_recursive);
+#ifndef __wasi__
+   /* Before any context exists: a context that skipped the lock could still be
+    * inside when a second one, on another thread, turns it on. */
+   screen->device_lock_needed = true;
+#endif
    mtx_init(&screen->split_lock, mtx_plain);
    screen->base.destroy = gex_wgpu_screen_destroy;
    gex_wgpu_init_nir_options(screen);

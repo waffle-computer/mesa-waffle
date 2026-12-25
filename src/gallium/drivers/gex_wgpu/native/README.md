@@ -70,6 +70,23 @@ to drive. See `docs/gl-ceiling-on-webgpu.md` in the gex repository for the
 rung-by-rung account; its conclusion is that GL 4.6 is reachable and nothing
 on the way is provably impossible.
 
+## Two contexts on two threads
+
+`wink/test/native/second_context.c` creates a second context while the first
+one is inside the driver, and checks that it waits. It runs on Dawn's null
+backend, so it needs no GPU, and on Linux only. With `PKG` the packaged Dawn:
+
+```sh
+meson setup build/wink-linux -Dvulkan-drivers= -Dgallium-drivers=gex_wgpu \
+  -Dplatforms= -Dglx=disabled -Degl=disabled -Dopengl=true -Dgles1=disabled \
+  -Dgles2=enabled -Dgbm=disabled -Dllvm=disabled -Dvideo-codecs= -Dtools= \
+  -Dvulkan-layers= -Dgex-emdawn-dir=$PKG -Dgex-dawn-native-dir=$PKG/lib \
+  -Dgex-tint-dir=$PKG -Dwink=enabled '-Dcpp_args=["-DGEX_TINT_ID=\"native\""]'
+ninja -C build/wink-linux src/gallium/targets/wink-wasm/libwink.so
+wink/test/native/run-second-context.sh \
+  build/wink-linux/src/gallium/targets/wink-wasm/libwink.so $PKG
+```
+
 ## Conformance: GL ES
 
 ```sh

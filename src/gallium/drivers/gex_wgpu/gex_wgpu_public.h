@@ -32,9 +32,8 @@ WGPUDevice gex_wgpu_screen_device(struct pipe_screen *screen);
 void gex_wgpu_renderer_name(struct pipe_screen *screen, const char *api,
                             char *out, size_t size);
 
-/* Every context the screen will have is driven from one thread, so a second
- * context does not make it take the device lock. Called before the first
- * context is made. */
+/* Every context the screen will have is driven from one thread, so none of
+ * them takes the device lock. Called before the first context is made. */
 void gex_wgpu_screen_one_thread(struct pipe_screen *screen);
 
 /* Prints the WebGPU calls a frame the driver made since the last call, over
