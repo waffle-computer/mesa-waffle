@@ -293,8 +293,12 @@ _mesa_glthread_init_remote(struct gl_context *ctx, util_queue_kick_func kick,
       return false;
    }
 
-   /* This is the driver thread. */
-   glthread_thread_initialization(ctx, NULL, 0);
+   /* This is the driver thread, which other contexts use too, so this one does
+    * not stay current on it. It has no framebuffer yet. When another context
+    * is destroyed, st_destroy_context makes the current one current again, and
+    * without a framebuffer that would use up its first time
+    * (handle_first_current): it would draw to the front buffer ever after. */
+   st_set_background_context(ctx, &glthread->stats);
    glthread->thread_sched_enabled = false;
    return true;
 }
